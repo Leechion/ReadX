@@ -222,15 +222,51 @@ func TestPDFFileAuthenticationAndRectangles(t *testing.T) {
 	}
 }
 func TestImportDoesNotFetchPrivateServices(t *testing.T) {
-	for _, value := range []string{"http://127.0.0.1:1/secrets", "http://169.254.169.254/latest/meta-data", "file:///etc/passwd"} {
+	for _, value := range []string{"http://127.0.0.1:1/secrets", "http://169.254.169.254/latest/meta-data", "http://localhost:8080/x", "http://198.18.0.107/x", "file:///etc/passwd"} {
 		if _, _, err := fetchPublic(context.Background(), value, 1024); err == nil {
-			t.Fatal("private URL accepted")
+			t.Fatalf("private URL accepted: %s", value)
 		}
 	}
 	for _, value := range []string{"2209.14540", "https://arxiv.org/abs/2209.14540v2"} {
 		resolved, err := remotePublicationURL(value)
 		if err != nil || !strings.HasPrefix(resolved, "https://arxiv.org/pdf/") {
 			t.Fatalf("arxiv resolution: %s %v", resolved, err)
+		}
+	}
+}
+
+func TestPublicHTTPClientRoutesPublicDomainThroughProxyAndBlocksLocalURLs(t *testing.T) {
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "proxied-conference-ok")
+	}))
+	defer proxyServer.Close()
+	proxyURL, err := url.Parse(proxyServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newPublicHTTPClient(func(*http.Request) (*url.URL, error) {
+		return proxyURL, nil
+	})
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://aclrollingreview.org/dates", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("expected proxied request to succeed, got: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected status 200 via proxy, got %d", resp.StatusCode)
+	}
+
+	for _, raw := range []string{"http://127.0.0.1:8080/", "http://localhost:8080/", "http://192.168.1.2/"} {
+		parsed, _ := url.Parse(raw)
+		if err := validateRemoteURL(parsed); err == nil {
+			t.Fatalf("expected validateRemoteURL to block %s", raw)
 		}
 	}
 }

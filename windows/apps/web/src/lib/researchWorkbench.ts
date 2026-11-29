@@ -1,4 +1,5 @@
 import type { ResearchFeedItem } from '../api/client';
+import type { CustomConferenceDeadline } from './conferenceDeadlines';
 
 export type Todo = {
   id: string; title: string; priority: 'high' | 'medium' | 'low'; due: string; done: boolean;
@@ -26,13 +27,14 @@ export type FocusSession = {
   id: string; minutes: number; remaining: number; endsAt: number | null; todoId: string;
   mode?: FocusMode; elapsedMs?: number; startedAt?: number | null;
 };
-export type WorkbenchTab = 'daily' | 'academics' | 'news';
+export type WorkbenchTab = 'daily' | 'ideas' | 'academics' | 'deadlines' | 'news';
 export type TodoFilter = 'active' | 'today' | 'week' | 'done';
 export type WorkbenchData = {
   todos: Todo[]; logs: LogEntry[]; enrollment: string; programYears: number;
   publicationTarget: number; publicationBaseline: number; papers: PaperRecord[];
   requirementItems: Requirement[]; focusSession: FocusSession | null; focusMode: FocusMode;
   savedArticles: ResearchFeedItem[]; readArticleIds: string[]; translations: Record<string, string>;
+  pinnedConferences: string[]; customDeadlines: CustomConferenceDeadline[];
   activeTab: WorkbenchTab;
 };
 type LegacyData = { publications?: number; publicationRecords?: string; requirements?: string };
@@ -61,6 +63,7 @@ export function normalizeWorkbench(value: Partial<WorkbenchData> & LegacyData = 
     requirementItems: value.requirementItems ?? (value.requirements ?? '').split('\n').filter(line => line.trim()).map((title, index) => ({ id: `legacy-requirement-${index}`, title: title.trim(), due: '', done: false })),
     focusSession: value.focusSession ?? null, focusMode: value.focusMode ?? value.focusSession?.mode ?? 'countdown', savedArticles: value.savedArticles ?? [],
     readArticleIds: value.readArticleIds ?? [], translations: value.translations ?? {},
+    pinnedConferences: value.pinnedConferences ?? [], customDeadlines: value.customDeadlines ?? [],
     activeTab: value.activeTab ?? 'daily',
   };
 }

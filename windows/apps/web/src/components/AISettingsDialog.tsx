@@ -130,6 +130,8 @@ export interface LauncherWheelProps {
 export interface DesktopPetProps {
   enabled: boolean;
   onToggle: (next: boolean) => void;
+  renderMode?: '3d' | '2d';
+  onRenderModeChange?: (next: '3d' | '2d') => void;
 }
 
 const SHORTCUTS: ReadonlyArray<{ keys: string[]; title: string; desc: string }> = [
@@ -1296,21 +1298,39 @@ export function AISettingsDialog({
                   </div>
                 ) : null}
                 {desktopPet ? (
-                  <div className="rx-setting-row">
-                    <div className="rx-setting-label">
-                      <strong>桌面科研伴侣</strong>
-                      <span>透明置顶书房小黑猫，支持拖入论文入库与后台翻译/编译进度提醒</span>
+                  <>
+                    <div className="rx-setting-row">
+                      <div className="rx-setting-label">
+                        <strong>桌面科研伴侣</strong>
+                        <span>透明置顶书房小黑猫，支持拖入论文入库与后台翻译/编译进度提醒</span>
+                      </div>
+                      <Segmented<'on' | 'off'>
+                        ariaLabel="桌面科研伴侣"
+                        value={desktopPet.enabled ? 'on' : 'off'}
+                        onChange={(next) => desktopPet.onToggle(next === 'on')}
+                        options={[
+                          { value: 'on', label: '开启' },
+                          { value: 'off', label: '关闭' },
+                        ]}
+                      />
                     </div>
-                    <Segmented<'on' | 'off'>
-                      ariaLabel="桌面科研伴侣"
-                      value={desktopPet.enabled ? 'on' : 'off'}
-                      onChange={(next) => desktopPet.onToggle(next === 'on')}
-                      options={[
-                        { value: 'on', label: '开启' },
-                        { value: 'off', label: '关闭' },
-                      ]}
-                    />
-                  </div>
+                    {desktopPet.enabled && desktopPet.onRenderModeChange ? (
+                      <div className="rx-setting-row">
+                        <div className="rx-setting-label">
+                          <strong>伴侣渲染模式</strong>
+                        </div>
+                        <Segmented<'3d' | '2d'>
+                          ariaLabel="伴侣渲染模式"
+                          value={desktopPet.renderMode === '2d' ? '2d' : '3d'}
+                          onChange={(next) => desktopPet.onRenderModeChange?.(next)}
+                          options={[
+                            { value: '3d', label: '3D 立体' },
+                            { value: '2d', label: '2D 经典' },
+                          ]}
+                        />
+                      </div>
+                    ) : null}
+                  </>
                 ) : null}
               </div>
             </>

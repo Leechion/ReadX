@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, streamChat, type AgentTaskStep, type AgentToolTrace, type ChatChunk, type LatexAIEditProposal } from '../api/client';
+import { api, streamChat, type AgentTaskStep, type AgentToolTrace, type ChatChunk, type HarnessApprovalRequest, type HarnessUndoResult, type LatexAIEditProposal } from '../api/client';
 import { STORAGE_KEYS } from '../lib/storage';
 
 type ChatTransport = (
-  request: { key: string; mode?: string; question: string; scope?: string; history?: Array<{ role: string; text: string }>; images?: string[]; agentMode?: string },
+  request: { key: string; sessionId?: string; mode?: string; question: string; regenerate?: boolean; scope?: string; history?: Array<{ role: string; text: string }>; images?: string[]; agentMode?: string },
   onChunk: (chunk: ChatChunk) => void,
   signal?: AbortSignal,
 ) => Promise<void>;
@@ -17,6 +17,13 @@ export interface ChatEditRequest {
   snapshotId?: string;
 }
 
+export interface HarnessPendingApproval extends HarnessApprovalRequest {
+  status: 'pending' | 'approved' | 'rejected';
+  grantedScope?: 'once' | 'session';
+  resolving?: boolean;
+  error?: string;
+}
+
 export interface ChatTurn {
   id: string;
   role: 'user' | 'ai';
@@ -28,14 +35,31 @@ export interface ChatTurn {
   model?: string;
   reasoningEffort?: string;
   edit?: ChatEditRequest;
+  pendingApproval?: HarnessPendingApproval | null;
+  workspaceRoot?: string;
+  undoAvailable?: number;
+  mutated?: boolean;
   agentMode?: string;
   agentRole?: string;
   thinking?: string;
   taskPlan?: AgentTaskStep[];
   toolCalls?: AgentToolTrace[];
 }
-interface Conversation { id: string; title: string; updatedAt: string; turns: ChatTurn[] }
-const fresh = (): Conversation => ({ id: crypto.randomUUID(), title: '新对话', updatedAt: new Date().toISOString(), turns: [] });
+interface Conversation {
+  id: string;
+  title: string;
+  updatedAt: string;
+  turns: ChatTurn[];
+  harnessSessionId?: string;
+  alwaysAllow?: Record<string, boolean>;
+}
+const fresh = (): Conversation => ({
+  id: crypto.randomUUID(),
+  title: '新对话',
+  updatedAt: new Date().toISOString(),
+  turns: [],
+  harnessSessionId: `hs-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+});
 const storageKey = (key: string) => STORAGE_KEYS.chatSessions(key);
 function load(key: string | null): { conversations: Conversation[]; active: string } {
   try {
@@ -65,7 +89,8 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
     if (!currentKey) return;
     const snapshot = { ...dataRef.current, conversations: dataRef.current.conversations.map(c => ({ ...c,
       turns: c.turns.map(turn => turn.role === 'ai' && !turn.completed && !turn.error
-        ? { ...turn, completed: false, error: '已停止；这条回答不进入后续上下文。' } : turn),
+        ? { ...turn, completed: false, error: '已停止；这条回答不进入后续上下文。', pendingApproval: null }
+        : { ...turn, pendingApproval: null }),
     })) };
     try { localStorage.setItem(storageKey(currentKey), JSON.stringify(snapshot)); }
     catch { console.warn('本机聊天历史保存失败，请检查存储空间。'); }
@@ -117,15 +142,41 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
     update(turns);
     let streaming = '';
     let finished = false;
+    let hasError = false;
     let toolCalls: AgentToolTrace[] = [];
+    const sessionId = conversation.harnessSessionId || `hs-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    if (!conversation.harnessSessionId) {
+      const current = dataRef.current;
+      commit({
+        ...current,
+        conversations: current.conversations.map((c) => (c.id === conversation.id ? { ...c, harnessSessionId: sessionId } : c)),
+      });
+    }
+    const patchConversationMeta = (changes: Partial<Pick<Conversation, 'harnessSessionId' | 'alwaysAllow'>>) => {
+      if (epoch.current !== requestEpoch) return;
+      const current = dataRef.current;
+      commit({
+        ...current,
+        conversations: current.conversations.map((c) => (c.id === conversation.id ? { ...c, ...changes } : c)),
+      });
+    };
     try {
-      await transport({ key, question, mode, history, images: images.length ? images : undefined, agentMode }, (chunk) => {
+      await transport({ key, sessionId, question, regenerate: regenerate || undefined, mode, history, images: images.length ? images : undefined, agentMode }, (chunk) => {
         if (epoch.current !== requestEpoch) return;
-        if (chunk.meta) patch({ scope: { included: chunk.meta.included, total: chunk.meta.total, unit: chunk.meta.unit }, provider: chunk.meta.provider, model: chunk.meta.model, reasoningEffort: chunk.meta.reasoningEffort });
-        if (chunk.agentMode || chunk.agentRole) {
+        const incomingSess = chunk.meta?.sessionId || chunk.sessionId;
+        if (incomingSess || chunk.alwaysAllow) {
+          patchConversationMeta({
+            ...(incomingSess ? { harnessSessionId: incomingSess } : {}),
+            ...(chunk.alwaysAllow ? { alwaysAllow: chunk.alwaysAllow } : {}),
+          });
+        }
+        if (chunk.meta) patch({ scope: chunk.meta.included ? { included: chunk.meta.included, total: chunk.meta.total, unit: chunk.meta.unit } : undefined, provider: chunk.meta.provider, model: chunk.meta.model, reasoningEffort: chunk.meta.reasoningEffort, ...(chunk.meta.workspaceRoot ? { workspaceRoot: chunk.meta.workspaceRoot } : {}) });
+        if (chunk.agentMode || chunk.agentRole || chunk.workspaceRoot || chunk.undoAvailable !== undefined) {
           const nextMeta: Partial<ChatTurn> = {};
           if (chunk.agentMode) nextMeta.agentMode = chunk.agentMode;
           if (chunk.agentRole) nextMeta.agentRole = chunk.agentRole;
+          if (chunk.workspaceRoot) nextMeta.workspaceRoot = chunk.workspaceRoot;
+          if (chunk.undoAvailable !== undefined) nextMeta.undoAvailable = chunk.undoAvailable;
           patch(nextMeta);
         }
         if (chunk.taskPlan) {
@@ -143,6 +194,51 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
             toolCalls = [...toolCalls, incoming];
           }
           patch({ toolCalls });
+        } else if (chunk.tool_call) {
+          const tc = chunk.tool_call;
+          const incoming: AgentToolTrace = {
+            id: tc.id,
+            toolName: tc.toolName,
+            label: tc.step ? `Step ${tc.step} · ${tc.toolName}` : tc.toolName,
+            status: 'running',
+            inputPreview: tc.inputPreview,
+          };
+          const idx = toolCalls.findIndex((item) => item.id === incoming.id);
+          toolCalls = idx >= 0 ? toolCalls.map((item, i) => (i === idx ? incoming : item)) : [...toolCalls, incoming];
+          patch({ toolCalls });
+        } else if (chunk.tool_output) {
+          const to = chunk.tool_output;
+          const existing = toolCalls.find((item) => item.id === to.id);
+          const incoming: AgentToolTrace = {
+            id: to.id,
+            toolName: to.toolName,
+            label: existing?.label || to.toolName,
+            status: 'running',
+            inputPreview: existing?.inputPreview,
+            outputPreview: to.output,
+          };
+          const idx = toolCalls.findIndex((item) => item.id === incoming.id);
+          toolCalls = idx >= 0 ? toolCalls.map((item, i) => (i === idx ? incoming : item)) : [...toolCalls, incoming];
+          patch({ toolCalls });
+        } else if (chunk.tool_result) {
+          const tr = chunk.tool_result;
+          const existing = toolCalls.find((item) => item.id === tr.id);
+          const incoming: AgentToolTrace = {
+            id: tr.id,
+            toolName: tr.toolName,
+            label: existing?.label || tr.toolName,
+            status: tr.status || (tr.isError ? 'failed' : 'completed'),
+            inputPreview: existing?.inputPreview,
+            outputPreview: tr.outputPreview,
+            locations: tr.locations,
+            isError: tr.isError,
+          };
+          const idx = toolCalls.findIndex((item) => item.id === incoming.id);
+          toolCalls = idx >= 0 ? toolCalls.map((item, i) => (i === idx ? incoming : item)) : [...toolCalls, incoming];
+          patch({ toolCalls, pendingApproval: null });
+        }
+        if (chunk.approval_request) {
+          patch({ pendingApproval: { ...chunk.approval_request, status: 'pending' } });
         }
         if (chunk.delta) { streaming += chunk.delta; patch({ text: streaming }); }
         if (chunk.done) {
@@ -166,14 +262,18 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
             text: streaming,
             completed: !!streaming,
             edit: editReq,
+            pendingApproval: null,
             ...(chunk.agentMode ? { agentMode: chunk.agentMode } : {}),
+            ...(chunk.workspaceRoot ? { workspaceRoot: chunk.workspaceRoot } : {}),
+            ...(chunk.undoAvailable !== undefined ? { undoAvailable: chunk.undoAvailable } : {}),
+            ...(chunk.mutated !== undefined ? { mutated: chunk.mutated } : {}),
           });
         }
-        if (chunk.error) { finished = true; patch({ text: chunk.partial ?? streaming, error: chunk.error, completed: false }); }
+        if (chunk.error) { finished = true; hasError = true; patch({ text: chunk.partial ?? streaming, error: chunk.error, completed: false, pendingApproval: null }); }
       }, abort.signal);
-      if (!finished || !streaming) patch({ error: '连接结束，未收到完整回答。可重新回答。', completed: false });
+      if (!hasError && (!finished || !streaming)) patch({ error: '连接结束，未收到完整回答。可重新回答。', completed: false });
     } catch (cause) {
-      patch({ error: abort.signal.aborted ? '已停止；这条回答不进入后续上下文。' : cause instanceof Error ? cause.message : String(cause), completed: false });
+      patch({ error: abort.signal.aborted ? '已停止；这条回答不进入后续上下文。' : cause instanceof Error ? cause.message : String(cause), completed: false, pendingApproval: null });
     } finally {
       if (epoch.current === requestEpoch) { controller.current = null; setBusy(false); }
     }
@@ -230,6 +330,68 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
         : turn) }
       : conversation) });
   }, [commit]);
+  const resolveApproval = useCallback(async (turnID: string, approved: boolean, scope: 'once' | 'session' = 'once', reason = '') => {
+    const snapshot = dataRef.current;
+    const conversation = snapshot.conversations.find((item) => item.id === snapshot.active);
+    const turn = conversation?.turns.find((item) => item.id === turnID);
+    const pending = turn?.pendingApproval;
+    if (!conversation || !pending || pending.status !== 'pending' || pending.resolving) return;
+    const patchApproval = (next: Partial<HarnessPendingApproval> | null, alwaysAllow?: Record<string, boolean>) => {
+      const current = dataRef.current;
+      commit({
+        ...current,
+        conversations: current.conversations.map((item) =>
+          item.id === conversation.id
+            ? {
+                ...item,
+                ...(alwaysAllow ? { alwaysAllow } : {}),
+                turns: item.turns.map((candidate) =>
+                  candidate.id === turnID
+                    ? {
+                        ...candidate,
+                        pendingApproval: next === null
+                          ? null
+                          : candidate.pendingApproval
+                            ? { ...candidate.pendingApproval, ...next }
+                            : null,
+                      }
+                    : candidate,
+                ),
+              }
+            : item,
+        ),
+      });
+    };
+    patchApproval({ resolving: true, error: undefined });
+    try {
+      const res = await api.harnessApprove({ approvalId: pending.id, approved, scope, reason: reason || undefined });
+      patchApproval(null, res.alwaysAllow);
+    } catch (cause) {
+      patchApproval({ resolving: false, error: cause instanceof Error ? cause.message : String(cause) });
+    }
+  }, [commit]);
+
+  const undoHarness = useCallback(async (target: { projectId?: string; workspaceDir?: string }): Promise<HarnessUndoResult> => {
+    const result = await api.harnessUndo(target);
+    const current = dataRef.current;
+    commit({
+      ...current,
+      conversations: current.conversations.map((item) =>
+        item.id === current.active
+          ? {
+              ...item,
+              turns: item.turns.map((turn, idx) =>
+                idx === item.turns.length - 1 && turn.role === 'ai'
+                  ? { ...turn, undoAvailable: result.remaining }
+                  : turn,
+              ),
+            }
+          : item,
+      ),
+    });
+    return result;
+  }, [commit]);
+
   const stop = useCallback(() => { flush(); controller.current?.abort(); }, [flush]);
   const newConversation = () => {
     if (controller.current) return;
@@ -243,7 +405,11 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
   };
   const deleteConversation = (id: string) => {
     if (controller.current) return;
-    setDeleted(dataRef.current.conversations.find((c) => c.id === id) ?? null);
+    if (deleted?.harnessSessionId && deleted.harnessSessionId !== id) {
+      void api.deleteHarnessSession(deleted.harnessSessionId).catch(() => {});
+    }
+    const target = dataRef.current.conversations.find((c) => c.id === id) ?? null;
+    setDeleted(target);
     let conversations = dataRef.current.conversations.filter((c) => c.id !== id);
     if (!conversations.length) conversations = [fresh()];
     commit({ conversations, active: dataRef.current.active === id ? conversations[0]!.id : dataRef.current.active });
@@ -253,5 +419,25 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
     const current = dataRef.current;
     commit({ conversations: [deleted, ...current.conversations.filter((c) => c.id !== deleted.id)], active: deleted.id }); setDeleted(null);
   };
-  return { turns: data.conversations.find((c) => c.id === data.active)?.turns ?? [], conversations: data.conversations, active: data.active, busy, send, stop, approveEdit, rejectEdit, newConversation, selectConversation, deleteConversation, undoDelete, canUndo: !!deleted, storageError };
+  const activeConversation = data.conversations.find((c) => c.id === data.active) ?? data.conversations[0]!;
+  return {
+    turns: activeConversation?.turns ?? [],
+    conversations: data.conversations,
+    active: data.active,
+    activeAlwaysAllow: activeConversation?.alwaysAllow ?? {},
+    activeHarnessSessionId: activeConversation?.harnessSessionId ?? '',
+    busy,
+    send,
+    stop,
+    approveEdit,
+    rejectEdit,
+    resolveApproval,
+    undoHarness,
+    newConversation,
+    selectConversation,
+    deleteConversation,
+    undoDelete,
+    canUndo: !!deleted,
+    storageError,
+  };
 }

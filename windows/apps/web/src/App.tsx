@@ -351,7 +351,7 @@ export default function App() {
           else { setLibraryView('all'); commitScreen('library'); }
         } else if (target.workspace === 'research') {
           const tab = target.id?.startsWith('tab:') ? target.id.slice(4) : 'daily';
-          if (tab === 'daily' || tab === 'academics' || tab === 'news') researchWorkbench.setData(current => ({ ...current, activeTab: tab }));
+          if (tab === 'daily' || tab === 'academics' || tab === 'deadlines' || tab === 'news') researchWorkbench.setData(current => ({ ...current, activeTab: tab }));
           commitScreen('research');
         } else commitScreen(target.workspace);
       } catch (error) { setLauncherError(error instanceof Error ? error.message : '打开工作区失败'); }
@@ -582,6 +582,8 @@ export default function App() {
               ) : screen === 'compare' ? (
                 <CompareWorkspace
                   documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
+                  categories={libraryMeta.categories}
+                  metaItems={libraryMeta.items}
                   onBack={() => setScreen('library')}
                   onOpenAtPage={openSearchHit}
                   onOpenDocument={openDocument}
@@ -609,6 +611,7 @@ export default function App() {
                   focusedAnnotationId={focusedAnnotationId}
                   pendingFind={pendingFind}
                   onOpenDocument={openDocumentByKey}
+                  documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
                 />
               ) : screen === 'graph' ? (
                 <KnowledgeGraphSection
@@ -625,7 +628,16 @@ export default function App() {
                   onOpenDocument={openDocument}
                 />
               ) : screen === 'research' ? (
-                <ResearchWorkbench controller={researchWorkbench} documents={launcherDocuments} onOpenDocument={openDocument} onReload={reload} onOpenLibrary={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null} />
+                <ResearchWorkbench
+                  controller={researchWorkbench}
+                  documents={launcherDocuments}
+                  onOpenDocument={openDocument}
+                  onOpenAtPage={openSearchHit}
+                  onReload={reload}
+                  onOpenLibrary={() => setScreen('library')}
+                  onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
+                  launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null}
+                />
               ) : (
                 <ReproductionSection
                   document={selected}
@@ -714,6 +726,10 @@ export default function App() {
                 onToggle: (next) => {
                   void window.__READX_PET__?.updateSettings({ enabled: next }).then(setPetSettings);
                 },
+                renderMode: petSettings.renderMode === '2d' ? '2d' : '3d',
+                onRenderModeChange: (next) => {
+                  void window.__READX_PET__?.updateSettings({ renderMode: next }).then(setPetSettings);
+                },
               } : undefined}
             />
           </Suspense>
@@ -746,6 +762,12 @@ export default function App() {
             reopenNonce={onboardingReopenNonce}
             onOpenSettings={(tab, focusSection) => setSettingsTarget({ tab, focusSection })}
             onOpenImport={() => setImportFiles([])}
+            onOpenResearch={(tab) => {
+              researchWorkbench.setData((current) => ({ ...current, activeTab: tab }));
+              setScreen('research');
+            }}
+            onOpenCompare={() => setScreen('compare')}
+            onOpenLatex={() => setScreen('latex')}
           />
         ) : null}
       </Activity>

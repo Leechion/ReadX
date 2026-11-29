@@ -576,8 +576,11 @@
 .selection-toolbar textarea { resize: vertical; max-height: 100px; min-height: 46px; }
 .selection-quote { overflow:hidden;max-height:36px;color:var(--color-ink-faint);font-size:12px;padding-left:8px;border-left:2px solid var(--color-line-strong); }
 .selection-actions { display:flex;flex-wrap:wrap;gap:5px; }
-.selection-actions button,.app-dialog button { padding:5px 9px;border:1px solid var(--color-line);border-radius:var(--radius-sm);background:var(--color-surface-sunk);font-size:12px; }
+.selection-actions button { padding:5px 9px;border:1px solid var(--color-line);border-radius:var(--radius-sm);background:var(--color-surface-sunk);font-size:12px; }
 .selection-actions button:hover:not(:disabled) { border-color:var(--color-accent);background:var(--color-accent-soft);color:var(--color-accent); }
+@layer components {
+  .app-dialog button { padding:5px 9px;border:1px solid var(--color-line);border-radius:var(--radius-sm);background:var(--color-surface-sunk);font-size:12px; }
+}
 button:disabled { opacity:.5;cursor:default; }
 
 @media(prefers-reduced-motion:reduce) { .reader-sidebar,.assistant-sidebar { transition:none; } }

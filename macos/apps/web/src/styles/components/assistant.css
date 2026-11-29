@@ -321,6 +321,20 @@
 .composer-tools-menu { left:0; width:220px; padding:6px; }
 .composer-tools-menu>button { display:flex; align-items:center; gap:10px; width:100%; padding:11px 10px; border-radius:10px; text-align:left; cursor:pointer; }
 .composer-tools-menu>button:hover { background:var(--color-canvas); }
+.composer-menu-refs-trigger>span { flex:1; min-width:0; }
+.composer-menu-refs-trigger>small { font-size:11px; color:var(--color-ink-faint); font-variant-numeric:tabular-nums; }
+.composer-tools-menu.is-refs { width:min(300px,calc(100cqw - 16px)); padding:8px; display:flex; flex-direction:column; gap:7px; }
+.composer-refs-head { display:flex; align-items:center; gap:6px; padding:2px 2px 0; }
+.composer-refs-head>strong { flex:1; min-width:0; font-size:12px; font-weight:560; color:var(--color-ink); }
+.composer-refs-back,.composer-refs-clear { padding:3px 7px; border:1px solid var(--color-line); border-radius:6px; background:var(--color-canvas); color:var(--color-ink-soft); font-size:11px; cursor:pointer; }
+.composer-refs-back:hover,.composer-refs-clear:hover { border-color:var(--color-accent); color:var(--color-accent); }
+.composer-refs-search input { box-sizing:border-box; width:100%; padding:5px 8px; border:1px solid var(--color-line); border-radius:7px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
+.composer-refs-list { max-height:180px; margin:0; padding:0; overflow:auto; list-style:none; display:flex; flex-direction:column; gap:2px; }
+.composer-refs-list label { display:flex; align-items:center; gap:7px; padding:5px 7px; border-radius:7px; font-size:12px; color:var(--color-ink-soft); cursor:pointer; }
+.composer-refs-list label:hover { background:var(--color-canvas); }
+.composer-refs-list label.checked { background:var(--color-accent-soft); color:var(--color-ink); }
+.composer-refs-list span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.composer-refs-empty { padding:14px 8px; text-align:center; font-size:12px; color:var(--color-ink-faint); }
 .composer-paper-context { padding:14px; width:min(290px,calc(100cqw - 48px)); }
 .composer-paper-context>strong { font-size:11px; font-weight:500; color:var(--color-ink-faint); }
 .composer-paper-context>p { font-size:13px; line-height:1.7; margin-top:8px; overflow-wrap:anywhere; }
@@ -332,6 +346,7 @@
 .is-recording>svg { animation:assistant-pulse 1.2s ease-in-out infinite; }
 .composer-attachments { display:flex; flex-wrap:wrap; gap:7px; padding:0 2px 8px; }
 .composer-attachments>div { display:flex; align-items:center; gap:6px; max-width:230px; padding:7px 9px; border:1px solid var(--color-line); border-radius:9px; font-size:11px; }
+.composer-attachments>div.composer-attachment-ref { border-color:color-mix(in srgb,var(--color-accent) 45%,var(--color-line)); background:var(--color-accent-soft); color:var(--color-ink); }
 .composer-attachments span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .composer-attachments button { padding:3px; flex-shrink:0; border-radius:4px; cursor:pointer; }
 .composer-image-attachments { display:flex; flex-wrap:wrap; gap:8px; padding:0 2px 8px; }
@@ -492,3 +507,26 @@
   .composer-primary-action { width:32px; height:32px; }
   .codex-composer-foot { font-size:11px; padding-top:5px; }
 }
+
+/* ReadX 工作区 Harness 工具轨迹、审批卡与绑定栏 */
+.harness-binding-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:6px; font-size:11.5px; color:var(--color-ink-soft); }
+.harness-binding-group, .harness-mode-group { display:flex; align-items:center; flex-wrap:wrap; gap:5px; min-width:0; }
+.harness-binding-label { font-size:11px; font-weight:600; color:var(--color-ink-faint); }
+.harness-binding-group select { max-width:168px; height:26px; padding:0 8px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface); color:var(--color-ink); font:inherit; font-size:11.5px; }
+.harness-mini-btn { height:26px; padding:0 9px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface); color:var(--color-ink-soft); font:inherit; font-size:11px; cursor:pointer; max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.harness-mini-btn:hover:not(:disabled) { border-color:var(--color-accent); color:var(--color-accent); }
+.harness-mini-btn:disabled { opacity:.5; cursor:default; }
+.harness-mode-toggle { display:inline-flex; border:1px solid var(--color-line); border-radius:8px; overflow:hidden; background:var(--color-surface); }
+.harness-mode-toggle button { height:24px; padding:0 8px; border:0; background:transparent; color:var(--color-ink-soft); font:inherit; font-size:11px; cursor:pointer; }
+.harness-mode-toggle button.active { background:var(--color-accent-soft); color:var(--color-accent); font-weight:600; }
+.harness-mode-toggle button:disabled { opacity:.5; cursor:default; }
+.harness-path-editor { margin-bottom:6px; }
+.harness-path-editor input { width:100%; height:30px; padding:0 10px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface); color:var(--color-ink); font-family:var(--font-mono); font-size:11.5px; }
+.harness-trace-pill { padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; }
+.harness-trace-pill.is-running { background:var(--color-accent-soft); color:var(--color-accent); }
+.harness-trace-pill.is-failed { background:color-mix(in srgb,var(--color-warn) 14%,transparent); color:var(--color-warn); }
+.harness-approval-command { margin-top:6px; padding:8px 10px; border-radius:8px; background:var(--color-canvas); border:1px solid var(--color-line); }
+.harness-approval-command>span { display:block; margin-bottom:4px; font-size:11px; color:var(--color-ink-faint); }
+.harness-approval-command pre { margin:0; white-space:pre-wrap; overflow-x:auto; font-family:var(--font-mono); font-size:11.5px; color:var(--color-ink); }
+.harness-grant-pill { padding:2px 7px; border-radius:999px; background:var(--color-accent-soft); color:var(--color-accent); font-size:10.5px; font-weight:600; white-space:nowrap; }
+.harness-live-log { border:1px solid color-mix(in srgb,var(--color-accent) 32%,var(--color-line)); max-height:180px; overflow:auto; }

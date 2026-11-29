@@ -18,6 +18,7 @@ import { FlashcardsDialog } from './FlashcardsDialog';
 import { LibraryChatDialog } from './LibraryChatDialog';
 import { ReadonlyShareDialog } from './ReadonlyShareDialog';
 import { SyncSettingsDialog } from './SyncSettingsDialog';
+import { GlossaryDialog } from './GlossaryDialog';
 import { DailyRecommendations } from './DailyRecommendations';
 import { ResizeHandle } from './ResizeHandle';
 import { Icon } from './ui/Icon';
@@ -264,6 +265,7 @@ export function LibraryScreen({
   const [citationOpen, setCitationOpen] = useState(false);
   const [ragOpen, setRagOpen] = useState(false);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [syncSettingsOpen, setSyncSettingsOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -683,6 +685,9 @@ export function LibraryScreen({
                 </button>
                 <button type="button" className="rx-menu-item" onClick={() => setFlashcardsOpen(true)}>
                   <Icon name="star" size={14} /><span>记忆闪卡复习</span>
+                </button>
+                <button type="button" className="rx-menu-item" onClick={() => setGlossaryOpen(true)}>
+                  <Icon name="translate" size={14} /><span>学科术语库管理</span>
                 </button>
                 <button type="button" className="rx-menu-item" onClick={() => void api.exportMarkdownVault(categoryFilter ? { category: categoryFilter } : undefined)}>
                   <Icon name="export" size={14} /><span>导出笔记库 ZIP</span>
@@ -1144,6 +1149,7 @@ export function LibraryScreen({
           onOpenAtPage={onOpenAtPage}
         />
       ) : null}
+      {glossaryOpen ? <GlossaryDialog open={glossaryOpen} onClose={() => setGlossaryOpen(false)} /> : null}
       {shareOpen ? <ReadonlyShareDialog documents={allDocuments.filter(doc => !meta.items[doc.key]?.deleted)} onClose={() => setShareOpen(false)} /> : null}
     </div>
   );

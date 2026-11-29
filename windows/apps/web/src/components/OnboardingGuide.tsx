@@ -10,9 +10,10 @@ interface OnboardingState {
   dismissed: boolean;
   step: number;
   reviewedPrefs: boolean;
+  reviewedWorkflows: boolean;
 }
 
-const STEP_LABELS = ['AI 模型', 'OCR 识别', '偏好策略', '导入论文'] as const;
+const STEP_LABELS = ['AI 模型', 'OCR 识别', '偏好策略', '导入论文', '读写作闭环'] as const;
 
 function sanitizeState(raw: unknown): OnboardingState | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -22,6 +23,7 @@ function sanitizeState(raw: unknown): OnboardingState | null {
     dismissed: typeof obj.dismissed === 'boolean' ? obj.dismissed : false,
     step: typeof obj.step === 'number' && obj.step >= 0 && obj.step < STEP_LABELS.length ? obj.step : 0,
     reviewedPrefs: typeof obj.reviewedPrefs === 'boolean' ? obj.reviewedPrefs : false,
+    reviewedWorkflows: typeof obj.reviewedWorkflows === 'boolean' ? obj.reviewedWorkflows : false,
   };
 }
 
@@ -43,12 +45,18 @@ export function OnboardingGuide({
   reopenNonce,
   onOpenSettings,
   onOpenImport,
+  onOpenResearch,
+  onOpenCompare,
+  onOpenLatex,
 }: {
   documentCount: number;
   hidden: boolean;
   reopenNonce: number;
   onOpenSettings: (tab: SettingsTab, focusSection?: 'ocr') => void;
   onOpenImport: () => void;
+  onOpenResearch?: (tab: 'ideas' | 'deadlines') => void;
+  onOpenCompare?: () => void;
+  onOpenLatex?: () => void;
 }) {
   const [storedState, setStoredState] = useState<OnboardingState | null>(() =>
     sanitizeState(readJSON<unknown>(STORAGE_KEYS.onboardingGuide, null)),
@@ -87,6 +95,7 @@ export function OnboardingGuide({
           dismissed: false,
           step: firstIncomplete,
           reviewedPrefs: aiReady && ocrReady && docsReady,
+          reviewedWorkflows: false,
         };
         writeJSON(STORAGE_KEYS.onboardingGuide, initial);
         return initial;
@@ -124,7 +133,7 @@ export function OnboardingGuide({
 
   const updateState = useCallback((updater: (prev: OnboardingState) => OnboardingState) => {
     setStoredState((prev) => {
-      const base: OnboardingState = prev ?? { collapsed: false, dismissed: false, step: 0, reviewedPrefs: false };
+      const base: OnboardingState = prev ?? { collapsed: false, dismissed: false, step: 0, reviewedPrefs: false, reviewedWorkflows: false };
       const next = updater(base);
       writeJSON(STORAGE_KEYS.onboardingGuide, next);
       return next;
@@ -149,7 +158,8 @@ export function OnboardingGuide({
   const ocrReady = Boolean(ocrSettings?.configured);
   const prefsReady = storedState.reviewedPrefs;
   const importReady = documentCount > 0;
-  const doneFlags = [aiReady, ocrReady, prefsReady, importReady];
+  const workflowReady = storedState.reviewedWorkflows;
+  const doneFlags = [aiReady, ocrReady, prefsReady, importReady, workflowReady];
   const doneCount = doneFlags.filter(Boolean).length;
   const allDone = doneCount === STEP_LABELS.length;
   const step = storedState.step;
@@ -170,7 +180,7 @@ export function OnboardingGuide({
           </span>
           <span className="rx-onboarding-pill-title">新手引导</span>
           <span className={`rx-chip${allDone ? ' good' : ''}`}>
-            {allDone ? '已完成' : `${doneCount}/4`}
+            {allDone ? '已完成' : `${doneCount}/${STEP_LABELS.length}`}
           </span>
         </button>
         <button
@@ -197,7 +207,7 @@ export function OnboardingGuide({
             <div className="flex items-center gap-2">
               <strong className="text-[13px] font-semibold text-ink">新手配置引导</strong>
               <span className={`rx-chip${allDone ? ' good' : ''}`}>
-                {allDone ? '全部就绪' : `${doneCount} / 4`}
+                {allDone ? '全部就绪' : `${doneCount} / ${STEP_LABELS.length}`}
               </span>
             </div>
           </div>
@@ -291,6 +301,7 @@ export function OnboardingGuide({
             </p>
             <ul className="rx-onboarding-list">
               <li><strong>MinerU</strong>：官方远程接口，单份限制 200 MB / 200 页，可选 <code>vlm</code> 或 <code>pipeline</code></li>
+              <li><strong>学科术语库</strong>：在书库「更多工具」或阅读器「文献工具」可维护专有术语表，避免译名漂移</li>
               <li><strong>仅看原文可跳过</strong>：带文本层的 PDF 可先不配 OCR，直接浏览和批注</li>
             </ul>
             <div className="rx-onboarding-actions">
@@ -404,12 +415,103 @@ export function OnboardingGuide({
                 <span>立即导入论文</span>
               </Button>
               <Button
-                variant="secondary"
+                variant="ghost"
                 size="sm"
-                onClick={() => updateState((prev) => ({ ...prev, reviewedPrefs: true, collapsed: true }))}
+                onClick={() => updateState((prev) => ({ ...prev, step: 4 }))}
+              >
+                <span>下一步：新功能导览</span>
+                <Icon name="right" size={13} />
+              </Button>
+            </div>
+          </>
+        ) : null}
+
+        {step === 4 ? (
+          <>
+            <div className="rx-onboarding-status-row">
+              <h6>5. 打通「阅读 → 想法 → LaTeX 写作」</h6>
+              <span className={`rx-chip${workflowReady ? ' good' : ''}`}>
+                <Icon name={workflowReady ? 'check' : 'star'} size={11} />
+                <span>{workflowReady ? '已探索' : '新功能导览'}</span>
+              </span>
+            </div>
+            <p className="rx-onboarding-desc">
+              精读沉淀可直接流向实验与论文撰写，推荐依次体验这些核心工作流：
+            </p>
+            <div className="rx-onboarding-quick-links">
+              <button
+                type="button"
+                className="rx-onboarding-link-item"
+                onClick={() => {
+                  updateState((prev) => ({ ...prev, reviewedWorkflows: true }));
+                  onOpenResearch?.('ideas');
+                }}
+              >
+                <Icon name="flask" size={14} />
+                <div>
+                  <strong>研究想法画布 & 阅读划词快捕</strong>
+                  <small>阅读器划词点「存为想法」自动核验原文页码，支持一键导出 LaTeX 草稿</small>
+                </div>
+                <Icon name="right" size={13} />
+              </button>
+              <button
+                type="button"
+                className="rx-onboarding-link-item"
+                onClick={() => {
+                  updateState((prev) => ({ ...prev, reviewedWorkflows: true }));
+                  onOpenCompare?.();
+                }}
+              >
+                <Icon name="compare" size={14} />
+                <div>
+                  <strong>SOTA 基准汇总 & 双篇分屏对照</strong>
+                  <small>书架实验指标一键导出 LaTeX booktabs 三线表；阅读器视图可开双篇 PDF 分屏</small>
+                </div>
+                <Icon name="right" size={13} />
+              </button>
+              <button
+                type="button"
+                className="rx-onboarding-link-item"
+                onClick={() => {
+                  updateState((prev) => ({ ...prev, reviewedWorkflows: true }));
+                  onOpenResearch?.('deadlines');
+                }}
+              >
+                <Icon name="cal" size={14} />
+                <div>
+                  <strong>AI 顶会截稿倒计时 & 官方模板导入</strong>
+                  <small>追踪 NeurIPS/ICLR/CVPR 等截稿与 CFP 资讯，官方 LaTeX 模板一键入库编辑</small>
+                </div>
+                <Icon name="right" size={13} />
+              </button>
+              <button
+                type="button"
+                className="rx-onboarding-link-item"
+                onClick={() => {
+                  updateState((prev) => ({ ...prev, reviewedWorkflows: true }));
+                  onOpenLatex?.();
+                }}
+              >
+                <Icon name="code" size={14} />
+                <div>
+                  <strong>LaTeX Rebuttal 助手 & 可视化 Diff</strong>
+                  <small>工具栏点「Rebuttal & Diff」对照快照标红修订，并结合文献起草逐条审稿回复</small>
+                </div>
+                <Icon name="right" size={13} />
+              </button>
+            </div>
+            <div className="rx-onboarding-actions">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => updateState((prev) => ({ ...prev, reviewedPrefs: true, reviewedWorkflows: true, collapsed: true }))}
               >
                 <Icon name="check" size={13} />
                 <span>完成并收起</span>
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => updateState((prev) => ({ ...prev, step: 3 }))}>
+                <Icon name="left" size={13} />
+                <span>上一步</span>
               </Button>
             </div>
           </>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { ReadingField } from '../hooks/useReadings';
+import { buildSotaRows, formatSotaBooktabsLatex } from '../lib/sotaBenchmark';
 import { STORAGE_KEYS } from '../lib/storage';
 
 /**
@@ -83,16 +84,25 @@ function parseExperimentCard(value: string): Record<string, ReadingField[]> | nu
 
 interface Props {
   documents: { id: string; key: string; title: string; year?: number | null }[];
+  categories?: { name: string }[];
+  metaItems?: Record<string, { categories?: string[] }>;
   onBack?: () => void;
   /** 打开某篇的某一页（点单元格里的页码回原文核对）。 */
   onOpenAtPage: (key: string, page: number, query: string) => void;
   onOpenDocument: (id: string) => void;
 }
 
-export function CompareWorkspace({ documents, onBack, onOpenAtPage, onOpenDocument }: Props) {
+export function CompareWorkspace({ documents, categories = [], metaItems = {}, onBack, onOpenAtPage, onOpenDocument }: Props) {
+  const [workspaceMode, setWorkspaceMode] = useState<'matrix' | 'sota'>('matrix');
   const [selected, setSelected] = useState<string[]>(readSelection);
   const [cards, setCards] = useState<Record<string, CardPhase>>({});
   const [filter, setFilter] = useState('');
+  const [sotaShelf, setSotaShelf] = useState('');
+  const [sotaQuery, setSotaQuery] = useState('');
+  const [sotaSort, setSotaSort] = useState<'year' | 'title' | 'results'>('year');
+  const [scanningSota, setScanningSota] = useState(false);
+  const [scanProgress, setScanProgress] = useState({ done: 0, total: 0 });
+  const [latexPreviewOpen, setLatexPreviewOpen] = useState(false);
   const [generating, setGenerating] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState('');
   const [jobRevision, setJobRevision] = useState(0);
@@ -217,6 +227,64 @@ export function CompareWorkspace({ documents, onBack, onOpenAtPage, onOpenDocume
     .map((key) => documents.find((doc) => doc.key === key))
     .filter((doc): doc is NonNullable<typeof doc> => Boolean(doc));
 
+  const shelfDocuments = useMemo(() => {
+    if (!sotaShelf) return documents;
+    return documents.filter((doc) => metaItems[doc.key]?.categories?.includes(sotaShelf));
+  }, [documents, metaItems, sotaShelf]);
+
+  const scanLibraryForSota = useCallback(async () => {
+    const targets = shelfDocuments.slice(0, 40);
+    if (!targets.length || scanningSota) return;
+    setScanningSota(true);
+    setScanProgress({ done: 0, total: targets.length });
+    const controller = new AbortController();
+    let done = 0;
+    try {
+      for (let i = 0; i < targets.length; i += 5) {
+        const batch = targets.slice(i, i + 5);
+        await Promise.all(batch.map(async (doc) => {
+          if (cards[doc.key]?.kind !== 'ready') {
+            await loadCard(doc.key, controller.signal);
+          }
+          done += 1;
+          setScanProgress({ done, total: targets.length });
+        }));
+      }
+      setNotice(`已汇总 ${targets.length} 篇文献的实验配置与基准指标`);
+    } finally {
+      setScanningSota(false);
+    }
+  }, [cards, loadCard, scanningSota, shelfDocuments]);
+
+  useEffect(() => {
+    if (workspaceMode !== 'sota') return;
+    const uncached = shelfDocuments.filter((doc) => !cards[doc.key]);
+    if (uncached.length > 0 && !scanningSota) {
+      void scanLibraryForSota();
+    }
+  }, [workspaceMode, shelfDocuments, cards, scanningSota, scanLibraryForSota]);
+
+  const readyCardsByKey = useMemo(() => {
+    const map: Record<string, Record<string, ReadingField[]>> = {};
+    for (const [key, phase] of Object.entries(cards)) {
+      if (phase.kind === 'ready') map[key] = phase.groups;
+    }
+    return map;
+  }, [cards]);
+
+  const sotaRows = useMemo(
+    () => buildSotaRows(shelfDocuments, readyCardsByKey, { query: sotaQuery, sortBy: sotaSort, descending: sotaSort !== 'title' }),
+    [shelfDocuments, readyCardsByKey, sotaQuery, sotaSort],
+  );
+
+  const booktabsLatex = useMemo(
+    () => formatSotaBooktabsLatex(
+      sotaRows,
+      sotaShelf ? `Benchmark comparison on shelf: ${sotaShelf}.` : 'Quantitative SOTA benchmark comparison across selected papers.',
+    ),
+    [sotaRows, sotaShelf],
+  );
+
   return (
     <div className="compare-section">
       <header className="compare-header">
@@ -225,14 +293,148 @@ export function CompareWorkspace({ documents, onBack, onOpenAtPage, onOpenDocume
             <button type="button" className="heat-back" onClick={onBack} aria-label="返回书库">←</button>
           ) : null}
           <div>
-            <p className="section-eyebrow">CROSS-PAPER COMPARISON</p>
+            <p className="section-eyebrow">CROSS-PAPER COMPARISON & SOTA BENCHMARK</p>
             <h1>跨文献对照</h1>
-            <p className="compare-description">并排阅读实验配置，沿着证据回到原文。</p>
+            <p className="compare-description">并排对比实验配置，或一键汇总书架内全部论文的 SOTA 指标并导出 LaTeX booktabs 三线表。</p>
           </div>
         </div>
-        <div className="compare-header-meta"><strong>2–4 <small>篇论文</small></strong><span>7 个对照维度 · 原文证据直达</span></div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex rounded-lg border border-line bg-surface p-0.5 text-xs">
+            <button
+              type="button"
+              className={`px-3 py-1 rounded-md cursor-pointer transition ${workspaceMode === 'matrix' ? 'bg-accent text-white' : 'text-ink-muted hover:text-ink'}`}
+              onClick={() => setWorkspaceMode('matrix')}
+            >
+              对比矩阵 (2–4 篇)
+            </button>
+            <button
+              type="button"
+              className={`px-3 py-1 rounded-md cursor-pointer transition ${workspaceMode === 'sota' ? 'bg-accent text-white' : 'text-ink-muted hover:text-ink'}`}
+              onClick={() => setWorkspaceMode('sota')}
+            >
+              SOTA 基准汇总 ({sotaRows.length})
+            </button>
+          </div>
+          <div className="compare-header-meta"><strong>2–4 <small>篇 / 全书架</small></strong><span>7 个对照维度 · LaTeX booktabs 导出</span></div>
+        </div>
       </header>
 
+      {workspaceMode === 'sota' ? (
+        <div className="p-6 flex flex-col gap-4 max-w-7xl mx-auto w-full">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              aria-label="按书架筛选 SOTA 文献"
+              className="rx-input w-[180px]"
+              value={sotaShelf}
+              onChange={(e) => setSotaShelf(e.target.value)}
+            >
+              <option value="">全部书架 ({documents.length} 篇)</option>
+              {categories.map((cat) => (
+                <option key={cat.name} value={cat.name}>{cat.name}</option>
+              ))}
+            </select>
+            <input
+              type="search"
+              className="rx-input flex-1 min-w-[220px]"
+              placeholder="过滤数据集、评估指标、基线方法或结果数值…"
+              value={sotaQuery}
+              onChange={(e) => setSotaQuery(e.target.value)}
+            />
+            <select
+              aria-label="SOTA 排序"
+              className="rx-input w-[150px]"
+              value={sotaSort}
+              onChange={(e) => setSotaSort(e.target.value as 'year' | 'title' | 'results')}
+            >
+              <option value="year">按发表年份降序</option>
+              <option value="results">按结果字段丰富度</option>
+              <option value="title">按标题 A–Z</option>
+            </select>
+            <button
+              type="button"
+              className="rx-btn rx-btn-secondary rx-btn-sm"
+              disabled={scanningSota}
+              onClick={() => void scanLibraryForSota()}
+            >
+              {scanningSota ? `扫描中 (${scanProgress.done}/${scanProgress.total})…` : '刷新汇总'}
+            </button>
+            <button
+              type="button"
+              className="rx-btn rx-btn-primary rx-btn-sm"
+              disabled={!sotaRows.length}
+              onClick={() => {
+                void navigator.clipboard?.writeText(booktabsLatex);
+                setNotice('已复制 LaTeX booktabs 三线表到剪贴板');
+              }}
+            >
+              复制 LaTeX booktabs
+            </button>
+            <button
+              type="button"
+              className="rx-btn rx-btn-secondary rx-btn-sm"
+              disabled={!sotaRows.length}
+              onClick={() => setLatexPreviewOpen((v) => !v)}
+            >
+              {latexPreviewOpen ? '隐藏 TeX 源码' : '预览 TeX 源码'}
+            </button>
+          </div>
+
+          {notice ? <p className="compare-notice m-0" role="status">{notice}</p> : null}
+
+          {latexPreviewOpen ? (
+            <pre className="rounded-xl border border-line bg-surface-soft p-3 text-xs font-mono overflow-x-auto m-0">
+              {booktabsLatex}
+            </pre>
+          ) : null}
+
+          {!sotaRows.length ? (
+            <div className="rounded-xl border border-dashed border-line p-8 text-center">
+              <p className="text-sm font-medium text-ink m-0">
+                {scanningSota ? '正在扫描已抽取的实验配置…' : '当前书架中暂无已抽取的实验配置数据'}
+              </p>
+              <p className="text-xs text-ink-faint m-0 mt-1">
+                可切回「对比矩阵」对单篇点击「生成实验配置」，或在阅读器「精读五重奏 → 实验配置」生成后回到此处自动汇总。
+              </p>
+            </div>
+          ) : (
+            <div className="compare-scroll">
+              <table className="compare-table w-full">
+                <thead>
+                  <tr>
+                    <th scope="col">论文 / 方法</th>
+                    <th scope="col">年份</th>
+                    <th scope="col">数据集 (Datasets)</th>
+                    <th scope="col">对照基线 (Baselines)</th>
+                    <th scope="col">评价指标 (Metrics)</th>
+                    <th scope="col">核心结果 (Results)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sotaRows.map((row) => (
+                    <tr key={row.key}>
+                      <td>
+                        <button
+                          type="button"
+                          className="compare-column-title text-left"
+                          onClick={() => onOpenDocument(row.id)}
+                        >
+                          {row.title}
+                        </button>
+                        <div className="text-[11px] font-mono text-ink-faint mt-1">\cite{'{'}{row.key}{'}'}</div>
+                      </td>
+                      <td className="font-mono text-xs whitespace-nowrap">{row.year || '—'}</td>
+                      <td><GroupCell fields={row.datasets} onCite={(page) => onOpenAtPage(row.key, page, '')} /></td>
+                      <td><GroupCell fields={row.baselines} onCite={(page) => onOpenAtPage(row.key, page, '')} /></td>
+                      <td><GroupCell fields={row.metrics} onCite={(page) => onOpenAtPage(row.key, page, '')} /></td>
+                      <td><GroupCell fields={row.results} onCite={(page) => onOpenAtPage(row.key, page, '')} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
       <div className="compare-body">
         <aside className="compare-picker" aria-label="选择对照论文">
           <div className="compare-picker-heading"><h2>选择论文</h2><span>{selected.length} / {MAX_PAPERS}</span></div>
@@ -371,6 +573,7 @@ export function CompareWorkspace({ documents, onBack, onOpenAtPage, onOpenDocume
           ) : null}
         </div>
       </div>
+      )}
     </div>
   );
 }

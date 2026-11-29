@@ -20,6 +20,7 @@ import (
 	"cbctv2/server/internal/booksources"
 	"cbctv2/server/internal/config"
 	"cbctv2/server/internal/db"
+	"cbctv2/server/internal/harness"
 	"cbctv2/server/internal/legacy"
 	"cbctv2/server/internal/tasks"
 )
@@ -37,6 +38,8 @@ const staticCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
 type Server struct {
 	bookSourcesOnce     sync.Once
 	bookSources         *booksources.Registry
+	harnessOnce         sync.Once
+	harnessEngine       *harness.Engine
 	zLibrary            *booksources.ZLibrary
 	downloadPublication func(context.Context, string, int64, func(int64, int64)) ([]byte, string, error)
 	settingsMu          sync.Mutex
@@ -164,6 +167,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/discovery/daily", withAuth(s.handleDailyRecommendations))
 	mux.Handle("GET /v1/discovery/feed", withAuth(s.handleResearchFeed))
 	mux.Handle("POST /v1/discovery/translate-title", withAuth(s.handleResearchTitleTranslation))
+	mux.Handle("GET /v1/research/conference-brief", withAuth(s.handleConferenceBrief))
+	mux.Handle("GET /v1/research/conference-template", withAuth(s.handleConferenceTemplateDownload))
 	mux.Handle("POST /v1/documents/{key}/arxiv-pdf", withAuth(s.handleDocumentArxivPDF))
 	mux.Handle("GET /v1/documents/{key}/file", withAuth(s.handlePublicationFile))
 	// 旧客户端（以及 pdf.js 的调试脚本）仍按 /pdf 取原文件；路径别名保留，行为与 /file 一致。
@@ -203,6 +208,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/latex/projects/{id}/asset", withAuth(s.handleLatexAsset))
 	mux.Handle("POST /v1/latex/projects/{id}/asset", withAuth(s.handleLatexAsset))
 	mux.Handle("POST /v1/latex/projects/{id}/file-ops", withAuth(s.handleLatexFileOps))
+	mux.Handle("POST /v1/latex/projects/import-url", withAuth(s.handleLatexImportURL))
 	mux.Handle("POST /v1/latex/projects/{id}/import-zip", withAuth(s.handleLatexImportZip))
 	mux.Handle("GET /v1/latex/projects/{id}/export-zip", withAuth(s.handleLatexExportZip))
 	mux.Handle("POST /v1/latex/projects/{id}/cite-library", withAuth(s.handleLatexCiteLibrary))
@@ -242,6 +248,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/ai/workbuddy/login", withAuth(s.handleWorkBuddyLoginStatus))
 	mux.Handle("DELETE /v1/ai/workbuddy/login", withAuth(s.handleWorkBuddyLogout))
 	mux.Handle("POST /v1/ai/chat", withAuth(s.handleAIChat))
+	mux.Handle("POST /v1/ai/harness/chat", withAuth(s.handleHarnessChat))
+	mux.Handle("POST /v1/ai/harness/approve", withAuth(s.handleHarnessApprove))
+	mux.Handle("POST /v1/ai/harness/undo", withAuth(s.handleHarnessUndo))
+	mux.Handle("GET /v1/ai/harness/sessions", withAuth(s.handleHarnessSessions))
+	mux.Handle("GET /v1/ai/harness/session", withAuth(s.handleHarnessSession))
+	mux.Handle("DELETE /v1/ai/harness/session", withAuth(s.handleHarnessSession))
 	mux.Handle("POST /v1/ai/library-chat", withAuth(s.handleLibraryChat))
 	mux.Handle("POST /v1/ai/latex-chat", withAuth(s.handleLatexAIChat))
 	mux.Handle("POST /v1/ai/latex-edit", withAuth(s.handleLatexAIEdit))
@@ -280,6 +292,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/render/status", withAuth(s.handleRenderStatus))
 	mux.Handle("GET /v1/ocr/settings", withAuth(s.handleOCRSettings))
 	mux.Handle("PUT /v1/ocr/settings", withAuth(s.handleOCRSettings))
+	mux.Handle("GET /v1/glossary", withAuth(s.handleGlossary))
+	mux.Handle("PUT /v1/glossary", withAuth(s.handleGlossary))
+	mux.Handle("DELETE /v1/glossary", withAuth(s.handleGlossary))
+	mux.Handle("POST /v1/glossary/import", withAuth(s.handleGlossaryImport))
 	mux.Handle("GET /v1/documents-meta", withAuth(s.handleDocumentMetaList))
 	mux.Handle("PATCH /v1/documents/{key}/meta", withAuth(s.handleDocumentMetaPatch))
 	mux.Handle("POST /v1/trash/empty", withAuth(s.handleTrashEmpty))

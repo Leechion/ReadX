@@ -4,7 +4,7 @@
 .app-dialog header { display:flex;align-items:center;justify-content:space-between;margin-bottom:20px; }
 .app-dialog h2 { font-size:18px;font-weight:600; }
 .app-dialog label { display:block;margin:14px 0; }
-.app-dialog label>input:not([type=checkbox]),.app-dialog select { display:block;width:100%;margin-top:6px;border:1px solid var(--color-line);border-radius:7px;padding:9px;background:var(--color-surface); }
+.app-dialog label>input:not([type=checkbox]):not(.rx-field-control),.app-dialog select:not(.rx-field-control) { display:block;width:100%;margin-top:6px;border:1px solid var(--color-line);border-radius:7px;padding:9px;background:var(--color-surface); }
 .app-dialog .checkbox-label { display:flex;align-items:center;gap:6px; }
 .app-dialog small { display:block;color:var(--color-ink-faint);font-size:11px;margin-top:4px; }
 .app-dialog .file-drop { padding:25px;border:1px dashed var(--color-line-strong);border-radius:10px;text-align:center; }

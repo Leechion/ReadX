@@ -220,18 +220,10 @@ type fixProposal struct {
 	Content string `json:"content"`
 }
 
-// parseFixProposal 容忍模型把 JSON 包在代码围栏里，但不猜内容。
+// parseFixProposal 容忍模型把 JSON 包在代码围栏里或夹杂 LaTeX 反斜杠，但不猜内容。
 func parseFixProposal(text string) (*fixProposal, error) {
-	trimmed := strings.TrimSpace(text)
-	for _, fence := range []string{"```json", "```JSON", "```"} {
-		if strings.HasPrefix(trimmed, fence) {
-			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, fence))
-			trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, "```"))
-			break
-		}
-	}
 	var proposal fixProposal
-	if err := json.Unmarshal([]byte(trimmed), &proposal); err != nil {
+	if err := ai.UnmarshalRelaxedJSON(text, &proposal); err != nil {
 		return nil, errors.New("AI 返回的内容不是预期的 JSON，未做任何写入。")
 	}
 	// 「没有源码的建议」不是建议：直接在这里挡掉，而不是留给调用方去记得检查。

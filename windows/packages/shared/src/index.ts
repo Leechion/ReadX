@@ -258,8 +258,9 @@ export interface DesktopLauncherBridge {
   onNavigate(callback: (target: LauncherTarget) => void): () => void;
 }
 
-export type PetSkinId = 'kuro';
-export type PetAccessory = 'bowtie' | 'gradcap' | 'glasses' | 'scarf' | 'none';
+export type PetSkinId = 'kuro' | 'mochi';
+export type PetRenderMode = '3d' | '2d';
+export type PetAccessory = 'bowtie' | 'fruitcap' | 'gradcap' | 'glasses' | 'scarf' | 'none';
 export type PetMood =
   | 'idle'
   | 'working'
@@ -283,6 +284,7 @@ export type PetActionCommand =
 export interface PetSettings {
   enabled: boolean;
   skin: PetSkinId;
+  renderMode?: PetRenderMode;
   clickThrough: boolean;
   scale: number;
   opacity?: number;
@@ -292,6 +294,7 @@ export interface PetSettings {
   x: number | null;
   y: number | null;
   peekEdge?: PetPeekEdge;
+  showKeymap?: boolean;
 }
 
 export interface PetRecentDoc {
@@ -310,10 +313,22 @@ export interface PetAppState {
   recentDocs?: PetRecentDoc[];
 }
 
+export interface PetKeyEventPayload {
+  code?: number;
+  keyId?: string;
+  label?: string;
+  hand?: 'left' | 'right';
+  row?: number;
+  col?: number;
+  mods?: string[];
+}
+
 export type PetHostEvent =
   | { type: 'settings'; settings: PetSettings }
   | { type: 'pointer'; x: number; y: number; inside: boolean; altHeld: boolean }
-  | { type: 'keyPulse' }
+  | { type: 'dragEnded'; x: number; y: number; peekEdge: PetPeekEdge }
+  | ({ type: 'keyPulse' } & PetKeyEventPayload)
+  | { type: 'keyRelease'; code: number; keyId?: string }
   | { type: 'alt'; held: boolean }
   | { type: 'appState'; state: PetAppState }
   | { type: 'action'; action: PetActionCommand };
@@ -331,6 +346,9 @@ export interface DesktopPetBridge {
   getSettings(): Promise<PetSettings>;
   updateSettings(patch: Partial<PetSettings>): Promise<PetSettings>;
   moveTo(x: number, y: number): Promise<{ x: number; y: number; peekEdge: PetPeekEdge }>;
+  beginDrag(): Promise<{ x: number; y: number; peekEdge: PetPeekEdge }>;
+  stepDrag(): Promise<{ x: number; y: number; peekEdge: PetPeekEdge }>;
+  endDrag(): Promise<{ x: number; y: number; peekEdge: PetPeekEdge }>;
   setInteractive(interactive: boolean): void;
   showContextMenu(): void;
   readClipboard(): Promise<string>;
@@ -350,3 +368,5 @@ export * from './outline.js';
 export * from './latex.js';
 
 export * from './game2048.js';
+
+export * from './petKeymap.js';

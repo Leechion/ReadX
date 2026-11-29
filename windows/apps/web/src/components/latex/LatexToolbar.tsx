@@ -28,6 +28,7 @@ export function LatexToolbar({
   onExportZip,
   onImportZip,
   onOpenGit,
+  onOpenRebuttalDiff,
   onDownloadPdf,
   onReloadToolchains,
   onToggleAI,
@@ -52,6 +53,7 @@ export function LatexToolbar({
   onExportZip: () => void;
   onImportZip: (file: File) => void;
   onOpenGit: () => void;
+  onOpenRebuttalDiff: () => void;
   onDownloadPdf: () => void;
   onReloadToolchains: () => void;
   onToggleAI: () => void;
@@ -145,6 +147,16 @@ export function LatexToolbar({
             </button>
           )}
         </div>
+
+        <button
+          type="button"
+          className="latex-more-btn"
+          onClick={onOpenRebuttalDiff}
+          title="审稿 Rebuttal 回复起草与可视化 latexdiff 对比"
+        >
+          <Icon name="compare" size={13} />
+          <span>Rebuttal & Diff</span>
+        </button>
 
         <button
           type="button"

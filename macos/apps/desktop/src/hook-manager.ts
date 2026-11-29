@@ -10,6 +10,7 @@ export interface GlobalHookHandlers {
   onKeyUp?: (event: UiohookKeyboardEvent) => void;
   onMouseMove?: (event: UiohookMouseEvent) => void;
   onMouseDown?: (event: UiohookMouseEvent) => void;
+  onMouseUp?: (event: UiohookMouseEvent) => void;
   onWheel?: (event: UiohookWheelEvent) => void;
 }
 
@@ -38,6 +39,9 @@ const dispatchMouseMove = (event: UiohookMouseEvent) => {
 const dispatchMouseDown = (event: UiohookMouseEvent) => {
   for (const sub of subscribers) sub.onMouseDown?.(event);
 };
+const dispatchMouseUp = (event: UiohookMouseEvent) => {
+  for (const sub of subscribers) sub.onMouseUp?.(event);
+};
 const dispatchWheel = (event: UiohookWheelEvent) => {
   for (const sub of subscribers) sub.onWheel?.(event);
 };
@@ -64,6 +68,7 @@ export function subscribeGlobalHook(
       uIOhook.on('keyup', dispatchKeyUp);
       uIOhook.on('mousemove', dispatchMouseMove);
       uIOhook.on('mousedown', dispatchMouseDown);
+      uIOhook.on('mouseup', dispatchMouseUp);
       uIOhook.on('wheel', dispatchWheel);
       uIOhook.start();
       started = true;
@@ -86,6 +91,7 @@ export function subscribeGlobalHook(
         uIOhook.removeListener('keyup', dispatchKeyUp);
         uIOhook.removeListener('mousemove', dispatchMouseMove);
         uIOhook.removeListener('mousedown', dispatchMouseDown);
+        uIOhook.removeListener('mouseup', dispatchMouseUp);
         uIOhook.removeListener('wheel', dispatchWheel);
         uIOhook.stop();
       } catch {

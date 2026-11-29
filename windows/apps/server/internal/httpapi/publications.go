@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -484,14 +485,19 @@ func (s *Server) runLocalPDFImport(
 // Public-only dialing applies again to redirects and DNS results, avoiding a URL import
 // becoming a way to read loopback services or private network files.
 func publicHTTPClient() *http.Client {
-	// 拨号防护共享 booksources 的实现：此前这里缺 CGNAT 100.64.0.0/10 与
-	// TEST-NET/240.0.0.0/4 等保留网段，https 起始的重定向链还允许降级到 http。
-	transport := &http.Transport{
-		ForceAttemptHTTP2:     true,
-		TLSHandshakeTimeout:   15 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		DialContext:           booksources.DialPublicGuard(15*time.Second, nil),
-	}
+	return newPublicHTTPClient(sourceProxyFromEnvironment)
+}
+
+func newPublicHTTPClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	// 拨号防护共享 booksources 的同一份实现：保留私有/回环/保留网段与 https 防降级校验；
+	// 同时支持用户显式配置的系统代理/环境代理（sourceProxyFromEnvironment），
+	// 避免 TUN Fake-IP 模式下公网域名本地解析为 198.18.0.0/15 时误触发内网拦截，并由 validateRemoteURL 拦截私网字面量与本机域名。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = proxy
+	transport.ForceAttemptHTTP2 = true
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.DialContext = booksources.DialPublicGuard(15*time.Second, proxy)
 	return &http.Client{
 		Transport: transport,
 		Timeout:   90 * time.Second,
@@ -518,6 +524,13 @@ func publicRedirectCheck(via []*http.Request, next *http.Request) error {
 func validateRemoteURL(u *url.URL) error {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return fmt.Errorf("请输入公开的 http/https 地址")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("拒绝访问本机或内网地址")
+	}
+	if ip := net.ParseIP(host); ip != nil && !booksources.PublicIP(ip) {
+		return fmt.Errorf("拒绝访问本机或内网地址")
 	}
 	return nil
 }

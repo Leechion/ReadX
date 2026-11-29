@@ -13,6 +13,7 @@ import { LatexEditor } from './LatexEditor';
 import { LatexFileTree } from './LatexFileTree';
 import { LatexGitDialog } from './LatexGitDialog';
 import { LatexPdfPreview } from './LatexPdfPreview';
+import { LatexRebuttalDiffDialog } from './LatexRebuttalDiffDialog';
 import { LatexToolbar } from './LatexToolbar';
 import { LatexRealtimePreview } from './LatexRealtimePreview';
 import { STORAGE_KEYS } from '../../lib/storage';
@@ -48,6 +49,7 @@ export function LatexWorkspace({
   const [reveal, setReveal] = useState<{ path: string; line: number; nonce: number } | null>(null);
   const [citeDialogOpen, setCiteDialogOpen] = useState(false);
   const [gitDialogOpen, setGitDialogOpen] = useState(false);
+  const [rebuttalDiffOpen, setRebuttalDiffOpen] = useState(false);
   const [pendingCiteInsert, setPendingCiteInsert] = useState<{ keys: string[]; nonce: number } | null>(null);
   const [syncTarget, setSyncTarget] = useState<{ page: number; boxes: SyncTeXBox[]; nonce: number } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -546,6 +548,10 @@ export function LatexWorkspace({
         onExportZip={() => void exportZip()}
         onImportZip={(file) => void importZip(file)}
         onOpenGit={() => setGitDialogOpen(true)}
+        onOpenRebuttalDiff={() => {
+          void refreshSnapshots();
+          setRebuttalDiffOpen(true);
+        }}
         onDownloadPdf={() => {
           if (!activeBuild) return;
           void api.latexDownloadPdf(activeBuild.id, `${current.title || 'document'}.pdf`);
@@ -562,8 +568,8 @@ export function LatexWorkspace({
         ref={panesRef}
         style={{
           gridTemplateColumns: assistantOpen
-            ? `${treeWidth}px 6px minmax(260px, ${paneWeights[0]}fr) 6px minmax(300px, ${paneWeights[1]}fr) 6px minmax(320px, ${paneWeights[2]}fr)`
-            : `${treeWidth}px 6px minmax(260px, ${paneWeights[0]}fr) 6px minmax(300px, ${paneWeights[1]}fr)`,
+            ? `${treeWidth}px 6px minmax(260px, ${(paneWeights[0] * 1000).toFixed(2)}fr) 6px minmax(300px, ${(paneWeights[1] * 1000).toFixed(2)}fr) 6px minmax(320px, ${(paneWeights[2] * 1000).toFixed(2)}fr)`
+            : `${treeWidth}px 6px minmax(260px, ${(paneWeights[0] * 1000).toFixed(2)}fr) 6px minmax(300px, ${(paneWeights[1] * 1000).toFixed(2)}fr)`,
         }}
       >
         <aside className="latex-pane-tree">
@@ -810,6 +816,22 @@ export function LatexWorkspace({
           onClose={() => setGitDialogOpen(false)}
           onSyncComplete={() => {
             void state.reload();
+          }}
+        />
+      ) : null}
+      {rebuttalDiffOpen ? (
+        <LatexRebuttalDiffDialog
+          open={rebuttalDiffOpen}
+          projectId={current.id}
+          projectTitle={current.title}
+          filePath={activeAssetPath ?? state.active?.path ?? current.mainFile}
+          currentSource={state.active?.content ?? ''}
+          snapshots={snapshots}
+          documents={documents}
+          onClose={() => setRebuttalDiffOpen(false)}
+          onOpenWrittenFile={(writtenPath) => {
+            void state.reload();
+            void openTextFile(writtenPath);
           }}
         />
       ) : null}

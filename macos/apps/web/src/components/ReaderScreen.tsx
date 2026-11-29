@@ -16,9 +16,12 @@ import { ExportPDFDialog } from './ExportPDFDialog';
 import { CitationExportDialog } from './CitationExportDialog';
 import { CitationNetworkDialog } from './CitationNetworkDialog';
 import { FlashcardsDialog } from './FlashcardsDialog';
+import { GlossaryDialog } from './GlossaryDialog';
+import { SplitReaderPane } from './SplitReaderPane';
 import { ReaderPodcastBar } from './ReaderPodcastBar';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { STORAGE_KEYS } from '../lib/storage';
+import { buildQuickIdeaEvidence } from '../lib/researchIdeas';
 import { listeningMatchChar, type ListeningBlock, type ListeningPane, type ListeningSource } from '../lib/listening';
 import { AppDialog } from './AppDialog';
 import { initialMarginRect } from './MarginNote';
@@ -45,6 +48,8 @@ interface Props {
   pendingFind?: { query: string; page: number; nonce: number } | null;
   /** 按论文键打开另一篇（引用关系里跳转用）。 */
   onOpenDocument?: (key: string) => void;
+  /** 书库可用文献列表，供双论文分屏对照使用。 */
+  documents?: DocumentSummary[];
 }
 
 export function ReaderScreen({
@@ -61,6 +66,7 @@ export function ReaderScreen({
   focusedAnnotationId,
   pendingFind = null,
   onOpenDocument,
+  documents = [],
 }: Props) {
   // 章节型格式（EPUB/TXT/MD/DOCX/FB2/MOBI）共用同一套章节阅读路径；epub 即「按章节读」。
   const epub = isSectionFormat(selected?.format);
@@ -72,6 +78,17 @@ export function ReaderScreen({
   const [inkColor, setInkColor] = useState<'rose' | 'sky' | 'amber' | 'green' | 'violet'>('rose');
   const [podcastOpen, setPodcastOpen] = useState(false);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [ideaDraft, setIdeaDraft] = useState<{
+    quote: string;
+    page: number | null;
+    question: string;
+    hypothesis: string;
+    saving: boolean;
+    error: string;
+    saved: boolean;
+  } | null>(null);
   const [pillIdle, setPillIdle] = useState(false);
   const [hoveredPreviewBlock, setHoveredPreviewBlock] = useState<number | null>(null);
   const pillIdleTimer = useRef<number | undefined>(undefined);
@@ -106,6 +123,7 @@ export function ReaderScreen({
   const [documentJob, setDocumentJob] = useState<DocumentJob | null>(null);
   const [leftWidth, setLeftWidth] = useState(() => readPanelWidth('toc', 220));
   const [rightWidth, setRightWidth] = useState(() => readPanelWidth('assistant', 440));
+  const [splitWidth, setSplitWidth] = useState(() => readPanelWidth('split', 480));
   const [panelSpace, setPanelSpace] = useState(window.innerWidth);
   const panelRoot = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -121,8 +139,8 @@ export function ReaderScreen({
     setMarginDraft(null);
   }, [documentKey]);
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEYS.readerPanels, JSON.stringify({ toc: leftWidth, assistant: rightWidth })); } catch { /* Storage may be disabled. */ }
-  }, [leftWidth, rightWidth]);
+    try { localStorage.setItem(STORAGE_KEYS.readerPanels, JSON.stringify({ toc: leftWidth, assistant: rightWidth, split: splitWidth })); } catch { /* Storage may be disabled. */ }
+  }, [leftWidth, rightWidth, splitWidth]);
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEYS.readerLayout, JSON.stringify({ divider, sourceZoom, translatedZoom })); } catch { /* The layout still applies for this session. */ }
   }, [divider, sourceZoom, translatedZoom]);
@@ -195,20 +213,26 @@ export function ReaderScreen({
   const actualRightOpen = focusMode ? focusEdge === 'right' : rightOpen;
   const desiredLeft = !focusMode && leftOpen ? leftWidth : 0;
   const desiredRight = !focusMode && rightOpen ? rightWidth : 0;
-  const panelScale = Math.min(1, Math.max(0, panelSpace - 252) / (desiredLeft + desiredRight || 1));
+  const desiredSplit = !focusMode && splitOpen && !epub ? splitWidth : 0;
+  const panelScale = Math.min(1, Math.max(0, panelSpace - 252) / (desiredLeft + desiredRight + desiredSplit || 1));
   const visibleLeft = desiredLeft * panelScale;
   const visibleRight = desiredRight * panelScale;
+  const visibleSplit = desiredSplit * panelScale;
   const focusLeftWidth = Math.min(leftWidth, Math.max(0, panelSpace - 64));
   const focusRightWidth = Math.min(rightWidth, Math.max(0, panelSpace - 64));
   const resizeLeft = (value: number) => {
-    const next = Math.max(0, Math.min(value, panelSpace - visibleRight - 252));
+    const next = Math.max(0, Math.min(value, panelSpace - visibleRight - visibleSplit - 252));
     setLeftOpen(next >= 48);
     if (next >= 48) setLeftWidth(next);
   };
   const resizeRight = (value: number) => {
-    const next = Math.max(0, Math.min(value, panelSpace - visibleLeft - 252));
+    const next = Math.max(0, Math.min(value, panelSpace - visibleLeft - visibleSplit - 252));
     setRightOpen(next >= 48);
     if (next >= 48) setRightWidth(next);
+  };
+  const resizeSplit = (value: number) => {
+    const next = Math.max(260, Math.min(value, panelSpace - visibleLeft - visibleRight - 252));
+    setSplitWidth(next);
   };
   const dragCleanup = useRef<(() => void) | null>(null);
   const [sourceText, setSourceText] = useState('');
@@ -1093,6 +1117,7 @@ export function ReaderScreen({
             },
           },
           { id: 'focus', label: focusMode ? '退出专注' : '专注', shortcut: 'Ctrl+Shift+Enter', onSelect: toggleFocus },
+          { id: 'split', label: splitOpen ? '关闭分屏对照' : '双篇分屏对照', checked: splitOpen, title: '并排打开第二篇论文原文进行跨篇对比阅读', disabled: epub || !pdf.document, onSelect: () => setSplitOpen((v) => !v) },
           { id: 'popout', label: '弹出阅读窗口', title: '在独立窗口中打开当前文档', disabled: !selected, onSelect: onPopout },
         ],
       },
@@ -1106,6 +1131,7 @@ export function ReaderScreen({
           { id: 'find', label: '查找', shortcut: 'Ctrl+F', checked: findOpen, disabled: !pdf.document, onSelect: () => setFindOpen(value => !value) },
           { id: 'citation', label: '引用', title: '导出这篇论文的 BibTeX / RIS 条目', disabled: !pdf.document || !documentKey, onSelect: () => setCitationOpen(true) },
           { id: 'network', label: '引用网络', title: '查看这篇论文与本库其它论文的引用关系', disabled: !pdf.document || !documentKey, onSelect: () => setNetworkOpen(true) },
+          { id: 'glossary', label: '学科术语库', title: '维护翻译与精读保护术语表', onSelect: () => setGlossaryOpen(true) },
           { id: 'export', label: '导出译文 PDF', title: '交给 LeePDF 重新生成整本译文 PDF', disabled: !pdf.document || !documentKey, onSelect: () => setExportOpen(true) },
           { id: 'snip', label: toolMode === 'snip' ? '取消框选' : '框选转 LaTeX', checked: toolMode === 'snip', title: '框选页面中的公式或表格区域，识别为 LaTeX / Markdown', disabled: !pdf.document || !documentKey, onSelect: () => setToolMode((cur) => (cur === 'snip' ? 'select' : 'snip')) },
           { id: 'ink', label: toolMode === 'ink' ? '结束手写' : '手写墨迹', checked: toolMode === 'ink', title: '在 PDF 原文页上自由手写墨迹批注', disabled: !pdf.document || !documentKey, onSelect: () => setToolMode((cur) => (cur === 'ink' ? 'select' : 'ink')) },
@@ -1323,6 +1349,24 @@ export function ReaderScreen({
             </>
           )}
         </div>
+        {splitOpen && !epub && documentKey ? (
+          <>
+            <ResizeHandle
+              label="调整双篇对照宽度"
+              value={visibleSplit}
+              onStart={() => { const start = visibleSplit; return (delta) => resizeSplit(start - delta); }}
+              onStep={(delta) => resizeSplit(visibleSplit - delta)}
+              onReset={() => setSplitWidth(480)}
+            />
+            <SplitReaderPane
+              documents={documents}
+              primaryKey={documentKey}
+              width={visibleSplit}
+              onOpenDocument={onOpenDocument}
+              onClose={() => setSplitOpen(false)}
+            />
+          </>
+        ) : null}
         <ResizeHandle label="调整 AI 助教侧栏宽度" value={visibleRight}
           onStart={() => { const start = visibleRight; return (delta) => resizeRight(start - delta); }}
           onStep={(delta) => resizeRight(visibleRight - delta)} onReset={() => { setRightWidth(440); if (focusMode) setFocusEdge('right'); else setRightOpen(true); }} />
@@ -1545,6 +1589,25 @@ export function ReaderScreen({
             ))}
             {pending.marginAllowed && pending.annotation.page && pending.annotation.locator?.kind === 'pdf' && pending.annotation.locator.rects?.length ? <button type="button" disabled={saving} onClick={() => { setMarginError(''); setMarginDraft({ page: pending.annotation.page!, text: note, color, pageAspect: pending.pageAspect, selection: { ...pending.annotation, tags: tags.split(/[,，]/).map((value) => value.trim()).filter(Boolean) } }); setPending(null); window.getSelection()?.removeAllRanges(); }}>✎ 写笔记</button> : null}
             <button
+              type="button"
+              disabled={saving || !documentKey}
+              onClick={() => {
+                setIdeaDraft({
+                  quote: pending.annotation.quote,
+                  page: pending.annotation.page ?? current,
+                  question: note.trim() || `围绕「${selected?.title || documentKey}」第 ${pending.annotation.page ?? current} 页的研究思考`,
+                  hypothesis: '',
+                  saving: false,
+                  error: '',
+                  saved: false,
+                });
+                setPending(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+            >
+              💡 存为想法
+            </button>
+            <button
               onClick={() => {
                 if (focusMode) setFocusEdge('right'); else setRightOpen(true);
                 setTab('chat');
@@ -1598,6 +1661,79 @@ export function ReaderScreen({
           onClose={() => setFlashcardsOpen(false)}
           onOpenAtPage={(_k, targetPage) => navigatePage(targetPage)}
         />
+      ) : null}
+      {glossaryOpen ? (
+        <GlossaryDialog open={glossaryOpen} onClose={() => setGlossaryOpen(false)} />
+      ) : null}
+      {ideaDraft && documentKey ? (
+        <AppDialog
+          open
+          onClose={() => setIdeaDraft(null)}
+          busy={ideaDraft.saving}
+          closeOnBackdrop
+        >
+          <div className="flex flex-col gap-3">
+            <header className="flex items-start justify-between gap-2">
+              <div>
+                <p className="text-[11px] uppercase tracking-wider text-ink-faint m-0">QUICK IDEA CAPTURE</p>
+                <h2 className="text-base font-semibold text-ink m-0 mt-0.5">沉淀为研究想法</h2>
+              </div>
+              <button type="button" className="rx-icon-btn" onClick={() => setIdeaDraft(null)} aria-label="关闭">
+                <Icon name="x" size={14} />
+              </button>
+            </header>
+            <div className="rounded-lg bg-surface-soft border border-line p-2.5 text-xs text-ink-muted">
+              <strong className="text-ink">关联原文（P{ideaDraft.page ?? current}）：</strong>
+              “{ideaDraft.quote}”
+            </div>
+            <input
+              type="text"
+              className="rx-input"
+              placeholder="核心研究问题 (Question)"
+              value={ideaDraft.question}
+              onChange={(e) => setIdeaDraft((c) => (c ? { ...c, question: e.target.value } : c))}
+            />
+            <textarea
+              rows={2}
+              className="rx-input"
+              placeholder="研究假设或改进思路 (Hypothesis，可选)"
+              value={ideaDraft.hypothesis}
+              onChange={(e) => setIdeaDraft((c) => (c ? { ...c, hypothesis: e.target.value } : c))}
+            />
+            {ideaDraft.error ? <p role="alert" className="text-xs text-bad m-0">{ideaDraft.error}</p> : null}
+            <div className="flex items-center justify-end gap-2">
+              <button type="button" className="rx-btn rx-btn-ghost rx-btn-sm" onClick={() => setIdeaDraft(null)}>取消</button>
+              <button
+                type="button"
+                className="rx-btn rx-btn-primary rx-btn-sm"
+                disabled={ideaDraft.saving}
+                onClick={() => {
+                  const snap = ideaDraft;
+                  setIdeaDraft((c) => (c ? { ...c, saving: true, error: '' } : c));
+                  const evidence = buildQuickIdeaEvidence({
+                    paperKey: documentKey,
+                    paperTitle: selected?.title || documentKey,
+                    page: snap.page,
+                    excerpt: snap.quote,
+                  });
+                  void api.createIdea({
+                    question: snap.question.trim() || snap.quote.slice(0, 80),
+                    observation: snap.quote,
+                    hypothesis: snap.hypothesis.trim(),
+                    status: 'Idea',
+                    evidence: [evidence],
+                  }).then(() => {
+                    setIdeaDraft(null);
+                  }).catch((cause) => {
+                    setIdeaDraft((c) => (c ? { ...c, saving: false, error: cause instanceof Error ? cause.message : String(cause) } : c));
+                  });
+                }}
+              >
+                {ideaDraft.saving ? '保存中…' : '保存到研究想法画布'}
+              </button>
+            </div>
+          </div>
+        </AppDialog>
       ) : null}
       {snipDraft ? (
         <AppDialog

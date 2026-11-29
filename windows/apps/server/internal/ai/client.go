@@ -50,24 +50,8 @@ type chatRequest struct {
 	ResponseFormat  any       `json:"response_format,omitempty"`
 }
 
-func isOpenAIReasoningModel(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(m, "o1") ||
-		strings.HasPrefix(m, "o3") ||
-		strings.HasPrefix(m, "o4") ||
-		strings.HasPrefix(m, "gpt-5") ||
-		strings.Contains(m, "reasoner") ||
-		strings.Contains(m, "-r1") ||
-		strings.Contains(m, "thinking") ||
-		strings.Contains(m, "qwq")
-}
-
 func (c *Client) openAIReasoningEffort() string {
-	effort := strings.ToLower(strings.TrimSpace(c.cfg.ReasoningEffort))
-	if effort == "" || !isOpenAIReasoningModel(c.cfg.ModelName()) {
-		return ""
-	}
-	return effort
+	return strings.ToLower(strings.TrimSpace(c.cfg.ReasoningEffort))
 }
 
 type chatChoice struct {

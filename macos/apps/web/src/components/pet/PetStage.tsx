@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type MouseEvent, type PointerEvent } from 'react';
-import type {
-  PetActionCommand,
-  PetAppState,
-  PetHostEvent,
-  PetMood,
-  PetNavigateTarget,
-  PetSettings,
+import {
+  resolvePetKeyByDom,
+  type PetActionCommand,
+  type PetAppState,
+  type PetHostEvent,
+  type PetKeyHand,
+  type PetMood,
+  type PetNavigateTarget,
+  type PetSettings,
 } from '@cbct/shared';
 import { api, type DocumentProcessingJob } from '../../api/client';
 import { STORAGE_KEYS } from '../../lib/storage';
 import { petAudio } from './petAudio';
+import { CatEngine3D } from './catEngine3d';
 import { ReadXPetRenderer, type PetRenderState } from './petCanvas';
 import './pet.css';
 
@@ -23,11 +26,13 @@ interface BubbleState {
 const DEFAULT_SETTINGS: PetSettings = {
   enabled: true,
   skin: 'kuro',
+  renderMode: '3d',
   clickThrough: false,
   scale: 1,
   opacity: 1,
   accessory: 'bowtie',
   soundEnabled: true,
+  showKeymap: true,
   waterReminderMin: 0,
   x: null,
   y: null,
@@ -100,10 +105,13 @@ function activeStageLabel(job: DocumentProcessingJob): string {
 
 export function PetStage() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const rendererRef = useRef<ReadXPetRenderer | null>(null);
-  if (!rendererRef.current) rendererRef.current = new ReadXPetRenderer();
+  const engine3dRef = useRef<CatEngine3D | null>(null);
+  const renderer2dRef = useRef<ReadXPetRenderer | null>(null);
+  const activeRenderer = useCallback(() =>
+    engine3dRef.current ?? renderer2dRef.current, []);
 
   const [settings, setSettings] = useState<PetSettings>(DEFAULT_SETTINGS);
+  const [webglFailed, setWebglFailed] = useState(false);
   const [appState, setAppState] = useState<PetAppState>(() => ({ theme: readInitialTheme() }));
   const [bubble, setBubble] = useState<BubbleState | null>(null);
   const [dropHover, setDropHover] = useState(false);
@@ -119,6 +127,11 @@ export function PetStage() {
   const bubbleRef = useRef(bubble);
   bubbleRef.current = bubble;
   const petLineIndexRef = useRef(0);
+  const activeKeyIdsRef = useRef<Set<string>>(new Set());
+  const flashUntilRef = useRef<Map<string, number>>(new Map());
+  const spaceHandRef = useRef<PetKeyHand>('right');
+  const keymapTimerRef = useRef<number | null>(null);
+  const lastHostKeyAtRef = useRef(-10000);
 
   const renderStateRef = useRef<PetRenderState>({
     skin: 'kuro',
@@ -129,6 +142,11 @@ export function PetStage() {
     focusRunning: false,
     focusClock: undefined,
     voicePlaying: false,
+    showKeymap: true,
+    activeKeysCount: 0,
+    activeKeyIds: activeKeyIdsRef.current,
+    flashingKeys: flashUntilRef.current,
+    lastKey: undefined,
     cursor: null,
     dragging: false,
     dropHover: false,
@@ -147,10 +165,8 @@ export function PetStage() {
 
   const dragRef = useRef<{
     pointerId: number;
-    startScreenX: number;
-    startScreenY: number;
-    startWinX: number;
-    startWinY: number;
+    startClientX: number;
+    startClientY: number;
     offsetX: number;
     offsetY: number;
     moved: boolean;
@@ -243,7 +259,7 @@ export function PetStage() {
     lastActivityAtRef.current = performance.now();
     updateMood('drink');
     petAudio.playChime(soundOn(), 'water');
-    rendererRef.current!.spawnBurst('drop', 192, 185, 3);
+    activeRenderer()?.spawnBurst('drop', 192, 185, 3);
     setBubble({
       kind: 'waiting',
       text: '喝口水、远眺 20 秒吧~（摸头关闭）',
@@ -258,7 +274,7 @@ export function PetStage() {
       renderStateRef.current.lastPetAt = now;
       updateMood('petted');
       petAudio.playPurr(soundOn());
-      rendererRef.current!.spawnBurst('heart', 140, 108, 5);
+      activeRenderer()?.spawnBurst('heart', 140, 108, 5);
       setBubble({ kind: 'info', text: '呼噜呼噜~ 真舒服喵', expiresAt: Date.now() + 3200 });
     } else if (action === 'nap') {
       updateMood('sleeping');
@@ -267,7 +283,7 @@ export function PetStage() {
       lastActivityAtRef.current = now;
       updateMood(jobMoodRef.current);
       petAudio.playMeow(soundOn());
-      rendererRef.current!.spawnBurst('sparkle', 140, 108, 4);
+      activeRenderer()?.spawnBurst('sparkle', 140, 108, 4);
       setBubble({ kind: 'info', text: '精神满满，继续读论文！', expiresAt: Date.now() + 3200 });
     } else if (action === 'drink_reminder') {
       triggerWaterReminder();
@@ -290,6 +306,68 @@ export function PetStage() {
     }
   }, [importByLocator, showBriefing, triggerWaterReminder, updateMood]);
 
+  const pruneFlashes = useCallback((nowPerf: number) => {
+    let nextExpire = Infinity;
+    for (const [id, until] of flashUntilRef.current.entries()) {
+      if (until > nowPerf) {
+        if (until < nextExpire) nextExpire = until;
+      } else {
+        flashUntilRef.current.delete(id);
+      }
+    }
+    if (keymapTimerRef.current !== null) {
+      window.clearTimeout(keymapTimerRef.current);
+      keymapTimerRef.current = null;
+    }
+    if (Number.isFinite(nextExpire)) {
+      const delay = Math.max(24, Math.round(nextExpire - nowPerf));
+      keymapTimerRef.current = window.setTimeout(() => {
+        pruneFlashes(performance.now());
+      }, delay);
+    }
+  }, []);
+
+  const recordKeyPress = useCallback((payload: {
+    keyId?: string;
+    label?: string;
+    hand?: PetKeyHand;
+    row?: number;
+    col?: number;
+    mods?: string[];
+  }) => {
+    const nowPerf = performance.now();
+    const keyId = payload.keyId || 'Space';
+    const label = payload.label || 'Key';
+    let hand: PetKeyHand = payload.hand ?? 'right';
+    if (keyId === 'Space' && (!payload.mods || payload.mods.length === 0)) {
+      hand = spaceHandRef.current === 'left' ? 'right' : 'left';
+      spaceHandRef.current = hand;
+    }
+    const col = typeof payload.col === 'number'
+      ? (keyId === 'Space' ? (hand === 'left' ? 0.38 : 0.62) : payload.col)
+      : (hand === 'left' ? 0.25 : 0.72);
+    const row = typeof payload.row === 'number' ? payload.row : 2;
+    const mods = payload.mods ?? [];
+
+    activeKeyIdsRef.current.add(keyId);
+    flashUntilRef.current.set(keyId, nowPerf + 185);
+
+    renderStateRef.current.lastKeyPulseAt = nowPerf;
+    renderStateRef.current.activeKeysCount = activeKeyIdsRef.current.size;
+    renderStateRef.current.lastKey = { keyId, label, hand, row, col, mods };
+    lastActivityAtRef.current = nowPerf;
+    if (renderStateRef.current.mood === 'sleeping') {
+      updateMood(jobMoodRef.current);
+    }
+    pruneFlashes(nowPerf);
+  }, [pruneFlashes, updateMood]);
+
+  const recordKeyRelease = useCallback((keyId?: string) => {
+    if (keyId) activeKeyIdsRef.current.delete(keyId);
+    renderStateRef.current.activeKeysCount = activeKeyIdsRef.current.size;
+    pruneFlashes(performance.now());
+  }, [pruneFlashes]);
+
   const runActionRef = useRef(runActionCommand);
   runActionRef.current = runActionCommand;
 
@@ -307,6 +385,7 @@ export function PetStage() {
       renderStateRef.current.skin = loaded.skin;
       renderStateRef.current.accessory = loaded.accessory ?? 'bowtie';
       renderStateRef.current.peekEdge = loaded.peekEdge ?? 'none';
+      renderStateRef.current.showKeymap = loaded.showKeymap !== false;
     };
 
     void bridge.getSettings().then(applySettings).catch(() => {});
@@ -314,21 +393,26 @@ export function PetStage() {
     const off = bridge.onHostEvent((event: PetHostEvent) => {
       if (event.type === 'settings') {
         applySettings(event.settings);
+      } else if (event.type === 'dragEnded') {
+        dragRef.current = null;
+        setDragging(false);
+        renderStateRef.current.dragging = false;
+        settingsRef.current = { ...settingsRef.current, x: event.x, y: event.y, peekEdge: event.peekEdge };
+        renderStateRef.current.peekEdge = event.peekEdge;
       } else if (event.type === 'pointer') {
         renderStateRef.current.cursor = { x: event.x, y: event.y };
         setAltHeld(event.altHeld);
         const canvas = canvasRef.current;
         const overPet = event.inside && canvas
-          ? rendererRef.current!.hitTest(event.x, event.y, canvas.clientWidth, canvas.clientHeight)
+          ? Boolean(activeRenderer()?.hitTest(event.x, event.y, canvas.clientWidth, canvas.clientHeight, renderStateRef.current.showKeymap))
           : false;
         const shouldInteract = overPet || Boolean(bubbleRef.current) || Boolean(dragRef.current);
         syncInteractive(shouldInteract);
       } else if (event.type === 'keyPulse') {
-        renderStateRef.current.lastKeyPulseAt = performance.now();
-        lastActivityAtRef.current = performance.now();
-        if (renderStateRef.current.mood === 'sleeping') {
-          updateMood(jobMoodRef.current);
-        }
+        lastHostKeyAtRef.current = performance.now();
+        recordKeyPress(event);
+      } else if (event.type === 'keyRelease') {
+        recordKeyRelease(event.keyId);
       } else if (event.type === 'alt') {
         setAltHeld(event.held);
       } else if (event.type === 'action') {
@@ -337,6 +421,7 @@ export function PetStage() {
         setAppState((prev) => {
           const merged = { ...prev, ...event.state };
           if (merged.theme) renderStateRef.current.theme = merged.theme;
+          renderStateRef.current.workspaceMode = merged.workspaceMode;
           const nextFocus = Boolean(merged.focusRunning);
           renderStateRef.current.focusRunning = nextFocus;
           renderStateRef.current.focusClock = merged.focusClock;
@@ -356,12 +441,44 @@ export function PetStage() {
       }
     });
 
+    const onDomKeyDown = (event: KeyboardEvent) => {
+      if (performance.now() - lastHostKeyAtRef.current < 45) return;
+      if (event.repeat) return;
+      const spec = resolvePetKeyByDom(event.code, event.key);
+      const mods: string[] = [];
+      if (event.ctrlKey && spec.keyId !== 'ControlLeft') mods.push('Ctrl');
+      if (event.altKey && spec.keyId !== 'AltLeft') mods.push('Alt');
+      if (event.shiftKey && spec.keyId !== 'ShiftLeft') mods.push('Shift');
+      if (event.metaKey && spec.keyId !== 'MetaLeft') mods.push('Win');
+      recordKeyPress({ ...spec, mods: mods.length ? mods : undefined });
+    };
+    const onDomKeyUp = (event: KeyboardEvent) => {
+      if (performance.now() - lastHostKeyAtRef.current < 45) return;
+      const spec = resolvePetKeyByDom(event.code, event.key);
+      recordKeyRelease(spec.keyId);
+    };
+    const onWindowBlur = () => {
+      const active = dragRef.current;
+      if (!active) return;
+      dragRef.current = null;
+      setDragging(false);
+      renderStateRef.current.dragging = false;
+      if (active.moved) void window.__READX_PET__?.endDrag();
+    };
+    window.addEventListener('keydown', onDomKeyDown);
+    window.addEventListener('keyup', onDomKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+
     bridge.ready();
     return () => {
       off();
+      window.removeEventListener('keydown', onDomKeyDown);
+      window.removeEventListener('keyup', onDomKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+      if (keymapTimerRef.current !== null) window.clearTimeout(keymapTimerRef.current);
       document.documentElement.classList.remove('readx-pet-window');
     };
-  }, [syncInteractive, updateMood]);
+  }, [recordKeyPress, recordKeyRelease, syncInteractive, updateMood]);
 
   // 定时护眼喝水提醒
   useEffect(() => {
@@ -476,20 +593,57 @@ export function PetStage() {
         updateMood(jobMoodRef.current);
       } else if (rs.mood === 'done' && nowPerf - rs.moodChangedAt > 2600 && jobMoodRef.current === 'idle') {
         updateMood('idle');
-      } else if (rs.mood === 'idle' && idleMs > 24_000 && !rs.focusRunning && !rs.voicePlaying) {
+      } else if (rs.mood === 'idle' && idleMs > 24_000 && !rs.focusRunning && !rs.voicePlaying && rs.activeKeysCount === 0) {
         updateMood('sleeping');
       }
     }, 500);
     return () => window.clearInterval(id);
   }, [updateMood]);
 
-  // 2D Canvas 渲染循环（动态降帧：休眠 4 FPS / 常态 ~28 FPS / 互动 60 FPS）
+  const activeRenderMode = settings.renderMode === '2d' || webglFailed ? '2d' : '3d';
+
+  // 双渲染引擎循环（3D：Three.js 立体引擎 / 2D：Canvas 绘制 + 皮肤贴图；WebGL 不可用时自动降级 2D）
   useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    if (activeRenderMode === '3d') {
+      try {
+        engine3dRef.current = new CatEngine3D(canvas);
+      } catch {
+        engine3dRef.current = null;
+        setWebglFailed(true);
+        if (!renderer2dRef.current) renderer2dRef.current = new ReadXPetRenderer();
+        return;
+      }
+    } else {
+      engine3dRef.current?.dispose();
+      engine3dRef.current = null;
+      if (!renderer2dRef.current) renderer2dRef.current = new ReadXPetRenderer();
+    }
+
     let rafId = 0;
     let lastDraw = 0;
+    let prevRafNow = 0;
+    let vsyncPeriodMs = 16.67;
+    const vsyncSamples: number[] = [];
 
-    const frame = (now: number) => {
-      rafId = window.requestAnimationFrame(frame);
+    const renderFrame = (now: number) => {
+      rafId = window.requestAnimationFrame(renderFrame);
+
+      // 自动探测显示器垂直同步周期（60/120/144Hz 等）
+      if (prevRafNow > 0 && vsyncSamples.length < 18) {
+        const rafDelta = now - prevRafNow;
+        if (rafDelta >= 4 && rafDelta <= 22) {
+          vsyncSamples.push(rafDelta);
+          if (vsyncSamples.length >= 6) {
+            const sorted = [...vsyncSamples].sort((a, b) => a - b);
+            vsyncPeriodMs = sorted[Math.floor(sorted.length * 0.35)] ?? 16.67;
+          }
+        }
+      }
+      prevRafNow = now;
+
       const rs = renderStateRef.current;
       const activeMotion = rs.dragging
         || rs.mood === 'done'
@@ -497,46 +651,65 @@ export function PetStage() {
         || rs.mood === 'angry'
         || rs.mood === 'drink'
         || rs.mood === 'working'
-        || now - rs.lastKeyPulseAt < 500
-        || now - rs.lastTailSlapAt < 500;
-      const minInterval = rs.mood === 'sleeping' ? 240 : activeMotion ? 16 : 34;
+        || rs.activeKeysCount > 0
+        || rs.flashingKeys.size > 0
+        || now - rs.lastKeyPulseAt < 900
+        || now - rs.lastTailSlapAt < 500
+        || now - rs.lastPageFlipAt < 500;
+      const gamePowerSave = rs.workspaceMode === 'slack' && !rs.dragging;
+      const minInterval = rs.mood === 'sleeping'
+        ? 85
+        : gamePowerSave
+          ? 33.3
+          : activeMotion
+            ? Math.max(4, vsyncPeriodMs - 1.5)
+            : 33.3;
       if (now - lastDraw < minInterval) return;
       lastDraw = now;
 
-      const canvas = canvasRef.current;
-      if (!canvas) return;
+      const currentCanvas = canvasRef.current;
+      if (!currentCanvas) return;
+      const rectW = Math.max(1, currentCanvas.clientWidth);
+      const rectH = Math.max(1, currentCanvas.clientHeight);
+
+      if (activeRenderMode === '3d' && engine3dRef.current) {
+        engine3dRef.current.render(rectW, rectH, rs, now);
+        return;
+      }
+
       const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const rectW = Math.max(1, canvas.clientWidth);
-      const rectH = Math.max(1, canvas.clientHeight);
       const targetW = Math.round(rectW * dpr);
       const targetH = Math.round(rectH * dpr);
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+      if (currentCanvas.width !== targetW || currentCanvas.height !== targetH) {
+        currentCanvas.width = targetW;
+        currentCanvas.height = targetH;
       }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const ctx = currentCanvas.getContext('2d');
+      if (!ctx || !renderer2dRef.current) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      rendererRef.current!.render(ctx, rectW, rectH, rs, now);
+
+      renderer2dRef.current.render(ctx, rectW, rectH, rs, now);
     };
 
-    rafId = window.requestAnimationFrame(frame);
-    return () => window.cancelAnimationFrame(rafId);
-  }, []);
+    rafId = window.requestAnimationFrame(renderFrame);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      engine3dRef.current?.dispose();
+      engine3dRef.current = null;
+    };
+  }, [activeRenderMode]);
 
   const handlePointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     if (event.button !== 0) return;
     const canvas = canvasRef.current;
-    if (!canvas || !rendererRef.current!.hitTest(event.nativeEvent.offsetX, event.nativeEvent.offsetY, canvas.clientWidth, canvas.clientHeight)) {
+    if (!canvas || !activeRenderer()?.hitTest(event.nativeEvent.offsetX, event.nativeEvent.offsetY, canvas.clientWidth, canvas.clientHeight, renderStateRef.current.showKeymap)) {
       return;
     }
     lastActivityAtRef.current = performance.now();
     dragRef.current = {
       pointerId: event.pointerId,
-      startScreenX: event.screenX,
-      startScreenY: event.screenY,
-      startWinX: settingsRef.current.x ?? window.screenX,
-      startWinY: settingsRef.current.y ?? window.screenY,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
       offsetX: event.nativeEvent.offsetX,
       offsetY: event.nativeEvent.offsetY,
       moved: false,
@@ -547,15 +720,32 @@ export function PetStage() {
   const handlePointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
     const active = dragRef.current;
     if (!active || active.pointerId !== event.pointerId) return;
-    const dx = event.screenX - active.startScreenX;
-    const dy = event.screenY - active.startScreenY;
-    if (Math.hypot(dx, dy) >= 4 && !active.moved) {
+    if ((event.buttons & 1) === 0) {
+      dragRef.current = null;
+      setDragging(false);
+      renderStateRef.current.dragging = false;
+      if (active.moved) {
+        void window.__READX_PET__?.endDrag().then((pos) => {
+          settingsRef.current = { ...settingsRef.current, x: pos.x, y: pos.y, peekEdge: pos.peekEdge };
+          renderStateRef.current.peekEdge = pos.peekEdge;
+        });
+      }
+      return;
+    }
+    if (!active.moved) {
+      const dx = event.clientX - active.startClientX;
+      const dy = event.clientY - active.startClientY;
+      if (Math.hypot(dx, dy) < 4) return;
       active.moved = true;
       setDragging(true);
       renderStateRef.current.dragging = true;
+      void window.__READX_PET__?.beginDrag().then((pos) => {
+        settingsRef.current = { ...settingsRef.current, x: pos.x, y: pos.y, peekEdge: pos.peekEdge };
+        renderStateRef.current.peekEdge = pos.peekEdge;
+      });
+      return;
     }
-    if (!active.moved) return;
-    void window.__READX_PET__?.moveTo(active.startWinX + dx, active.startWinY + dy).then((pos) => {
+    void window.__READX_PET__?.stepDrag().then((pos) => {
       settingsRef.current = { ...settingsRef.current, x: pos.x, y: pos.y, peekEdge: pos.peekEdge };
       renderStateRef.current.peekEdge = pos.peekEdge;
     });
@@ -568,12 +758,21 @@ export function PetStage() {
     const wasMoved = active.moved;
     setDragging(false);
     renderStateRef.current.dragging = false;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
 
-    if (wasMoved) return;
+    if (wasMoved) {
+      void window.__READX_PET__?.endDrag().then((pos) => {
+        settingsRef.current = { ...settingsRef.current, x: pos.x, y: pos.y, peekEdge: pos.peekEdge };
+        renderStateRef.current.peekEdge = pos.peekEdge;
+      });
+      return;
+    }
 
     const canvas = canvasRef.current;
     const zone = canvas
-      ? rendererRef.current!.hitZoneAt(active.offsetX, active.offsetY, canvas.clientWidth, canvas.clientHeight)
+      ? activeRenderer()?.hitZoneAt(active.offsetX, active.offsetY, canvas.clientWidth, canvas.clientHeight, renderStateRef.current.showKeymap) ?? null
       : 'head';
     const now = performance.now();
     const rs = renderStateRef.current;
@@ -583,7 +782,7 @@ export function PetStage() {
     if (rs.mood === 'sleeping' && zone !== 'head') {
       updateMood('angry');
       petAudio.playGrumpy(soundOn());
-      rendererRef.current!.spawnBurst('anger', 175, 108, 2);
+      activeRenderer()?.spawnBurst('anger', 175, 108, 2);
       setBubble({ kind: 'error', text: '吵醒本喵了！摸摸头才消气', expiresAt: Date.now() + 4500 });
       return;
     }
@@ -593,7 +792,7 @@ export function PetStage() {
       rs.lastPetAt = now;
       updateMood('petted');
       petAudio.playPurr(soundOn());
-      rendererRef.current!.spawnBurst('heart', 140, 108, 5);
+      activeRenderer()?.spawnBurst('heart', 140, 108, 5);
       setBubble({ kind: 'done', text: '呼噜…摸摸头就原谅你啦', expiresAt: Date.now() + 3400 });
       return;
     }
@@ -603,7 +802,7 @@ export function PetStage() {
       rs.lastPetAt = now;
       updateMood('petted');
       petAudio.playPurr(soundOn());
-      rendererRef.current!.spawnBurst('heart', 140, 108, 4);
+      activeRenderer()?.spawnBurst('heart', 140, 108, 4);
       setBubble({ kind: 'done', text: '喝水真乖！继续冲论文~', expiresAt: Date.now() + 3200 });
       return;
     }
@@ -616,10 +815,18 @@ export function PetStage() {
       return;
     }
 
-    // 5. 点书桌 -> 翻论文页 + 闪光
+    // 5. 点书桌或键帽 -> 直接点击映射键帽会让小猫跑过去拍一下；点论文区域则翻页
     if (zone === 'desk') {
+      const hitKey = canvas
+        ? activeRenderer()?.keycapAt(active.offsetX, active.offsetY, canvas.clientWidth, canvas.clientHeight, rs.showKeymap) ?? null
+        : null;
+      if (hitKey) {
+        recordKeyPress(hitKey);
+        window.setTimeout(() => recordKeyRelease(hitKey.keyId), 140);
+        return;
+      }
       rs.lastPageFlipAt = now;
-      rendererRef.current!.spawnBurst('sparkle', 105, 224, 3);
+      activeRenderer()?.spawnBurst('sparkle', rs.showKeymap ? 43 : 105, rs.showKeymap ? 172 : 224, 3);
       setBubble({ kind: 'info', text: '帮主人翻了一页论文~', expiresAt: Date.now() + 2400 });
       return;
     }
@@ -629,10 +836,10 @@ export function PetStage() {
     updateMood('petted');
     if (zone === 'head') {
       petAudio.playPurr(soundOn());
-      rendererRef.current!.spawnBurst('heart', 140, 108, 4);
+      activeRenderer()?.spawnBurst('heart', 140, 108, 4);
     } else {
       petAudio.playMeow(soundOn());
-      rendererRef.current!.spawnBurst('heart', 140, 152, 3);
+      activeRenderer()?.spawnBurst('heart', 140, 152, 3);
     }
     if (!bubbleRef.current) {
       const hint = appStateRef.current.focusRunning && appStateRef.current.focusClock
@@ -727,7 +934,7 @@ export function PetStage() {
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
     renderStateRef.current.cursor = { x, y };
-    const overPet = rendererRef.current!.hitTest(x, y, canvas.clientWidth, canvas.clientHeight);
+    const overPet = Boolean(activeRenderer()?.hitTest(x, y, canvas.clientWidth, canvas.clientHeight, renderStateRef.current.showKeymap));
     const shouldInteract = overPet || Boolean(bubbleRef.current) || Boolean(dragRef.current);
     syncInteractive(shouldInteract);
   };
@@ -777,12 +984,22 @@ export function PetStage() {
       ) : null}
 
       <canvas
+        key={activeRenderMode}
         ref={canvasRef}
+        aria-label="ReadX 桌面伴侣"
         className={`readx-pet-canvas${hoverInteractive && (!settings.clickThrough || altHeld) ? ' is-grabbable' : ''}${dragging ? ' is-dragging' : ''}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onLostPointerCapture={() => {
+          const active = dragRef.current;
+          if (!active) return;
+          dragRef.current = null;
+          setDragging(false);
+          renderStateRef.current.dragging = false;
+          if (active.moved) void window.__READX_PET__?.endDrag();
+        }}
         onDoubleClick={() => window.__READX_PET__?.navigateMain({ kind: 'screen', screen: 'library' })}
       />
     </main>

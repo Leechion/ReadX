@@ -123,3 +123,31 @@ func TestLatexChatResultDistinguishesAnswersFromEdits(t *testing.T) {
 		}
 	}
 }
+
+func TestParseLatexAgentOutputToleratesUnescapedLatexAndMultiHunks(t *testing.T) {
+	sources := map[string]string{
+		"acl_latex.tex": "\\documentclass{article}\n\\begin{document}\n\\badcmdOne\n\\badcmdTwo\n\\end{document}\n",
+	}
+
+	// 1. Unescaped LaTeX backslashes + <think> wrapper in JSON response
+	raw := `<think>fixing errors</think>` + "\n```json\n" + `{
+  "thinking": "定位到两处编译错误",
+  "reply": "已修复 \textbf{acl_latex.tex} 中的命令",
+  "edits": [
+    {"filePath": "acl_latex.tex", "summary": "修复第一处", "target": "\\badcmdOne", "replace": "\\goodcmdOne"},
+    {"filePath": "acl_latex.tex", "summary": "修复第二处", "target": "\\badcmdTwo", "replace": "\\goodcmdTwo"}
+  ]
+}` + "\n```"
+
+	resp, edits, err := parseLatexAgentOutput(raw, sources, "agent")
+	if err != nil {
+		t.Fatalf("unexpected parseLatexAgentOutput error: %v", err)
+	}
+	if resp == nil || len(edits) != 1 {
+		t.Fatalf("expected 1 merged edit, got resp=%v edits=%d", resp, len(edits))
+	}
+	expected := "\\documentclass{article}\n\\begin{document}\n\\goodcmdOne\n\\goodcmdTwo\n\\end{document}\n"
+	if edits[0].Content != expected {
+		t.Fatalf("unexpected merged content:\nwant: %q\ngot:  %q", expected, edits[0].Content)
+	}
+}

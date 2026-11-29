@@ -3,14 +3,19 @@ import type { DocumentSummary, LauncherOpenRequest } from '@cbct/shared';
 import { focusSeconds, formatFocusClock, isFocusRunning, localDay, totalFocusMinutes, type WorkbenchTab } from '../lib/researchWorkbench';
 import { useFocusClock, type ResearchWorkbenchController } from '../hooks/useResearchWorkbench';
 import { ResearchDaily } from './research/ResearchDaily';
+import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchAcademics } from './research/ResearchAcademics';
+import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { ResearchNews } from './research/ResearchNews';
 import { Icon } from './ui/Icon';
 import { Button, Segmented } from './ui/Primitives';
 import './research-workbench.css';
 
-export function ResearchWorkbench({ documents, onOpenDocument, onReload, onOpenLibrary, controller, launchRequest }: {
-  documents: DocumentSummary[]; onOpenDocument: (id: string) => void; onReload: () => void; onOpenLibrary: () => void;
+export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onReload, onOpenLibrary, onOpenLatexProject, controller, launchRequest }: {
+  documents: DocumentSummary[]; onOpenDocument: (id: string) => void;
+  onOpenAtPage?: (key: string, page: number, query: string) => void;
+  onReload: () => void; onOpenLibrary: () => void;
+  onOpenLatexProject?: (projectId: string) => void;
   controller: ResearchWorkbenchController;
   launchRequest?: LauncherOpenRequest | null;
 }) {
@@ -39,7 +44,9 @@ export function ResearchWorkbench({ documents, onOpenDocument, onReload, onOpenL
           onChange={selectTab}
           options={[
             { value: 'daily', label: activeCount > 0 ? `科研日常 (${activeCount})` : '科研日常' },
+            { value: 'ideas', label: '研究想法' },
             { value: 'academics', label: '学业看板' },
+            { value: 'deadlines', label: '截稿倒计时' },
             { value: 'news', label: data.savedArticles.length > 0 ? `资讯追踪 (${data.savedArticles.length})` : '资讯追踪' },
           ]}
         />
@@ -73,6 +80,12 @@ export function ResearchWorkbench({ documents, onOpenDocument, onReload, onOpenL
             onOpenLibrary={onOpenLibrary}
             launchRequest={launchRequest}
           />
+        ) : tab === 'ideas' ? (
+          <ResearchIdeas
+            documents={documents}
+            onOpenAtPage={onOpenAtPage}
+            onOpenDocument={onOpenDocument}
+          />
         ) : tab === 'academics' ? (
           <ResearchAcademics
             data={data}
@@ -80,6 +93,13 @@ export function ResearchWorkbench({ documents, onOpenDocument, onReload, onOpenL
             now={now}
             settingsOpen={settingsOpen}
             onCloseSettings={() => setSettingsOpen(false)}
+          />
+        ) : tab === 'deadlines' ? (
+          <ResearchDeadlines
+            data={data}
+            setData={setData}
+            now={now}
+            onOpenLatexProject={onOpenLatexProject}
           />
         ) : (
           <ResearchNews

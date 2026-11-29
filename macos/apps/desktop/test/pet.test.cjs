@@ -10,6 +10,10 @@ function loadPetModule(t) {
   let hookStarts = 0;
   let hookStops = 0;
   const listeners = new Map();
+  const hostEvents = [];
+  let cursor = { x: 200, y: 200 };
+  let displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }];
+  let winBounds = { x: 100, y: 100, width: 192, height: 208 };
   const fakeWindow = {
     setAlwaysOnTop() {},
     setVisibleOnAllWorkspaces() {},
@@ -20,12 +24,13 @@ function loadPetModule(t) {
     loadURL: () => Promise.resolve(),
     isVisible: () => true,
     isDestroyed: () => false,
-    setBounds() {},
-    getBounds: () => ({ x: 100, y: 100, width: 280, height: 300 }),
+    setBounds(b) { winBounds = { ...winBounds, ...b }; },
+    setPosition(x, y) { winBounds = { ...winBounds, x, y }; },
+    getBounds: () => ({ ...winBounds }),
     showInactive() {},
     focus() {},
     destroy() {},
-    webContents: { send() {}, on() {} },
+    webContents: { send(_ch, ev) { hostEvents.push(ev); }, on() {} },
   };
   const ipcHandlers = new Map();
   const ipcListeners = new Map();
@@ -43,14 +48,14 @@ function loadPetModule(t) {
       removeListener(ch) { ipcListeners.delete(ch); },
     },
     screen: {
-      getCursorScreenPoint: () => ({ x: 200, y: 200 }),
-      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
-      getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+      getCursorScreenPoint: () => ({ ...cursor }),
+      getPrimaryDisplay: () => displays[0],
+      getAllDisplays: () => displays,
     },
     systemPreferences: { isTrustedAccessibilityClient: () => true },
   };
   const fakeUiohook = {
-    UiohookKey: { Alt: 56, AltRight: 3640 },
+    UiohookKey: { Alt: 56, AltRight: 3640, Ctrl: 29, CtrlRight: 3613, Shift: 42, ShiftRight: 54, Meta: 3675, MetaRight: 3676 },
     uIOhook: {
       on(ev, fn) { listeners.set(ev, fn); },
       removeListener(ev) { listeners.delete(ev); },
@@ -69,6 +74,12 @@ function loadPetModule(t) {
   const petMod = require('../dist/pet.js');
   return {
     petMod,
+    listeners,
+    hostEvents,
+    ipcHandlers,
+    setCursor: (next) => { cursor = { ...next }; },
+    setDisplays: (next) => { displays = next.map((workArea) => ({ workArea })); },
+    getBounds: () => ({ ...winBounds }),
     stats: () => ({ hookStarts, hookStops, menuPopups, ipcHandlers: ipcHandlers.size, ipcListeners: ipcListeners.size }),
   };
 }
@@ -94,6 +105,15 @@ test('clampPetPosition enforces screen bounds while allowing edge-peek margins',
 
   const bottomClamp = clampPetPosition(400, 1200, 280, 300, displays);
   assert.equal(bottomClamp.y, 1080 - 168);
+
+  // Mismatched / DPI-gapped dual monitors must never strand the pet in dead void below the shorter display.
+  const dualDisplays = [
+    { x: 0, y: 0, width: 2048, height: 1152 },
+    { x: 2560, y: 0, width: 1440, height: 2560 },
+  ];
+  const recovered = clampPetPosition(1920, 2467, 154, 166, dualDisplays);
+  assert.ok(recovered.x >= 2560 - Math.round(154 * 0.24));
+  assert.ok(recovered.y <= 2560 - Math.round(166 * 0.56));
 });
 
 test('clampPetScale, petWindowDimensions, normalizeSkin and target validation work properly', t => {
@@ -103,6 +123,7 @@ test('clampPetScale, petWindowDimensions, normalizeSkin and target validation wo
   assert.equal(petMod.clampPetScale(Number.NaN), 1);
   assert.deepEqual(petMod.petWindowDimensions(1.2), { width: 230, height: 250 });
   assert.equal(petMod.normalizeSkin('qwen'), 'kuro');
+  assert.equal(petMod.normalizeSkin('mochi'), 'mochi');
   assert.equal(petMod.normalizeSkin('unknown'), 'kuro');
 
   assert.equal(petMod.isValidPetNavigateTarget({ kind: 'screen', screen: 'latex' }), true);
@@ -113,7 +134,11 @@ test('clampPetScale, petWindowDimensions, normalizeSkin and target validation wo
   assert.equal(petMod.isValidPetNavigateTarget(null), false);
   assert.equal(petMod.clampPetOpacity(0.1), 0.45);
   assert.equal(petMod.normalizeAccessory('gradcap'), 'gradcap');
+  assert.equal(petMod.normalizeAccessory('fruitcap'), 'fruitcap');
   assert.equal(petMod.normalizeAccessory('unknown'), 'bowtie');
+  assert.equal(petMod.normalizeRenderMode('2d'), '2d');
+  assert.equal(petMod.normalizeRenderMode('3d'), '3d');
+  assert.equal(petMod.normalizeRenderMode('unknown'), '3d');
   assert.equal(petMod.normalizeWaterReminder(45), 45);
   assert.equal(petMod.normalizeWaterReminder(99), 0);
 });
@@ -139,8 +164,9 @@ test('DesktopPet persists settings and manages hook lifecycle cleanly', t => {
   assert.equal(pet.isEnabled(), true);
   assert.equal(stats().hookStarts, 1);
 
-  pet.updateSettings({ clickThrough: true, scale: 1.2 });
+  pet.updateSettings({ clickThrough: true, scale: 1.2, renderMode: '2d' });
   assert.equal(pet.getSettings().skin, 'kuro');
+  assert.equal(pet.getSettings().renderMode, '2d');
   assert.equal(pet.getSettings().clickThrough, true);
 
   pet.showContextMenu();
@@ -155,5 +181,122 @@ test('DesktopPet persists settings and manages hook lifecycle cleanly', t => {
   assert.equal(stats().ipcListeners, 0);
   const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   assert.equal(saved.skin, 'kuro');
+  assert.equal(saved.renderMode, '2d');
   assert.equal(saved.enabled, false);
+  assert.equal(saved.showKeymap, true);
+});
+
+test('DesktopPet global key hook emits mapped keyPulse and keyRelease events', t => {
+  const { petMod, listeners, hostEvents } = loadPetModule(t);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readx-pet-keys-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pet = new petMod.DesktopPet({
+    url: 'http://127.0.0.1:3000/',
+    preload: 'preload.js',
+    apiBase: 'http://127.0.0.1:3000',
+    token: 'test-token',
+    settingsFile: path.join(tmpDir, 'pet-settings.json'),
+    main: () => null,
+    restore: () => {},
+    showLauncher: () => {},
+    log: () => {},
+  });
+
+  // Trigger renderer ready so sendHost flushes to webContents.send
+  const readyHandler = pet.onReady;
+  readyHandler({ sender: pet.window.webContents });
+
+  const keydown = listeners.get('keydown');
+  const keyup = listeners.get('keyup');
+  assert.equal(typeof keydown, 'function');
+  assert.equal(typeof keyup, 'function');
+
+  // Ctrl + S (repeated Ctrl keydown while held should not re-pulse Ctrl)
+  keydown({ keycode: 29 }); // Ctrl
+  keydown({ keycode: 29 }); // Ctrl auto-repeat while held
+  keydown({ keycode: 31 }); // S
+  keyup({ keycode: 31 });
+  keyup({ keycode: 29 });
+
+  const ctrlPulses = hostEvents.filter((e) => e.type === 'keyPulse' && e.keyId === 'ControlLeft');
+  assert.equal(ctrlPulses.length, 1);
+
+  const sPulse = hostEvents.find((e) => e.type === 'keyPulse' && e.keyId === 'KeyS');
+  assert.ok(sPulse);
+  assert.equal(sPulse.label, 'S');
+  assert.equal(sPulse.hand, 'left');
+  assert.deepEqual(sPulse.mods, ['Ctrl']);
+
+  const sRelease = hostEvents.find((e) => e.type === 'keyRelease' && e.keyId === 'KeyS');
+  assert.ok(sRelease);
+
+  pet.dispose();
+});
+
+test('dual-monitor drag crosses screens freely and mouseup terminates drag globally', t => {
+  const { petMod, listeners, hostEvents, ipcHandlers, setCursor, setDisplays, getBounds } = loadPetModule(t);
+  const { clampPetDragPosition, clampPetDropPosition } = petMod;
+  const dual = [
+    { x: 0, y: 0, width: 1920, height: 1080 },
+    { x: 1920, y: 0, width: 1920, height: 1080 },
+  ];
+
+  // Crossing internal seam at x=1820 must NOT trap pet back on monitor 1 or set peekEdge
+  const seam = clampPetDragPosition(1820, 400, 192, 208, dual, { x: 1910, y: 500 });
+  assert.equal(seam.x, 1820);
+  assert.equal(seam.peekEdge, 'none');
+
+  // Dropping while straddling seam stays straddling cleanly without snapping
+  const dropSeam = clampPetDropPosition(1820, 400, 192, 208, dual, { x: 1925, y: 500 });
+  assert.equal(dropSeam.x, 1820);
+  assert.equal(dropSeam.peekEdge, 'none');
+
+  // Dropping in DPI gap between monitors snaps onto the cursor's display safely
+  const gapped = [
+    { x: 0, y: 0, width: 2048, height: 1152 },
+    { x: 2560, y: 0, width: 1440, height: 2560 },
+  ];
+  const dropGap = clampPetDropPosition(2250, 1600, 192, 208, gapped, { x: 2450, y: 1600 });
+  assert.ok(dropGap.x >= 2560 - Math.round(192 * 0.24));
+
+  // End-to-end DesktopPet drag across two displays via uIOhook + beginDrag/mouseup
+  setDisplays(dual);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readx-pet-drag-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const pet = new petMod.DesktopPet({
+    url: 'http://127.0.0.1:3000/',
+    preload: 'preload.js',
+    apiBase: 'http://127.0.0.1:3000',
+    token: 'test-token',
+    settingsFile: path.join(tmpDir, 'pet-settings.json'),
+    main: () => null,
+    restore: () => {},
+    showLauncher: () => {},
+    log: () => {},
+  });
+  pet.onReady({ sender: pet.window.webContents });
+  pet.updateSettings({ x: 1700, y: 500 });
+
+  setCursor({ x: 1750, y: 520 });
+  ipcHandlers.get('readx-pet:begin-drag')({ sender: pet.window.webContents });
+
+  // Move mouse onto second display (x=2400) -> 1700 + (2400 - 1750) = 2350 > 1920
+  setCursor({ x: 2400, y: 540 });
+  listeners.get('mousemove')({});
+  assert.ok(getBounds().x > 1920, `expected pet on second monitor, got x=${getBounds().x}`);
+
+  // Global mouseup must end drag and emit dragEnded
+  listeners.get('mouseup')({});
+  const ended = hostEvents.find((e) => e.type === 'dragEnded');
+  assert.ok(ended);
+  assert.ok(ended.x > 1920);
+
+  // Subsequent mousemove without beginDrag must NEVER drag the window
+  const settledX = getBounds().x;
+  setCursor({ x: 300, y: 300 });
+  listeners.get('mousemove')({});
+  assert.equal(getBounds().x, settledX);
+
+  pet.dispose();
 });

@@ -1,15 +1,17 @@
 import { BrowserWindow, clipboard, ipcMain, Menu, screen, type MenuItemConstructorOptions } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  PetAccessory,
-  PetActionCommand,
-  PetAppState,
-  PetHostEvent,
-  PetNavigateTarget,
-  PetPeekEdge,
-  PetSettings,
-  PetSkinId,
+import {
+  resolvePetKeyByCode,
+  type PetAccessory,
+  type PetActionCommand,
+  type PetAppState,
+  type PetHostEvent,
+  type PetNavigateTarget,
+  type PetPeekEdge,
+  type PetRenderMode,
+  type PetSettings,
+  type PetSkinId,
 } from '@cbct/shared';
 import { subscribeGlobalHook } from './hook-manager';
 
@@ -27,17 +29,19 @@ export interface DisplayRect {
   height: number;
 }
 
-const VALID_ACCESSORIES: readonly PetAccessory[] = ['bowtie', 'gradcap', 'glasses', 'scarf', 'none'];
+const VALID_ACCESSORIES: readonly PetAccessory[] = ['bowtie', 'fruitcap', 'gradcap', 'glasses', 'scarf', 'none'];
 const VALID_WATER_INTERVALS = [0, 30, 45, 60];
 
 const DEFAULT_PET_SETTINGS: PetSettings = {
   enabled: true,
   skin: 'kuro',
+  renderMode: '3d',
   clickThrough: false,
   scale: 1,
   opacity: 1,
   accessory: 'bowtie',
   soundEnabled: true,
+  showKeymap: true,
   waterReminderMin: 0,
   x: null,
   y: null,
@@ -71,8 +75,143 @@ export function petWindowDimensions(scale: number): { width: number; height: num
   };
 }
 
-export function normalizeSkin(_skin: unknown): PetSkinId {
-  return 'kuro';
+export function normalizeSkin(skin: unknown): PetSkinId {
+  return skin === 'mochi' ? 'mochi' : 'kuro';
+}
+
+export function normalizeRenderMode(value: unknown): PetRenderMode {
+  return value === '2d' ? '2d' : '3d';
+}
+
+function nearestDisplayToPoint(
+  px: number,
+  py: number,
+  rects: readonly DisplayRect[],
+): DisplayRect {
+  let nearest = rects[0]!;
+  let bestDist = Infinity;
+  for (const rect of rects) {
+    const nx = Math.max(rect.x, Math.min(px, rect.x + rect.width));
+    const ny = Math.max(rect.y, Math.min(py, rect.y + rect.height));
+    const dist = Math.hypot(px - nx, py - ny);
+    if (dist < bestDist) {
+      bestDist = dist;
+      nearest = rect;
+    }
+  }
+  return nearest;
+}
+
+/**
+ * 多屏拖拽中的边界约束：以鼠标所在屏为活动屏，允许跨过任意屏幕接缝自由移动，
+ * 仅在最外侧无相邻屏幕的边界保留防丢约束与贴边偷看。
+ */
+export function clampPetDragPosition(
+  x: number,
+  y: number,
+  winWidth: number,
+  winHeight: number,
+  displays: readonly DisplayRect[],
+  cursor: { x: number; y: number },
+): { x: number; y: number; peekEdge: PetPeekEdge } {
+  const valid = displays.filter((d) => d.width > 0 && d.height > 0);
+  const rects = valid.length ? valid : [{ x: 0, y: 0, width: 1280, height: 800 }];
+  const active = nearestDisplayToPoint(cursor.x, cursor.y, rects);
+
+  const sideMargin = Math.round(winWidth * 0.24);
+  const topHeadroom = Math.round(winHeight * 0.14);
+  const minVisibleH = Math.round(winHeight * 0.56);
+
+  const horizChain = rects.filter((d) =>
+    Math.min(d.y + d.height, active.y + active.height) > Math.max(d.y, active.y) - winHeight,
+  );
+  const vertChain = rects.filter((d) =>
+    Math.min(d.x + d.width, active.x + active.width) > Math.max(d.x, active.x) - winWidth,
+  );
+
+  const leftBound = Math.min(...horizChain.map((d) => d.x));
+  const rightBound = Math.max(...horizChain.map((d) => d.x + d.width));
+  const topBound = Math.min(...vertChain.map((d) => d.y));
+  const bottomBound = Math.max(...vertChain.map((d) => d.y + d.height));
+
+  const minX = leftBound - sideMargin;
+  const maxX = Math.max(minX, rightBound - winWidth + sideMargin);
+  const minY = topBound - topHeadroom;
+  const maxY = Math.max(minY, bottomBound - minVisibleH);
+
+  const clampedX = Math.round(Math.max(minX, Math.min(x, maxX)));
+  const clampedY = Math.round(Math.max(minY, Math.min(y, maxY)));
+
+  let peekEdge: PetPeekEdge = 'none';
+  if (clampedX <= leftBound - Math.round(winWidth * 0.12)) {
+    peekEdge = 'left';
+  } else if (clampedX + winWidth >= rightBound + Math.round(winWidth * 0.12)) {
+    peekEdge = 'right';
+  }
+
+  return { x: clampedX, y: clampedY, peekEdge };
+}
+
+/**
+ * 拖拽松手时的落点约束：允许跨紧邻屏幕接缝停靠，若松手在跨 DPI 空隙内则安全吸附到鼠标所在屏。
+ */
+export function clampPetDropPosition(
+  x: number,
+  y: number,
+  winWidth: number,
+  winHeight: number,
+  displays: readonly DisplayRect[],
+  cursor: { x: number; y: number },
+): { x: number; y: number; peekEdge: PetPeekEdge } {
+  const valid = displays.filter((d) => d.width > 0 && d.height > 0);
+  const rects = valid.length ? valid : [{ x: 0, y: 0, width: 1280, height: 800 }];
+  const active = nearestDisplayToPoint(cursor.x, cursor.y, rects);
+
+  const sideMargin = Math.round(winWidth * 0.24);
+  const topHeadroom = Math.round(winHeight * 0.14);
+  const minVisibleH = Math.round(winHeight * 0.56);
+
+  const hasLeftTouch = rects.some((d) =>
+    d !== active
+    && d.x + d.width <= active.x + 48
+    && active.x - (d.x + d.width) <= 48
+    && Math.min(d.y + d.height, active.y + active.height) > Math.max(d.y, active.y) - winHeight,
+  );
+  const hasRightTouch = rects.some((d) =>
+    d !== active
+    && d.x >= active.x + active.width - 48
+    && d.x - (active.x + active.width) <= 48
+    && Math.min(d.y + d.height, active.y + active.height) > Math.max(d.y, active.y) - winHeight,
+  );
+  const hasTopTouch = rects.some((d) =>
+    d !== active
+    && d.y + d.height <= active.y + 48
+    && active.y - (d.y + d.height) <= 48
+    && Math.min(d.x + d.width, active.x + active.width) > Math.max(d.x, active.x) - winWidth,
+  );
+  const hasBottomTouch = rects.some((d) =>
+    d !== active
+    && d.y >= active.y + active.height - 48
+    && d.y - (active.y + active.height) <= 48
+    && Math.min(d.x + d.width, active.x + active.width) > Math.max(d.x, active.x) - winWidth,
+  );
+
+  const minX = hasLeftTouch ? active.x - winWidth : active.x - sideMargin;
+  const maxX = Math.max(minX, hasRightTouch ? active.x + active.width : active.x + active.width - winWidth + sideMargin);
+  const minY = hasTopTouch ? active.y - winHeight : active.y - topHeadroom;
+  const maxY = Math.max(minY, hasBottomTouch ? active.y + active.height : active.y + active.height - minVisibleH);
+
+  const clampedX = Math.round(Math.max(minX, Math.min(x, maxX)));
+  const clampedY = Math.round(Math.max(minY, Math.min(y, maxY)));
+
+  let peekEdge: PetPeekEdge = 'none';
+  if (!hasLeftTouch && clampedX <= active.x - Math.round(winWidth * 0.12)) {
+    peekEdge = 'left';
+  } else if (!hasRightTouch && clampedX + winWidth >= active.x + active.width + Math.round(winWidth * 0.12)) {
+    peekEdge = 'right';
+  }
+
+  return { x: clampedX, y: clampedY, peekEdge };
 }
 
 /**
@@ -103,25 +242,16 @@ export function clampPetPosition(
     }
   }
 
-  let unionLeft = Infinity;
-  let unionTop = Infinity;
-  let unionRight = -Infinity;
-  let unionBottom = -Infinity;
-  for (const rect of rects) {
-    unionLeft = Math.min(unionLeft, rect.x);
-    unionTop = Math.min(unionTop, rect.y);
-    unionRight = Math.max(unionRight, rect.x + rect.width);
-    unionBottom = Math.max(unionBottom, rect.y + rect.height);
-  }
-
   const sideMargin = Math.round(winWidth * 0.24);
   const topHeadroom = Math.round(winHeight * 0.14);
   const minVisibleH = Math.round(winHeight * 0.56);
 
-  const minX = unionLeft - sideMargin;
-  const maxX = Math.max(minX, unionRight - winWidth + sideMargin);
-  const minY = unionTop - topHeadroom;
-  const maxY = Math.max(minY, unionBottom - minVisibleH);
+  // Clamp against the nearest display's own workArea (not the bounding-box union
+  // of mismatched/DPI-gapped monitors, which creates invisible dead corners).
+  const minX = nearest.x - sideMargin;
+  const maxX = Math.max(minX, nearest.x + nearest.width - winWidth + sideMargin);
+  const minY = nearest.y - topHeadroom;
+  const maxY = Math.max(minY, nearest.y + nearest.height - minVisibleH);
 
   const clampedX = Math.round(Math.max(minX, Math.min(x, maxX)));
   const clampedY = Math.round(Math.max(minY, Math.min(y, maxY)));
@@ -179,9 +309,16 @@ export class DesktopPet {
   private stopHook: (() => void) | null = null;
   private lastPointerAt = 0;
   private lastPointerPoint = { x: -9999, y: -9999 };
-  private lastKeyPulseAt = 0;
   private lastMenuAt = 0;
   private saveTimer: NodeJS.Timeout | null = null;
+  private dragAnchor: {
+    startCursorX: number;
+    startCursorY: number;
+    startWinX: number;
+    startWinY: number;
+    winWidth: number;
+    winHeight: number;
+  } | null = null;
 
   constructor(private options: {
     url: string;
@@ -215,16 +352,22 @@ export class DesktopPet {
     return this.updateSettings({ enabled: Boolean(next) });
   }
 
+  resetPosition(): PetSettings {
+    return this.updateSettings({ enabled: true, x: null, y: null });
+  }
+
   updateSettings(patch: Partial<PetSettings>): PetSettings {
     const prev = this.settings;
     const scale = patch.scale !== undefined ? clampPetScale(patch.scale) : prev.scale;
     const opacity = patch.opacity !== undefined ? clampPetOpacity(patch.opacity) : clampPetOpacity(prev.opacity);
     const accessory = patch.accessory !== undefined ? normalizeAccessory(patch.accessory) : normalizeAccessory(prev.accessory);
     const soundEnabled = patch.soundEnabled !== undefined ? Boolean(patch.soundEnabled) : (prev.soundEnabled !== false);
+    const showKeymap = patch.showKeymap !== undefined ? Boolean(patch.showKeymap) : (prev.showKeymap !== false);
     const waterReminderMin = patch.waterReminderMin !== undefined
       ? normalizeWaterReminder(patch.waterReminderMin)
       : normalizeWaterReminder(prev.waterReminderMin);
     const skin = patch.skin !== undefined ? normalizeSkin(patch.skin) : prev.skin;
+    const renderMode = patch.renderMode !== undefined ? normalizeRenderMode(patch.renderMode) : normalizeRenderMode(prev.renderMode);
     const enabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled;
     const clickThrough = patch.clickThrough !== undefined ? Boolean(patch.clickThrough) : prev.clickThrough;
 
@@ -243,11 +386,13 @@ export class DesktopPet {
     this.settings = {
       enabled,
       skin,
+      renderMode,
       clickThrough,
       scale,
       opacity,
       accessory,
       soundEnabled,
+      showKeymap,
       waterReminderMin,
       x,
       y,
@@ -281,35 +426,82 @@ export class DesktopPet {
     try {
       const { UiohookKey } = require('uiohook-napi') as typeof import('uiohook-napi');
       const alts = new Set<number>();
+      const ctrls = new Set<number>();
+      const shifts = new Set<number>();
+      const metas = new Set<number>();
+      const pressedKeys = new Map<number, number>();
       this.stopHook = subscribeGlobalHook({
         onKeyDown: (event) => {
-          if (event.keycode === UiohookKey.Alt || event.keycode === UiohookKey.AltRight) {
-            alts.add(event.keycode);
+          const code = event.keycode;
+          if (code === UiohookKey.Alt || code === UiohookKey.AltRight) {
+            alts.add(code);
             if (!this.altHeld) {
               this.altHeld = true;
               this.applyMouseIgnore();
               this.sendHost({ type: 'alt', held: true });
             }
+          } else if (code === UiohookKey.Ctrl || code === UiohookKey.CtrlRight) {
+            ctrls.add(code);
+          } else if (code === UiohookKey.Shift || code === UiohookKey.ShiftRight) {
+            shifts.add(code);
+          } else if (code === UiohookKey.Meta || code === UiohookKey.MetaRight) {
+            metas.add(code);
+          }
+
+          const isModifier =
+            code === UiohookKey.Alt || code === UiohookKey.AltRight ||
+            code === UiohookKey.Ctrl || code === UiohookKey.CtrlRight ||
+            code === UiohookKey.Shift || code === UiohookKey.ShiftRight ||
+            code === UiohookKey.Meta || code === UiohookKey.MetaRight;
+
+          const now = Date.now();
+          const prevSent = pressedKeys.get(code);
+          if (prevSent !== undefined && (isModifier || now - prevSent < 90)) {
             return;
           }
-          const now = Date.now();
-          if (now - this.lastKeyPulseAt >= 85) {
-            this.lastKeyPulseAt = now;
-            this.sendHost({ type: 'keyPulse' });
-          }
+          pressedKeys.set(code, now);
+
+          const spec = resolvePetKeyByCode(code);
+          const mods: string[] = [];
+          if (ctrls.size && spec.keyId !== 'ControlLeft') mods.push('Ctrl');
+          if (alts.size && spec.keyId !== 'AltLeft') mods.push('Alt');
+          if (shifts.size && spec.keyId !== 'ShiftLeft') mods.push('Shift');
+          if (metas.size && spec.keyId !== 'MetaLeft') mods.push('Win');
+
+          this.sendHost({
+            type: 'keyPulse',
+            code,
+            keyId: spec.keyId,
+            label: spec.label,
+            hand: spec.hand,
+            row: spec.row,
+            col: spec.col,
+            mods: mods.length ? mods : undefined,
+          });
         },
         onKeyUp: (event) => {
-          if (event.keycode === UiohookKey.Alt || event.keycode === UiohookKey.AltRight) {
-            alts.delete(event.keycode);
+          const code = event.keycode;
+          pressedKeys.delete(code);
+          ctrls.delete(code);
+          shifts.delete(code);
+          metas.delete(code);
+          if (code === UiohookKey.Alt || code === UiohookKey.AltRight) {
+            alts.delete(code);
             if (!alts.size && this.altHeld) {
               this.altHeld = false;
               this.applyMouseIgnore();
               this.sendHost({ type: 'alt', held: false });
             }
           }
+          const spec = resolvePetKeyByCode(code);
+          this.sendHost({ type: 'keyRelease', code, keyId: spec.keyId });
         },
         onMouseMove: () => {
           if (!this.window || this.window.isDestroyed() || !this.window.isVisible()) return;
+          if (this.dragAnchor) {
+            this.stepDragInternal();
+            return;
+          }
           const now = Date.now();
           if (now - this.lastPointerAt < 32) return;
           const cursor = screen.getCursorScreenPoint();
@@ -320,16 +512,22 @@ export class DesktopPet {
           const relX = cursor.x - bounds.x;
           const relY = cursor.y - bounds.y;
           const inside = relX >= 0 && relY >= 0 && relX <= bounds.width && relY <= bounds.height;
+          const hasKeymap = this.settings.showKeymap !== false;
           const overBody = inside
-            && relX >= bounds.width * 0.14
-            && relX <= bounds.width * 0.86
+            && relX >= bounds.width * (hasKeymap ? 0.03 : 0.14)
+            && relX <= bounds.width * (hasKeymap ? 0.97 : 0.86)
             && relY >= bounds.height * 0.08
-            && relY <= bounds.height * 0.94;
+            && relY <= bounds.height * (hasKeymap ? 0.98 : 0.94);
           if (overBody !== this.interactive) {
             this.interactive = overBody;
             this.applyMouseIgnore();
           }
           this.sendHost({ type: 'pointer', x: relX, y: relY, inside, altHeld: this.altHeld });
+        },
+        onMouseUp: () => {
+          if (!this.dragAnchor) return;
+          const finalPos = this.endDragInternal();
+          this.sendHost({ type: 'dragEnded', ...finalPos });
         },
       }, (error) => this.options.log(`桌面伴侣全局监听启动失败：${String(error)}`));
     } catch (error) {
@@ -357,6 +555,9 @@ export class DesktopPet {
     ipcMain.removeHandler('readx-pet:get-settings');
     ipcMain.removeHandler('readx-pet:update-settings');
     ipcMain.removeHandler('readx-pet:move-to');
+    ipcMain.removeHandler('readx-pet:begin-drag');
+    ipcMain.removeHandler('readx-pet:step-drag');
+    ipcMain.removeHandler('readx-pet:end-drag');
     ipcMain.removeHandler('readx-pet:read-clipboard');
     ipcMain.removeListener('readx-pet:ready', this.onReady);
     ipcMain.removeListener('readx-pet:set-interactive', this.onSetInteractive);
@@ -453,12 +654,91 @@ export class DesktopPet {
 
   private applyMouseIgnore(): void {
     if (!this.window || this.window.isDestroyed()) return;
+    if (this.dragAnchor) {
+      this.window.setIgnoreMouseEvents(false);
+      return;
+    }
     const allowMouse = (!this.settings.clickThrough && this.interactive) || (this.altHeld && this.interactive);
     if (allowMouse) {
       this.window.setIgnoreMouseEvents(false);
     } else {
       this.window.setIgnoreMouseEvents(true, { forward: true });
     }
+  }
+
+  private beginDragInternal(): { x: number; y: number; peekEdge: PetPeekEdge } {
+    if (!this.window || this.window.isDestroyed()) {
+      return { x: this.settings.x ?? 0, y: this.settings.y ?? 0, peekEdge: this.settings.peekEdge ?? 'none' };
+    }
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = this.window.getBounds();
+    const dims = petWindowDimensions(this.settings.scale);
+    this.dragAnchor = {
+      startCursorX: cursor.x,
+      startCursorY: cursor.y,
+      startWinX: bounds.x,
+      startWinY: bounds.y,
+      winWidth: dims.width,
+      winHeight: dims.height,
+    };
+    this.interactive = true;
+    this.applyMouseIgnore();
+    return { x: bounds.x, y: bounds.y, peekEdge: this.settings.peekEdge ?? 'none' };
+  }
+
+  private stepDragInternal(): { x: number; y: number; peekEdge: PetPeekEdge } {
+    if (!this.dragAnchor || !this.window || this.window.isDestroyed()) {
+      return { x: this.settings.x ?? 0, y: this.settings.y ?? 0, peekEdge: this.settings.peekEdge ?? 'none' };
+    }
+    const cursor = screen.getCursorScreenPoint();
+    const rawX = this.dragAnchor.startWinX + (cursor.x - this.dragAnchor.startCursorX);
+    const rawY = this.dragAnchor.startWinY + (cursor.y - this.dragAnchor.startCursorY);
+    const clamped = clampPetDragPosition(
+      rawX,
+      rawY,
+      this.dragAnchor.winWidth,
+      this.dragAnchor.winHeight,
+      this.allDisplayRects(),
+      cursor,
+    );
+    const changedEdge = clamped.peekEdge !== this.settings.peekEdge;
+    const moved = clamped.x !== this.settings.x || clamped.y !== this.settings.y;
+    this.settings.x = clamped.x;
+    this.settings.y = clamped.y;
+    this.settings.peekEdge = clamped.peekEdge;
+    if (moved) {
+      // Windows 高 DPI 下调用 setPosition 会触发每帧窗口尺寸累积放大，必须显式传入宽高调用 setBounds。
+      this.window.setBounds({ x: clamped.x, y: clamped.y, width: this.dragAnchor.winWidth, height: this.dragAnchor.winHeight });
+    }
+    if (changedEdge) {
+      this.sendHost({ type: 'settings', settings: this.getSettings() });
+    }
+    return clamped;
+  }
+
+  private endDragInternal(): { x: number; y: number; peekEdge: PetPeekEdge } {
+    const anchor = this.dragAnchor;
+    this.dragAnchor = null;
+    if (!this.window || this.window.isDestroyed()) {
+      return { x: this.settings.x ?? 0, y: this.settings.y ?? 0, peekEdge: this.settings.peekEdge ?? 'none' };
+    }
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = this.window.getBounds();
+    const dims = petWindowDimensions(this.settings.scale);
+    const rawX = anchor ? anchor.startWinX + (cursor.x - anchor.startCursorX) : bounds.x;
+    const rawY = anchor ? anchor.startWinY + (cursor.y - anchor.startCursorY) : bounds.y;
+    const finalPos = clampPetDropPosition(rawX, rawY, dims.width, dims.height, this.allDisplayRects(), cursor);
+    const changedEdge = finalPos.peekEdge !== this.settings.peekEdge;
+    this.settings.x = finalPos.x;
+    this.settings.y = finalPos.y;
+    this.settings.peekEdge = finalPos.peekEdge;
+    this.window.setBounds({ x: finalPos.x, y: finalPos.y, width: dims.width, height: dims.height });
+    this.scheduleSaveSettings();
+    this.applyMouseIgnore();
+    if (changedEdge) {
+      this.sendHost({ type: 'settings', settings: this.getSettings() });
+    }
+    return finalPos;
   }
 
   private sendHost(event: PetHostEvent): void {
@@ -497,7 +777,8 @@ export class DesktopPet {
       const dims = petWindowDimensions(this.settings.scale);
       const x = typeof rawX === 'number' && Number.isFinite(rawX) ? rawX : (this.settings.x ?? 0);
       const y = typeof rawY === 'number' && Number.isFinite(rawY) ? rawY : (this.settings.y ?? 0);
-      const clamped = clampPetPosition(x, y, dims.width, dims.height, this.allDisplayRects());
+      const cursor = screen.getCursorScreenPoint();
+      const clamped = clampPetDragPosition(x, y, dims.width, dims.height, this.allDisplayRects(), cursor);
       const changedEdge = clamped.peekEdge !== this.settings.peekEdge;
       this.settings.x = clamped.x;
       this.settings.y = clamped.y;
@@ -510,6 +791,21 @@ export class DesktopPet {
         this.sendHost({ type: 'settings', settings: this.getSettings() });
       }
       return clamped;
+    });
+
+    ipcMain.handle('readx-pet:begin-drag', (event) => {
+      if (!this.window || event.sender !== this.window.webContents) throw new Error('仅伴侣窗口可拖动');
+      return this.beginDragInternal();
+    });
+
+    ipcMain.handle('readx-pet:step-drag', (event) => {
+      if (!this.window || event.sender !== this.window.webContents) throw new Error('仅伴侣窗口可拖动');
+      return this.stepDragInternal();
+    });
+
+    ipcMain.handle('readx-pet:end-drag', (event) => {
+      if (!this.window || event.sender !== this.window.webContents) throw new Error('仅伴侣窗口可拖动');
+      return this.endDragInternal();
     });
 
     ipcMain.handle('readx-pet:read-clipboard', async (event) => {
@@ -544,8 +840,17 @@ export class DesktopPet {
       { label: '70%（半透明）', value: 0.7 },
       { label: '50%（极简护眼）', value: 0.5 },
     ];
+    const skinChoices: Array<{ label: string; value: PetSkinId }> = [
+      { label: '墨墨（书房黑猫）', value: 'kuro' },
+      { label: '团子（布偶奶猫）', value: 'mochi' },
+    ];
+    const renderModeChoices: Array<{ label: string; value: PetRenderMode }> = [
+      { label: '3D 立体模式（Three.js 引擎）', value: '3d' },
+      { label: '2D 经典模式（Canvas + 皮肤贴图）', value: '2d' },
+    ];
     const accessoryChoices: Array<{ label: string; value: PetAccessory }> = [
       { label: '墨绿书房领结', value: 'bowtie' },
+      { label: '小黄叶帽（萌帽）', value: 'fruitcap' },
       { label: '博士学士帽', value: 'gradcap' },
       { label: '学者金丝眼镜', value: 'glasses' },
       { label: '暖红小围巾', value: 'scarf' },
@@ -571,6 +876,7 @@ export class DesktopPet {
     const currentOpacity = clampPetOpacity(this.settings.opacity);
     const currentAccessory = normalizeAccessory(this.settings.accessory);
     const currentWater = normalizeWaterReminder(this.settings.waterReminderMin);
+    const currentRenderMode = normalizeRenderMode(this.settings.renderMode);
 
     const menu = Menu.buildFromTemplate([
       {
@@ -643,6 +949,24 @@ export class DesktopPet {
         ],
       },
       {
+        label: '小猫外观',
+        submenu: skinChoices.map((choice) => ({
+          label: choice.label,
+          type: 'radio' as const,
+          checked: this.settings.skin === choice.value,
+          click: () => this.updateSettings({ skin: choice.value }),
+        })),
+      },
+      {
+        label: '渲染模式',
+        submenu: renderModeChoices.map((choice) => ({
+          label: choice.label,
+          type: 'radio' as const,
+          checked: currentRenderMode === choice.value,
+          click: () => this.updateSettings({ renderMode: choice.value }),
+        })),
+      },
+      {
         label: '书房配饰',
         submenu: accessoryChoices.map((choice) => ({
           label: choice.label,
@@ -659,6 +983,12 @@ export class DesktopPet {
           checked: currentWater === choice.value,
           click: () => this.updateSettings({ waterReminderMin: choice.value }),
         })),
+      },
+      {
+        label: '显示键盘映射与打字动作',
+        type: 'checkbox',
+        checked: this.settings.showKeymap !== false,
+        click: (item) => this.updateSettings({ showKeymap: item.checked }),
       },
       {
         label: '呼噜与提示音效',
@@ -768,11 +1098,13 @@ export class DesktopPet {
       return {
         enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PET_SETTINGS.enabled,
         skin: normalizeSkin(raw.skin),
+        renderMode: normalizeRenderMode(raw.renderMode),
         clickThrough: typeof raw.clickThrough === 'boolean' ? raw.clickThrough : DEFAULT_PET_SETTINGS.clickThrough,
         scale: clampPetScale(raw.scale),
         opacity: clampPetOpacity(raw.opacity),
         accessory: normalizeAccessory(raw.accessory),
         soundEnabled: typeof raw.soundEnabled === 'boolean' ? raw.soundEnabled : DEFAULT_PET_SETTINGS.soundEnabled,
+        showKeymap: typeof raw.showKeymap === 'boolean' ? raw.showKeymap : DEFAULT_PET_SETTINGS.showKeymap,
         waterReminderMin: normalizeWaterReminder(raw.waterReminderMin),
         x: typeof raw.x === 'number' && Number.isFinite(raw.x) ? Math.round(raw.x) : null,
         y: typeof raw.y === 'number' && Number.isFinite(raw.y) ? Math.round(raw.y) : null,

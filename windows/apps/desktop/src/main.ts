@@ -16,6 +16,7 @@ import { DesktopLauncher } from './launcher';
 import { DesktopPet } from './pet';
 import { verifyBackup } from './backup';
 import { parseBrowserCapture } from './browser-capture';
+import { attachReloadShortcuts } from './reload-shortcuts';
 
 /**
  * Electron 壳只做三件事：拉起 Go server、等就绪、把本地 token 交给渲染进程。
@@ -165,6 +166,10 @@ async function bootstrap(): Promise<void> {
         detail: target,
       });
     });
+    contents.on('did-create-window', (childWindow) => {
+      if (process.platform !== 'darwin') childWindow.setMenu(null);
+      attachReloadShortcuts(childWindow.webContents);
+    });
   });
 
   try {
@@ -279,6 +284,13 @@ function refreshTrayMenu(): void {
       checked: petSettings?.clickThrough ?? false,
       click: (item) => {
         pet?.updateSettings({ clickThrough: item.checked });
+        refreshTrayMenu();
+      },
+    },
+    {
+      label: '重置桌面伴侣位置',
+      click: () => {
+        pet?.resetPosition();
         refreshTrayMenu();
       },
     },
@@ -475,6 +487,70 @@ function setupBackup(): void {
   });
 }
 
+function preferredPortFile(dataRoot: string): string {
+  return path.join(dataRoot, 'app', 'server-port.json');
+}
+
+function readPreferredPort(dataRoot: string): number {
+  try {
+    const raw = fs.readFileSync(preferredPortFile(dataRoot), 'utf8');
+    const parsed = JSON.parse(raw) as { port?: unknown };
+    const port = typeof parsed.port === 'number' ? parsed.port : Number(parsed.port);
+    return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writePreferredPort(dataRoot: string, port: number): void {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
+  try {
+    const target = preferredPortFile(dataRoot);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify({ port }, null, 2) + '\n', { mode: 0o600 });
+  } catch { /* Port cache failure must never block server startup. */ }
+}
+
+async function spawnServerProcess(binary: string, dataRoot: string, webDist: string, port: number, token?: string): Promise<ServerHandle> {
+  const args: string[] = ['--exit-on-stdin-eof'];
+  if (port > 0) args.push('--port', String(port));
+  args.push('--data-root', dataRoot);
+  // dev 下前端由 Vite 提供；只有直接跑壳（npm start / 打包）才让 server 托管静态页。
+  if (!process.env.ELECTRON_START_URL && fs.existsSync(webDist)) args.push('--static', webDist);
+
+  const child = spawn(binary, args, {
+    cwd: dataRoot ?? app.getAppPath(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...renderEnvironment(), CBCT_DATA_ROOT: dataRoot, CBCT_SERVER_TOKEN: token || '' },
+  });
+
+  let stderrTail = '';
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', (chunk: string) => {
+    stderrTail = (stderrTail + chunk).slice(-4000);
+    process.stderr.write(`[server] ${chunk}`);
+  });
+  child.stdout?.setEncoding('utf8');
+  child.on('error', (error) => {
+    logLifecycle(`后端进程错误：${error.message}`);
+  });
+
+  let info: ReadyInfo;
+  try {
+    info = await waitForReady(child);
+  } catch (error) {
+    child.kill();
+    await waitForExit(child, SHUTDOWN_GRACE_MS);
+    throw error;
+  }
+  child.on('exit', (code, signal) => {
+    if (stopping || stopRequested) return;
+    void recoverServer(child, `Go server 意外退出（code=${code ?? 'null'} signal=${signal ?? 'none'}）\n${stderrTail.trim()}`);
+  });
+  return { info, child };
+}
+
 async function startServer(previous?: ReadyInfo): Promise<ServerHandle> {
   // A browser-mode library may already be serving this data root. Reuse its
   // authenticated local Vite proxy instead of running two job workers on one DB.
@@ -503,51 +579,28 @@ async function startServer(previous?: ReadyInfo): Promise<ServerHandle> {
   }
 
   const binary = serverBinary();
-  const args: string[] = ['--exit-on-stdin-eof'];
-  if (previous) args.push('--port', String(previous.port));
   // Packaged installs keep the user's library/config outside Program Files;
   // development still defaults to the repository root via the Go server.
   const dataRoot = process.env.CBCT_DATA_ROOT || app.getPath('userData');
-  args.push('--data-root', dataRoot);
-
   fs.mkdirSync(dataRoot, { recursive: true });
   const webDist = app.isPackaged
     ? path.join(process.resourcesPath, 'web', 'dist')
     : path.resolve(app.getAppPath(), '..', 'web', 'dist');
-  // dev 下前端由 Vite 提供；只有直接跑壳（npm start / 打包）才让 server 托管静态页。
-  if (!process.env.ELECTRON_START_URL && fs.existsSync(webDist)) args.push('--static', webDist);
 
-  const child = spawn(binary, args, {
-    cwd: dataRoot ?? app.getAppPath(),
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    env: { ...renderEnvironment(), CBCT_DATA_ROOT: dataRoot, CBCT_SERVER_TOKEN: previous?.token || '' },
-  });
-
-  let stderrTail = '';
-  child.stderr?.setEncoding('utf8');
-  child.stderr?.on('data', (chunk: string) => {
-    stderrTail = (stderrTail + chunk).slice(-4000);
-    process.stderr.write(`[server] ${chunk}`);
-  });
-  child.stdout?.setEncoding('utf8');
-  child.on('error', (error) => {
-    logLifecycle(`后端进程错误：${error.message}`);
-  });
-
-  let info: ReadyInfo;
+  // Keep loopback HTTP origin stable across cold restarts so localStorage/IndexedDB
+  // (AI chat history, GameHub library, manual figure selections) never fragment.
+  const preferredPort = previous?.port || readPreferredPort(dataRoot);
   try {
-    info = await waitForReady(child);
+    const handle = await spawnServerProcess(binary, dataRoot, webDist, preferredPort, previous?.token);
+    writePreferredPort(dataRoot, handle.info.port);
+    return handle;
   } catch (error) {
-    child.kill();
-    await waitForExit(child, SHUTDOWN_GRACE_MS);
-    throw error;
+    if (!preferredPort || previous) throw error;
+    logLifecycle(`上次端口 ${preferredPort} 不可用，改用动态端口：${describe(error)}`);
+    const handle = await spawnServerProcess(binary, dataRoot, webDist, 0);
+    writePreferredPort(dataRoot, handle.info.port);
+    return handle;
   }
-  child.on('exit', (code, signal) => {
-    if (stopping || stopRequested) return;
-    void recoverServer(child, `Go server 意外退出（code=${code ?? 'null'} signal=${signal ?? 'none'}）\n${stderrTail.trim()}`);
-  });
-  return { info, child };
 }
 
 /**
@@ -751,6 +804,7 @@ function createWindow(): void {
   mainWindow.on('maximize', persist);
   mainWindow.on('unmaximize', persist);
   if (process.platform !== 'darwin') mainWindow.setMenu(null);
+  attachReloadShortcuts(mainWindow.webContents);
   mainWindow.on('close', (event) => {
     if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
     windowStateSaveTimer = null;

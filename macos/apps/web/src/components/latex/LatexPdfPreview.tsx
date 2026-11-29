@@ -443,6 +443,23 @@ export function LatexPdfPreview({ buildId, load, syncTarget = null, onReverseSyn
     setCustomZoom(Number(Math.min(3, Math.max(0.35, effectiveZoom + delta)).toFixed(2)));
   };
 
+  const zoomCtrlRef = useRef({ effectiveZoom, stepZoom });
+  zoomCtrlRef.current = { effectiveZoom, stepZoom };
+
+  useEffect(() => {
+    const el = stage.current;
+    if (!el || status !== 'ready') return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.deltaY === 0) return;
+      zoomCtrlRef.current.stepZoom(event.deltaY < 0 ? 0.1 : -0.1);
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [status]);
+
   if (!buildId) {
     return (
       <div className="latex-preview-empty">

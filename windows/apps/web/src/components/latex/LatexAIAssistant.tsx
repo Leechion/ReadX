@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DocumentSummary, LatexAutoFixResult, LatexBuild, LatexSnapshot } from '@cbct/shared';
-import { api, latexAIFix, streamLatexChat, type AgentExecutionMode, type LatexAISettings, type LatexSnapshotDiffResult } from '../../api/client';
+import { api, latexAIFix, streamHarnessChat, type AgentExecutionMode, type ChatChunk, type HarnessMode, type LatexAISettings, type LatexSnapshotDiffResult } from '../../api/client';
 import { useAIPreferences } from '../../hooks/useAIPreferences';
 import { useConfirm } from '../ConfirmDialog';
 import { ChatWorkspace } from '../ChatWorkspace';
-import { runLatexChat } from '../../lib/latex/latexChatTransport';
 import { computeLineDiff } from '../../lib/latex/lineDiff';
 
 export function LatexAIAssistant({
@@ -56,7 +55,7 @@ export function LatexAIAssistant({
   const preferences = useAIPreferences();
   const confirmDialog = useConfirm();
   const chatKey = `latex-project:${projectId}`;
-  const [agentMode, setAgentMode] = useState<AgentExecutionMode>('agent');
+  const [agentMode, setAgentMode] = useState<AgentExecutionMode>('review');
   const [fixing, setFixing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [fixError, setFixError] = useState('');
@@ -69,18 +68,6 @@ export function LatexAIAssistant({
   const [fixPanelOpen, setFixPanelOpen] = useState(false);
   const [autoFixNote, setAutoFixNote] = useState('');
   const [referenceKeys, setReferenceKeys] = useState<string[]>([]);
-  const [refQuery, setRefQuery] = useState('');
-
-  const filteredDocuments = useMemo(() => {
-    const needle = refQuery.trim().toLowerCase();
-    if (!needle) return documents;
-    return documents.filter((doc) =>
-      [doc.title, doc.translatedTitle ?? '', doc.authors.join(' '), doc.venue, doc.year ? String(doc.year) : '', doc.key]
-        .join(' ')
-        .toLowerCase()
-        .includes(needle),
-    );
-  }, [documents, refQuery]);
 
   const toggleReference = (id: string) => {
     setReferenceKeys((current) => {
@@ -224,6 +211,31 @@ export function LatexAIAssistant({
    * 不这么做的话，底部会写着「和 Codex 一起工作」，而请求其实发往 LaTeX 自己的渠道——
    * 界面说的和真正发生的不一致，这类小事最容易让人误判走了哪个模型。
    */
+  const [latexSaving, setLatexSaving] = useState(false);
+  const [latexSelectError, setLatexSelectError] = useState('');
+  const selectLatexEffort = useCallback(async (_model: string, nextEffort: string) => {
+    if (!modelSettings || modelSettings.followGlobal || latexSaving) return false;
+    setLatexSaving(true);
+    setLatexSelectError('');
+    try {
+      const view = await api.saveLatexAISettings({
+        followGlobal: false,
+        provider: modelSettings.provider,
+        baseURL: modelSettings.baseURL,
+        model: modelSettings.model,
+        reasoningEffort: nextEffort,
+      });
+      setModelSettings(view);
+      setDraft((current) => ({ ...current, reasoningEffort: view.reasoningEffort }));
+      return true;
+    } catch (cause) {
+      setLatexSelectError(cause instanceof Error ? cause.message : String(cause));
+      return false;
+    } finally {
+      setLatexSaving(false);
+    }
+  }, [latexSaving, modelSettings]);
+
   const chatPreferences = useMemo(() => {
     if (!modelSettings || modelSettings.followGlobal) return preferences;
     return {
@@ -233,51 +245,61 @@ export function LatexAIAssistant({
       // actual LaTeX model in settings.
       model: undefined,
       catalog: [],
+      saving: preferences.saving || latexSaving,
+      error: latexSelectError || preferences.error,
+      select: selectLatexEffort,
       settings: preferences.settings
         ? {
             ...preferences.settings,
             provider: modelSettings.provider,
             model: modelSettings.model,
+            reasoningEffort: modelSettings.reasoningEffort,
             status: modelSettings.status,
           }
         : preferences.settings,
     };
-  }, [modelSettings, preferences]);
+  }, [latexSaving, latexSelectError, modelSettings, preferences, selectLatexEffort]);
   const effectiveReady = effective?.configured ?? false;
   const transport = useCallback(
     (
-      request: { key: string; question: string; history?: Array<{ role: string; text: string }>; agentMode?: string },
-      onChunk: Parameters<typeof streamLatexChat>[1],
+      request: { key: string; sessionId?: string; question: string; regenerate?: boolean; history?: Array<{ role: string; text: string }>; agentMode?: string },
+      onChunk: (chunk: ChatChunk) => void,
       signal?: AbortSignal,
-    ) =>
-      runLatexChat(
+    ) => {
+      const effectiveMode = (request.agentMode || agentMode) as AgentExecutionMode;
+      const harnessMode: HarnessMode = effectiveMode === 'agent' ? 'auto' : effectiveMode === 'readonly' ? 'readonly' : 'ask';
+      return streamHarnessChat(
         {
-          key: request.key,
+          sessionId: request.sessionId,
+          key: `latex:${projectId}`,
           projectId,
-          projectTitle,
           filePath,
           source,
-          question: request.question,
-          agentMode: request.agentMode || agentMode,
           referenceKeys: referenceKeys.length ? referenceKeys : undefined,
+          mode: harnessMode,
+          question: request.question,
+          regenerate: request.regenerate,
           history: request.history,
         },
         (chunk) => {
           onChunk(chunk);
-          if (chunk.done && chunk.autoApplied) {
-            const changedPaths = (chunk.edits && chunk.edits.length > 0 ? chunk.edits : chunk.edit ? [chunk.edit] : [])
-              .map((item) => item.filePath)
+          if (chunk.tool_result?.mutated) {
+            const changedPaths = (chunk.tool_result.locations ?? [])
+              .map((loc) => loc.split(':')[0] ?? '')
               .filter(Boolean);
             if (changedPaths.length && onAgentDirectApplied) {
               void onAgentDirectApplied(changedPaths);
             } else {
               onRefreshSnapshots();
             }
+          } else if (chunk.done && chunk.mutated) {
+            onRefreshSnapshots();
           }
         },
         signal,
-      ),
-    [agentMode, filePath, onAgentDirectApplied, onRefreshSnapshots, projectId, projectTitle, referenceKeys, source],
+      );
+    },
+    [agentMode, filePath, onAgentDirectApplied, onRefreshSnapshots, projectId, referenceKeys, source],
   );
 
   const generateFix = async () => {
@@ -338,7 +360,33 @@ export function LatexAIAssistant({
           </span>
         </div>
         <div className="latex-ai-head-actions">
-          <button type="button" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)} title="LaTeX 的 AI 助手可以单独指定模型，不影响阅读与翻译用的渠道">
+          <button
+            type="button"
+            aria-expanded={fixPanelOpen}
+            onClick={() => {
+              setFixPanelOpen((open) => {
+                if (!open) {
+                  setSettingsOpen(false);
+                  onRefreshSnapshots();
+                }
+                return !open;
+              });
+            }}
+            title="展开或收起编译修复与源码快照"
+          >
+            修复与快照
+          </button>
+          <button
+            type="button"
+            aria-expanded={settingsOpen}
+            onClick={() => {
+              setSettingsOpen((open) => {
+                if (!open) setFixPanelOpen(false);
+                return !open;
+              });
+            }}
+            title="LaTeX 的 AI 助手可以单独指定模型，不影响阅读与翻译用的渠道"
+          >
             模型设置
           </button>
           <button type="button" onClick={onClose} aria-label="关闭 AI 助手">×</button>
@@ -485,9 +533,8 @@ export function LatexAIAssistant({
       {!preferences.loading && modelSettings && !effectiveReady ? (
         <p className="latex-ai-unconfigured">这个项目还没有可用的 AI 渠道：点上面的「模型」为 LaTeX 指定一条 HTTP 渠道（不影响阅读与翻译用的渠道），或在 AI 设置里配置全局渠道。</p>
       ) : null}
-      <details className="latex-ai-tools" open={fixPanelOpen} onToggle={(event) => setFixPanelOpen(event.currentTarget.open)}>
-      <summary>编译修复与源码快照</summary>
-      <section className="latex-ai-fix" aria-label="AI 编译修复">
+      {fixPanelOpen ? (
+      <section className="latex-ai-fix" aria-label="AI 编译修复与源码快照">
         {/* 直接写盘：默认关闭，开启后由服务端保证「快照 → 写入 → 强制编译 → 未改善回滚」。 */}
         <div className="latex-ai-autofix">
           <div className="latex-ai-fix-actions">
@@ -697,51 +744,6 @@ export function LatexAIAssistant({
           </div>
         ) : null}
       </section>
-      </details>
-      {documents.length ? (
-        <details className="latex-ai-tools latex-ai-refs">
-          <summary>
-            关联书库文献（已选 {referenceKeys.length}/6 篇）
-          </summary>
-          <div className="latex-ai-refs-body">
-            <div className="latex-ai-refs-bar">
-              <input
-                type="search"
-                value={refQuery}
-                onChange={(event) => setRefQuery(event.target.value)}
-                placeholder="筛选书库论文（挂载其精读与批注）…"
-                aria-label="筛选参考书库论文"
-              />
-              {referenceKeys.length ? (
-                <button type="button" onClick={() => setReferenceKeys([])}>
-                  清空
-                </button>
-              ) : null}
-            </div>
-            <ul className="latex-ai-refs-list">
-              {filteredDocuments.slice(0, 30).map((doc) => {
-                const checked = referenceKeys.includes(doc.id);
-                const disabled = !checked && referenceKeys.length >= 6;
-                return (
-                  <li key={doc.id}>
-                    <label className={checked ? 'checked' : undefined}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={disabled}
-                        onChange={() => toggleReference(doc.id)}
-                      />
-                      <span>{doc.title || doc.key}</span>
-                    </label>
-                  </li>
-                );
-              })}
-            </ul>
-            <p className="latex-ai-refs-hint">
-              已选文献的五步精读、批注和 BibTeX 键会随提问传给助手，方便起草 Related Work 或对比表。
-            </p>
-          </div>
-        </details>
       ) : null}
       <ChatWorkspace
         documentKey={chatKey}
@@ -772,15 +774,24 @@ export function LatexAIAssistant({
         onAgentModeChange={setAgentMode}
         onRollbackSnapshot={onRollbackSnapshot}
         onOpenFile={onOpenFile}
-        composerHint={
-          agentMode === 'agent'
-            ? `智能体直改模式：自动创建快照并直接写入/新建文件${referenceKeys.length ? `（已挂载 ${referenceKeys.length} 篇书库文献）` : ''}`
-            : agentMode === 'readonly'
-              ? '只读规划模式：仅分析源码与规划结构，不改写任何文件'
-              : referenceKeys.length
-                ? `已挂载 ${referenceKeys.length} 篇书库精读资料；确认修改卡片后保存`
-                : '审批修改模式：生成单文件或多文件修改卡片，确认后保存'
+        harnessUndoTarget={{ projectId }}
+        libraryReferences={
+          documents.length
+            ? {
+                documents,
+                selectedKeys: referenceKeys,
+                onToggle: toggleReference,
+                onClear: () => setReferenceKeys([]),
+              }
+            : undefined
         }
+        onHarnessUndoSuccess={(res) => {
+          if (res.path && onAgentDirectApplied) {
+            void onAgentDirectApplied([res.path]);
+          } else {
+            onRefreshSnapshots();
+          }
+        }}
       />
       {confirmDialog.node}
     </aside>

@@ -1070,8 +1070,34 @@ func expandConflictAnnotations(merged map[string][]syncmerge.Version) (map[strin
 	return merged, true, nil
 }
 
+func mergeDocumentMetaEntry(base, incoming DocumentMeta) DocumentMeta {
+	base.Favorite = base.Favorite || incoming.Favorite
+	base.Deleted = base.Deleted || incoming.Deleted
+	base.Tags = mergeUniqueStrings(base.Tags, incoming.Tags)
+	base.Categories = mergeUniqueStrings(base.Categories, incoming.Categories)
+	if incoming.Updated > base.Updated {
+		base.Updated = incoming.Updated
+	}
+	return base
+}
+
 func applySyncLibraryMeta(ctx context.Context, tx *sql.Tx, merged map[string][]syncmerge.Version) error {
+	localMeta := map[string]DocumentMeta{}
+	var localMetaRaw string
+	if err := tx.QueryRowContext(ctx, `SELECT value_json FROM app_state WHERE key='documents.meta'`).Scan(&localMetaRaw); err == nil && strings.TrimSpace(localMetaRaw) != "" {
+		if err = json.Unmarshal([]byte(localMetaRaw), &localMeta); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
 	meta := map[string]DocumentMeta{}
+	for key, localEntry := range localMeta {
+		if _, inMerged := merged["meta/"+key]; !inMerged {
+			meta[key] = localEntry
+		}
+	}
 	for entity, versions := range merged {
 		if !strings.HasPrefix(entity, "meta/") {
 			continue
@@ -1094,13 +1120,10 @@ func applySyncLibraryMeta(ctx context.Context, tx *sql.Tx, merged map[string][]s
 				combined = current
 				continue
 			}
-			combined.Favorite = combined.Favorite || current.Favorite
-			combined.Deleted = combined.Deleted || current.Deleted
-			combined.Tags = mergeUniqueStrings(combined.Tags, current.Tags)
-			combined.Categories = mergeUniqueStrings(combined.Categories, current.Categories)
-			if current.Updated > combined.Updated {
-				combined.Updated = current.Updated
-			}
+			combined = mergeDocumentMetaEntry(combined, current)
+		}
+		if localEntry, exists := localMeta[key]; exists && localEntry.Updated > combined.Updated {
+			combined = mergeDocumentMetaEntry(combined, localEntry)
 		}
 		meta[key] = combined
 	}
@@ -1113,25 +1136,27 @@ func applySyncLibraryMeta(ctx context.Context, tx *sql.Tx, merged map[string][]s
 	}
 
 	localIDs := map[string]string{}
+	localCategories := []Category{}
 	var localRaw string
-	if err := tx.QueryRowContext(ctx, `SELECT value_json FROM app_state WHERE key='library.categories'`).Scan(&localRaw); err == nil {
-		var local []Category
-		if err = json.Unmarshal([]byte(localRaw), &local); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT value_json FROM app_state WHERE key='library.categories'`).Scan(&localRaw); err == nil && strings.TrimSpace(localRaw) != "" {
+		if err = json.Unmarshal([]byte(localRaw), &localCategories); err != nil {
 			return err
 		}
-		for _, category := range local {
+		for _, category := range localCategories {
 			localIDs[category.Name] = category.ID
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	categories := make([]Category, 0)
+	seenCategories := map[string]bool{}
 	for entity, versions := range merged {
 		if !strings.HasPrefix(entity, "category/") {
 			continue
 		}
 		active := liveValues(versions)
 		if len(active) == 0 {
+			seenCategories[strings.TrimPrefix(entity, "category/")] = true
 			continue
 		}
 		var category Category
@@ -1151,7 +1176,13 @@ func applySyncLibraryMeta(ctx context.Context, tx *sql.Tx, merged map[string][]s
 			}
 			category.ID = "shelf-" + id
 		}
+		seenCategories[category.Name] = true
 		categories = append(categories, category)
+	}
+	for _, localCategory := range localCategories {
+		if !seenCategories[localCategory.Name] {
+			categories = append(categories, localCategory)
+		}
 	}
 	sortCategories(categories)
 	categoriesJSON, err := json.Marshal(categories)

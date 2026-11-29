@@ -60,8 +60,15 @@ export function useAIPreferences() {
     try {
       // Re-read shared preferences so a dialog opened elsewhere cannot be overwritten with a stale provider.
       const current = await api.settings();
-      if (current.provider !== 'codex') throw new Error('服务商已变更，请刷新后选择模型。');
-      const value = await api.saveSettings({ provider: current.provider, baseURL: current.baseURL, model, reasoningEffort, ...(codexFastMode === undefined ? {} : { codexFastMode }) });
+      if (current.provider !== settingsRef.current.provider) throw new Error('服务商已变更，请刷新后重试。');
+      const value = await api.saveSettings({
+        provider: current.provider,
+        baseURL: current.baseURL,
+        model,
+        reasoningEffort,
+        translationPreparation: current.translationPreparation,
+        ...(codexFastMode === undefined ? {} : { codexFastMode }),
+      });
       if (alive.current) { settingsRef.current = value; setSettings(value); }
       window.dispatchEvent(new CustomEvent('cbct-ai-settings', { detail: { settings: value, source: source.current } }));
       return true;

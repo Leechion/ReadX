@@ -219,7 +219,7 @@ func (s *Server) handleProcessingApproval(w http.ResponseWriter, r *http.Request
 // These are research-related network/AI entry points, not local reading routes.
 func processingAction(r *http.Request) string {
 	p := r.URL.Path
-	if r.Method == http.MethodPost && (p == "/v1/zotero/snapshot" || p == "/v1/zotero/migrations" || p == "/v1/zotero/reconcile") {
+	if r.Method == http.MethodPost && (p == "/v1/zotero/snapshot" || p == "/v1/zotero/migrations" || p == "/v1/zotero/reconcile" || p == "/v1/ai/harness/approve" || p == "/v1/ai/harness/undo") {
 		return ""
 	}
 	switch {
@@ -275,7 +275,7 @@ func collectProcessingKeys(value any, field string, docs, projects map[string]bo
 				projects[v] = true
 			}
 		}
-		if field == "key" || field == "keys" || field == "paperKey" || field == "documentKey" || field == "documentKeys" {
+		if field == "key" || field == "keys" || field == "paperKey" || field == "documentKey" || field == "documentKeys" || field == "referenceKeys" {
 			if v != "" {
 				docs[v] = true
 			}
@@ -554,6 +554,8 @@ func processingMaterials(r *http.Request) []string {
 		return []string{"所选文献题录，以及你勾选的 PDF／EPUB 原文、个人批注、AI 精读、研究想法和对照数据；不包含配置、密钥、聊天、任务日志或系统文件路径"}
 	case p == "/v1/ai/models" || p == "/v1/ai/test":
 		return []string{"服务凭据、模型标识及测试文本；此接口不发送论文全文"}
+	case p == "/v1/ai/harness/chat":
+		return []string{"本次提问、历史消息、已绑定工作区目录内的文件内容与命令执行输出，以及可选关联论文上下文（Ask 模式下写盘和命令会再次逐项弹窗确认）"}
 	case strings.Contains(p, "latex"):
 		return []string{"用户问题、当前未保存源码，以及项目内供助手读取的 TeX/Bib 文件和相关编译日志"}
 	case strings.Contains(p, "presentation-theme"):

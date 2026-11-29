@@ -446,6 +446,10 @@ export function PDFDocumentView({
   activePageRef.current = page;
   const readingAnchor = useRef({ page, ratio: 0 });
   const geometry = useRef({ document, width: 0, zoom });
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const onZoomChangeRef = useRef(onZoomChange);
+  onZoomChangeRef.current = onZoomChange;
   const onFindRef = useRef(onFind);
   onFindRef.current = onFind;
   const findEnabled = Boolean(onFind);
@@ -542,6 +546,20 @@ export function PDFDocumentView({
   }, [document, findEnabled, find?.query, find?.caseSensitive]);
 
   useEffect(() => setScrollRoot(root.current), []);
+  useEffect(() => {
+    if (!scrollRoot) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.deltaY === 0) return;
+      const step = event.deltaY < 0 ? 0.1 : -0.1;
+      const next = Math.min(3, Math.max(0.5, Math.round((zoomRef.current + step) * 100) / 100));
+      if (next !== zoomRef.current) onZoomChangeRef.current(next);
+    };
+    scrollRoot.addEventListener('wheel', handleWheel, { passive: false });
+    return () => scrollRoot.removeEventListener('wheel', handleWheel);
+  }, [scrollRoot]);
   useEffect(() => {
     let cancelled = false;
     void (async () => {

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"cbctv2/server/internal/syncmerge"
 )
 
 // Exercise the sync HTTP API against real migrations on two independent
@@ -111,5 +113,66 @@ func TestSyncLibraryRoundTripWithExistingDocument(t *testing.T) {
 	var count int
 	if err := second.handle.QueryRow(`SELECT count(*) FROM documents WHERE key<>''`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("repeated sync duplicated documents: count=%d, err=%v", count, err)
+	}
+}
+
+func TestApplySyncLibraryMetaPreservesUnmergedAndNewerLocalEntries(t *testing.T) {
+	_, handle, _ := newTestServer(t, nil)
+	localMeta := map[string]DocumentMeta{
+		"local-only": {Key: "local-only", Favorite: true, Tags: []string{"ct"}, Updated: "2026-11-29T10:00:00Z"},
+		"shared-doc": {Key: "shared-doc", Favorite: true, Tags: []string{"local-tag"}, Updated: "2026-11-29T11:00:00Z"},
+	}
+	rawMeta, _ := json.Marshal(localMeta)
+	if _, err := handle.Exec(`INSERT INTO app_state(key,value_json,updated_at) VALUES('documents.meta',?, '2026-11-29T11:00:00Z') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, string(rawMeta)); err != nil {
+		t.Fatal(err)
+	}
+	localCats, _ := json.Marshal([]Category{{ID: "shelf-local", Name: "LocalShelf", Color: "sky", Order: 2}})
+	if _, err := handle.Exec(`INSERT INTO app_state(key,value_json,updated_at) VALUES('library.categories',?, '2026-11-29T11:00:00Z') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, string(localCats)); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteMeta, _ := json.Marshal(DocumentMeta{Key: "shared-doc", Tags: []string{"remote-tag"}, Updated: "2026-11-29T09:00:00Z"})
+	remoteCat, _ := json.Marshal(Category{Name: "RemoteShelf", Color: "amber", Order: 1})
+	merged := map[string][]syncmerge.Version{
+		"meta/shared-doc":      {{Value: remoteMeta}},
+		"category/RemoteShelf": {{Value: remoteCat}},
+	}
+	tx, err := handle.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applySyncLibraryMeta(t.Context(), tx, merged); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotMetaRaw string
+	if err := handle.QueryRow(`SELECT value_json FROM app_state WHERE key='documents.meta'`).Scan(&gotMetaRaw); err != nil {
+		t.Fatal(err)
+	}
+	var gotMeta map[string]DocumentMeta
+	if err := json.Unmarshal([]byte(gotMetaRaw), &gotMeta); err != nil {
+		t.Fatal(err)
+	}
+	if !gotMeta["local-only"].Favorite {
+		t.Fatalf("expected local-only meta preserved, got %+v", gotMeta)
+	}
+	if !gotMeta["shared-doc"].Favorite || len(gotMeta["shared-doc"].Tags) != 2 {
+		t.Fatalf("expected merged tags and favorite preserved, got %+v", gotMeta["shared-doc"])
+	}
+
+	var gotCatsRaw string
+	if err := handle.QueryRow(`SELECT value_json FROM app_state WHERE key='library.categories'`).Scan(&gotCatsRaw); err != nil {
+		t.Fatal(err)
+	}
+	var gotCats []Category
+	if err := json.Unmarshal([]byte(gotCatsRaw), &gotCats); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotCats) != 2 {
+		t.Fatalf("expected both local and remote categories preserved, got %+v", gotCats)
 	}
 }

@@ -159,15 +159,11 @@ type latexAIEditResponse struct {
 }
 
 func parseLatexChatResult(text string, sources map[string]string) (string, *latexAIEditResponse, error) {
-	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "```") {
-		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(text, "```json"), "```"), "```"))
-	}
 	var result struct {
 		Reply string `json:"reply"`
 		latexAIEditResponse
 	}
-	if err := json.Unmarshal([]byte(text), &result); err != nil {
+	if err := ai.UnmarshalRelaxedJSON(text, &result); err != nil {
 		return "", nil, fmt.Errorf("AI 返回的内容无法解析为回答或文件修改，未保存文件，请重试")
 	}
 	if result.FilePath == "" && result.Content == "" {
@@ -243,14 +239,8 @@ func (s *Server) handleLatexAIEdit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "```json") {
-		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "```json"), "```"))
-	} else if strings.HasPrefix(text, "```") {
-		text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(text, "```"), "```"))
-	}
 	var result latexAIEditResponse
-	if err := json.Unmarshal([]byte(text), &result); err != nil || result.FilePath == "" || result.Content == "" {
+	if err := ai.UnmarshalRelaxedJSON(text, &result); err != nil || result.FilePath == "" || result.Content == "" {
 		writeError(w, http.StatusBadGateway, "AI 未能生成明确的文件修改提案，请补充文件名或修改要求。")
 		return
 	}

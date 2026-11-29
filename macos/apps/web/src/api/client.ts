@@ -244,9 +244,49 @@ export interface AgentToolTrace {
 }
 
 export type AgentExecutionMode = 'agent' | 'review' | 'readonly';
+export type HarnessMode = 'ask' | 'auto' | 'readonly';
+
+export interface HarnessApprovalRequest {
+  id: string;
+  toolCallId: string;
+  toolName: string;
+  category?: string;
+  kind: 'edit' | 'write' | 'command' | string;
+  sessionId?: string;
+  workspaceRoot: string;
+  path?: string;
+  summary?: string;
+  original?: string;
+  content?: string;
+  diff?: string;
+  command?: string;
+  cwd?: string;
+}
+
+export interface HarnessUndoResult {
+  undone: boolean;
+  path: string;
+  summary: string;
+  removed?: boolean;
+  remaining: number;
+}
+
+export interface HarnessSessionSummary {
+  sessionId: string;
+  workspaceRoot: string;
+  workspaceLabel?: string;
+  projectId?: string;
+  paperKey?: string;
+  mode: HarnessMode;
+  alwaysAllow?: Record<string, boolean>;
+  turnCount: number;
+  updatedAt: string;
+}
 
 export interface ChatChunk {
-  meta?: { included: number; total: number; scope: string; unit?: string; provider?: string; model?: string; reasoningEffort?: string };
+  meta?: { sessionId?: string; included: number; total: number; scope: string; unit?: string; provider?: string; model?: string; reasoningEffort?: string; workspaceRoot?: string; workspaceLabel?: string };
+  sessionId?: string;
+  alwaysAllow?: Record<string, boolean>;
   progress?: string;
   delta?: string;
   done?: boolean;
@@ -262,6 +302,13 @@ export interface ChatChunk {
   thinking?: string;
   taskPlan?: AgentTaskStep[];
   toolCall?: AgentToolTrace;
+  tool_call?: { id: string; step?: number; toolName: string; inputPreview?: string; arguments?: string };
+  tool_output?: { id: string; toolName: string; output: string };
+  tool_result?: { id: string; toolName: string; status: string; outputPreview?: string; locations?: string[]; isError?: boolean; mutated?: boolean };
+  approval_request?: HarnessApprovalRequest;
+  workspaceRoot?: string;
+  undoAvailable?: number;
+  mutated?: boolean;
 }
 
 /**
@@ -346,8 +393,11 @@ async function consumeSSE<T>(
 export async function streamChat(
   request: {
     key: string;
+    sessionId?: string;
+    paperKey?: string;
     mode?: string;
     question: string;
+    regenerate?: boolean;
     scope?: string;
     history?: Array<{ role: string; text: string }>;
     images?: string[];
@@ -356,6 +406,7 @@ export async function streamChat(
     filePath?: string;
     source?: string;
     agentMode?: string;
+    workspaceDir?: string;
     referenceKeys?: string[];
   },
   onChunk: (chunk: ChatChunk) => void,
@@ -368,6 +419,33 @@ export async function streamChat(
     onChunk(chunk);
     return terminal;
   }, '连接中断，回答未完成，未保存。');
+}
+
+export function streamHarnessChat(
+  requestBody: {
+    sessionId?: string;
+    key?: string;
+    paperKey?: string;
+    projectId?: string;
+    workspaceDir?: string;
+    filePath?: string;
+    source?: string;
+    referenceKeys?: string[];
+    mode: HarnessMode;
+    question: string;
+    regenerate?: boolean;
+    scope?: string;
+    history?: Array<{ role: string; text: string }>;
+  },
+  onChunk: (chunk: ChatChunk) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return streamChat(
+    { ...requestBody, key: requestBody.paperKey || requestBody.key || 'harness:workspace' },
+    onChunk,
+    signal,
+    '/v1/ai/harness/chat',
+  );
 }
 
 export async function streamLatexRealtime(
@@ -824,6 +902,45 @@ export interface FlashcardsResponse {
   cards: Flashcard[];
   total: number;
   dueCount: number;
+}
+
+export type GlossaryLevel = 'preferred' | 'canonical' | 'preserve';
+export type GlossaryMatchMode = 'exact' | 'case_insensitive' | 'regex';
+
+export interface GlossaryTerm {
+  source: string;
+  target: string;
+  level: GlossaryLevel;
+  matchMode: GlossaryMatchMode;
+  context: string;
+  note: string;
+  updatedAt: string;
+}
+
+export type IdeaStatus = 'Idea' | 'Planned' | 'Running' | 'Rejected' | 'Adopted';
+export type IdeaEvidenceOrigin = '论文原文' | 'AI 解释' | '研究建议' | '个人笔记';
+
+export interface IdeaEvidence {
+  id: string;
+  paperKey: string;
+  paperTitle: string;
+  origin: IdeaEvidenceOrigin;
+  page?: number | null;
+  excerpt: string;
+  verifiedAt?: string | null;
+}
+
+export interface ResearchIdea {
+  id: string;
+  question: string;
+  observation: string;
+  hypothesis: string;
+  method: string;
+  experiment: string;
+  status: IdeaStatus;
+  evidence: IdeaEvidence[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface OCRRegionResult {
@@ -1951,6 +2068,39 @@ export const api = {
     );
     return (await response.json()) as LatexImportReport;
   },
+  /** 从官方模板 ZIP URL 下载并直接创建导入 LaTeX Studio 项目。 */
+  latexImportFromUrl: (body: {
+    title: string;
+    engine?: LatexEngine;
+    url: string;
+    mainFile?: string;
+  }) =>
+    request<{ project: LatexProject; report: LatexImportReport; sourceUrl: string }>(
+      '/v1/latex/projects/import-url',
+      { method: 'POST', body },
+    ),
+  /** 拉取会议官网 / CFP 页面实时资讯摘要与官方附件链接。 */
+  conferenceBrief: (url: string, signal?: AbortSignal) =>
+    request<{
+      title: string;
+      description: string;
+      highlights: string[];
+      links: Array<{ label: string; url: string }>;
+      finalUrl: string;
+      fetchedAt: string;
+    }>(`/v1/research/conference-brief?url=${encodeURIComponent(url)}`, { signal }),
+  /** 代理下载官方 LaTeX 模板 ZIP，绕过跨域并带标准文件名。 */
+  downloadConferenceTemplate: async (url: string, filename: string): Promise<string> => {
+    const params = new URLSearchParams({ url, filename });
+    const response = await authenticatedFetch(
+      `/v1/research/conference-template?${params.toString()}`,
+    );
+    const disposition = response.headers.get('Content-Disposition') ?? '';
+    const resolved = /filename="([^"]+)"/.exec(disposition)?.[1] ?? `${filename.replace(/\.zip$/i, '')}.zip`;
+    const blob = await response.blob();
+    downloadBlob(blob, resolved);
+    return resolved;
+  },
   /** 导出源码 ZIP（排除编译副产物），直接触发浏览器下载。 */
   latexExportZip: async (id: string): Promise<string> => {
     const response = await authenticatedFetch(
@@ -2144,4 +2294,56 @@ export const api = {
       body: payload,
     }),
   stopLANShare: () => request<LANShareStatus>('/v1/shares/lan', { method: 'DELETE' }),
+
+  /** 学科术语库（翻译保护与统一词表）。 */
+  glossary: (params?: { q?: string; level?: string }, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    if (params?.q?.trim()) query.set('q', params.q.trim());
+    if (params?.level?.trim()) query.set('level', params.level.trim());
+    const qs = query.toString();
+    return request<{ terms: GlossaryTerm[]; total: number }>(`/v1/glossary${qs ? `?${qs}` : ''}`, { signal });
+  },
+  saveGlossaryTerm: (term: Omit<GlossaryTerm, 'updatedAt'>) =>
+    request<GlossaryTerm>('/v1/glossary', { method: 'PUT', body: term }),
+  deleteGlossaryTerm: (source: string) =>
+    request<{ deleted: boolean; source: string }>(`/v1/glossary?source=${encodeURIComponent(source)}`, { method: 'DELETE' }),
+  importGlossaryTerms: (terms: Omit<GlossaryTerm, 'updatedAt'>[], replace = false) =>
+    request<{ imported: number; replace: boolean }>('/v1/glossary/import', { method: 'POST', body: { terms, replace } }),
+
+  /** 研究想法（S6 Ideas 工作流 + 原文证据核验）。 */
+  ideas: (signal?: AbortSignal) =>
+    request<{ ideas: ResearchIdea[]; total: number }>('/v1/ideas', { signal }),
+  createIdea: (body: {
+    question: string;
+    observation?: string;
+    hypothesis?: string;
+    method?: string;
+    experiment?: string;
+    status?: IdeaStatus;
+    evidence?: IdeaEvidence[];
+  }) => request<ResearchIdea>('/v1/ideas', { method: 'POST', body }),
+  updateIdea: (
+    id: string,
+    patch: Partial<{
+      question: string;
+      observation: string;
+      hypothesis: string;
+      method: string;
+      experiment: string;
+      status: IdeaStatus;
+      evidence: IdeaEvidence[];
+    }>,
+  ) => request<ResearchIdea>(`/v1/idea/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
+  deleteIdea: (id: string) =>
+    request<{ id: string; deleted: boolean }>(`/v1/idea/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** AI Harness 交互式审批（含 Always Allow）、30 步撤销与会话持久化管理。 */
+  harnessApprove: (body: { approvalId: string; approved: boolean; scope?: 'once' | 'session'; reason?: string }) =>
+    request<{ ok: boolean; approvalId: string; approved: boolean; scope?: string; alwaysAllow?: Record<string, boolean> }>('/v1/ai/harness/approve', { method: 'POST', body }),
+  harnessUndo: (body: { projectId?: string; workspaceDir?: string }) =>
+    request<HarnessUndoResult>('/v1/ai/harness/undo', { method: 'POST', body }),
+  harnessSessions: (signal?: AbortSignal) =>
+    request<{ sessions: HarnessSessionSummary[] }>('/v1/ai/harness/sessions', { signal }),
+  deleteHarnessSession: (sessionId: string) =>
+    request<{ deleted: boolean; sessionId: string }>(`/v1/ai/harness/session?sessionId=${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
 };

@@ -8,14 +8,13 @@
   "description": "v2 Electron 壳：负责 Go server 生命周期与本地 token 注入，不含业务逻辑",
   "main": "dist/main.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node ../../scripts/copy-shared-runtime.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "electron .",
     "package:mac": "electron-builder --mac dmg zip --publish never",
     "test": "npm run build && node --experimental-sqlite --test test/update-status.test.cjs test/icon-resources.test.cjs test/launcher.test.cjs test/backup.test.cjs test/pet.test.cjs test/reload-shortcuts.test.cjs"
   },
   "devDependencies": {
-    "@cbct/shared": "0.0.0",
     "@types/node": "^22.0.0",
     "electron": "44.2.0",
     "typescript": "~5.9.2"
@@ -33,7 +32,15 @@
       "dist/**",
       "package.json",
       "icon.icns",
-      "icon.png"
+      "icon.png",
+      {
+        "from": "../../packages/shared/package.json",
+        "to": "node_modules/@cbct/shared/package.json"
+      },
+      {
+        "from": "../../packages/shared/dist",
+        "to": "node_modules/@cbct/shared/dist"
+      }
     ],
     "extraResources": [
       {
@@ -89,6 +96,7 @@
     ]
   },
   "dependencies": {
+    "@cbct/shared": "0.0.0",
     "electron-updater": "^6.8.9",
     "uiohook-napi": "^1.5.5"
   }

@@ -58,6 +58,7 @@ export interface FurPalette3D {
   calico: number;
   tuxedo: number;
   points: number;
+  ggbond?: number;
   innerAmt: number;
   shade: number;
   paw: string;
@@ -189,6 +190,89 @@ export function resolveFurPalette3D(skin: CatSkinConfig, style: RenderStyle3D): 
           accentRight,
           accentSide,
         };
+      case 'ggbond':
+        return {
+          id: 'ggbond',
+          fur: '#d9261c',
+          light: '#f5cbb3',
+          dark: '#b71c15',
+          patchA: '#d9261c',
+          patchB: '#f6c927',
+          point: '#f6c927',
+          earOuter: '#f5cbb3',
+          tailBase: '#d9261c',
+          inner: '#e99382',
+          stripes: 0,
+          muzzle: 0,
+          bib: 0,
+          calico: 0,
+          tuxedo: 0,
+          points: 0,
+          ggbond: 1,
+          innerAmt: 0.9,
+          shade: is3D ? 0.88 : 0,
+          paw: '#d9261c',
+          pawTuckLine: 'rgba(130, 18, 12, 0.34)',
+          toe: '#8f130d',
+          whisker: '#8d5342',
+          whiskerOpacity: 0,
+          nose: '#f0a691',
+          mouth: '#9c4e46',
+          eyebrow: '#8d5342',
+          blush: '#f28c84',
+          eyeTop: '#2b1b15',
+          eyeBottom: '#59392d',
+          pupil: '#110a08',
+          lid: '#753d32',
+          squintLine: '#753d32',
+          eyeCatchlight: true,
+          isDarkFur: false,
+          lightContour: '#7a2c24',
+          accent: '#f6c927',
+          accentRight: '#d9261c',
+          accentSide: '#d9261c',
+        };
+      case 'naiwa':
+        return {
+          id: 'naiwa',
+          fur: '#f7cf46',
+          light: '#eedec5',
+          dark: '#dba926',
+          patchA: '#f7cf46',
+          patchB: '#eedec5',
+          point: '#a68d65',
+          earOuter: null,
+          tailBase: '#f7cf46',
+          inner: '#eedec5',
+          stripes: 0,
+          muzzle: 0,
+          bib: 0,
+          calico: 0,
+          tuxedo: 0,
+          points: 0,
+          innerAmt: 0.9,
+          shade: is3D ? 0.88 : 0,
+          paw: '#f7cf46',
+          pawTuckLine: null,
+          toe: '#a68d65',
+          whisker: '#8d7242',
+          whiskerOpacity: 0,
+          nose: '#c99d3b',
+          mouth: '#7a4b35',
+          eyebrow: '#9c782c',
+          blush: null,
+          eyeTop: '#5ca95e',
+          eyeBottom: '#3d7d40',
+          pupil: '#232018',
+          lid: '#e2b234',
+          squintLine: '#7a4b35',
+          eyeCatchlight: false,
+          isDarkFur: false,
+          lightContour: '#b88b24',
+          accent: '#6cc474',
+          accentRight: '#f7cf46',
+          accentSide: '#f0c43c',
+        };
     }
   }
 
@@ -289,6 +373,7 @@ export class FurShaderSystem {
       uCalico: { value: 0 },
       uTuxedo: { value: 0 },
       uPoints: { value: 0 },
+      uGgbond: { value: 0 },
       uInnerAmt: { value: 0.5 },
       uShade: { value: 1.0 },
       uIsDarkFur: { value: 1.0 },
@@ -414,7 +499,7 @@ export class FurShaderSystem {
 
     const fragmentShader = `
       uniform vec3 uFur, uLight, uDark, uPatchA, uPatchB, uPoint, uInner, uPawColor, uEarOuter, uEarTip, uArmColor, uTailBase, uTailTip;
-      uniform float uStripes, uMuzzle, uBib, uCalico, uTuxedo, uPoints, uInnerAmt, uShade, uIsDarkFur, uEarOuterAmt, uEarTipAmt, uArmColorAmt, uTailBaseAmt, uTailTipAmt, uTailStripes;
+      uniform float uStripes, uMuzzle, uBib, uCalico, uTuxedo, uPoints, uGgbond, uInnerAmt, uShade, uIsDarkFur, uEarOuterAmt, uEarTipAmt, uArmColorAmt, uTailBaseAmt, uTailTipAmt, uTailStripes;
       uniform int uSpotCount;
       uniform vec4 uSpotPos[${MAX_CUSTOM_SPOTS}];
       uniform vec4 uSpotCol[${MAX_CUSTOM_SPOTS}];
@@ -519,6 +604,17 @@ export class FurShaderSystem {
               blob3(p, vec3(0.56, 0.72, 0.06), 0.62) * (1.0 - bib * 0.85)
             );
           }
+          if (uGgbond > 0.5) {
+            // 猪猪侠：头套留出前方粉嫩椭圆猪猪脸，帽檐额头留出一道微微下探的英雄尖角，耳侧露白内衬
+            float hoodDip = max(0.0, 0.16 - abs(hp.x) * 0.42);
+            vec2 faceC = vec2(hp.x / 0.80, (hp.y + 0.05 + hoodDip * 0.35) / 0.52);
+            float faceD = length(faceC);
+            float faceMask = (1.0 - smoothstep(0.84, 0.96, faceD)) * headZone * smoothstep(0.02, 0.24, hp.z);
+            float linerRim = (smoothstep(0.84, 0.94, faceD) - smoothstep(0.95, 1.05, faceD))
+                           * headZone * smoothstep(0.05, 0.22, hp.z) * (1.0 - smoothstep(-0.08, 0.20, hp.y));
+            light = max(light, faceMask);
+            col = mix(col, vec3(0.97, 0.95, 0.92), clamp(linerRim, 0.0, 1.0));
+          }
         #endif
 
         #ifdef EAR
@@ -574,6 +670,11 @@ export class FurShaderSystem {
           #endif
           #ifdef ARM
             col = mix(col, uArmColor, uArmColorAmt * smoothstep(0.04, 0.28, vAlong));
+            if (uGgbond > 0.5) {
+              // 猪猪侠红战衣单道明黄上臂环（与原画保持一致，干净利落不花哨）
+              float cuffBand = 1.0 - smoothstep(0.055, 0.088, abs(vAlong - 0.42));
+              col = mix(col, uPoint, cuffBand * 0.96);
+            }
           #endif
           #ifdef TAIL
             col = mix(col, uTailBase, uTailBaseAmt * smoothstep(0.0, 0.24, vAlong));
@@ -702,6 +803,7 @@ export class FurShaderSystem {
     this.uniforms.uCalico!.value = p.calico;
     this.uniforms.uTuxedo!.value = p.tuxedo;
     this.uniforms.uPoints!.value = p.points;
+    this.uniforms.uGgbond!.value = p.ggbond ?? 0;
     this.uniforms.uInnerAmt!.value = p.innerAmt;
     this.uniforms.uShade!.value = p.shade;
     this.uniforms.uIsDarkFur!.value = p.isDarkFur ? 1.0 : 0.0;

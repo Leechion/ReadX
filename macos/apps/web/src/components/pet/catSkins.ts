@@ -253,11 +253,83 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
     accentColor: '#7ac7ff',
     accentSideColor: '#4690d8',
   },
+  {
+    id: 'ggbond',
+    name: '猪猪侠（超人战衣）',
+    emoji: '🐷',
+    builtin: true,
+    furColor: '#d9261c',
+    furSecondaryColor: '#f5cbb3',
+    earOuterColor: '#f5cbb3',
+    earInnerColor: '#e99382',
+    armColor: '#d9261c',
+    pawColor: '#d9261c',
+    eyeColorTop: '#2a1b16',
+    eyeColorBottom: '#59392d',
+    pupilColor: '#110a08',
+    pupilShape: 'round',
+    eyeCatchlight: true,
+    eyeScale: 0.94,
+    eyeSpacing: 0.96,
+    eyeOffsetY: 0.02,
+    noseColor: '#f0a691',
+    noseShape: 'wide',
+    noseScale: 1.4,
+    mouthShape: 'smile',
+    mouthColor: '#9c4e46',
+    mouthScale: 1.15,
+    mouthOffsetY: 0.1,
+    whiskerLength: 0,
+    eyebrowStyle: 'soft',
+    eyebrowColor: '#8d5342',
+    blushAlways: true,
+    blushColor: '#f28c84',
+    blushScale: 1.05,
+    faceShape: 'round',
+    headWidth: 1.04,
+    earShape: 'round',
+    earScale: 0.9,
+    earSpacing: 1.38,
+    earTilt: 1.02,
+    bodyChubbiness: 1.04,
+    accentColor: '#f6c927',
+    accentSideColor: '#d9261c',
+  },
+  {
+    id: 'naiwa',
+    name: '奶娃（呆萌黄宝）',
+    emoji: '🦎',
+    builtin: true,
+    furColor: '#f7cf46',
+    furSecondaryColor: '#eedec5',
+    eyeColorTop: '#5ca95e',
+    eyeColorBottom: '#3d7d40',
+    pupilColor: '#232018',
+    pupilShape: 'round',
+    eyeCatchlight: false,
+    noseColor: '#c99d3b',
+    mouthShape: 'smile',
+    mouthColor: '#7a4b35',
+    whiskerLength: 0,
+    faceShape: 'round',
+    headWidth: 0.92,
+    earShape: 'round',
+    earScale: 0.01,
+    bodyChubbiness: 1.12,
+    accentColor: '#6cc474',
+    accentSideColor: '#f0c43c',
+  },
 ];
 
 export function skinConfigForReadX(skin: PetSkinId): CatSkinConfig {
   if (skin === 'mochi') {
     return DEFAULT_BUILTIN_CATS[1]!;
+  }
+  if (skin === 'ggbond') {
+    return DEFAULT_BUILTIN_CATS[2]!;
+  }
+  if (skin === 'naiwa') {
+    return DEFAULT_BUILTIN_CATS[3]!;
   }
   return DEFAULT_BUILTIN_CATS[0]!;
 }

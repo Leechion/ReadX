@@ -31,6 +31,7 @@ export const STORAGE_KEYS = {
   novelPrefs: 'readx-slack-novel-prefs',
   comicPrefs: 'readx-slack-comic-prefs',
   pendantPosition: 'readx-mode-pendant-left',
+  pendantMascot: 'readx-mode-pendant-mascot',
   slackWebSources: 'readx-slack-web-sources',
   slackStats: 'readx-slack-stats',
   game2048: 'readx-slack-2048',

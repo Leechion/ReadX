@@ -25,7 +25,10 @@ import {
   smoothstep,
 } from './keyboard3d';
 import { resolveKuroKeyIdFromReadX } from './keyboardLayout';
-import type { PetHitZone, PetRenderKeyInfo, PetRenderState } from './petCanvas';
+import type { PetHitZone, PetRenderKeyInfo, PetRenderState } from './petTypes';
+import { GgbondRig3D } from './ggbondModel3d';
+import { NaiwaRig3D } from './naiwaModel3d';
+import type { CustomSpriteRig3D } from './spriteRig3d';
 
 export { Spring1D, Spring3D, TaperTube3D };
 
@@ -159,8 +162,8 @@ function disposeSpriteTexCache(): void {
   spriteTexCache.clear();
 }
 
-function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: number } {
-  const key = `pop:${text}`;
+function getPopupTexture(text: string, warmGold = false): { tex: THREE.CanvasTexture; aspect: number } {
+  const key = `pop:${warmGold ? 'g:' : ''}${text}`;
   const hit = spriteTexCache.get(key);
   if (hit) return hit;
 
@@ -175,7 +178,7 @@ function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: numb
   }
 
   const h = 110;
-  const font = '700 48px "Segoe UI", system-ui, sans-serif';
+  const font = '800 48px "Segoe UI", system-ui, sans-serif';
   const probe = document.createElement('canvas').getContext('2d')!;
   probe.font = font;
   const w = Math.max(114, Math.ceil(probe.measureText(text).width) + 52);
@@ -185,9 +188,9 @@ function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: numb
   c.height = h;
   const g = c.getContext('2d')!;
   const r = 24;
-  g.fillStyle = '#fbfaf3';
-  g.strokeStyle = '#24262e';
-  g.lineWidth = 6;
+  g.fillStyle = warmGold ? '#fffdf5' : '#fbfaf3';
+  g.strokeStyle = warmGold ? '#ebb82d' : '#24262e';
+  g.lineWidth = warmGold ? 7 : 6;
   g.beginPath();
   g.moveTo(r + 4, 5);
   g.lineTo(w - r - 4, 5);
@@ -202,7 +205,7 @@ function getPopupTexture(text: string): { tex: THREE.CanvasTexture; aspect: numb
   g.fill();
   g.stroke();
 
-  g.fillStyle = '#181a20';
+  g.fillStyle = warmGold ? '#442b08' : '#181a20';
   g.font = font;
   g.textAlign = 'center';
   g.textBaseline = 'middle';
@@ -639,6 +642,14 @@ export class CatEngine3D {
   private readonly sleepMaskGroup = new THREE.Group();
   private readonly sleepPillowMesh!: THREE.Mesh;
   private readonly bananaPropGroup = new THREE.Group();
+  private activeCustomRig: CustomSpriteRig3D | null = null;
+  private readonly ggbondRig = new GgbondRig3D();
+  private readonly naiwaRig = new NaiwaRig3D();
+  private rigCombo = 0;
+  private rigComboAt = -100;
+  private rigNewKeyPulse = false;
+  private rigLastKeySide: -1 | 1 = 1;
+  private rigWorking = false;
   private readonly catShadow!: THREE.Mesh;
   private readonly hindPaws: Array<{ mesh: THREE.Mesh; baseX: number; baseY: number; baseZ: number }> = [];
   private readonly tailHitMeshes: THREE.Object3D[] = [];
@@ -1124,6 +1135,15 @@ export class CatEngine3D {
 
     // ReadX 头戴配饰：小黄叶帽、博士帽、金丝眼镜
     this.buildReadXHeadAccessories();
+
+    // 原画帧角色模型挂载（猪猪侠 / 奶娃与共享机械键盘复用）
+    for (const rig of [this.ggbondRig, this.naiwaRig]) {
+      this.catRoot.add(rig.torsoRoot);
+      this.headMount.add(rig.headRoot);
+      this.scene.add(rig.leftGlove, rig.rightGlove);
+      this.petMeshes.push(...rig.hitMeshes);
+      rig.setVisible(false);
+    }
 
     // 5) 紧凑圆润 3D 猫耳
     this.earGeo = this.buildEarGeometry('cat');
@@ -1919,8 +1939,16 @@ export class CatEngine3D {
     const contour = resolveCatContour(skin);
     this.currentContour = contour;
     this.tailFluffy = Boolean(skin.tailFluffy);
+    const nextCustomRig = skin.id === 'ggbond' || skin.id === 'naiwa';
 
-    const key = [contour.faceShape, contour.headWidth.toFixed(3), contour.earShape, contour.eyeScale.toFixed(3)].join('|');
+    const key = [
+      skin.id,
+      contour.faceShape,
+      contour.headWidth.toFixed(3),
+      contour.earShape,
+      contour.eyeScale.toFixed(3),
+      contour.whiskerLength.toFixed(2),
+    ].join('|');
     if (key === this.lastContourKey) return;
     this.lastContourKey = key;
 
@@ -1966,6 +1994,18 @@ export class CatEngine3D {
     this.bodyGeo = nextBodyGeo;
     this.bodyMesh.geometry = nextBodyGeo;
     oldBodyGeo.dispose();
+
+    const nextEarGeo = this.buildEarGeometry(contour.earShape);
+    const oldEarGeo = this.earGeo;
+    this.earGeo = nextEarGeo;
+    this.earMountX = nextCustomRig ? 0.46 : 0.295;
+    this.earMountY = nextCustomRig ? 0.095 : 0.255;
+    for (const e of this.ears) {
+      e.mesh.geometry = nextEarGeo;
+      e.tilt = nextCustomRig ? 1.08 : 0.06;
+      e.group.scale.setScalar(contour.earScale);
+    }
+    oldEarGeo.dispose();
 
     const oldWhiskers = this.whiskerMesh.geometry;
     this.whiskerMesh.geometry = this.buildWhiskersGeometry();
@@ -2064,12 +2104,36 @@ export class CatEngine3D {
   }
 
   public setCatSkin(skin: CatSkinConfig): void {
+    this.activeCustomRig = skin.id === 'ggbond'
+      ? this.ggbondRig
+      : skin.id === 'naiwa'
+        ? this.naiwaRig
+        : null;
+    const isCustom = this.activeCustomRig !== null;
     this.applyContourGeometry(skin);
     const p = resolveFurPalette3D(skin, this.renderStyle);
     this.currentPalette = p;
     this.furSystem.applyPalette(p, skin.spots || []);
-    this.desk.setAccentColors(p.accent, p.accentRight);
+    const kbTheme = skin.id === 'ggbond' ? 'ggbond' : skin.id === 'naiwa' ? 'naiwa' : 'cat';
+    this.desk.rebuildBoard('65', isCustom ? 'user' : 'cat', kbTheme);
+    this.desk.setAccentColors(
+      skin.id === 'ggbond' ? '#ffe047' : skin.id === 'naiwa' ? '#6cc474' : p.accent,
+      skin.id === 'ggbond' ? '#ff7043' : skin.id === 'naiwa' ? '#f7cf46' : p.accentRight,
+    );
     this.desk.setStyle(this.renderStyle);
+
+    // 原画帧角色（猪猪侠 / 奶娃）模式下隐藏通用猫身/猫臂/猫耳/猫眼/猫爪，保留真实 3D 映射键盘
+    this.bodyMesh.visible = !isCustom;
+    for (const e of this.ears) e.group.visible = !isCustom;
+    for (const h of this.hindPaws) h.mesh.visible = !isCustom;
+    for (const a of this.arms) {
+      a.limb.fill.mesh.visible = !isCustom;
+      for (const cap of a.limb.caps) cap.visible = !isCustom;
+      a.paw.visible = !isCustom;
+      a.shoulderLocal.set(a.s * 0.54, 0.78, 0.22);
+    }
+    this.ggbondRig.setVisible(skin.id === 'ggbond');
+    this.naiwaRig.setVisible(skin.id === 'naiwa');
 
     this.toeMat.color.set(p.toe);
     this.whiskerMat.color.set(p.whisker);
@@ -2080,10 +2144,11 @@ export class CatEngine3D {
 
     const showNose = Boolean(p.nose) && this.currentContour.noseShape !== 'none';
     this.mouthEnabled = Boolean(p.mouth) && this.currentContour.mouthShape !== 'none';
-    this.faceGroup.visible = showNose || this.mouthEnabled;
-    this.noseMesh.visible = showNose;
-    this.mouthTube.mesh.visible = this.mouthEnabled;
-    this.blepMesh.visible = this.mouthEnabled && this.currentContour.mouthShape === 'blep';
+    this.faceGroup.visible = !isCustom && (showNose || this.mouthEnabled);
+    this.noseMesh.visible = !isCustom && showNose;
+    this.mouthTube.mesh.visible = !isCustom && this.mouthEnabled;
+    this.blepMesh.visible = !isCustom && this.mouthEnabled && this.currentContour.mouthShape === 'blep';
+    this.updateMouthTube(this.currentContour.mouthShape, this.currentContour.mouthScale, this.noseBaseY, this.currentContour.mouthOffsetY);
     if (p.nose) this.noseMat.color.set(p.nose);
     if (p.mouth) this.mouthMat.color.set(p.mouth);
     this.eyebrowMat.color.set(p.eyebrow || p.lid);
@@ -2132,17 +2197,19 @@ export class CatEngine3D {
     const ny = -((localY / height) * 2 - 1);
     this.raycaster.setFromCamera(new THREE.Vector2(nx, ny), this.camera);
 
-    if (this.peekAmt < 0.50) {
+    if (this.peekAmt < 0.50 && !this.activeCustomRig) {
       const tailHits = this.raycaster.intersectObjects(this.tailHitMeshes, false);
       if (tailHits.length > 0) return 'tail';
     }
 
-    const bodyHits = this.raycaster.intersectObjects(this.petMeshes, false);
+    const bodyHits = this.raycaster
+      .intersectObjects(this.petMeshes, false)
+      .filter((h) => h.object.visible);
     if (bodyHits.length > 0) {
       this.headMount.updateMatrixWorld(true);
       const localPt = bodyHits[0]!.point.clone();
       this.headMount.worldToLocal(localPt);
-      return localPt.y >= -0.05 ? 'head' : 'body';
+      return localPt.y >= (this.activeCustomRig ? -0.35 : -0.05) ? 'head' : 'body';
     }
 
     if (showKeymap && this.desk.deskGroup.visible) {
@@ -2176,7 +2243,7 @@ export class CatEngine3D {
     return this.desk.raycastKeycap(this.raycaster);
   }
 
-  private triggerKeyById(kuroKeyId: string, bubbleLabel?: string): void {
+  private triggerKeyById(kuroKeyId: string, bubbleLabel?: string, preferredHand?: 'left' | 'right'): void {
     const k = this.desk.getKeyById(kuroKeyId);
     if (!k) return;
     this.lastInput = this.elapsed;
@@ -2189,14 +2256,48 @@ export class CatEngine3D {
 
     this.strokes.push(this.elapsed);
 
-    const useTail = !this.isCross && (this.desk.isRightEdgeTailKey(k.spec.id) || k.spec.id === 'enter');
+    if (this.activeCustomRig) {
+      if (this.elapsed - this.rigComboAt < 1.85) {
+        this.rigCombo += 1;
+      } else {
+        this.rigCombo = 1;
+      }
+      this.rigComboAt = this.elapsed;
+      if (this.rigCombo === 4 || (this.rigCombo >= 8 && this.rigCombo % 8 === 0)) {
+        this.headMount.updateMatrixWorld(false);
+        for (let i = 0; i < 4; i++) {
+          const spPos = new THREE.Vector3(
+            (Math.random() - 0.5) * 0.78,
+            0.78 + (Math.random() - 0.5) * 0.22,
+            0.34,
+          ).applyMatrix4(this.headMount.matrixWorld);
+          this.spawnFx(
+            'sparkle',
+            spPos,
+            new THREE.Vector3((Math.random() - 0.5) * 0.42, 0.26 + Math.random() * 0.20, 0.04),
+            0.18,
+            0.68,
+          );
+        }
+      }
+    }
+
+    const useTail = !this.activeCustomRig && !this.isCross && (this.desk.isRightEdgeTailKey(k.spec.id) || k.spec.id === 'enter');
     if (useTail) {
       this.triggerTailKey(k.spec.id, bubbleLabel || k.spec.bubble || k.spec.label || k.spec.id);
       return;
     }
 
-    const mousingNow = this.isMousing();
-    const isLeftSideScreen = k.x < 0.05;
+    const mousingNow = this.activeCustomRig
+      ? this.isMousing() && this.elapsed - this.lastKey > 0.45
+      : this.isMousing();
+    const isLeftSideScreen = k.spec.id === 'space' && preferredHand
+      ? preferredHand === 'left'
+      : k.x < 0.05;
+    if (this.activeCustomRig) {
+      this.rigNewKeyPulse = true;
+      this.rigLastKeySide = isLeftSideScreen ? -1 : 1;
+    }
     const pawKey: 'L' | 'R' = mousingNow ? 'R' : isLeftSideScreen ? 'L' : 'R';
     const paw = this.paws[pawKey];
     paw.from.copy(paw.pos);
@@ -2204,7 +2305,10 @@ export class CatEngine3D {
     paw.t0 = this.elapsed;
     paw.lastActive = this.elapsed;
     const keyWorld = this.desk.keyTopWorld(k.spec.id, this.tmpV1);
-    paw.dur = clamp(paw.pos.distanceTo(keyWorld) * 0.085, 0.048, 0.095);
+    if (k.spec.id === 'space') {
+      keyWorld.x += paw.side * 0.18;
+    }
+    paw.dur = clamp(paw.pos.distanceTo(keyWorld) * 0.082, 0.045, 0.090);
     paw.down = true;
     this.desk.setKeyDown(k.spec.id, true);
 
@@ -2213,7 +2317,7 @@ export class CatEngine3D {
     if (this.showKeyBubbles) {
       this.spawnKeyPopup(k.spec.id, bubbleLabel || k.spec.bubble || k.spec.label || k.spec.id, paw.side);
     }
-    if (this.elapsed - this.lastNoteFxAt > 0.72) {
+    if (!this.activeCustomRig && this.elapsed - this.lastNoteFxAt > 0.72) {
       this.lastNoteFxAt = this.elapsed;
       this.headMount.updateMatrixWorld(false);
       const nPos = this.tmpFxPos.set(0.48, 0.34, 0.14).applyMatrix4(this.headMount.matrixWorld).clone();
@@ -2245,14 +2349,16 @@ export class CatEngine3D {
     if (acc !== this.currentAccessory) {
       this.currentAccessory = acc;
     }
-    const showCollar = acc !== 'none';
+    const isCustom = this.activeCustomRig !== null;
+    const showCollar = !isCustom && acc !== 'none';
     this.collarGroup.visible = showCollar;
-    this.bowtieGroup.visible = acc === 'bowtie';
-    this.bellGroup.visible = acc === 'fruitcap';
-    this.scarfGroup.visible = acc === 'scarf';
-    this.fruitcapGroup.visible = acc === 'fruitcap';
-    this.gradcapGroup.visible = acc === 'gradcap';
-    this.glassesGroup.visible = acc === 'glasses' || state.mood === 'thinking';
+    this.bowtieGroup.visible = acc === 'bowtie' && !isCustom;
+    this.bellGroup.visible = acc === 'fruitcap' && !isCustom;
+    this.scarfGroup.visible = acc === 'scarf' && !isCustom;
+    this.fruitcapGroup.visible = acc === 'fruitcap' && !isCustom;
+    this.gradcapGroup.visible = acc === 'gradcap' && !isCustom;
+    this.glassesGroup.visible = (acc === 'glasses' || state.mood === 'thinking') && !isCustom;
+    this.rigWorking = state.mood === 'working';
     if (showCollar) {
       this.collarMat.color.set(acc === 'scarf' ? '#c84d44' : '#2e6e54');
     }
@@ -2339,7 +2445,7 @@ export class CatEngine3D {
         this.lastWorkingKeyId = null;
       }
       const kuroId = resolveKuroKeyIdFromReadX(state.lastKey?.keyId, state.lastKey?.hand);
-      this.triggerKeyById(kuroId, state.lastKey?.label);
+      this.triggerKeyById(kuroId, state.lastKey?.label, state.lastKey?.hand);
     }
 
     // 同步松开的键
@@ -2416,7 +2522,7 @@ export class CatEngine3D {
   private spawnKeyPopup(keyId: string, label: string, side: -1 | 1): void {
     if (this.peekAmt > 0.35) return;
     const clean = label.length > 6 ? label.slice(0, 6) : label;
-    const { tex, aspect } = getPopupTexture(clean);
+    const { tex, aspect } = getPopupTexture(clean, this.activeCustomRig !== null);
     const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
     const sprite = new THREE.Sprite(mat);
     const baseH = 0.25;
@@ -2668,8 +2774,8 @@ export class CatEngine3D {
     if (carryingBanana) {
       this.bananaPropGroup.rotation.z = Math.sin(t * 5.2) * 0.08;
     }
-    this.sleepMaskGroup.visible = this.sleepAmt > 0.45;
-    this.sleepPillowMesh.visible = this.sleepAmt > 0.45 && showKeymap && peek < 0.35;
+    this.sleepMaskGroup.visible = !this.activeCustomRig && this.sleepAmt > 0.45;
+    this.sleepPillowMesh.visible = !this.activeCustomRig && this.sleepAmt > 0.45 && showKeymap && peek < 0.35;
 
     // 4) 脊柱倾仰、压扁与呼吸
     const mousing = this.isMousing();
@@ -2754,7 +2860,7 @@ export class CatEngine3D {
 
     const scruffSwingClamped = clamp(this.scruffSwing, -1.6, 1.6);
     for (const hp of this.hindPaws) {
-      hp.mesh.visible = peek < 0.30;
+      hp.mesh.visible = !this.activeCustomRig && peek < 0.30;
       hp.mesh.position.set(
         hp.baseX * (1 - scruff * 0.28) + scruff * scruffSwingClamped * 0.04,
         hp.baseY - scruff * 0.10 + Math.abs(scruffSwingClamped) * scruff * 0.015,
@@ -2850,35 +2956,42 @@ export class CatEngine3D {
     this.deformCatBody();
     this.placeHeadAndCollar();
 
-    const showHappyFace = !this.asleep && !this.isCross && this.waveGoal > 0.5 && this.yawnAmt <= 0.04;
-    if (this.yawnAmt > 0.04) {
-      this.yawnGroup.visible = true;
-      this.happyMouthMesh.visible = false;
-      const y = Math.min(1, this.yawnAmt);
-      this.yawnGroup.scale.set(0.45 + 0.55 * y, 0.14 + 0.86 * y, 1);
-      const showRestMouth = this.mouthEnabled && this.yawnAmt < 0.18;
-      this.mouthTube.mesh.visible = showRestMouth;
-      this.blepMesh.visible = showRestMouth && this.currentContour.mouthShape === 'blep';
-    } else if (showHappyFace) {
-      this.yawnGroup.visible = false;
-      this.happyMouthMesh.visible = true;
-      this.mouthTube.mesh.visible = false;
-      this.blepMesh.visible = false;
-    } else {
+    if (this.activeCustomRig) {
       this.yawnGroup.visible = false;
       this.happyMouthMesh.visible = false;
-      this.mouthTube.mesh.visible = this.mouthEnabled;
-      this.blepMesh.visible = this.mouthEnabled && this.currentContour.mouthShape === 'blep';
-    }
-    if (this.groomLickAmt > 0.08) {
-      this.lickTongueMesh.visible = true;
-      const ls = 0.4 + 0.65 * Math.min(1, this.groomLickAmt);
-      this.lickTongueMesh.scale.set(0.88 * ls, 1.08 * ls, 1);
-    } else {
       this.lickTongueMesh.visible = false;
-    }
-    if (this.noseMesh) {
-      this.noseMesh.position.y = this.noseBaseY + this.yawnAmt * 0.014;
+      this.faceGroup.visible = false;
+    } else {
+      const showHappyFace = !this.asleep && !this.isCross && this.waveGoal > 0.5 && this.yawnAmt <= 0.04;
+      if (this.yawnAmt > 0.04) {
+        this.yawnGroup.visible = true;
+        this.happyMouthMesh.visible = false;
+        const y = Math.min(1, this.yawnAmt);
+        this.yawnGroup.scale.set(0.45 + 0.55 * y, 0.14 + 0.86 * y, 1);
+        const showRestMouth = this.mouthEnabled && this.yawnAmt < 0.18;
+        this.mouthTube.mesh.visible = showRestMouth;
+        this.blepMesh.visible = showRestMouth && this.currentContour.mouthShape === 'blep';
+      } else if (showHappyFace) {
+        this.yawnGroup.visible = false;
+        this.happyMouthMesh.visible = true;
+        this.mouthTube.mesh.visible = false;
+        this.blepMesh.visible = false;
+      } else {
+        this.yawnGroup.visible = false;
+        this.happyMouthMesh.visible = false;
+        this.mouthTube.mesh.visible = this.mouthEnabled;
+        this.blepMesh.visible = this.mouthEnabled && this.currentContour.mouthShape === 'blep';
+      }
+      if (this.groomLickAmt > 0.08) {
+        this.lickTongueMesh.visible = true;
+        const ls = 0.4 + 0.65 * Math.min(1, this.groomLickAmt);
+        this.lickTongueMesh.scale.set(0.88 * ls, 1.08 * ls, 1);
+      } else {
+        this.lickTongueMesh.visible = false;
+      }
+      if (this.noseMesh) {
+        this.noseMesh.position.y = this.noseBaseY + this.yawnAmt * 0.014;
+      }
     }
 
     // ReadX 头戴配饰微动
@@ -2887,7 +3000,7 @@ export class CatEngine3D {
 
     // 5b) 电竞耳机弹簧滑落与呼吸 RGB 灯效
     const hsVal = clamp(this.sHeadset.step(this.headsetOn ? 1 : 0, dt), 0, 1.18);
-    if (hsVal > 0.015) {
+    if (hsVal > 0.015 && !this.activeCustomRig) {
       this.headsetGroup.visible = true;
       const settled = Math.min(1, hsVal);
       const dropOffset = (1 - settled) * 0.42;
@@ -2960,7 +3073,7 @@ export class CatEngine3D {
 
     const blushGoal = Math.max(
       this.waveGoal > 0.5 ? 0.55 : this.chinAmt > 0.22 ? 0.58 : petActive ? 0.46 : this.kneadAmt > 0.25 ? 0.36 : 0,
-      0,
+      this.currentContour.blushAlways ? 0.42 : 0,
     );
     this.blushMat.opacity += (blushGoal - this.blushMat.opacity) * approach(8, dt);
     if (this.blushMat.opacity < 0.004 && blushGoal === 0) this.blushMat.opacity = 0;
@@ -2971,6 +3084,14 @@ export class CatEngine3D {
     const shineAmt = pal?.eyeCatchlight ? 1.0 + sparkleBoost * 0.20 : Math.min(1.16, sparkleBoost * 1.25);
 
     for (const e of this.eyes) {
+      if (this.activeCustomRig) {
+        e.blush.visible = false;
+        e.mesh.visible = false;
+        e.closedArc.visible = false;
+        e.happyArc.visible = false;
+        e.squintSlit.visible = false;
+        continue;
+      }
       e.blush.visible = showBlush;
       e.mesh.visible = showOpenEye;
       e.closedArc.visible = !isSleep && isBlinkClosed;
@@ -3012,6 +3133,37 @@ export class CatEngine3D {
         e.mat.uniforms.uCurious!.value = Math.max(curious, scruff * 0.55);
         e.mat.uniforms.uShineAmt!.value = shineAmt;
       }
+    }
+
+    if (this.activeCustomRig) {
+      const comboAge = t - this.rigComboAt;
+      if (comboAge > 1.85) this.rigCombo = 0;
+      const comboOpacity = comboAge > 1.45 ? clamp(1 - (comboAge - 1.45) / 0.40, 0, 1) : 1;
+      const comboPop = Math.max(0, 1 - comboAge / 0.22);
+      this.activeCustomRig.updatePose({
+        dt,
+        elapsed: t,
+        gazeX,
+        gazeY,
+        blinkClose: Math.max(blinkClose, dozeClose),
+        isSleep,
+        isHappyArc,
+        isPetSquint,
+        isAngry: cross > 0.25,
+        isTyping: typingActive || this.prevActiveKeyIds.size > 0,
+        isWorking: this.rigWorking,
+        isNewKeyPulse: this.rigNewKeyPulse,
+        lastKeySide: this.rigLastKeySide,
+        scruffAmt: scruff,
+        bendX: this.bend.x,
+        bendZ: this.bend.z,
+        squash: this.bend.squash,
+        bellySwell: this.bend.bellySwell,
+        combo: this.rigCombo,
+        comboPop,
+        comboOpacity,
+      });
+      this.rigNewKeyPulse = false;
     }
 
     // 8) 优雅锥形 3D 猫尾（摆动 / 盘睡 / 伸懒腰 / 三拍摔尾）
@@ -3093,7 +3245,7 @@ export class CatEngine3D {
     this.tailTap.hover += (tailHoverTarget - this.tailTap.hover) * approach(34, dt);
 
     const fluffyMul = this.tailFluffy ? 1.38 : 1.0;
-    const showTail = peek < 0.50;
+    const showTail = peek < 0.50 && !this.activeCustomRig;
     this.tailLimb.fill.mesh.visible = showTail;
     for (const c of this.tailLimb.caps) c.visible = showTail;
     if (showTail) {
@@ -3144,8 +3296,16 @@ export class CatEngine3D {
           : 0;
       paw.tuckWeight += (wantTuck - paw.tuckWeight) * approach(wantTuck ? 6.5 : 20, dt);
 
-      this.tmpPawLocal.set(paw.side * 0.24, 0.16 - this.sleepAmt * 0.06, 0.54);
-      const tuckHome = this.attachLocal(this.tmpPawLocal, this.tmpV3);
+      let tuckHome: THREE.Vector3;
+      if (this.activeCustomRig && showKeymap && this.desk.deskGroup.visible && scruff < 0.08 && peek < 0.08) {
+        // 猪猪侠待机时双红手套自然轻搭在键盘基准键（D / K）上方，敲键时立即弹击目标键
+        tuckHome = this.desk.keyTopWorld(isLeft ? 'd' : 'k', this.tmpV3);
+        tuckHome.y += this.sleepAmt > 0.4 ? 0.012 : 0.055;
+        tuckHome.z -= 0.06;
+      } else {
+        this.tmpPawLocal.set(paw.side * 0.24, 0.16 - this.sleepAmt * 0.06, 0.54);
+        tuckHome = this.attachLocal(this.tmpPawLocal, this.tmpV3);
+      }
 
       if (activeForCarry) {
         // 搬运香蕉：双爪斜抱住大香蕉两端
@@ -3252,14 +3412,17 @@ export class CatEngine3D {
 
       if (activeForKey && paw.keyId) {
         const kt = this.desk.keyTopWorld(paw.keyId, this.tmpV1);
+        if (paw.keyId === 'space') {
+          kt.x += paw.side * 0.18;
+        }
         if (paw.down) {
           const u = clamp((t - paw.t0) / paw.dur, 0, 1);
           paw.pos.lerpVectors(paw.from, kt, smoothstep(0, 1, u));
-          paw.pos.y += Math.sin(u * Math.PI) * 0.22;
+          paw.pos.y += Math.sin(u * Math.PI) * (this.activeCustomRig ? 0.26 : 0.22);
           paw.spring.x.copy(paw.pos);
           paw.spring.v.set(0, 0, 0);
         } else {
-          const hover = this.tmpV2.set(kt.x, kt.y + 0.14, kt.z - 0.05);
+          const hover = this.tmpV2.set(kt.x, kt.y + (this.activeCustomRig ? 0.10 : 0.14), kt.z - 0.05);
           paw.pos.copy(paw.spring.step(hover, dt));
         }
         paw.last.copy(paw.pos);
@@ -3322,8 +3485,12 @@ export class CatEngine3D {
           );
         },
         (u) =>
-          mix(0.118, mix(0.082, 0.094, peek), smoothstep(0.0, 0.88, u)) *
-          mix(1.0, 0.76, tuck * (1 - u * 0.4)) *
+          mix(
+            this.activeCustomRig ? 0.145 : 0.118,
+            mix(this.activeCustomRig ? 0.096 : 0.082, 0.104, peek),
+            smoothstep(0.0, 0.88, u),
+          ) *
+          mix(1.0, this.activeCustomRig ? 0.90 : 0.76, tuck * (1 - u * 0.4)) *
           mix(1.0, 0.88, scruffBlend * (1 - u * 0.35)) *
           mix(1.0, 0.96, peek),
       );
@@ -3336,7 +3503,7 @@ export class CatEngine3D {
         mix(0.118, 0.112, scruffBlend) * pawScale,
       );
       const isWavingArm = arm.s > 0 && !carryingBanana && this.waveGoal > 0.5 && !this.paws.R.down;
-      arm.beans.visible = isWavingArm;
+      arm.beans.visible = isWavingArm && !this.activeCustomRig;
       if (isWavingArm) {
         arm.paw.rotation.x = -Math.PI * 0.48;
         arm.paw.rotation.y = 0;
@@ -3350,6 +3517,14 @@ export class CatEngine3D {
           (1 - scruffBlend * 0.65);
         arm.paw.rotation.z =
           peek > 0.01 ? peekEdgeSign * Math.PI * 0.5 * peek : baseRotZ * 0.72 * scruffBlend;
+      }
+      if (this.activeCustomRig) {
+        const glove = arm.s < 0 ? this.activeCustomRig.leftGlove : this.activeCustomRig.rightGlove;
+        glove.position.copy(arm.paw.position);
+        glove.rotation.copy(arm.paw.rotation);
+        if (!isWavingArm) {
+          glove.rotation.x += (pawTrack.down ? 0.24 : 0.08) * (1 - scruffBlend);
+        }
       }
     }
 
@@ -3449,6 +3624,8 @@ export class CatEngine3D {
     this.fxList.length = 0;
 
     this.desk.dispose();
+    this.ggbondRig.dispose();
+    this.naiwaRig.dispose();
     this.scene.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
       if (mesh.geometry) mesh.geometry.dispose();

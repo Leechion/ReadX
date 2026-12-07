@@ -9,7 +9,6 @@ import {
   type PetHostEvent,
   type PetNavigateTarget,
   type PetPeekEdge,
-  type PetRenderMode,
   type PetSettings,
   type PetSkinId,
 } from '@cbct/shared';
@@ -35,7 +34,6 @@ const VALID_WATER_INTERVALS = [0, 30, 45, 60];
 const DEFAULT_PET_SETTINGS: PetSettings = {
   enabled: true,
   skin: 'kuro',
-  renderMode: '3d',
   clickThrough: false,
   scale: 1,
   opacity: 1,
@@ -76,11 +74,7 @@ export function petWindowDimensions(scale: number): { width: number; height: num
 }
 
 export function normalizeSkin(skin: unknown): PetSkinId {
-  return skin === 'mochi' ? 'mochi' : 'kuro';
-}
-
-export function normalizeRenderMode(value: unknown): PetRenderMode {
-  return value === '2d' ? '2d' : '3d';
+  return skin === 'mochi' || skin === 'ggbond' || skin === 'naiwa' ? skin : 'kuro';
 }
 
 function nearestDisplayToPoint(
@@ -367,7 +361,6 @@ export class DesktopPet {
       ? normalizeWaterReminder(patch.waterReminderMin)
       : normalizeWaterReminder(prev.waterReminderMin);
     const skin = patch.skin !== undefined ? normalizeSkin(patch.skin) : prev.skin;
-    const renderMode = patch.renderMode !== undefined ? normalizeRenderMode(patch.renderMode) : normalizeRenderMode(prev.renderMode);
     const enabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled;
     const clickThrough = patch.clickThrough !== undefined ? Boolean(patch.clickThrough) : prev.clickThrough;
 
@@ -386,7 +379,6 @@ export class DesktopPet {
     this.settings = {
       enabled,
       skin,
-      renderMode,
       clickThrough,
       scale,
       opacity,
@@ -843,10 +835,8 @@ export class DesktopPet {
     const skinChoices: Array<{ label: string; value: PetSkinId }> = [
       { label: '墨墨（书房黑猫）', value: 'kuro' },
       { label: '团子（布偶奶猫）', value: 'mochi' },
-    ];
-    const renderModeChoices: Array<{ label: string; value: PetRenderMode }> = [
-      { label: '3D 立体模式（Three.js 引擎）', value: '3d' },
-      { label: '2D 经典模式（Canvas + 皮肤贴图）', value: '2d' },
+      { label: '猪猪侠（超人战衣）', value: 'ggbond' },
+      { label: '奶娃（呆萌黄宝）', value: 'naiwa' },
     ];
     const accessoryChoices: Array<{ label: string; value: PetAccessory }> = [
       { label: '墨绿书房领结', value: 'bowtie' },
@@ -876,7 +866,6 @@ export class DesktopPet {
     const currentOpacity = clampPetOpacity(this.settings.opacity);
     const currentAccessory = normalizeAccessory(this.settings.accessory);
     const currentWater = normalizeWaterReminder(this.settings.waterReminderMin);
-    const currentRenderMode = normalizeRenderMode(this.settings.renderMode);
 
     const menu = Menu.buildFromTemplate([
       {
@@ -940,7 +929,7 @@ export class DesktopPet {
       },
       { type: 'separator' },
       {
-        label: '小猫互动',
+        label: '桌宠互动',
         submenu: [
           { label: '摸摸头（呼噜呼噜）', click: () => this.triggerAction('pet') },
           { label: '哄它打盹午睡', click: () => this.triggerAction('nap') },
@@ -949,21 +938,12 @@ export class DesktopPet {
         ],
       },
       {
-        label: '小猫外观',
+        label: '桌宠外观',
         submenu: skinChoices.map((choice) => ({
           label: choice.label,
           type: 'radio' as const,
           checked: this.settings.skin === choice.value,
           click: () => this.updateSettings({ skin: choice.value }),
-        })),
-      },
-      {
-        label: '渲染模式',
-        submenu: renderModeChoices.map((choice) => ({
-          label: choice.label,
-          type: 'radio' as const,
-          checked: currentRenderMode === choice.value,
-          click: () => this.updateSettings({ renderMode: choice.value }),
         })),
       },
       {
@@ -1095,10 +1075,10 @@ export class DesktopPet {
     try {
       const rawText = fs.readFileSync(this.options.settingsFile, 'utf8').replace(/^\uFEFF/, '');
       const raw = JSON.parse(rawText) as Partial<PetSettings>;
+      const loadedSkin = normalizeSkin(raw.skin);
       return {
         enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PET_SETTINGS.enabled,
-        skin: normalizeSkin(raw.skin),
-        renderMode: normalizeRenderMode(raw.renderMode),
+        skin: loadedSkin,
         clickThrough: typeof raw.clickThrough === 'boolean' ? raw.clickThrough : DEFAULT_PET_SETTINGS.clickThrough,
         scale: clampPetScale(raw.scale),
         opacity: clampPetOpacity(raw.opacity),

@@ -726,10 +726,6 @@ export default function App() {
                 onToggle: (next) => {
                   void window.__READX_PET__?.updateSettings({ enabled: next }).then(setPetSettings);
                 },
-                renderMode: petSettings.renderMode === '2d' ? '2d' : '3d',
-                onRenderModeChange: (next) => {
-                  void window.__READX_PET__?.updateSettings({ renderMode: next }).then(setPetSettings);
-                },
               } : undefined}
             />
           </Suspense>

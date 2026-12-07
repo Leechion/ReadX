@@ -124,6 +124,8 @@ test('clampPetScale, petWindowDimensions, normalizeSkin and target validation wo
   assert.deepEqual(petMod.petWindowDimensions(1.2), { width: 230, height: 250 });
   assert.equal(petMod.normalizeSkin('qwen'), 'kuro');
   assert.equal(petMod.normalizeSkin('mochi'), 'mochi');
+  assert.equal(petMod.normalizeSkin('ggbond'), 'ggbond');
+  assert.equal(petMod.normalizeSkin('naiwa'), 'naiwa');
   assert.equal(petMod.normalizeSkin('unknown'), 'kuro');
 
   assert.equal(petMod.isValidPetNavigateTarget({ kind: 'screen', screen: 'latex' }), true);
@@ -136,9 +138,6 @@ test('clampPetScale, petWindowDimensions, normalizeSkin and target validation wo
   assert.equal(petMod.normalizeAccessory('gradcap'), 'gradcap');
   assert.equal(petMod.normalizeAccessory('fruitcap'), 'fruitcap');
   assert.equal(petMod.normalizeAccessory('unknown'), 'bowtie');
-  assert.equal(petMod.normalizeRenderMode('2d'), '2d');
-  assert.equal(petMod.normalizeRenderMode('3d'), '3d');
-  assert.equal(petMod.normalizeRenderMode('unknown'), '3d');
   assert.equal(petMod.normalizeWaterReminder(45), 45);
   assert.equal(petMod.normalizeWaterReminder(99), 0);
 });
@@ -164,10 +163,16 @@ test('DesktopPet persists settings and manages hook lifecycle cleanly', t => {
   assert.equal(pet.isEnabled(), true);
   assert.equal(stats().hookStarts, 1);
 
-  pet.updateSettings({ clickThrough: true, scale: 1.2, renderMode: '2d' });
+  pet.updateSettings({ clickThrough: true, scale: 1.2 });
   assert.equal(pet.getSettings().skin, 'kuro');
-  assert.equal(pet.getSettings().renderMode, '2d');
   assert.equal(pet.getSettings().clickThrough, true);
+
+  pet.updateSettings({ skin: 'ggbond' });
+  assert.equal(pet.getSettings().skin, 'ggbond');
+  pet.updateSettings({ skin: 'naiwa' });
+  assert.equal(pet.getSettings().skin, 'naiwa');
+  pet.updateSettings({ skin: 'kuro' });
+  assert.equal(pet.getSettings().skin, 'kuro');
 
   pet.showContextMenu();
   assert.equal(stats().menuPopups, 1);
@@ -181,7 +186,6 @@ test('DesktopPet persists settings and manages hook lifecycle cleanly', t => {
   assert.equal(stats().ipcListeners, 0);
   const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
   assert.equal(saved.skin, 'kuro');
-  assert.equal(saved.renderMode, '2d');
   assert.equal(saved.enabled, false);
   assert.equal(saved.showKeymap, true);
 });

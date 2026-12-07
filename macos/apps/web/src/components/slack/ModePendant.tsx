@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { STORAGE_KEYS } from '../../lib/storage';
+import { PENDANT_MASCOTS, usePendantMascot } from './pendantMascots';
 
 export type WorkspaceMode = 'research' | 'slack';
 
@@ -28,9 +29,29 @@ export function ModePendant({
   const next = mode === 'slack' ? 'research' : 'slack';
   const label = mode === 'slack' ? '点击挂件，拉幕返回科研界面' : '点击挂件，拉幕进入摸鱼界面';
   const [left, setLeft] = useState(initialLeft);
+  const [mascot, setMascot] = usePendantMascot();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const drag = useRef<{ pointerId: number; startX: number; startLeft: number } | null>(null);
   const leftRef = useRef(left);
   const moved = useRef(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDownOutside = (event: globalThis.PointerEvent) => {
+      if (rootRef.current && event.target instanceof Node && rootRef.current.contains(event.target)) return;
+      setMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDownOutside);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDownOutside);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
 
   useEffect(() => {
     const onResize = () => {
@@ -71,27 +92,65 @@ export function ModePendant({
     }
   };
 
+  const alignMenuLeft = typeof window !== 'undefined' && left < 120;
+
+  const onContextMenu = (event: MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    setMenuOpen((open) => !open);
+  };
+
   return (
-    <div className="mode-pendant" data-mode={mode} style={{ left }}>
+    <div ref={rootRef} className="mode-pendant" data-mode={mode} style={{ left }}>
       <div className="mode-pendant__swing">
         <button
           type="button"
           className="mode-pendant__handle"
           aria-label={label}
-          title={`${label}；按住可沿顶部拖动位置`}
+          title={`${label}；按住可沿顶部拖动，右键切换造型`}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
+          onContextMenu={onContextMenu}
           onClick={() => {
             if (moved.current) return;
+            setMenuOpen(false);
             onMode(next);
           }}
         >
-          <img src="/slack/qwen.png" alt="" draggable={false} />
+          <img src={mascot.src} alt="" draggable={false} />
         </button>
         {mode === 'slack' ? <span className="mode-pendant__tag">摸鱼中</span> : null}
       </div>
+      {menuOpen ? (
+        <div
+          className={`mode-pendant__menu${alignMenuLeft ? ' mode-pendant__menu--left' : ''}`}
+          role="menu"
+          aria-label="挂绳吉祥物造型"
+        >
+          <div className="mode-pendant__menu-title">挂绳造型</div>
+          {PENDANT_MASCOTS.map((option) => {
+            const active = option.id === mascot.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                className={`mode-pendant__menu-item${active ? ' is-active' : ''}`}
+                onClick={() => {
+                  setMascot(option.id);
+                  setMenuOpen(false);
+                }}
+              >
+                <img src={option.src} alt="" draggable={false} />
+                <span>{option.label}</span>
+                {active ? <span className="mode-pendant__menu-check" aria-hidden="true">✓</span> : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }

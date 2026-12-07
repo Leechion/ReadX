@@ -7,7 +7,7 @@ import {
   type KeyboardOrientation,
   type KeySpec,
 } from './keyboardLayout';
-import type { PetRenderKeyInfo } from './petCanvas';
+import type { PetRenderKeyInfo } from './petTypes';
 
 export class Spring1D {
   public x: number;
@@ -282,12 +282,29 @@ interface KeyAtlasData {
 const keyAtlasCache = new Map<string, KeyAtlasData>();
 const miscTextureCache = new Map<string, THREE.CanvasTexture>();
 
+export type KeyboardTheme = 'cat' | 'ggbond' | 'naiwa';
+
+const GGBOND_GOLD_KEYS = new Set(['tab', 'enter', 'left', 'right']);
+
+function isWarmHeroTheme(theme: KeyboardTheme): boolean {
+  return theme === 'ggbond' || theme === 'naiwa';
+}
+
+function resolveKeyAccent(spec: KeySpec, theme: KeyboardTheme): 'base' | 'mod' | 'orange' {
+  if (isWarmHeroTheme(theme)) {
+    if (GGBOND_GOLD_KEYS.has(spec.id)) return 'orange';
+    return spec.accent === 'mod' || spec.accent === 'orange' ? 'mod' : 'base';
+  }
+  return spec.accent === 'orange' ? 'orange' : spec.accent === 'mod' ? 'mod' : 'base';
+}
+
 function getKeycapAtlas(
   layoutId: KeyboardLayoutId,
   keys: readonly KeySpec[],
   rotated180: boolean,
+  theme: KeyboardTheme = 'cat',
 ): KeyAtlasData {
-  const cacheKey = `${layoutId}|${rotated180 ? 1 : 0}`;
+  const cacheKey = `${layoutId}|${rotated180 ? 1 : 0}|${theme}`;
   const cached = keyAtlasCache.get(cacheKey);
   if (cached) return cached;
 
@@ -301,8 +318,7 @@ function getKeycapAtlas(
   const unique: Array<{ key: string; label: string; accent: 'base' | 'mod' | 'orange' }> = [];
   const seen = new Set<string>();
   for (const spec of keys) {
-    const accent: 'base' | 'mod' | 'orange' =
-      spec.accent === 'orange' ? 'orange' : spec.accent === 'mod' ? 'mod' : 'base';
+    const accent = resolveKeyAccent(spec, theme);
     const label = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;
     const tk = `${label}|${accent}`;
     if (!seen.has(tk)) {
@@ -325,7 +341,8 @@ function getKeycapAtlas(
   c.width = atlasW;
   c.height = atlasH;
   const g = c.getContext('2d')!;
-  g.fillStyle = '#f9f8f3';
+  const warmHero = isWarmHeroTheme(theme);
+  g.fillStyle = warmHero ? '#faf6ee' : '#f9f8f3';
   g.fillRect(0, 0, atlasW, atlasH);
 
   const rects = new Map<string, [number, number, number, number]>();
@@ -339,13 +356,23 @@ function getKeycapAtlas(
     const ox = col * CELL;
     const oy = row * CELL;
 
-    g.fillStyle =
-      item.accent === 'orange' ? '#f2f7f3' : item.accent === 'mod' ? '#edf5ef' : '#ffffff';
+    if (warmHero) {
+      g.fillStyle =
+        item.accent === 'orange' ? '#f7c93e' : item.accent === 'mod' ? '#f3ece0' : '#faf7f0';
+    } else {
+      g.fillStyle =
+        item.accent === 'orange' ? '#f2f7f3' : item.accent === 'mod' ? '#edf5ef' : '#ffffff';
+    }
     g.fillRect(ox, oy, CELL, CELL);
 
     const grad = g.createLinearGradient(0, oy + PAD, 0, oy + CELL - PAD);
-    grad.addColorStop(0, 'rgba(255,255,255,0.35)');
-    grad.addColorStop(1, 'rgba(130,162,140,0.10)');
+    grad.addColorStop(0, 'rgba(255,255,255,0.38)');
+    grad.addColorStop(
+      1,
+      warmHero
+        ? (item.accent === 'orange' ? 'rgba(176,118,12,0.18)' : 'rgba(165,145,115,0.14)')
+        : 'rgba(130,162,140,0.10)',
+    );
     g.fillStyle = grad;
     g.fillRect(ox, oy, CELL, CELL);
 
@@ -356,7 +383,10 @@ function getKeycapAtlas(
       const len = item.label.length;
       const fontSize = len >= 4 ? 22 : len === 3 ? 26 : len === 2 ? 32 : 39;
       g.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
-      g.fillStyle = '#2d4539';
+      g.fillStyle =
+        warmHero
+          ? (item.accent === 'orange' ? '#4a2e06' : '#40342a')
+          : '#2d4539';
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText(item.label, 0, 1.5);
@@ -520,6 +550,9 @@ export class KeyboardAndMouse3D {
   private readonly sideColorBase = new THREE.Color('#c8d9cd');
   private readonly sideColorMod = new THREE.Color('#b8cdbf');
   private readonly sideColorOrange = new THREE.Color('#bfd4c5');
+  private readonly ggbondSideBase = new THREE.Color('#e6e2da');
+  private readonly ggbondSideMod = new THREE.Color('#dcd6ca');
+  private readonly ggbondSideGold = new THREE.Color('#d69f1e');
   private readonly whiteColor = new THREE.Color('#ffffff');
 
   private keys = new Map<string, KeyEntry3D>();
@@ -533,6 +566,7 @@ export class KeyboardAndMouse3D {
 
   private layoutId: KeyboardLayoutId = '65';
   private orientation: KeyboardOrientation = 'cat';
+  private theme: KeyboardTheme = 'cat';
   private hitColor = new THREE.Color('#d4f044');
   private rightBtnColor = new THREE.Color('#ff7b3b');
   private boardH = 0.115;
@@ -774,13 +808,18 @@ export class KeyboardAndMouse3D {
     this.mouseBodyMat.needsUpdate = true;
   }
 
-  public rebuildBoard(layoutId: KeyboardLayoutId, orientation: KeyboardOrientation): void {
-    if (this.sideInstanced && this.layoutId === layoutId && this.orientation === orientation) {
+  public rebuildBoard(
+    layoutId: KeyboardLayoutId,
+    orientation: KeyboardOrientation,
+    theme: KeyboardTheme = this.theme,
+  ): void {
+    if (this.sideInstanced && this.layoutId === layoutId && this.orientation === orientation && this.theme === theme) {
       return;
     }
 
     this.layoutId = layoutId;
     this.orientation = orientation;
+    this.theme = theme;
     this.keys.clear();
     this.keyByIndex = [];
     this.activeKeys.clear();
@@ -795,6 +834,7 @@ export class KeyboardAndMouse3D {
 
     const layout = getKeyboardLayout(layoutId);
     const isCatFacing = orientation === 'cat';
+    const isGgbond = isWarmHeroTheme(theme);
 
     this.mouseShape.rotation.y = -0.10;
     this.mouseLabelLMat.map = makeMouseLabelTexture('L', true);
@@ -805,14 +845,15 @@ export class KeyboardAndMouse3D {
     const U = 0.150;
     const CAP = U * 0.87;
     const W = layout.totalUnits * U + 0.16;
-    const D = layout.totalRows * U + 0.28;
-    const keyOffsetZ = 0.058;
+    const D = isGgbond ? layout.totalRows * U + 0.15 : layout.totalRows * U + 0.28;
+    const keyOffsetZ = isGgbond ? 0.0 : 0.058;
     this.boardWidth = W;
     this.boardH = 0.112;
     this.capH = 0.056;
 
-    this.boardGroup.position.set(0.18, 0.015, 1.06);
-    this.mouseHome.set(-1.22, 0.015, 0.96);
+    this.boardGroup.position.set(isGgbond ? 0.18 : 0.18, 0.015, isGgbond ? 0.96 : 1.06);
+    this.boardGroup.rotation.set(isGgbond ? 0.09 : 0.06, isGgbond ? -0.02 : -0.042, 0);
+    this.mouseHome.set(isGgbond ? -1.24 : -1.22, 0.015, isGgbond ? 0.92 : 0.96);
 
     const kbShadowGeo = new THREE.PlaneGeometry(W * 1.18, D * 1.38);
     const kbShadow = new THREE.Mesh(kbShadowGeo, this.kbShadowMat);
@@ -824,11 +865,19 @@ export class KeyboardAndMouse3D {
     const bezelGeo = makeRoundedSlabGeo(W - 0.016, D - 0.016, 0.014, 0.064, this.boardH - 0.008);
     const plateGeo = makeRoundedSlabGeo(W - 0.068, layout.totalRows * U + 0.05, 0.008, 0.044, this.boardH + 0.004);
     plateGeo.translate(0, 0, keyOffsetZ);
-    const chassisGeo = mergeStaticGeometries([
-      { geo: baseGeo, color: '#b4cebc' },
-      { geo: bezelGeo, color: '#dcebe0' },
-      { geo: plateGeo, color: '#c4dbca' },
-    ]);
+    const chassisGeo = mergeStaticGeometries(
+      isGgbond
+        ? [
+            { geo: baseGeo, color: '#1d2024' },
+            { geo: bezelGeo, color: '#f0c43c' },
+            { geo: plateGeo, color: '#ead27c' },
+          ]
+        : [
+            { geo: baseGeo, color: '#b4cebc' },
+            { geo: bezelGeo, color: '#dcebe0' },
+            { geo: plateGeo, color: '#c4dbca' },
+          ],
+    );
     baseGeo.dispose();
     bezelGeo.dispose();
     plateGeo.dispose();
@@ -837,50 +886,55 @@ export class KeyboardAndMouse3D {
     this.boardDisposables.push(chassisGeo);
     this.boardGroup.add(kbShadow, chassisMesh);
 
-    // 左上角深绿 OLED 状态屏（在朝向猫视角时位于左上方，即 x=+W*0.33, z=-D*0.38）
-    const oledGeo = new THREE.PlaneGeometry(0.42, 0.11);
-    oledGeo.rotateX(-Math.PI / 2);
-    const oledMat = new THREE.MeshBasicMaterial({ map: this.oledTex });
-    const oledMesh = new THREE.Mesh(oledGeo, oledMat);
-    oledMesh.position.set(isCatFacing ? W * 0.34 : -W * 0.34, this.boardH + 0.022, isCatFacing ? -D * 0.40 : -D * 0.40);
-    if (isCatFacing) oledMesh.rotation.y = Math.PI;
-    this.boardDisposables.push(oledGeo, oledMat);
-    this.boardGroup.add(oledMesh);
+    if (isGgbond) {
+      this.mugGroup = null;
+      this.steamPuffs = [];
+    } else {
+      // 左上角深绿 OLED 状态屏（在朝向猫视角时位于左上方，即 x=+W*0.33, z=-D*0.38）
+      const oledGeo = new THREE.PlaneGeometry(0.42, 0.11);
+      oledGeo.rotateX(-Math.PI / 2);
+      const oledMat = new THREE.MeshBasicMaterial({ map: this.oledTex });
+      const oledMesh = new THREE.Mesh(oledGeo, oledMat);
+      oledMesh.position.set(isCatFacing ? W * 0.34 : -W * 0.34, this.boardH + 0.022, -D * 0.40);
+      if (isCatFacing) oledMesh.rotation.y = Math.PI;
+      this.boardDisposables.push(oledGeo, oledMat);
+      this.boardGroup.add(oledMesh);
 
-    // 右上角热咖啡杯（在朝向猫视角时位于右上方 x=-W*0.36, z=-D*0.41）
-    this.mugGroup = new THREE.Group();
-    this.mugBaseY = this.boardH + 0.020;
-    this.mugGroup.position.set(isCatFacing ? -W * 0.37 : W * 0.37, this.mugBaseY, -D * 0.40);
-    const cupGeo = new THREE.CylinderGeometry(0.115, 0.095, 0.13, 18);
-    cupGeo.translate(0, 0.065, 0);
-    const cupMat = new THREE.MeshBasicMaterial({ color: '#f7efe4' });
-    const cupMesh = new THREE.Mesh(cupGeo, cupMat);
-    const coffeeGeo = new THREE.CircleGeometry(0.095, 16);
-    coffeeGeo.rotateX(-Math.PI / 2);
-    coffeeGeo.translate(0, 0.132, 0);
-    const coffeeMat = new THREE.MeshBasicMaterial({ color: '#9c6b45' });
-    const coffeeMesh = new THREE.Mesh(coffeeGeo, coffeeMat);
-    const handleGeo = new THREE.TorusGeometry(0.042, 0.013, 8, 14, Math.PI);
-    handleGeo.rotateZ(-Math.PI / 2);
-    handleGeo.translate(isCatFacing ? -0.112 : 0.112, 0.068, 0);
-    const handleMat = new THREE.MeshBasicMaterial({ color: '#2b332e' });
-    const handleMesh = new THREE.Mesh(handleGeo, handleMat);
-    this.mugGroup.add(cupMesh, coffeeMesh, handleMesh);
+      // 右上角热咖啡杯（在朝向猫视角时位于右上方 x=-W*0.36, z=-D*0.41）
+      this.mugGroup = new THREE.Group();
+      this.mugBaseY = this.boardH + 0.020;
+      this.mugGroup.position.set(isCatFacing ? -W * 0.37 : W * 0.37, this.mugBaseY, -D * 0.40);
+      const cupGeo = new THREE.CylinderGeometry(0.115, 0.095, 0.13, 18);
+      cupGeo.translate(0, 0.065, 0);
+      const cupMat = new THREE.MeshBasicMaterial({ color: '#f7efe4' });
+      const cupMesh = new THREE.Mesh(cupGeo, cupMat);
+      const coffeeGeo = new THREE.CircleGeometry(0.095, 16);
+      coffeeGeo.rotateX(-Math.PI / 2);
+      coffeeGeo.translate(0, 0.132, 0);
+      const coffeeMat = new THREE.MeshBasicMaterial({ color: '#9c6b45' });
+      const coffeeMesh = new THREE.Mesh(coffeeGeo, coffeeMat);
+      const handleGeo = new THREE.TorusGeometry(0.042, 0.013, 8, 14, Math.PI);
+      handleGeo.rotateZ(-Math.PI / 2);
+      handleGeo.translate(isCatFacing ? -0.112 : 0.112, 0.068, 0);
+      const handleMat = new THREE.MeshBasicMaterial({ color: '#2b332e' });
+      const handleMesh = new THREE.Mesh(handleGeo, handleMat);
+      this.mugGroup.add(cupMesh, coffeeMesh, handleMesh);
 
-    this.steamPuffs = [];
-    const steamMat = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.45, depthWrite: false });
-    const steamGeo = new THREE.SphereGeometry(0.022, 8, 8);
-    for (let sIdx = 0; sIdx < 3; sIdx++) {
-      const puff = new THREE.Mesh(steamGeo, steamMat);
-      puff.position.set((sIdx - 1) * 0.025, 0.16 + sIdx * 0.04, 0);
-      this.mugGroup.add(puff);
-      this.steamPuffs.push(puff);
+      this.steamPuffs = [];
+      const steamMat = new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.45, depthWrite: false });
+      const steamGeo = new THREE.SphereGeometry(0.022, 8, 8);
+      for (let sIdx = 0; sIdx < 3; sIdx++) {
+        const puff = new THREE.Mesh(steamGeo, steamMat);
+        puff.position.set((sIdx - 1) * 0.025, 0.16 + sIdx * 0.04, 0);
+        this.mugGroup.add(puff);
+        this.steamPuffs.push(puff);
+      }
+      this.boardDisposables.push(cupGeo, cupMat, coffeeGeo, coffeeMat, handleGeo, handleMat, steamGeo, steamMat);
+      this.boardGroup.add(this.mugGroup);
     }
-    this.boardDisposables.push(cupGeo, cupMat, coffeeGeo, coffeeMat, handleGeo, handleMat, steamGeo, steamMat);
-    this.boardGroup.add(this.mugGroup);
 
     const keyCount = layout.keys.length;
-    const atlas = getKeycapAtlas(layoutId, layout.keys, isCatFacing);
+    const atlas = getKeycapAtlas(layoutId, layout.keys, isCatFacing, theme);
 
     const sideInst = new THREE.InstancedMesh(this.capSideGeo, this.capSideMat, keyCount);
     sideInst.frustumCulled = false;
@@ -900,6 +954,10 @@ export class KeyboardAndMouse3D {
     topInst.frustumCulled = false;
     topInst.userData.petZone = 'desk';
     this.boardDisposables.push(topGeo, topMat);
+
+    const sideBase = isGgbond ? this.ggbondSideBase : this.sideColorBase;
+    const sideMod = isGgbond ? this.ggbondSideMod : this.sideColorMod;
+    const sideOrange = isGgbond ? this.ggbondSideGold : this.sideColorOrange;
 
     const baseY = this.boardH + 0.008;
     for (let i = 0; i < keyCount; i++) {
@@ -924,15 +982,10 @@ export class KeyboardAndMouse3D {
       sideInst.setMatrixAt(i, this.tmpMat);
       topInst.setMatrixAt(i, this.tmpMat);
 
-      const accent: 'base' | 'mod' | 'orange' =
-        spec.accent === 'orange' ? 'orange' : spec.accent === 'mod' ? 'mod' : 'base';
+      const accent = resolveKeyAccent(spec, theme);
       sideInst.setColorAt(
         i,
-        accent === 'orange'
-          ? this.sideColorOrange
-          : accent === 'mod'
-            ? this.sideColorMod
-            : this.sideColorBase,
+        accent === 'orange' ? sideOrange : accent === 'mod' ? sideMod : sideBase,
       );
 
       const legendText = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;

@@ -8,6 +8,7 @@ import { ProcessingPolicySettings } from './ProcessingPolicySettings';
 import { SyncSettingsPane } from './SyncSettingsDialog';
 import { Icon } from './ui/Icon';
 import { Button, Segmented } from './ui/Primitives';
+import { PENDANT_MASCOTS, usePendantMascot, type PendantMascotId } from './slack/pendantMascots';
 
 /**
  * 服务商预设：点一下即填好「渠道 + 地址 + 建议模型」，仍然只落一份配置。
@@ -130,8 +131,6 @@ export interface LauncherWheelProps {
 export interface DesktopPetProps {
   enabled: boolean;
   onToggle: (next: boolean) => void;
-  renderMode?: '3d' | '2d';
-  onRenderModeChange?: (next: '3d' | '2d') => void;
 }
 
 const SHORTCUTS: ReadonlyArray<{ keys: string[]; title: string; desc: string }> = [
@@ -164,6 +163,7 @@ export function AISettingsDialog({
   const [syncProvider, setSyncProvider] = useState<'folder' | 'jianguoyun'>('folder');
   const [settings, setSettings] = useState<AISettings | null>(null);
   const [ocrSettings, setOCRSettings] = useState<OCRSettings | null>(null);
+  const [pendantMascot, setPendantMascot] = usePendantMascot();
   const [ocrProvider, setOCRProvider] = useState<'paddle' | 'mineru'>('paddle');
   const [ocrToken, setOCRToken] = useState('');
   const [ocrBaseURL, setOCRBaseURL] = useState('');
@@ -1298,40 +1298,33 @@ export function AISettingsDialog({
                   </div>
                 ) : null}
                 {desktopPet ? (
-                  <>
-                    <div className="rx-setting-row">
-                      <div className="rx-setting-label">
-                        <strong>桌面科研伴侣</strong>
-                        <span>透明置顶书房小黑猫，支持拖入论文入库与后台翻译/编译进度提醒</span>
-                      </div>
-                      <Segmented<'on' | 'off'>
-                        ariaLabel="桌面科研伴侣"
-                        value={desktopPet.enabled ? 'on' : 'off'}
-                        onChange={(next) => desktopPet.onToggle(next === 'on')}
-                        options={[
-                          { value: 'on', label: '开启' },
-                          { value: 'off', label: '关闭' },
-                        ]}
-                      />
+                  <div className="rx-setting-row">
+                    <div className="rx-setting-label">
+                      <strong>桌面科研伴侣</strong>
+                      <span>透明置顶书房小黑猫，支持拖入论文入库与后台翻译/编译进度提醒</span>
                     </div>
-                    {desktopPet.enabled && desktopPet.onRenderModeChange ? (
-                      <div className="rx-setting-row">
-                        <div className="rx-setting-label">
-                          <strong>伴侣渲染模式</strong>
-                        </div>
-                        <Segmented<'3d' | '2d'>
-                          ariaLabel="伴侣渲染模式"
-                          value={desktopPet.renderMode === '2d' ? '2d' : '3d'}
-                          onChange={(next) => desktopPet.onRenderModeChange?.(next)}
-                          options={[
-                            { value: '3d', label: '3D 立体' },
-                            { value: '2d', label: '2D 经典' },
-                          ]}
-                        />
-                      </div>
-                    ) : null}
-                  </>
+                    <Segmented<'on' | 'off'>
+                      ariaLabel="桌面科研伴侣"
+                      value={desktopPet.enabled ? 'on' : 'off'}
+                      onChange={(next) => desktopPet.onToggle(next === 'on')}
+                      options={[
+                        { value: 'on', label: '开启' },
+                        { value: 'off', label: '关闭' },
+                      ]}
+                    />
+                  </div>
                 ) : null}
+                <div className="rx-setting-row">
+                  <div className="rx-setting-label">
+                    <strong>挂绳吉祥物</strong>
+                  </div>
+                  <Segmented<PendantMascotId>
+                    ariaLabel="挂绳吉祥物"
+                    value={pendantMascot.id}
+                    onChange={setPendantMascot}
+                    options={PENDANT_MASCOTS.map((item) => ({ value: item.id, label: item.label }))}
+                  />
+                </div>
               </div>
             </>
           ) : null}

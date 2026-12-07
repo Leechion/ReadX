@@ -13,7 +13,7 @@ import { api, type DocumentProcessingJob } from '../../api/client';
 import { STORAGE_KEYS } from '../../lib/storage';
 import { petAudio } from './petAudio';
 import { CatEngine3D } from './catEngine3d';
-import { ReadXPetRenderer, type PetRenderState } from './petCanvas';
+import type { PetRenderState } from './petTypes';
 import './pet.css';
 
 interface BubbleState {
@@ -26,7 +26,6 @@ interface BubbleState {
 const DEFAULT_SETTINGS: PetSettings = {
   enabled: true,
   skin: 'kuro',
-  renderMode: '3d',
   clickThrough: false,
   scale: 1,
   opacity: 1,
@@ -38,6 +37,16 @@ const DEFAULT_SETTINGS: PetSettings = {
   y: null,
   peekEdge: 'none',
 };
+
+function readInitialPetSettings(): PetSettings {
+  if (typeof window === 'undefined' || window.__READX_PET__) {
+    return DEFAULT_SETTINGS;
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawSkin = params.get('previewSkin');
+  const skin = rawSkin === 'mochi' || rawSkin === 'ggbond' || rawSkin === 'naiwa' || rawSkin === 'kuro' ? rawSkin : DEFAULT_SETTINGS.skin;
+  return { ...DEFAULT_SETTINGS, skin };
+}
 
 const PET_LINES = [
   '喵~ 拖入 PDF 或链接可直接入库',
@@ -106,12 +115,9 @@ function activeStageLabel(job: DocumentProcessingJob): string {
 export function PetStage() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engine3dRef = useRef<CatEngine3D | null>(null);
-  const renderer2dRef = useRef<ReadXPetRenderer | null>(null);
-  const activeRenderer = useCallback(() =>
-    engine3dRef.current ?? renderer2dRef.current, []);
+  const activeRenderer = useCallback(() => engine3dRef.current, []);
 
-  const [settings, setSettings] = useState<PetSettings>(DEFAULT_SETTINGS);
-  const [webglFailed, setWebglFailed] = useState(false);
+  const [settings, setSettings] = useState<PetSettings>(() => readInitialPetSettings());
   const [appState, setAppState] = useState<PetAppState>(() => ({ theme: readInitialTheme() }));
   const [bubble, setBubble] = useState<BubbleState | null>(null);
   const [dropHover, setDropHover] = useState(false);
@@ -134,8 +140,8 @@ export function PetStage() {
   const lastHostKeyAtRef = useRef(-10000);
 
   const renderStateRef = useRef<PetRenderState>({
-    skin: 'kuro',
-    accessory: 'bowtie',
+    skin: settings.skin,
+    accessory: settings.accessory ?? 'bowtie',
     mood: 'idle',
     theme: readInitialTheme(),
     peekEdge: 'none',
@@ -159,6 +165,7 @@ export function PetStage() {
 
   const lastActivityAtRef = useRef(performance.now());
   const jobMoodRef = useRef<PetMood>('idle');
+  const previewMoodRef = useRef<string | null>(null);
   const seenJobStatesRef = useRef<Map<string, string>>(new Map());
   const jobsBootstrappedRef = useRef(false);
   const prevFocusRunningRef = useRef(false);
@@ -375,10 +382,69 @@ export function PetStage() {
   useEffect(() => {
     document.title = 'ReadX · 桌面伴侣';
     document.documentElement.classList.add('readx-pet-window');
-    const bridge = window.__READX_PET__;
-    if (!bridge) return () => {
-      document.documentElement.classList.remove('readx-pet-window');
+
+    const onDomKeyDown = (event: KeyboardEvent) => {
+      if (performance.now() - lastHostKeyAtRef.current < 45) return;
+      if (event.repeat) return;
+      const spec = resolvePetKeyByDom(event.code, event.key);
+      const mods: string[] = [];
+      if (event.ctrlKey && spec.keyId !== 'ControlLeft') mods.push('Ctrl');
+      if (event.altKey && spec.keyId !== 'AltLeft') mods.push('Alt');
+      if (event.shiftKey && spec.keyId !== 'ShiftLeft') mods.push('Shift');
+      if (event.metaKey && spec.keyId !== 'MetaLeft') mods.push('Win');
+      recordKeyPress({ ...spec, mods: mods.length ? mods : undefined });
     };
+    const onDomKeyUp = (event: KeyboardEvent) => {
+      if (performance.now() - lastHostKeyAtRef.current < 45) return;
+      const spec = resolvePetKeyByDom(event.code, event.key);
+      recordKeyRelease(spec.keyId);
+    };
+    window.addEventListener('keydown', onDomKeyDown);
+    window.addEventListener('keyup', onDomKeyUp);
+
+    const bridge = window.__READX_PET__;
+    if (!bridge) {
+      let demoTimer: number | undefined;
+      const previewParams = new URLSearchParams(window.location.search);
+      const previewMood = previewParams.get('previewMood');
+      if (previewMood) {
+        previewMoodRef.current = previewMood;
+        updateMood(previewMood as PetMood);
+      }
+      if (previewParams.get('previewDemo') === '1') {
+        const demoKeys = ['KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyJ', 'KeyK', 'KeyL', 'Space', 'KeyW', 'KeyE'];
+        let demoIndex = 0;
+        demoTimer = window.setInterval(() => {
+          const keyId = demoKeys[demoIndex++ % demoKeys.length]!;
+          const spec = resolvePetKeyByDom(keyId, keyId.replace(/^Key/, '').slice(0, 1));
+          recordKeyPress(spec);
+          window.setTimeout(() => recordKeyRelease(spec.keyId), 130);
+        }, 190);
+      }
+      if (previewParams.get('previewCursor') === '1') {
+        const t0 = performance.now();
+        demoTimer = demoTimer ?? window.setInterval(() => {
+          const t = (performance.now() - t0) / 1000;
+          renderStateRef.current.cursor = {
+            x: 252 + Math.cos(t * 0.9) * 150,
+            y: 180 + Math.sin(t * 0.7) * 120,
+          };
+        }, 50);
+      }
+      const holdKey = previewParams.get('previewHold');
+      if (holdKey) {
+        for (const part of holdKey.split(',')) {
+          const spec = resolvePetKeyByDom(part, part.replace(/^Key/, '').slice(0, 1));
+          recordKeyPress(spec);
+        }
+      }
+      return () => {
+        if (demoTimer !== undefined) window.clearInterval(demoTimer);
+        window.removeEventListener('keydown', onDomKeyDown);
+        window.removeEventListener('keyup', onDomKeyUp);
+        document.documentElement.classList.remove('readx-pet-window');
+      };
+    }
 
     const applySettings = (loaded: PetSettings) => {
       setSettings(loaded);
@@ -441,22 +507,6 @@ export function PetStage() {
       }
     });
 
-    const onDomKeyDown = (event: KeyboardEvent) => {
-      if (performance.now() - lastHostKeyAtRef.current < 45) return;
-      if (event.repeat) return;
-      const spec = resolvePetKeyByDom(event.code, event.key);
-      const mods: string[] = [];
-      if (event.ctrlKey && spec.keyId !== 'ControlLeft') mods.push('Ctrl');
-      if (event.altKey && spec.keyId !== 'AltLeft') mods.push('Alt');
-      if (event.shiftKey && spec.keyId !== 'ShiftLeft') mods.push('Shift');
-      if (event.metaKey && spec.keyId !== 'MetaLeft') mods.push('Win');
-      recordKeyPress({ ...spec, mods: mods.length ? mods : undefined });
-    };
-    const onDomKeyUp = (event: KeyboardEvent) => {
-      if (performance.now() - lastHostKeyAtRef.current < 45) return;
-      const spec = resolvePetKeyByDom(event.code, event.key);
-      recordKeyRelease(spec.keyId);
-    };
     const onWindowBlur = () => {
       const active = dragRef.current;
       if (!active) return;
@@ -465,8 +515,6 @@ export function PetStage() {
       renderStateRef.current.dragging = false;
       if (active.moved) void window.__READX_PET__?.endDrag();
     };
-    window.addEventListener('keydown', onDomKeyDown);
-    window.addEventListener('keyup', onDomKeyUp);
     window.addEventListener('blur', onWindowBlur);
 
     bridge.ready();
@@ -587,6 +635,7 @@ export function PetStage() {
       const rs = renderStateRef.current;
       const nowPerf = performance.now();
       const idleMs = nowPerf - lastActivityAtRef.current;
+      if (previewMoodRef.current) return;
       if (rs.mood === 'petted' && nowPerf - rs.lastPetAt > 2000) {
         updateMood(jobMoodRef.current);
       } else if (rs.mood === 'angry' && nowPerf - rs.moodChangedAt > 4800) {
@@ -600,26 +649,16 @@ export function PetStage() {
     return () => window.clearInterval(id);
   }, [updateMood]);
 
-  const activeRenderMode = settings.renderMode === '2d' || webglFailed ? '2d' : '3d';
-
-  // 双渲染引擎循环（3D：Three.js 立体引擎 / 2D：Canvas 绘制 + 皮肤贴图；WebGL 不可用时自动降级 2D）
+  // 3D 渲染引擎循环（Three.js 立体引擎，含猫猫与猪猪侠专属 3D 形象与映射键盘）
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    if (activeRenderMode === '3d') {
-      try {
-        engine3dRef.current = new CatEngine3D(canvas);
-      } catch {
-        engine3dRef.current = null;
-        setWebglFailed(true);
-        if (!renderer2dRef.current) renderer2dRef.current = new ReadXPetRenderer();
-        return;
-      }
-    } else {
-      engine3dRef.current?.dispose();
+    try {
+      engine3dRef.current = new CatEngine3D(canvas);
+    } catch {
       engine3dRef.current = null;
-      if (!renderer2dRef.current) renderer2dRef.current = new ReadXPetRenderer();
+      return;
     }
 
     let rafId = 0;
@@ -668,27 +707,10 @@ export function PetStage() {
       lastDraw = now;
 
       const currentCanvas = canvasRef.current;
-      if (!currentCanvas) return;
+      if (!currentCanvas || !engine3dRef.current) return;
       const rectW = Math.max(1, currentCanvas.clientWidth);
       const rectH = Math.max(1, currentCanvas.clientHeight);
-
-      if (activeRenderMode === '3d' && engine3dRef.current) {
-        engine3dRef.current.render(rectW, rectH, rs, now);
-        return;
-      }
-
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const targetW = Math.round(rectW * dpr);
-      const targetH = Math.round(rectH * dpr);
-      if (currentCanvas.width !== targetW || currentCanvas.height !== targetH) {
-        currentCanvas.width = targetW;
-        currentCanvas.height = targetH;
-      }
-      const ctx = currentCanvas.getContext('2d');
-      if (!ctx || !renderer2dRef.current) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      renderer2dRef.current.render(ctx, rectW, rectH, rs, now);
+      engine3dRef.current.render(rectW, rectH, rs, now);
     };
 
     rafId = window.requestAnimationFrame(renderFrame);
@@ -697,7 +719,7 @@ export function PetStage() {
       engine3dRef.current?.dispose();
       engine3dRef.current = null;
     };
-  }, [activeRenderMode]);
+  }, []);
 
   const handlePointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
     if (event.button !== 0) return;
@@ -984,7 +1006,6 @@ export function PetStage() {
       ) : null}
 
       <canvas
-        key={activeRenderMode}
         ref={canvasRef}
         aria-label="ReadX 桌面伴侣"
         className={`readx-pet-canvas${hoverInteractive && (!settings.clickThrough || altHeld) ? ' is-grabbable' : ''}${dragging ? ' is-dragging' : ''}`}

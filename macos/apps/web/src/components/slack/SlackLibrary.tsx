@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getAsset } from './db';
+import { usePendantMascot } from './pendantMascots';
 import { formatSlackDuration, type SlackStatsWeek } from './stats';
 import type { SlackItem } from './types';
 
@@ -108,6 +109,7 @@ export function SlackLibrary({
 }) {
   const novels = items.filter((item) => item.kind === 'novel').length;
   const comics = items.filter((item) => item.kind === 'comic').length;
+  const [mascot] = usePendantMascot();
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -139,7 +141,7 @@ export function SlackLibrary({
               <button type="button" className="slack-empty__find" onClick={onFind}>去找书 →</button>
             </div>
           </div>
-          <img src="/slack/qwen.png" alt="" />
+          <img src={mascot.src} alt="" />
         </div>
       ) : (
         <>

@@ -258,8 +258,7 @@ export interface DesktopLauncherBridge {
   onNavigate(callback: (target: LauncherTarget) => void): () => void;
 }
 
-export type PetSkinId = 'kuro' | 'mochi';
-export type PetRenderMode = '3d' | '2d';
+export type PetSkinId = 'kuro' | 'mochi' | 'ggbond' | 'naiwa';
 export type PetAccessory = 'bowtie' | 'fruitcap' | 'gradcap' | 'glasses' | 'scarf' | 'none';
 export type PetMood =
   | 'idle'
@@ -284,7 +283,6 @@ export type PetActionCommand =
 export interface PetSettings {
   enabled: boolean;
   skin: PetSkinId;
-  renderMode?: PetRenderMode;
   clickThrough: boolean;
   scale: number;
   opacity?: number;

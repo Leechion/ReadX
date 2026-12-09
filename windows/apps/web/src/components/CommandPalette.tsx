@@ -3,7 +3,7 @@ import type { DocumentSummary } from '@cbct/shared';
 import { AppDialog } from './AppDialog';
 import { RAIL_ITEMS, type ScreenId } from './ActivityRail';
 import { Icon } from './ui/Icon';
-import type { ThemeChoice } from '../hooks/useTheme';
+import type { SkinChoice, ThemeChoice } from '../hooks/useTheme';
 
 interface PaletteAction {
   id: string;
@@ -23,6 +23,7 @@ export function CommandPalette({
   onSettings,
   onOpenOnboarding,
   onThemeChange,
+  onSkinChange,
 }: {
   open: boolean;
   onClose: () => void;
@@ -33,6 +34,7 @@ export function CommandPalette({
   onSettings: () => void;
   onOpenOnboarding?: () => void;
   onThemeChange: (next: ThemeChoice) => void;
+  onSkinChange: (next: SkinChoice) => void;
 }) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -68,6 +70,9 @@ export function CommandPalette({
       { id: 'theme-dark', group: '主题', label: '切换主题：深色', onSelect: () => { onThemeChange('dark'); onClose(); } },
       { id: 'theme-paper', group: '主题', label: '切换主题：纸张', onSelect: () => { onThemeChange('paper'); onClose(); } },
       { id: 'theme-system', group: '主题', label: '切换主题：跟随系统', onSelect: () => { onThemeChange('system'); onClose(); } },
+      { id: 'skin-none', group: '主题', label: '角色主题：默认', onSelect: () => { onSkinChange('none'); onClose(); } },
+      { id: 'skin-naiwa', group: '主题', label: '角色主题：奶娃', onSelect: () => { onSkinChange('naiwa'); onClose(); } },
+      { id: 'skin-ggbond', group: '主题', label: '角色主题：猪猪侠', onSelect: () => { onSkinChange('ggbond'); onClose(); } },
     );
 
     const matchedDocs = q
@@ -86,7 +91,7 @@ export function CommandPalette({
 
     if (!q) return list;
     return list.filter((item) => `${item.group} ${item.label} ${item.meta ?? ''}`.toLowerCase().includes(q));
-  }, [documents, onClose, onImport, onOpenDocument, onOpenOnboarding, onScreen, onSettings, onThemeChange, query]);
+  }, [documents, onClose, onImport, onOpenDocument, onOpenOnboarding, onScreen, onSettings, onSkinChange, onThemeChange, query]);
 
   useEffect(() => {
     setCursor(0);

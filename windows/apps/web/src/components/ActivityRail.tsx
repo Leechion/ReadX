@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon, type IconName } from './ui/Icon';
 import { ProgressRing } from './ui/Primitives';
-import type { ThemeChoice } from '../hooks/useTheme';
+import { SkinMascot } from './skin/SkinMascot';
+import type { SkinChoice, ThemeChoice } from '../hooks/useTheme';
 
 export type ScreenId =
   | 'library'
@@ -38,6 +39,12 @@ const THEME_LABELS: Record<ThemeChoice, string> = {
   system: '跟随系统',
 };
 
+const SKIN_LABELS: Record<SkinChoice, string> = {
+  none: '默认',
+  naiwa: '奶娃',
+  ggbond: '猪猪侠',
+};
+
 export function ActivityRail({
   screen,
   onScreen,
@@ -47,6 +54,8 @@ export function ActivityRail({
   onToggleCommandPalette,
   theme,
   onThemeChange,
+  skin,
+  onSkinChange,
   connected,
   activeJobCount = 0,
   onOpenJobs,
@@ -59,11 +68,14 @@ export function ActivityRail({
   onToggleCommandPalette?: () => void;
   theme: ThemeChoice;
   onThemeChange: (next: ThemeChoice) => void;
+  skin: SkinChoice;
+  onSkinChange: (next: SkinChoice) => void;
   connected: boolean;
   activeJobCount?: number;
   onOpenJobs?: () => void;
 }) {
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [cheer, setCheer] = useState(0);
   const themeMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -124,6 +136,18 @@ export function ActivityRail({
       })}
 
       <div className="rx-rail-spacer" />
+
+      {skin !== 'none' ? (
+        <button
+          type="button"
+          className="rx-rail-nav rx-rail-skin"
+          onClick={() => setCheer((n) => n + 1)}
+          aria-label={`${SKIN_LABELS[skin]}角色形象，点击打招呼`}
+        >
+          <SkinMascot skin={skin} size={34} cheer={cheer} />
+          <span className="rx-tip">{SKIN_LABELS[skin]} · 点我打招呼</span>
+        </button>
+      ) : null}
 
       {onToggleCommandPalette ? (
         <button
@@ -188,6 +212,24 @@ export function ActivityRail({
                 <Icon name={item === 'dark' ? 'moon' : item === 'system' ? 'sliders' : 'sun'} size={14} />
                 <span className="flex-1">{THEME_LABELS[item]}</span>
                 {theme === item ? <Icon name="check" size={14} /> : null}
+              </button>
+            ))}
+            <div className="rx-menu-group">角色主题</div>
+            {(['none', 'naiwa', 'ggbond'] as const).map((item) => (
+              <button
+                key={item}
+                type="button"
+                role="menuitemradio"
+                aria-checked={skin === item}
+                className="rx-menu-item"
+                onClick={() => {
+                  onSkinChange(item);
+                  setThemeMenuOpen(false);
+                }}
+              >
+                {item === 'none' ? <Icon name="star" size={14} /> : <SkinMascot skin={item} size={20} animate={false} />}
+                <span className="flex-1">{SKIN_LABELS[item]}</span>
+                {skin === item ? <Icon name="check" size={14} /> : null}
               </button>
             ))}
           </div>

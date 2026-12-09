@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { STORAGE_KEYS } from '../../lib/storage';
+import { SkinMascot } from '../skin/SkinMascot';
 import { PENDANT_MASCOTS, usePendantMascot } from './pendantMascots';
 
 export type WorkspaceMode = 'research' | 'slack';
@@ -118,7 +119,13 @@ export function ModePendant({
             onMode(next);
           }}
         >
-          <img src={mascot.src} alt="" draggable={false} />
+          {mascot.src ? <img src={mascot.src} alt="" draggable={false} /> : null}
+          {mascot.sprite ? (
+            <>
+              <span className="mode-pendant__cord" aria-hidden="true" />
+              <SkinMascot skin={mascot.sprite} size={64} />
+            </>
+          ) : null}
         </button>
         {mode === 'slack' ? <span className="mode-pendant__tag">摸鱼中</span> : null}
       </div>
@@ -143,7 +150,8 @@ export function ModePendant({
                   setMenuOpen(false);
                 }}
               >
-                <img src={option.src} alt="" draggable={false} />
+                {option.src ? <img src={option.src} alt="" draggable={false} /> : null}
+                {option.sprite ? <SkinMascot skin={option.sprite} size={30} animate={false} /> : null}
                 <span>{option.label}</span>
                 {active ? <span className="mode-pendant__menu-check" aria-hidden="true">✓</span> : null}
               </button>

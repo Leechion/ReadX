@@ -532,6 +532,8 @@ export default function App() {
               onToggleCommandPalette={() => setCommandOpen(true)}
               theme={theme.choice}
               onThemeChange={theme.setTheme}
+              skin={theme.skin}
+              onSkinChange={theme.setSkin}
               connected={phase.kind === 'ready'}
               activeJobCount={activeJobCount}
               onOpenJobs={() => {
@@ -576,6 +578,7 @@ export default function App() {
                   onTrashEmptied={() => { setSelectedId(null); reload(); }}
                   onReload={reload}
                   onOpenAtPage={openSearchHit}
+                  skin={theme.skin}
                 />
               ) : screen === 'presentation' ? (
                 <PresentationWorkspace documents={launcherDocuments} onBack={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null} />
@@ -712,6 +715,8 @@ export default function App() {
               appearance={{
                 theme: theme.choice,
                 onThemeChange: theme.setTheme,
+                skin: theme.skin,
+                onSkinChange: theme.setSkin,
                 density: theme.density,
                 readingFont: theme.readingFont,
                 readingSize: theme.readingSize,
@@ -744,6 +749,7 @@ export default function App() {
               setOnboardingReopenNonce((n) => n + 1);
             }}
             onThemeChange={theme.setTheme}
+            onSkinChange={theme.setSkin}
           />
         ) : null}
         {!popupTarget && phase.kind === 'ready' ? (

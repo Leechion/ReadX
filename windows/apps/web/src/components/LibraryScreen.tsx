@@ -22,6 +22,8 @@ import { GlossaryDialog } from './GlossaryDialog';
 import { DailyRecommendations } from './DailyRecommendations';
 import { ResizeHandle } from './ResizeHandle';
 import { Icon } from './ui/Icon';
+import { SkinMascot } from './skin/SkinMascot';
+import type { SkinChoice } from '../hooks/useTheme';
 import { Button, Chip, EmptyState, IconButton, ProgressBar, SearchInput, Segmented, Skeleton, Tabs } from './ui/Primitives';
 import { STORAGE_KEYS } from '../lib/storage';
 import { AppDialog } from './AppDialog';
@@ -168,6 +170,7 @@ interface Props {
   onTrashEmptied: () => void;
   onReload: () => void;
   onOpenAtPage: (key: string, page: number, query: string) => void;
+  skin: SkinChoice;
 }
 
 export function LibraryScreen({
@@ -187,6 +190,7 @@ export function LibraryScreen({
   onTrashEmptied,
   onReload,
   onOpenAtPage,
+  skin,
 }: Props) {
   const [emptyTrashKeys, setEmptyTrashKeys] = useState<string[] | null>(null);
   const [input, setInput] = useState(filters.q);
@@ -201,6 +205,7 @@ export function LibraryScreen({
   const [duplicates, setDuplicates] = useState<{ primaryKey: string; keys: string[] }[]>([]);
   const [collapsed, setCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1100);
   const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
+  const [cheer, setCheer] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(() => readInspectorPanel().open);
   const [inspectorWidth, setInspectorWidth] = useState(() => readInspectorPanel().width);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('discover');
@@ -572,6 +577,18 @@ export function LibraryScreen({
         </div>
 
         {managingCategories ? <CategoryManager meta={meta} onDone={() => setManagingCategories(false)} /> : null}
+
+        {skin !== 'none' ? (
+          <button
+            type="button"
+            className="rx-ctx-skin"
+            onClick={() => setCheer((n) => n + 1)}
+            aria-label="角色形象，点击打招呼"
+            title="点我打个招呼"
+          >
+            <SkinMascot skin={skin} size={128} cheer={cheer} />
+          </button>
+        ) : null}
 
         <div className="rx-ctx-foot">
           <button type="button" className="rx-ctx-item" onClick={onOpenImport}>

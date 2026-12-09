@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, type AISettings, type CodexModel, type OCRSettings, type WorkflowAISettingInput, type WorkflowKind } from '../api/client';
-import type { InterfaceDensity, ReadingFont, ThemeChoice } from '../hooks/useTheme';
+import type { InterfaceDensity, ReadingFont, SkinChoice, ThemeChoice } from '../hooks/useTheme';
 import { reasoningOptionsForSelection } from './AIModelControls';
 import { ProviderLogo } from './providerLogos';
 import { AppDialog } from './AppDialog';
@@ -117,6 +117,8 @@ export type SettingsTab = 'ai' | 'sync' | 'policy' | 'appearance' | 'shortcuts';
 export interface AppearanceProps {
   theme: ThemeChoice;
   onThemeChange: (next: ThemeChoice) => void;
+  skin: SkinChoice;
+  onSkinChange: (next: SkinChoice) => void;
   density: InterfaceDensity;
   readingFont: ReadingFont;
   readingSize: number;
@@ -1229,6 +1231,22 @@ export function AISettingsDialog({
                       { value: 'light', label: '浅色' },
                       { value: 'paper', label: '纸质' },
                       { value: 'dark', label: '深色' },
+                    ]}
+                  />
+                </div>
+                <div className="rx-setting-row">
+                  <div className="rx-setting-label">
+                    <strong>角色主题</strong>
+                    <span>叠加在明暗主题之上的角色配色，奶娃与猪猪侠（2008 初代造型）</span>
+                  </div>
+                  <Segmented<SkinChoice>
+                    ariaLabel="角色主题"
+                    value={appearance?.skin ?? 'none'}
+                    onChange={(next) => appearance?.onSkinChange(next)}
+                    options={[
+                      { value: 'none', label: '默认' },
+                      { value: 'naiwa', label: '奶娃' },
+                      { value: 'ggbond', label: '猪猪侠' },
                     ]}
                   />
                 </div>

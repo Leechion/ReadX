@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getAsset } from './db';
 import { usePendantMascot } from './pendantMascots';
+import { SkinMascot } from '../skin/SkinMascot';
 import { formatSlackDuration, type SlackStatsWeek } from './stats';
 import type { SlackItem } from './types';
 
@@ -141,7 +142,8 @@ export function SlackLibrary({
               <button type="button" className="slack-empty__find" onClick={onFind}>去找书 →</button>
             </div>
           </div>
-          <img src={mascot.src} alt="" />
+          {mascot.src ? <img src={mascot.src} alt="" /> : null}
+          {mascot.sprite ? <SkinMascot skin={mascot.sprite} size={120} /> : null}
         </div>
       ) : (
         <>

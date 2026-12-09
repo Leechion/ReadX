@@ -870,6 +870,14 @@ textarea.rx-field-control {
   background: var(--color-surface-hover);
   color: var(--color-ink);
 }
+.rx-menu-group {
+  margin: 6px 4px 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--color-line);
+  color: var(--color-ink-faint);
+  font-size: var(--text-2xs);
+  letter-spacing: .04em;
+}
 
 .rx-menu-btn {
   display: inline-flex;

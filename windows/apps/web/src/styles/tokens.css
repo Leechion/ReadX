@@ -250,6 +250,259 @@
   :root[data-reading='serif'] {
     --reading-font: var(--font-reading);
   }
+
+  /* ========================================================================
+     角色皮肤 — 与 data-theme 正交叠加，只覆盖色板与圆角，不改结构。
+     奶娃：奶油黄身体 + 草绿眼睛；猪猪侠（2008 初代）：中国红战袍 + 金黄饰件 + 粉肤色。
+     ======================================================================== */
+
+  :root[data-skin='naiwa'] {
+    --color-canvas: #FFFAEA;
+    --color-surface: #FFFDF5;
+    --color-surface-raised: #FFFFFF;
+    --color-surface-sunk: #FBF2D6;
+    --color-surface-hover: #FDF6E0;
+    --color-sheet: #FFFDF5;
+    --color-line: #F0E2B4;
+    --color-line-strong: #E0CB8E;
+
+    --color-ink: #33291A;
+    --color-ink-soft: #5E5036;
+    --color-ink-faint: #7A6A4B;
+    --color-ink-muted: #7A6A4B;
+
+    --color-accent: #9E6300;
+    --color-accent-hover: #845300;
+    --color-accent-soft: #FFE9A8;
+    --color-on-accent: #FFFFFF;
+
+    --color-good: #5E8F2E;
+    --color-warn: #B26B00;
+    --color-bad: #B5422E;
+    --color-info: #3F7A6B;
+
+    --color-entity-1: #9E6300;
+    --color-entity-2: #5E8F2E;
+    --color-entity-3: #C0563A;
+    --color-entity-4: #7A6A4B;
+    --color-stage: #1B170E;
+
+    --cover-1: #FFE9A8;
+    --cover-1-ink: #4A3200;
+    --cover-2: #E4F0CF;
+    --cover-2-ink: #2F4A14;
+    --cover-3: #FFE2C9;
+    --cover-3-ink: #6B3A1E;
+    --cover-4: #C98A12;
+    --cover-4-ink: #FFF8E3;
+
+    --elev-1: 0 1px 2px rgb(90 60 10 / .08);
+    --elev-2: 0 4px 16px -4px rgb(90 60 10 / .16), 0 0 0 1px var(--color-line);
+    --elev-3: 0 24px 48px -16px rgb(90 60 10 / .3), 0 0 0 1px var(--color-line);
+
+    --radius-md: 10px;
+    --radius-lg: 16px;
+    --radius-xl: 22px;
+    --radius-card: 16px;
+  }
+
+  :root[data-skin='naiwa'][data-theme='dark'] {
+    --color-canvas: #16130B;
+    --color-surface: #1E1A10;
+    --color-surface-raised: #262113;
+    --color-surface-sunk: #100E08;
+    --color-surface-hover: #262113;
+    --color-sheet: #1E1A10;
+    --color-line: #2F2817;
+    --color-line-strong: #473C22;
+
+    --color-ink: #F6ECD2;
+    --color-ink-soft: #D6C79E;
+    --color-ink-faint: #A69670;
+    --color-ink-muted: #A69670;
+
+    --color-accent: #FFD04D;
+    --color-accent-hover: #FFDD7A;
+    --color-accent-soft: #3A2F12;
+    --color-on-accent: #2E2200;
+
+    --color-good: #9CCB5A;
+    --color-warn: #E8B04A;
+    --color-bad: #E8836A;
+    --color-info: #7FC3B0;
+
+    --color-entity-1: #FFD04D;
+    --color-entity-2: #9CCB5A;
+    --color-entity-3: #E8836A;
+    --color-entity-4: #B7A77F;
+
+    --cover-1: #3A2F12;
+    --cover-1-ink: #F6E7B8;
+    --cover-2: #263315;
+    --cover-2-ink: #DDEBBF;
+    --cover-3: #3D2416;
+    --cover-3-ink: #F6D9C4;
+    --cover-4: #8A6210;
+    --cover-4-ink: #FFF8E3;
+
+    --elev-1: 0 0 0 1px var(--color-line);
+    --elev-2: 0 6px 20px -6px rgb(0 0 0 / .55), 0 0 0 1px var(--color-line-strong);
+    --elev-3: 0 28px 56px -16px rgb(0 0 0 / .65), 0 0 0 1px var(--color-line-strong);
+  }
+
+  :root[data-skin='naiwa'][data-theme='paper'] {
+    --color-canvas: #F8EFD6;
+    --color-surface: #FDF7E6;
+    --color-surface-raised: #FFFBEF;
+    --color-surface-sunk: #F1E5C8;
+    --color-surface-hover: #F7EED7;
+    --color-sheet: #FFFBEF;
+    --color-line: #E6D7AE;
+    --color-line-strong: #D3BF8A;
+
+    --color-ink: #33291A;
+    --color-ink-soft: #5E5036;
+    --color-ink-faint: #7A6A4B;
+    --color-ink-muted: #7A6A4B;
+
+    --color-accent: #965F00;
+    --color-accent-hover: #7D4F00;
+    --color-accent-soft: #F7E3A1;
+    --color-on-accent: #FFFFFF;
+
+    --cover-1: #F7E3A1;
+    --cover-1-ink: #4A3200;
+    --cover-2: #E3EBC8;
+    --cover-2-ink: #2F4A14;
+    --cover-3: #F6DCC2;
+    --cover-3-ink: #6B3A1E;
+    --cover-4: #B57E10;
+    --cover-4-ink: #FFF8E3;
+  }
+
+  :root[data-skin='ggbond'] {
+    --color-canvas: #FCF3EE;
+    --color-surface: #FFF8F4;
+    --color-surface-raised: #FFFFFF;
+    --color-surface-sunk: #F7E7DF;
+    --color-surface-hover: #FBEDE6;
+    --color-sheet: #FFF8F4;
+    --color-line: #EDD6CB;
+    --color-line-strong: #DDBBA9;
+
+    --color-ink: #2E1614;
+    --color-ink-soft: #5C3A34;
+    --color-ink-faint: #7A554D;
+    --color-ink-muted: #7A554D;
+
+    --color-accent: #C8102E;
+    --color-accent-hover: #A60D26;
+    --color-accent-soft: #FBE1DC;
+    --color-on-accent: #FFFFFF;
+
+    --color-good: #2F7A5B;
+    --color-warn: #A87400;
+    --color-bad: #8E1D2B;
+    --color-info: #2F6690;
+
+    --color-entity-1: #C8102E;
+    --color-entity-2: #A87400;
+    --color-entity-3: #2F6690;
+    --color-entity-4: #8A4B3C;
+    --color-stage: #1F100E;
+
+    --cover-1: #FBE1DC;
+    --cover-1-ink: #6B0F1D;
+    --cover-2: #FFEFC2;
+    --cover-2-ink: #5C3D00;
+    --cover-3: #FAD9C6;
+    --cover-3-ink: #5C2E1E;
+    --cover-4: #B5121B;
+    --cover-4-ink: #FFF3E6;
+
+    --elev-1: 0 1px 2px rgb(70 15 15 / .08);
+    --elev-2: 0 4px 16px -4px rgb(70 15 15 / .16), 0 0 0 1px var(--color-line);
+    --elev-3: 0 24px 48px -16px rgb(70 15 15 / .3), 0 0 0 1px var(--color-line);
+
+    --radius-md: 9px;
+    --radius-lg: 14px;
+    --radius-xl: 18px;
+    --radius-card: 14px;
+  }
+
+  :root[data-skin='ggbond'][data-theme='dark'] {
+    --color-canvas: #170D0B;
+    --color-surface: #20120F;
+    --color-surface-raised: #291713;
+    --color-surface-sunk: #0F0807;
+    --color-surface-hover: #291713;
+    --color-sheet: #20120F;
+    --color-line: #3A211C;
+    --color-line-strong: #56302A;
+
+    --color-ink: #F8E8E2;
+    --color-ink-soft: #DDBFB6;
+    --color-ink-faint: #A98A82;
+    --color-ink-muted: #A98A82;
+
+    --color-accent: #FF5A4A;
+    --color-accent-hover: #FF7A6C;
+    --color-accent-soft: #3D1612;
+    --color-on-accent: #2B0906;
+
+    --color-good: #6EC0A0;
+    --color-warn: #E8B04A;
+    --color-bad: #F2786B;
+    --color-info: #7FB3DA;
+
+    --color-entity-1: #FF5A4A;
+    --color-entity-2: #E8B04A;
+    --color-entity-3: #7FB3DA;
+    --color-entity-4: #C99A8C;
+
+    --cover-1: #3D1612;
+    --cover-1-ink: #FAD9D2;
+    --cover-2: #3A2C0E;
+    --cover-2-ink: #FBE9B8;
+    --cover-3: #3A2119;
+    --cover-3-ink: #F8DCCB;
+    --cover-4: #8E0F18;
+    --cover-4-ink: #FFF3E6;
+
+    --elev-1: 0 0 0 1px var(--color-line);
+    --elev-2: 0 6px 20px -6px rgb(0 0 0 / .55), 0 0 0 1px var(--color-line-strong);
+    --elev-3: 0 28px 56px -16px rgb(0 0 0 / .65), 0 0 0 1px var(--color-line-strong);
+  }
+
+  :root[data-skin='ggbond'][data-theme='paper'] {
+    --color-canvas: #F7EAE0;
+    --color-surface: #FCF4EC;
+    --color-surface-raised: #FFF9F3;
+    --color-surface-sunk: #EFDED1;
+    --color-surface-hover: #F6E9DE;
+    --color-sheet: #FFF9F3;
+    --color-line: #E6D0C2;
+    --color-line-strong: #D4B8A6;
+
+    --color-ink: #2E1614;
+    --color-ink-soft: #5C3A34;
+    --color-ink-faint: #7A554D;
+    --color-ink-muted: #7A554D;
+
+    --color-accent: #B80F2A;
+    --color-accent-hover: #9A0C23;
+    --color-accent-soft: #F6DCD4;
+    --color-on-accent: #FFFFFF;
+
+    --cover-1: #F6DCD4;
+    --cover-1-ink: #6B0F1D;
+    --cover-2: #F7E7BC;
+    --cover-2-ink: #5C3D00;
+    --cover-3: #F3D3BE;
+    --cover-3-ink: #5C2E1E;
+    --cover-4: #A81019;
+    --cover-4-ink: #FFF3E6;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

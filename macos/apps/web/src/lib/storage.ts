@@ -12,6 +12,7 @@
 export const STORAGE_KEYS = {
   workspaceMode: 'cbct-v2-workspace-mode',
   theme: 'cbct-v2-theme',
+  skin: 'cbct-v2-skin',
   libraryLayout: 'cbct-v2-library-layout',
   libraryGridDensity: 'cbct-v2-library-grid-density',
   libraryTable: 'cbct-v2-library-table',

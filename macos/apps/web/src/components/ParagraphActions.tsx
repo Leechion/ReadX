@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+
 export interface ParagraphQuestion {
   text: string;
   position: number;
@@ -17,15 +19,29 @@ export function ParagraphActions({
   onTranslate: () => void;
   onClose: () => void;
 }) {
+  const boxRef = useRef<HTMLElement>(null);
+  const [pos, setPos] = useState({ top: paragraph.top + 8, left: paragraph.left });
+
+  useLayoutEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    const pad = 12;
+    const fitsBelow = paragraph.top + 8 + height <= window.innerHeight - pad;
+    const top = fitsBelow
+      ? paragraph.top + 8
+      : Math.max(pad, paragraph.top - height - 8);
+    const left = Math.max(pad, Math.min(paragraph.left, window.innerWidth - width - pad));
+    setPos({ top, left });
+  }, [paragraph.top, paragraph.left, paragraph.text]);
+
   return (
     <section
+      ref={boxRef}
       role="dialog"
       aria-label="段落操作"
       className="paragraph-actions"
-      style={{
-        top: Math.max(8, Math.min(paragraph.top + 8, window.innerHeight - 480)),
-        left: Math.max(8, Math.min(paragraph.left, window.innerWidth - 488)),
-      }}
+      style={{ top: pos.top, left: pos.left }}
     >
       <header>
         <strong>

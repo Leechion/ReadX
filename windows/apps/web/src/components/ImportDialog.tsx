@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import '../styles/components/import-dialog.css';
 import {
   api,
   type ImportCandidate,

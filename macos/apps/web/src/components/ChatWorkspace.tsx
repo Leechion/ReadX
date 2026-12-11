@@ -6,7 +6,7 @@ import type { AIPreferences } from '../hooks/useAIPreferences';
 import type { ParagraphQuestion } from './ParagraphActions';
 import { MathText } from './FormulaContent';
 import { AIModelControls, effortLabel } from './AIModelControls';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ChatEditCard } from './ChatEditCard';
 import { HarnessToolTraceBar } from './HarnessToolTraceBar';
@@ -171,7 +171,7 @@ function AgentWorkflowTimeline({
       <details className="agent-workflow-box" open={!turn.completed}>
         <summary className="agent-workflow-summary">
           <span className="agent-workflow-badge">
-            <WorkspaceIcon name="sparkles" size={14} />
+            <Icon name="sparkles" size={14} />
             <strong>{turn.agentRole || '智能体工作流'}</strong>
           </span>
           {hasPlan ? (
@@ -198,9 +198,9 @@ function AgentWorkflowTimeline({
                 <li key={step.id || i} className={`agent-task-step is-${step.status}`}>
                   <span className="agent-step-indicator" aria-hidden="true">
                     {step.status === 'completed'
-                      ? <WorkspaceIcon name="check" size={11} />
+                      ? <Icon name="check" size={11} />
                       : step.status === 'failed'
-                        ? <WorkspaceIcon name="close" size={11} />
+                        ? <Icon name="x" size={11} />
                         : step.status === 'running'
                           ? <span className="agent-step-running-dot" />
                           : i + 1}
@@ -666,26 +666,26 @@ export function ChatWorkspace({
             <div className="composer-attachments">
               {selectedRefDocs.map((doc) => (
                 <div key={`ref:${doc.id}`} className="composer-attachment-ref">
-                  <WorkspaceIcon name="library" size={15} />
+                  <Icon name="library" size={15} />
                   <span title={doc.title || doc.key}>{doc.title || doc.key}</span>
                   <button type="button" onClick={() => libraryReferences?.onToggle(doc.id)} aria-label={`移除文献 ${doc.title || doc.key}`}>
-                    <WorkspaceIcon name="close" size={13} />
+                    <Icon name="x" size={13} />
                   </button>
                 </div>
               ))}
-              {attachments.map((file) => <div key={file.id}><WorkspaceIcon name="file" size={16} /><span title={file.name}>{file.name}</span><button type="button" onClick={() => setAttachments((current) => current.filter((item) => item.id !== file.id))} aria-label={`移除 ${file.name}`}><WorkspaceIcon name="close" size={13} /></button></div>)}
+              {attachments.map((file) => <div key={file.id}><Icon name="file" size={16} /><span title={file.name}>{file.name}</span><button type="button" onClick={() => setAttachments((current) => current.filter((item) => item.id !== file.id))} aria-label={`移除 ${file.name}`}><Icon name="x" size={13} /></button></div>)}
             </div>
           )}
-          {!!imageAttachments.length && <div className="composer-image-attachments">{imageAttachments.map((image) => <div key={image.id}><img src={image.dataUrl} alt={image.name} title={image.name} /><button type="button" onClick={() => setImageAttachments((current) => current.filter((item) => item.id !== image.id))} aria-label={`移除图片 ${image.name}`} title={`移除 ${image.name}`}><WorkspaceIcon name="close" size={13} /></button></div>)}</div>}
+          {!!imageAttachments.length && <div className="composer-image-attachments">{imageAttachments.map((image) => <div key={image.id}><img src={image.dataUrl} alt={image.name} title={image.name} /><button type="button" onClick={() => setImageAttachments((current) => current.filter((item) => item.id !== image.id))} aria-label={`移除图片 ${image.name}`} title={`移除 ${image.name}`}><Icon name="x" size={13} /></button></div>)}</div>}
           <textarea ref={input} aria-label="AI 提问" value={draft} onChange={(e) => { if (voice.listening) voice.stop(); setDraft(e.target.value); }} rows={2} disabled={disabled || !documentKey}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); } }} placeholder={disabled ? '请先连接 AI 助教' : paragraph ? '关于这段原文，你想了解什么？' : harnessTarget ? '输入指令或问题…' : onApplyEdit ? '输入需求或点选上方 @智能体…' : preferences.settings?.provider === 'codex' ? '和 Codex 智能体一起精读论文…' : '和 AI 助教智能体一起精读论文…'} />
           <div className="codex-composer-actions">
             <div className="composer-context-tools" ref={tools}>
-              <button type="button" className="composer-icon-button composer-add" aria-label="添加上下文或附件" aria-expanded={addOpen} aria-haspopup="dialog" disabled={disabled || !documentKey || chat.busy} onClick={() => { setAddOpen(!addOpen); setAddView('menu'); setContextOpen(false); }}><WorkspaceIcon name="plus" size={20} /></button>
+              <button type="button" className="composer-icon-button composer-add" aria-label="添加上下文或附件" aria-expanded={addOpen} aria-haspopup="dialog" disabled={disabled || !documentKey || chat.busy} onClick={() => { setAddOpen(!addOpen); setAddView('menu'); setContextOpen(false); }}><Icon name="plus" size={20} /></button>
               <button type="button" className="composer-context-trigger" aria-label={onApplyEdit ? `执行模式：${modeMeta.label}` : '查看论文上下文'} aria-expanded={contextOpen} aria-haspopup="dialog" disabled={!documentKey} onClick={() => { setContextOpen(!contextOpen); setAddOpen(false); }}>
-                <WorkspaceIcon name={onApplyEdit ? (currentAgentMode === 'agent' ? 'lightning' : currentAgentMode === 'readonly' ? 'shield' : 'hand') : 'shield'} size={15} />
+                <Icon name={onApplyEdit ? (currentAgentMode === 'agent' ? 'lightning' : currentAgentMode === 'readonly' ? 'shield' : 'hand') : 'shield'} size={15} />
                 <span>{onApplyEdit ? modeMeta.label : '论文上下文'}</span>
-                {onApplyEdit && onAgentModeChange ? <WorkspaceIcon name="chevron" size={13} /> : null}
+                {onApplyEdit && onAgentModeChange ? <Icon name="down" size={13} /> : null}
               </button>
               {addOpen && (addView === 'refs' && libraryReferences ? (
                 <div className="composer-tools-menu is-refs" role="dialog" aria-label="关联书库文献">
@@ -729,18 +729,18 @@ export function ChatWorkspace({
                 </div>
               ) : (
                 <div className="composer-tools-menu" role="dialog" aria-label="添加上下文">
-                  <button type="button" onClick={() => { fileInput.current?.click(); setAddOpen(false); }}><WorkspaceIcon name="file" size={17} />附加文本文件</button>
-                  {supportsImages && <button type="button" onClick={() => { imageInput.current?.click(); setAddOpen(false); }}><WorkspaceIcon name="file" size={17} />附加图片</button>}
+                  <button type="button" onClick={() => { fileInput.current?.click(); setAddOpen(false); }}><Icon name="file" size={17} />附加文本文件</button>
+                  {supportsImages && <button type="button" onClick={() => { imageInput.current?.click(); setAddOpen(false); }}><Icon name="file" size={17} />附加图片</button>}
                   {libraryReferences && libraryReferences.documents.length > 0 && (
                     <button type="button" className="composer-menu-refs-trigger" onClick={() => setAddView('refs')}>
-                      <WorkspaceIcon name="library" size={17} />
+                      <Icon name="library" size={17} />
                       <span>关联书库文献</span>
                       <small>{libraryReferences.selectedKeys.length}/6</small>
-                      <WorkspaceIcon name="chevronRight" size={14} />
+                      <Icon name="right" size={14} />
                     </button>
                   )}
-                  <button type="button" onClick={() => { setDraft((value) => `${value}${value ? '\n' : ''}请结合《${title || '当前论文'}》分析：`); setAddOpen(false); input.current?.focus(); }}><WorkspaceIcon name="plus" size={17} />引用当前论文</button>
-                  {onReading && <button type="button" onClick={() => { setAddOpen(false); onReading(); }}><WorkspaceIcon name="sparkles" size={17} />打开精读五重奏</button>}
+                  <button type="button" onClick={() => { setDraft((value) => `${value}${value ? '\n' : ''}请结合《${title || '当前论文'}》分析：`); setAddOpen(false); input.current?.focus(); }}><Icon name="plus" size={17} />引用当前论文</button>
+                  {onReading && <button type="button" onClick={() => { setAddOpen(false); onReading(); }}><Icon name="sparkles" size={17} />打开精读五重奏</button>}
                 </div>
               ))}
               {contextOpen && (onApplyEdit
@@ -764,12 +764,12 @@ export function ChatWorkspace({
                             setContextOpen(false);
                           }}
                         >
-                          <WorkspaceIcon name={info.icon} size={15} />
+                          <Icon name={info.icon} size={15} />
                           <div>
                             <b>{info.title}</b>
                             <small>{info.desc}</small>
                           </div>
-                          {selected ? <WorkspaceIcon name="check" size={14} /> : null}
+                          {selected ? <Icon name="check" size={14} /> : null}
                         </button>
                       );
                     })}
@@ -777,8 +777,8 @@ export function ChatWorkspace({
                 : <div className="composer-tools-menu composer-paper-context" role="dialog" aria-label="论文上下文"><strong>当前论文</strong><p>{title || '当前文献'}</p>{paragraph && <button type="button" onClick={() => { setContextOpen(false); onCite(paragraph.position); }}>查看 {paragraph.kind === 'pdf' ? 'Page' : 'Chapter'} {paragraph.position} ↗</button>}</div>)}
             </div>
             <div className="composer-trailing-tools"><AIModelControls preferences={preferences} variant="composer" />
-              <button type="button" className={`composer-icon-button composer-microphone${voice.listening ? ' active' : ''}`} aria-label={voice.listening ? '停止语音输入' : '语音听写'} aria-pressed={voice.listening} title={voice.supported ? '语音听写' : '当前浏览器不支持语音输入'} disabled={voiceBlocked} onClick={() => voice.toggle(draft)}><WorkspaceIcon name="microphone" size={20} /></button>
-              {chat.busy ? <button type="button" className="composer-primary-action" onClick={chat.stop} aria-label="停止回答" title="停止回答"><WorkspaceIcon name="stop" size={19} /></button> : voice.listening ? <button type="button" className="composer-primary-action is-recording" onClick={voice.stop} aria-label="停止语音输入" title="停止语音输入"><WorkspaceIcon name="waveform" size={22} /></button> : canSend ? <button type="button" className="composer-primary-action" aria-disabled={preferences.saving} onClick={submit} aria-label="发送消息" title="发送消息"><WorkspaceIcon name="send" size={21} /></button> : <button type="button" className="composer-primary-action" disabled={!!voiceBlocked} onClick={() => voice.toggle(draft, true)} aria-label="连续语音输入" title={voice.supported ? '连续语音输入' : '输入内容后发送'}><WorkspaceIcon name="waveform" size={22} /></button>}
+              <button type="button" className={`composer-icon-button composer-microphone${voice.listening ? ' active' : ''}`} aria-label={voice.listening ? '停止语音输入' : '语音听写'} aria-pressed={voice.listening} title={voice.supported ? '语音听写' : '当前浏览器不支持语音输入'} disabled={voiceBlocked} onClick={() => voice.toggle(draft)}><Icon name="microphone" size={20} /></button>
+              {chat.busy ? <button type="button" className="composer-primary-action" onClick={chat.stop} aria-label="停止回答" title="停止回答"><Icon name="stop" size={19} /></button> : voice.listening ? <button type="button" className="composer-primary-action is-recording" onClick={voice.stop} aria-label="停止语音输入" title="停止语音输入"><Icon name="waveform" size={22} /></button> : canSend ? <button type="button" className="composer-primary-action" aria-disabled={preferences.saving} onClick={submit} aria-label="发送消息" title="发送消息"><Icon name="send" size={21} /></button> : <button type="button" className="composer-primary-action" disabled={!!voiceBlocked} onClick={() => voice.toggle(draft, true)} aria-label="连续语音输入" title={voice.supported ? '连续语音输入' : '输入内容后发送'}><Icon name="waveform" size={22} /></button>}
             </div>
           </div>
           <input ref={fileInput} className="sr-only" type="file" tabIndex={-1} accept=".txt,.md,.csv,.json,.log,text/plain,text/markdown,text/csv,application/json" onChange={(e) => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; void attachText(file); }} />

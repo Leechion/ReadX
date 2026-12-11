@@ -49,7 +49,7 @@
   position: fixed;
   top: 0;
   right: auto;
-  z-index: 60;
+  z-index: var(--z-floating);
   width: 68px;
   pointer-events: none;
   font-family: var(--font-sans);
@@ -186,7 +186,7 @@
 .mode-curtain {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: var(--z-overlay);
   overflow: hidden;
   cursor: wait;
 }

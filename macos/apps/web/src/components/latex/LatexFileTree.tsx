@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import type { LatexNode } from '@cbct/shared';
 import { useConfirm } from '../ConfirmDialog';
-import { WorkspaceIcon } from '../WorkspaceIcon';
+import { Icon } from '../ui/Icon';
 
 /**
  * 文件树。服务端返回的是深度优先的扁平列表，这里按 `/` 层级缩进渲染，
@@ -64,19 +64,19 @@ export function LatexFileTree({
             const name = window.prompt('新文件名（可带相对路径，如 sections/related.tex）', 'sections/related.tex');
             if (name) onOp({ op: 'new-file', to: name.trim() });
           }}>
-            <WorkspaceIcon name="filePlus" size={15} />
+            <Icon name="filePlus" size={15} />
           </button>
           <button type="button" disabled={busy} aria-label="新建目录" title="新建目录" onClick={() => {
             const name = window.prompt('新目录名（可带相对路径）', 'sections');
             if (name) onOp({ op: 'new-dir', to: name.trim() });
           }}>
-            <WorkspaceIcon name="folderPlus" size={15} />
+            <Icon name="folderPlus" size={15} />
           </button>
           <button type="button" disabled={busy} aria-label="上传资源" title="上传图片等资源到 figures/" onClick={() => assetInput.current?.click()}>
-            <WorkspaceIcon name="upload" size={15} />
+            <Icon name="export" size={15} />
           </button>
           <button type="button" disabled={busy} aria-label="导出源码 ZIP" onClick={onExportZip} title="导出源码 ZIP（排除编译副产物）">
-            <WorkspaceIcon name="archive" size={15} />
+            <Icon name="archive" size={15} />
           </button>
           <input
             ref={assetInput}

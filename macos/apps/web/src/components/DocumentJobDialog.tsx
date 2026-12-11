@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import '../styles/components/job-dialog.css';
 import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist';
 import workerURL from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { formatBadgeLabel, isSectionFormat, sectionDownloadInfo } from '@cbct/shared';

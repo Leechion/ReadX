@@ -57,6 +57,24 @@ const ICON_PATHS = {
   fish: <><path d="M3 12c3-5 9-6 13-3l5-3v12l-5-3c-4 3-10 2-13-3z" /><circle cx="8" cy="11" r=".9" fill="currentColor" /></>,
   x: <path d="M6 6l12 12M18 6 6 18" />,
   send: <path d="M5 12h14M13 6l6 6-6 6" />,
+  shelves: <path d="M3 5h18v15H3zM3 12h18M8 5v7M16 12v8" />,
+  table: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 10h18M3 15h18M10 4v16" /></>,
+  reset: <path d="M3 10a9 9 0 1 1 2 8M3 4v6h6" />,
+  lightning: <path d="m13 2-9 12h7l-1 8L21 9h-8l1-7Z" />,
+  microphone: <><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6" /></>,
+  waveform: <path d="M5 10v4M9 6v12M13 3v18M17 7v10M21 10v4" />,
+  shield: <><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z" /><path d="M12 8v5M12 16h.01" /></>,
+  hand: <><path d="M8 13V5a2 2 0 0 1 4 0v7M12 6a2 2 0 0 1 4 0v6M16 8a2 2 0 0 1 4 0v7a7 7 0 0 1-12 5l-5-6a2 2 0 0 1 3-3l2 2Z" /><path d="M8 8V7a2 2 0 0 0-4 0v5" /></>,
+  stop: <rect x="6" y="6" width="12" height="12" rx="2" />,
+  copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
+  filePlus: <><path d="M14 3H5v18h14V8l-5-5ZM14 3v5h5" /><path d="M12 12v6M9 15h6" /></>,
+  folderPlus: <><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v11H3V6Z" /><path d="M12 10v6M9 13h6" /></>,
+  archive: <><path d="M3 5h18v4H3zM5 9v11h14V9" /><path d="M9 13h6m-3-3v7m-3-3 3 3 3-3" /></>,
+  graduation: <path d="m2 9 10-5 10 5-10 5L2 9ZM6 11v6c4 3 8 3 12 0v-6M22 9v7" />,
+  sparkles: <path d="m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3L12 3Z" />,
+  clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+  arrow: <path d="M5 12h14m-5-5 5 5-5 5" />,
+  settings: <><path d="m9 3-.6 2.3-2 .9-2.1-.6-2 3.5 1.6 1.7v2.4l-1.6 1.7 2 3.5 2.1-.6 2 .9L9 21h6l.6-2.3 2-.9 2.1.6 2-3.5-1.6-1.7v-2.4l1.6-1.7-2-3.5-2.1.6-2-.9L15 3H9Z" /><circle cx="12" cy="12" r="3" /></>,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICON_PATHS;
@@ -77,7 +95,7 @@ export function Icon({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.75"
+      strokeWidth="1.6"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"

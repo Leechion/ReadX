@@ -163,23 +163,23 @@
 }
 
 /* Circular Checkbox */
-.rx-cb {
+.rw-cb {
   display: inline-grid;
   place-items: center;
   width: 18px;
   height: 18px;
   flex-shrink: 0;
   border: 1.5px solid var(--color-line-strong);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--color-surface);
   color: var(--color-on-accent);
   cursor: pointer;
   transition: background var(--dur-fast), border-color var(--dur-fast);
 }
-.rx-cb:hover {
+.rw-cb:hover {
   border-color: var(--color-accent);
 }
-.rx-cb.on {
+.rw-cb.on {
   border-color: var(--color-accent);
   background: var(--color-accent);
 }
@@ -202,7 +202,7 @@
 .rx-task:hover {
   background: var(--color-surface-hover);
 }
-.rx-task .rx-cb {
+.rx-task .rw-cb {
   margin-top: 2px;
 }
 .rx-task-title {

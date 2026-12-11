@@ -5,7 +5,6 @@ import { api } from '../api/client';
 import type { WorkspacePhase } from '../hooks/useWorkspace';
 import { Icon } from './ui/Icon';
 import { Segmented } from './ui/Primitives';
-import { WorkspaceIcon } from './WorkspaceIcon';
 import { LibraryStatsPanel } from './LibraryStatsPanel';
 
 /**
@@ -381,7 +380,7 @@ export function ReadingCalendarSection({ phase, onBack, onOpenDocument, document
                       onClick={() => openPaper(paper)}
                       title={idByKey.get(paper.key) ? '打开这篇文献' : '书库里没有这篇文献'}
                     >
-                      <span className="heat-paper-icon"><WorkspaceIcon name="file" size={16} /></span>
+                      <span className="heat-paper-icon"><Icon name="file" size={16} /></span>
                       <span className="heat-paper-body">
                         <span className="heat-paper-title">{paper.title || paper.key}</span>
                         <span className="heat-paper-meta">
@@ -392,7 +391,7 @@ export function ReadingCalendarSection({ phase, onBack, onOpenDocument, document
                           {paper.hasAnnotation ? ' · 批注' : ''}
                         </span>
                       </span>
-                      <WorkspaceIcon name="arrow" size={14} />
+                      <Icon name="arrow" size={14} />
                     </button>
                   </li>
                 ))}

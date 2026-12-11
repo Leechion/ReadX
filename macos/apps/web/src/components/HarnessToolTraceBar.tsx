@@ -1,5 +1,5 @@
 import type { AgentToolTrace } from '../api/client';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 
 /**
  * 可折叠的工作区 Harness 工具执行轨迹条：
@@ -25,7 +25,7 @@ export function HarnessToolTraceBar({
       <details className="agent-workflow-box" open={openByDefault || runningCount > 0 || failedCount > 0}>
         <summary className="agent-workflow-summary">
           <span className="agent-workflow-badge">
-            <WorkspaceIcon name="sparkles" size={14} />
+            <Icon name="sparkles" size={14} />
             <strong>工作区 Harness 轨迹</strong>
           </span>
           <span className="agent-workflow-tools-count">

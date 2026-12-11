@@ -1,4 +1,11 @@
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, Ref } from 'react';
+import type {
+  ButtonHTMLAttributes,
+  InputHTMLAttributes,
+  ReactNode,
+  Ref,
+  SelectHTMLAttributes,
+  TextareaHTMLAttributes,
+} from 'react';
 import { Icon, type IconName } from './Icon';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -281,4 +288,127 @@ export function EmptyState({
 
 export function Skeleton({ width = '100%' }: { width?: string }) {
   return <div className="rx-skel" style={{ width }} aria-hidden="true" />;
+}
+
+export function Field({
+  label,
+  htmlFor,
+  hint,
+  error,
+  className = '',
+  children,
+}: {
+  label: ReactNode;
+  htmlFor?: string;
+  hint?: ReactNode;
+  error?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`rx-field${className ? ` ${className}` : ''}`}>
+      {htmlFor ? (
+        <label htmlFor={htmlFor} className="rx-field-label">{label}</label>
+      ) : (
+        <span className="rx-field-label">{label}</span>
+      )}
+      {children}
+      {hint ? <span className="rx-field-hint">{hint}</span> : null}
+      {error ? <span className="rx-field-error" role="alert">{error}</span> : null}
+    </div>
+  );
+}
+
+export function Select({
+  className = '',
+  ...rest
+}: SelectHTMLAttributes<HTMLSelectElement> & { ref?: Ref<HTMLSelectElement> }) {
+  return (
+    <select
+      className={`rx-field-control${className ? ` ${className}` : ''}`}
+      {...rest}
+    />
+  );
+}
+
+export function Textarea({
+  className = '',
+  ...rest
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & { ref?: Ref<HTMLTextAreaElement> }) {
+  return (
+    <textarea
+      className={`rx-field-control${className ? ` ${className}` : ''}`}
+      {...rest}
+    />
+  );
+}
+
+export function Checkbox({
+  checked,
+  onChange,
+  label,
+  description,
+  disabled,
+  className = '',
+  ...rest
+}: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'checked' | 'onChange'> & {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label?: ReactNode;
+  description?: ReactNode;
+}) {
+  return (
+    <label className={`rx-check${disabled ? ' is-disabled' : ''}${className ? ` ${className}` : ''}`}>
+      <input
+        type="checkbox"
+        className="rx-check-native"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        {...rest}
+      />
+      <span className={`rx-cb${checked ? ' on' : ''}`} aria-hidden="true">
+        {checked ? <Icon name="check" size={11} /> : null}
+      </span>
+      {(label || description) ? (
+        <span className="rx-check-text">
+          {label ? <span className="rx-check-label">{label}</span> : null}
+          {description ? <span className="rx-check-desc">{description}</span> : null}
+        </span>
+      ) : null}
+    </label>
+  );
+}
+
+export function DisclosureCard({
+  title,
+  subtitle,
+  badge,
+  defaultOpen = false,
+  className = '',
+  children,
+}: {
+  title: ReactNode;
+  subtitle?: ReactNode;
+  badge?: ReactNode;
+  defaultOpen?: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <details
+      className={`rx-disclosure${className ? ` ${className}` : ''}`}
+      open={defaultOpen || undefined}
+    >
+      <summary className="rx-disclosure-head">
+        <Icon name="right" size={14} className="rx-disclosure-chevron" />
+        <span className="rx-disclosure-titles">
+          <span className="rx-disclosure-title">{title}</span>
+          {subtitle ? <span className="rx-disclosure-sub">{subtitle}</span> : null}
+        </span>
+        {badge ? <span className="rx-disclosure-badge">{badge}</span> : null}
+      </summary>
+      <div className="rx-disclosure-body">{children}</div>
+    </details>
+  );
 }

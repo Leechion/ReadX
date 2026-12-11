@@ -66,8 +66,14 @@ export default function App() {
     reload,
   } = useWorkspace();
   const [screen, commitScreen] = useState<Screen>(() => popupTarget ? 'reader' : 'library');
+  const [readerActivated, setReaderActivated] = useState(() => Boolean(popupTarget));
+  const [latexActivated, setLatexActivated] = useState(false);
   const currentScreen = useRef(screen);
   currentScreen.current = screen;
+  useEffect(() => {
+    if (screen === 'reader') setReaderActivated(true);
+    else if (screen === 'latex') setLatexActivated(true);
+  }, [screen]);
   const latexBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
   const registerLatexBeforeLeave = useCallback((guard: (() => Promise<boolean>) | null) => {
     latexBeforeLeave.current = guard;
@@ -178,12 +184,9 @@ export default function App() {
     () => navigationDocuments.find((doc) => doc.id === selectedId) ?? null,
     [navigationDocuments, selectedId],
   );
-  const detail = useDocument(
-    screen === 'reader' ? (selected?.key ?? null) : null,
-  );
-  const annotations = useAnnotations(
-    screen === 'reader' ? (selected?.key ?? null) : null,
-  );
+  const readerDocumentKey = (screen === 'reader' || readerActivated) ? (selected?.key ?? null) : null;
+  const detail = useDocument(readerDocumentKey);
+  const annotations = useAnnotations(readerDocumentKey);
   const libraryMeta = useLibraryMeta();
   const theme = useTheme();
   const [page, setPage] = useState<number | null>(() => popupTarget?.page ?? null);
@@ -467,6 +470,7 @@ export default function App() {
       const clock = session ? formatFocusClock(focusSeconds(session, Date.now())) : undefined;
       petBridge.publishAppState({
         theme: theme.resolved,
+        skin: theme.skin,
         focusRunning: running,
         focusClock: clock,
         workspaceMode: mode,
@@ -477,7 +481,7 @@ export default function App() {
     if (!isFocusRunning(session)) return;
     const timer = window.setInterval(push, 1000);
     return () => window.clearInterval(timer);
-  }, [mode, petRecentDocs, popupTarget, researchWorkbench.data.focusSession, theme.resolved]);
+  }, [mode, petRecentDocs, popupTarget, researchWorkbench.data.focusSession, theme.resolved, theme.skin]);
 
   return (
     <div
@@ -532,6 +536,8 @@ export default function App() {
               onToggleCommandPalette={() => setCommandOpen(true)}
               theme={theme.choice}
               onThemeChange={theme.setTheme}
+              skin={theme.skin}
+              onSkinChange={theme.setSkin}
               connected={phase.kind === 'ready'}
               activeJobCount={activeJobCount}
               onOpenJobs={() => {
@@ -543,8 +549,8 @@ export default function App() {
           ) : null}
 
           <div className="rx-workspace-slot">
-            <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
-              {screen === 'library' ? (
+            {!popupTarget ? (
+              <Activity mode={screen === 'library' ? 'visible' : 'hidden'}>
                 <LibraryScreen
                   phase={phase}
                   allDocuments={navigationDocuments}
@@ -576,8 +582,54 @@ export default function App() {
                   onTrashEmptied={() => { setSelectedId(null); reload(); }}
                   onReload={reload}
                   onOpenAtPage={openSearchHit}
+                  skin={theme.skin}
                 />
-              ) : screen === 'presentation' ? (
+              </Activity>
+            ) : null}
+
+            {readerActivated ? (
+              <Activity mode={screen === 'reader' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
+                  <ReaderScreen
+                    key={selected?.id ?? 'empty'}
+                    detail={detail.phase}
+                    selected={selected}
+                    page={page}
+                    onPage={setPage}
+                    onBack={() => setScreen('library')}
+                    onPopout={() => {
+                      if (!selected) return;
+                      const params = new URLSearchParams({ readxWindow: 'reader', documentId: selected.id });
+                      if (page != null) params.set('page', String(page));
+                      window.open(`${window.location.origin}/?${params.toString()}`, '_blank');
+                    }}
+                    cite={cite}
+                    onCite={citePage}
+                    annotations={annotations}
+                    onFocusAnnotation={focusAnnotation}
+                    focusedAnnotationId={focusedAnnotationId}
+                    pendingFind={pendingFind}
+                    onOpenDocument={openDocumentByKey}
+                    documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
+                  />
+                </Suspense>
+              </Activity>
+            ) : null}
+
+            {latexActivated ? (
+              <Activity mode={screen === 'latex' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
+                  <LatexStudio
+                    documents={launcherDocuments}
+                    registerBeforeLeave={registerLatexBeforeLeave}
+                    launchRequest={launcherRequest?.workspace === 'latex' ? launcherRequest : null}
+                  />
+                </Suspense>
+              </Activity>
+            ) : null}
+
+            <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
+              {screen === 'presentation' ? (
                 <PresentationWorkspace documents={launcherDocuments} onBack={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null} />
               ) : screen === 'compare' ? (
                 <CompareWorkspace
@@ -587,31 +639,6 @@ export default function App() {
                   onBack={() => setScreen('library')}
                   onOpenAtPage={openSearchHit}
                   onOpenDocument={openDocument}
-                />
-              ) : screen === 'latex' ? (
-                <LatexStudio documents={launcherDocuments} registerBeforeLeave={registerLatexBeforeLeave} launchRequest={launcherRequest?.workspace === 'latex' ? launcherRequest : null} />
-              ) : screen === 'reader' ? (
-                <ReaderScreen
-                  key={selected?.id ?? 'empty'}
-                  detail={detail.phase}
-                  selected={selected}
-                  page={page}
-                  onPage={setPage}
-                  onBack={() => setScreen('library')}
-                  onPopout={() => {
-                    if (!selected) return;
-                    const params = new URLSearchParams({ readxWindow: 'reader', documentId: selected.id });
-                    if (page != null) params.set('page', String(page));
-                    window.open(`${window.location.origin}/?${params.toString()}`, '_blank');
-                  }}
-                  cite={cite}
-                  onCite={citePage}
-                  annotations={annotations}
-                  onFocusAnnotation={focusAnnotation}
-                  focusedAnnotationId={focusedAnnotationId}
-                  pendingFind={pendingFind}
-                  onOpenDocument={openDocumentByKey}
-                  documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
                 />
               ) : screen === 'graph' ? (
                 <KnowledgeGraphSection
@@ -638,14 +665,14 @@ export default function App() {
                   onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
                   launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null}
                 />
-              ) : (
+              ) : screen === 'reproduction' ? (
                 <ReproductionSection
                   document={selected}
                   documents={navigationDocuments}
                   onPick={pickForReproduction}
                   onBack={() => setScreen('library')}
                 />
-              )}
+              ) : null}
             </Suspense>
 
             {phase.kind === 'error' ? (
@@ -712,6 +739,8 @@ export default function App() {
               appearance={{
                 theme: theme.choice,
                 onThemeChange: theme.setTheme,
+                skin: theme.skin,
+                onSkinChange: theme.setSkin,
                 density: theme.density,
                 readingFont: theme.readingFont,
                 readingSize: theme.readingSize,
@@ -744,6 +773,7 @@ export default function App() {
               setOnboardingReopenNonce((n) => n + 1);
             }}
             onThemeChange={theme.setTheme}
+            onSkinChange={theme.setSkin}
           />
         ) : null}
         {!popupTarget && phase.kind === 'ready' ? (
@@ -787,7 +817,7 @@ export default function App() {
       )}
       <ModePendant mode={mode} onMode={switchMode} />
       {launcherError && (
-        <div role="alert" className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-4 rounded-xl border border-bad/30 bg-surface-raised px-4 py-3 text-sm text-bad shadow-lg">
+        <div role="alert" className="fixed bottom-5 left-1/2 z-[var(--z-toast)] flex -translate-x-1/2 items-center gap-4 rounded-xl border border-bad/30 bg-surface-raised px-4 py-3 text-sm text-bad shadow-lg">
           {launcherError}
           <button type="button" onClick={() => setLauncherError('')} aria-label="关闭提示">×</button>
         </div>

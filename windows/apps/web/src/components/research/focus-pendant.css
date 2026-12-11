@@ -1,4 +1,4 @@
-.rw-focus-pendant { position:fixed; top:0; z-index:65; width:172px; max-width:calc(100vw - 16px); color:var(--color-accent); font-family:var(--font-sans); }
+.rw-focus-pendant { position:fixed; top:0; z-index:var(--z-floating); width:172px; max-width:calc(100vw - 16px); color:var(--color-accent); font-family:var(--font-sans); }
 .rw-focus-pendant-string { display:block; width:2px; height:16px; margin:auto; background:var(--color-line-strong); }
 .rw-focus-pendant-card { display:flex; align-items:center; gap:8px; padding:8px 10px 8px 14px; border:1px solid var(--color-line); border-radius:11px; background:var(--color-surface); box-shadow:0 6px 22px rgb(20 30 25 / .12); }
 .rw-focus-pendant-clock { display:flex; flex:1; align-items:center; min-width:0; padding:0; border:0; background:transparent; color:var(--color-accent); text-align:left; cursor:grab; touch-action:none; }

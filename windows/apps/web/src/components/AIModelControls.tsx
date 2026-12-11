@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import type { AIPreferences } from '../hooks/useAIPreferences';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 
 const EFFORT_LABELS: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 export function effortLabel(value: string) { return EFFORT_LABELS[value] ?? value; }
@@ -118,15 +118,15 @@ function ComposerModelPicker({ preferences: p }: { preferences: AIPreferences })
     buttons[next]?.focus();
   };
   const row = (value: string, label: string, selected: boolean, description?: string) => <button key={value || 'default'} type="button" role="menuitemradio" aria-checked={selected} disabled={blocked} className="composer-model-option" onClick={() => { if (selected) setView('effort'); else void selectModel(value); }}>
-    <span><span>{label}</span>{description && <small>{description}</small>}</span>{selected && <WorkspaceIcon name="check" size={18} />}
+    <span><span>{label}</span>{description && <small>{description}</small>}</span>{selected && <Icon name="check" size={18} />}
   </button>;
   return <div className="composer-model-picker" ref={root} aria-busy={blocked}>
     <button type="button" ref={trigger} className="composer-model-trigger" aria-haspopup="dialog" aria-expanded={open} aria-controls={id} onClick={() => { if (open) close(); else { setView('effort'); setOpen(true); } }} title="Model and reasoning effort">
-      <span className="composer-model-name">{modelName}</span>{visibleEffort && <span className="composer-effort">{EFFORT_LABELS[visibleEffort] || visibleEffort}</span>}<WorkspaceIcon name="chevron" size={14} />
+      <span className="composer-model-name">{modelName}</span>{visibleEffort && <span className="composer-effort">{EFFORT_LABELS[visibleEffort] || visibleEffort}</span>}<Icon name="down" size={14} />
     </button>
     {open && <div ref={panel} className={'composer-model-menu ' + (view === 'models' ? 'models' : 'reasoning')} role="dialog" aria-label={view === 'models' ? 'Choose model' : 'Reasoning effort'} id={id}>
       {view === 'models' ? <>
-        <div className="composer-menu-heading"><span>Choose model</span><button type="button" className="composer-menu-back" onClick={() => setView('effort')} aria-label="Back to reasoning effort"><WorkspaceIcon name="chevron" size={16} /></button></div>
+        <div className="composer-menu-heading"><span>Choose model</span><button type="button" className="composer-menu-back" onClick={() => setView('effort')} aria-label="Back to reasoning effort"><Icon name="down" size={16} /></button></div>
         <div role="menu" aria-label="Model" className="composer-model-list" onKeyDown={moveModelFocus}>
           {row('', 'Default', !s?.model, 'Recommended model')}
           {s?.model && !p.catalog.some((m) => m.model === s.model || m.id === s.model) && row(s.model, s.model, true)}
@@ -135,9 +135,9 @@ function ComposerModelPicker({ preferences: p }: { preferences: AIPreferences })
         {(!p.catalog.length || p.error) && <button type="button" className="composer-reload-models" disabled={blocked} onClick={() => void p.reload(true)}>{p.loading ? 'Loading…' : 'Refresh models'}</button>}
       </> : <>
         <div className="composer-reasoning-heading">
-          <button type="button" className={'composer-reasoning-symbol' + (fastMode ? ' active' : '')} disabled={rangeBlocked || !isCodex || !fastSupported} aria-pressed={fastMode} aria-label={fastMode ? 'Turn off Fast mode' : 'Turn on Fast mode'} title={fastSupported ? 'Fast mode · up to 1.5× speed; uses 2.5× included allowance or 2× credits' : 'Fast mode is not available for this model'} onClick={() => void toggleFastMode()}><WorkspaceIcon name="lightning" size={19} /></button>
-          <div><strong aria-live="polite">{EFFORT_LABELS[visibleEffort] || visibleEffort || 'Default'}</strong><button type="button" className="composer-current-model" onClick={() => setView('models')} disabled={!isCodex}><span>{modelName}</span><WorkspaceIcon name="chevronRight" size={13} /></button></div>
-          <button type="button" className="composer-reset-effort" disabled={rangeBlocked || (!s?.reasoningEffort && preview === null && !effortSaving.current)} aria-label="Reset to model default" title="Reset to default" onClick={() => { pending.current = ''; setPreview(''); commitEffort(); }}><WorkspaceIcon name="reset" size={18} /></button>
+          <button type="button" className={'composer-reasoning-symbol' + (fastMode ? ' active' : '')} disabled={rangeBlocked || !isCodex || !fastSupported} aria-pressed={fastMode} aria-label={fastMode ? 'Turn off Fast mode' : 'Turn on Fast mode'} title={fastSupported ? 'Fast mode · up to 1.5× speed; uses 2.5× included allowance or 2× credits' : 'Fast mode is not available for this model'} onClick={() => void toggleFastMode()}><Icon name="lightning" size={19} /></button>
+          <div><strong aria-live="polite">{EFFORT_LABELS[visibleEffort] || visibleEffort || 'Default'}</strong><button type="button" className="composer-current-model" onClick={() => setView('models')} disabled={!isCodex}><span>{modelName}</span><Icon name="right" size={13} /></button></div>
+          <button type="button" className="composer-reset-effort" disabled={rangeBlocked || (!s?.reasoningEffort && preview === null && !effortSaving.current)} aria-label="Reset to model default" title="Reset to default" onClick={() => { pending.current = ''; setPreview(''); commitEffort(); }}><Icon name="reset" size={18} /></button>
         </div>
         {!!levels.length && <div className={'composer-effort-slider' + (fastMode ? ' fast-active' : '')} style={{ '--effort-fill': 'calc(' + fraction * 100 + '% + ' + (16 - 32 * fraction) + 'px)' } as CSSProperties}>
           <div className="composer-effort-track"><div className="composer-effort-fill" />{levels.map((level, i) => { const f = levels.length > 1 ? i / (levels.length - 1) : 0.5; return <span key={level} className={'composer-effort-dot' + (i <= levelIndex ? ' filled' : '')} style={{ left: 'calc(' + f * 100 + '% + ' + (16 - 32 * f) + 'px)' }} />; })}</div>

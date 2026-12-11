@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 
 interface ReaderTool {
   id: string;
@@ -105,7 +105,7 @@ export function ReaderToolbarMenus({ groups }: { groups: ReaderToolGroup[] }) {
         >
           <span>{group.label}</span>
           {group.summary && <small aria-hidden="true">{group.summary}</small>}
-          <WorkspaceIcon name="chevron" size={15} />
+          <Icon name="down" size={15} />
         </button>
         {open && <div id={menuId} className="reader-tool-menu" role="menu" aria-labelledby={triggerId} ref={menu} onKeyDown={event => {
           if (event.key === 'Tab') {
@@ -132,7 +132,7 @@ export function ReaderToolbarMenus({ groups }: { groups: ReaderToolGroup[] }) {
             >
               <span>{tool.label}</span>
               {tool.shortcut && <kbd>{tool.shortcut}</kbd>}
-              {tool.checked && <WorkspaceIcon name="check" size={15} />}
+              {tool.checked && <Icon name="check" size={15} />}
             </button>)}
           </div>)}
         </div>}

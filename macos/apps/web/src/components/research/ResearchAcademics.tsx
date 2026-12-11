@@ -197,7 +197,7 @@ export function ResearchAcademics({ data, setData, now, settingsOpen, onCloseSet
                   <div key={item.id} className={`rx-req${item.done ? ' done' : ''}`}>
                     <button
                       type="button"
-                      className={`rx-cb${item.done ? ' on' : ''}`}
+                      className={`rw-cb${item.done ? ' on' : ''}`}
                       aria-pressed={item.done}
                       aria-label={`${item.done ? '恢复' : '完成'}要求：${item.title}`}
                       onClick={() => setData(current => ({

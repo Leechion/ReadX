@@ -304,6 +304,7 @@ export interface PetRecentDoc {
 
 export interface PetAppState {
   theme?: 'light' | 'dark' | 'paper';
+  skin?: 'none' | 'naiwa' | 'ggbond';
   focusRunning?: boolean;
   focusClock?: string;
   voicePlaying?: boolean;

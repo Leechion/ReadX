@@ -3,7 +3,7 @@ import type { DocumentSummary } from '@cbct/shared';
 import { inferDocumentFormat, isSectionFormat } from '@cbct/shared';
 import { api, type DocumentProcessingJob, type JobStage } from '../api/client';
 import { AppDialog } from './AppDialog';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 import './LibraryProcessingControl.css';
 import { jobStatus, reprocessStoppedJobs, stoppedDocumentJobs } from './processingJobs';
 
@@ -145,14 +145,14 @@ export function LibraryProcessingControl({ documents, onOpenDocument, onReload }
   return (
     <>
       <button type="button" className="library-processing-trigger" aria-haspopup="dialog" aria-expanded={open} aria-controls="library-processing-panel" onClick={() => setOpen(true)} title="查看未完成文档的处理进度">
-        <WorkspaceIcon name="list" size={16} /><span>处理</span>
+        <Icon name="list" size={16} /><span>处理</span>
         {running > 0 ? <span className="processing-running-count" aria-label={`${running} 篇文档处理中`}>{running}</span> : null}
       </button>
       <AppDialog open={open} onClose={() => setOpen(false)} className="processing-panel" aria-labelledby="library-processing-title" closeOnBackdrop>
         <div id="library-processing-panel">
           <header className="processing-panel-header">
             <div><h2 id="library-processing-title">处理面板</h2><p>仅显示未完成的文档，点击文档进入处理详情。</p></div>
-            <button type="button" onClick={() => setOpen(false)} aria-label="关闭处理面板"><WorkspaceIcon name="close" size={18} /></button>
+            <button type="button" onClick={() => setOpen(false)} aria-label="关闭处理面板"><Icon name="x" size={18} /></button>
           </header>
           <div className="processing-panel-summary">
             <span>未完成 <strong>{unfinishedJobs.length}</strong></span><span>处理中 <strong>{running}</strong></span><span>已停止 <strong>{stopped}</strong></span>
@@ -171,7 +171,7 @@ export function LibraryProcessingControl({ documents, onOpenDocument, onReload }
               return (
                 <li key={job.key}>
                   <button type="button" className="processing-task" data-status={status} onClick={() => { setOpen(false); setSelectedJob(job); onReload(); }} aria-label={`查看${title}的处理详情`}>
-                    <span className="processing-task-heading"><WorkspaceIcon name="file" size={18} /><strong title={title}>{title}</strong><span className="processing-task-status">{STATUS_LABEL[status] ?? status}</span><WorkspaceIcon name="chevronRight" size={16} /></span>
+                    <span className="processing-task-heading"><Icon name="file" size={18} /><strong title={title}>{title}</strong><span className="processing-task-status">{STATUS_LABEL[status] ?? status}</span><Icon name="right" size={16} /></span>
                     <span className="processing-task-stages">{job.stages.map(stage => <StageProgress key={stage.key} stage={stage} title={title} />)}</span>
                     {message ? <span className="processing-task-message" title={message}>{message}</span> : null}
                   </button>

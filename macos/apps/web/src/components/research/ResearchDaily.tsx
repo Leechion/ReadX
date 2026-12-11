@@ -173,7 +173,7 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
               <div key={todo.id} className={`rx-task${todo.done ? ' done' : ''}`}>
                 <button
                   type="button"
-                  className={`rx-cb${todo.done ? ' on' : ''}`}
+                  className={`rw-cb${todo.done ? ' on' : ''}`}
                   aria-label={todo.done ? `恢复任务：${todo.title}` : `完成任务：${todo.title}`}
                   aria-pressed={todo.done}
                   onClick={() => toggleTodo(todo.id)}

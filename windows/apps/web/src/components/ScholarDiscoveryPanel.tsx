@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/components/ai-settings.css';
 import { request, type ImportCandidate } from '../api/client';
 interface Hit extends ImportCandidate { source: string; sourceId: string; sources: string[]; existingKey?: string }
 interface Search { id: string; sessionId?: string; parentId?: string; at: string; page: number; runs: { source: string; query: string; total: number; retrieved: number; error?: string }[]; results: Hit[]; disclosure: string }

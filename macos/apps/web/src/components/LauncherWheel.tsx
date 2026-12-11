@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { LauncherCatalog, LauncherEvent, LauncherTarget, LauncherWorkspace } from '@cbct/shared';
 import { innerWorkspaceAt, PROJECT_INNER_RADIUS, PROJECT_OUTER_RADIUS, PROJECTS_PER_PAGE, projectPlacement, projectSector, projectSlotAt, WHEEL_SIZE, WHEEL_WORKSPACES, wheelPoint, wheelSector } from '../lib/launcherGeometry';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 import './launcher-wheel.css';
 
 export function LauncherWheel() {
@@ -99,7 +99,7 @@ export function LauncherWheel() {
         return <button type="button" key={item.id} className={`readx-wheel-workspace${active === item.id ? ' is-active' : ''}`} style={{ left: point.x, top: point.y, '--sector-accent': item.color } as CSSProperties}
           aria-label={`打开${item.label}`}
           onClick={() => window.__READX_LAUNCHER__?.activate({ workspace: item.id })}>
-          <WorkspaceIcon name={item.icon} size={23} /><span>{item.label}</span>
+          <Icon name={item.icon} size={23} /><span>{item.label}</span>
         </button>;
       })}
       <button type="button" className="readx-wheel-center" aria-label="取消轮盘" onClick={() => window.__READX_LAUNCHER__?.dismiss()}>
@@ -109,11 +109,11 @@ export function LauncherWheel() {
         const point = projectPlacement(index, visible.length);
         return <button type="button" key={project.id} className={`readx-wheel-project${hover?.id === project.id && hover.workspace === active ? ' is-hovered' : ''}`}
           style={{ left: point.x, top: point.y, transform: `translate(-50%, -50%) rotate(${point.rotation}deg)` }} title={project.title} onClick={() => window.__READX_LAUNCHER__?.activate({ workspace: active, id: project.id })}>
-          <span className="readx-wheel-project-mark"><WorkspaceIcon name={workspace.icon} size={15} /></span>
+          <span className="readx-wheel-project-mark"><Icon name={workspace.icon} size={15} /></span>
           <span className="readx-wheel-project-copy"><strong>{project.title}</strong><small>{project.subtitle || workspace.label}</small></span>
         </button>;
       })}
-      {!visible.length && <div className="readx-wheel-empty"><WorkspaceIcon name={workspace.icon} size={20} /><p>{group?.error || '还没有项目，进入工作区后添加'}</p></div>}
+      {!visible.length && <div className="readx-wheel-empty"><Icon name={workspace.icon} size={20} /><p>{group?.error || '还没有项目，进入工作区后添加'}</p></div>}
       {pages > 1 && <nav className="readx-wheel-pagination" aria-label="项目翻页"><button type="button" aria-label="上一页项目" onClick={() => changePage(-1)}>‹</button><span>{currentPage + 1} / {pages}</span><button type="button" aria-label="下一页项目" onClick={() => changePage(1)}>›</button></nav>}
     </div>
   </main>;

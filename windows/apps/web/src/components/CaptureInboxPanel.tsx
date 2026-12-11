@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import '../styles/components/ai-settings.css';
 import { request, type ImportCandidate } from '../api/client';
 interface Capture { id: string; url: string; pdfUrl: string; title: string; doi: string; authors: string[]; at: string }
 export function CaptureInboxPanel({ busy, onDownload }: { busy: boolean; onDownload: (url: string, title?: string, metadata?: ImportCandidate) => Promise<void> }) {

@@ -41,11 +41,11 @@ html.readx-pet-window,
   align-items: center;
   gap: 5px;
   padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(43, 102, 81, 0.24);
-  background: rgba(255, 255, 255, 0.94);
-  color: #1c2a23;
-  box-shadow: 0 4px 14px rgba(16, 40, 28, 0.14);
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in oklab, var(--color-accent) 26%, var(--color-line));
+  background: color-mix(in oklab, var(--color-surface-raised) 95%, transparent);
+  color: var(--color-ink);
+  box-shadow: var(--elev-2);
   font-size: 10px;
   font-weight: 500;
   line-height: 1.25;
@@ -59,28 +59,16 @@ html.readx-pet-window,
 
 .readx-pet-bubble:hover {
   transform: translateX(-50%) translateY(-1px);
-  box-shadow: 0 8px 22px rgba(16, 40, 28, 0.2);
-}
-
-.readx-pet-bubble[data-theme='dark'] {
-  background: rgba(28, 34, 31, 0.94);
-  color: #edf2ee;
-  border-color: rgba(114, 184, 150, 0.28);
-}
-
-.readx-pet-bubble[data-theme='paper'] {
-  background: rgba(250, 244, 232, 0.95);
-  color: #2f261d;
-  border-color: rgba(145, 114, 72, 0.28);
+  box-shadow: var(--elev-3);
 }
 
 .readx-pet-bubble[data-kind='error'] {
-  border-color: rgba(176, 58, 46, 0.45);
-  color: #b03a2e;
+  border-color: color-mix(in oklab, var(--color-bad) 45%, transparent);
+  color: var(--color-bad);
 }
 
 .readx-pet-bubble[data-kind='done'] {
-  border-color: rgba(47, 122, 75, 0.42);
+  border-color: color-mix(in oklab, var(--color-good) 42%, transparent);
 }
 
 .readx-pet-bubble-dot {
@@ -88,7 +76,7 @@ html.readx-pet-window,
   height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
-  background: #2b6651;
+  background: var(--color-accent);
 }
 
 .readx-pet-bubble[data-kind='working'] .readx-pet-bubble-dot,
@@ -97,11 +85,11 @@ html.readx-pet-window,
 }
 
 .readx-pet-bubble[data-kind='error'] .readx-pet-bubble-dot {
-  background: #b03a2e;
+  background: var(--color-bad);
 }
 
 .readx-pet-bubble[data-kind='waiting'] .readx-pet-bubble-dot {
-  background: #c58422;
+  background: var(--color-warn);
 }
 
 .readx-pet-bubble-text {
@@ -112,9 +100,9 @@ html.readx-pet-window,
 .readx-pet-drop-ring {
   position: absolute;
   inset: 10px;
-  border-radius: 16px;
-  border: 2px dashed #2b6651;
-  background: rgba(228, 239, 232, 0.36);
+  border-radius: var(--radius-xl);
+  border: 2px dashed var(--color-accent);
+  background: color-mix(in oklab, var(--color-accent-soft) 45%, transparent);
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -125,9 +113,9 @@ html.readx-pet-window,
 
 .readx-pet-drop-ring span {
   padding: 2px 8px;
-  border-radius: 999px;
-  background: #2b6651;
-  color: #fff;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
   font-size: 10px;
   font-weight: 600;
 }
@@ -141,27 +129,16 @@ html.readx-pet-window,
   max-height: calc(100% - 12px);
   overflow-y: auto;
   padding: 4px;
-  border-radius: 10px;
-  border: 1px solid rgba(43, 102, 81, 0.22);
-  background: rgba(255, 255, 255, 0.96);
-  color: #1c2a23;
-  box-shadow: 0 10px 24px rgba(16, 40, 28, 0.22);
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in oklab, var(--color-accent) 24%, var(--color-line));
+  background: color-mix(in oklab, var(--color-surface-raised) 95%, transparent);
+  color: var(--color-ink);
+  box-shadow: var(--elev-2);
   display: flex;
   flex-direction: column;
   gap: 1px;
   z-index: 10;
   backdrop-filter: blur(8px);
-}
-
-.readx-pet-menu[data-theme='dark'] {
-  background: rgba(26, 31, 29, 0.96);
-  color: #edf2ee;
-  border-color: rgba(114, 184, 150, 0.25);
-}
-
-.readx-pet-menu[data-theme='paper'] {
-  background: rgba(250, 244, 232, 0.97);
-  color: #2f261d;
 }
 
 .readx-pet-menu-item {
@@ -180,7 +157,7 @@ html.readx-pet-window,
 }
 
 .readx-pet-menu-item:hover {
-  background: rgba(43, 102, 81, 0.1);
+  background: color-mix(in oklab, var(--color-accent) 12%, transparent);
 }
 
 .readx-pet-menu-row {
@@ -200,7 +177,7 @@ html.readx-pet-window,
 }
 
 .readx-pet-menu-pill {
-  border: 1px solid rgba(43, 102, 81, 0.24);
+  border: 1px solid color-mix(in oklab, var(--color-accent) 26%, var(--color-line));
   border-radius: 5px;
   background: transparent;
   padding: 1px 5px;
@@ -209,15 +186,15 @@ html.readx-pet-window,
 }
 
 .readx-pet-menu-pill.is-active {
-  background: #2b6651;
-  border-color: #2b6651;
-  color: #fff;
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
 }
 
 .readx-pet-menu-sep {
   height: 1px;
   margin: 3px 4px;
-  background: rgba(120, 138, 127, 0.2);
+  background: var(--color-line);
 }
 
 @keyframes readx-pet-pulse {

@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
 import { STORAGE_KEYS } from '../../lib/storage';
+import type { SkinChoice } from '../../hooks/useTheme';
 
-export type PendantMascotId = 'kuro' | 'naiwa';
+export type PendantMascotId = 'kuro' | 'naiwa' | 'ggbond';
 
 export interface PendantMascotOption {
   id: PendantMascotId;
   label: string;
-  src: string;
+  /** 位图造型（自带绳子） */
+  src?: string;
+  /** 精灵表造型：挂绳由 CSS 补一根绳子 */
+  sprite?: Exclude<SkinChoice, 'none'>;
 }
 
 export const PENDANT_MASCOTS: readonly PendantMascotOption[] = [
   { id: 'kuro', label: '墨墨猫', src: '/slack/qwen.png' },
   { id: 'naiwa', label: '奶娃', src: '/slack/naiwa.png' },
+  { id: 'ggbond', label: '猪猪侠', sprite: 'ggbond' },
 ];
 
 export const DEFAULT_PENDANT_MASCOT: PendantMascotId = 'kuro';
@@ -19,7 +24,7 @@ export const DEFAULT_PENDANT_MASCOT: PendantMascotId = 'kuro';
 const MASCOT_CHANGE_EVENT = 'readx:pendant-mascot-change';
 
 export function normalizePendantMascot(value: unknown): PendantMascotId {
-  return value === 'naiwa' ? 'naiwa' : 'kuro';
+  return value === 'naiwa' || value === 'ggbond' ? value : 'kuro';
 }
 
 export function getPendantMascotOption(id: PendantMascotId): PendantMascotOption {

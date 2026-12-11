@@ -5,7 +5,7 @@
 @import './styles/ui.css';
 @import './styles/skin.css';
 @import './styles/components/assistant.css';
-@import './styles/components/dialogs.css';
+@import './styles/components/dialog-base.css';
 @import './styles/screens/library.css';
 @import './styles/screens/reader.css';
 @import './styles/screens/workspaces.css';

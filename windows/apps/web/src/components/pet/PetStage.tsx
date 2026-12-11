@@ -65,6 +65,16 @@ function readInitialTheme(): 'light' | 'dark' | 'paper' {
   }
 }
 
+function readInitialSkin(): 'none' | 'naiwa' | 'ggbond' {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEYS.skin);
+    if (saved === 'naiwa' || saved === 'ggbond') return saved;
+    return 'none';
+  } catch {
+    return 'none';
+  }
+}
+
 function readOffWorkSummary(): string {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEYS.slackCountdown) ?? 'null') as { offWork?: string } | null;
@@ -118,7 +128,7 @@ export function PetStage() {
   const activeRenderer = useCallback(() => engine3dRef.current, []);
 
   const [settings, setSettings] = useState<PetSettings>(() => readInitialPetSettings());
-  const [appState, setAppState] = useState<PetAppState>(() => ({ theme: readInitialTheme() }));
+  const [appState, setAppState] = useState<PetAppState>(() => ({ theme: readInitialTheme(), skin: readInitialSkin() }));
   const [bubble, setBubble] = useState<BubbleState | null>(null);
   const [dropHover, setDropHover] = useState(false);
   const [hoverInteractive, setHoverInteractive] = useState(false);
@@ -962,7 +972,26 @@ export function PetStage() {
   };
 
   const theme = appState.theme ?? 'light';
+  const skin = appState.skin ?? 'none';
   const opacity = settings.opacity ?? 1;
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-theme', theme);
+    root.setAttribute('data-skin', skin);
+  }, [theme, skin]);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEYS.skin) {
+        setAppState((prev) => ({ ...prev, skin: readInitialSkin() }));
+      } else if (event.key === STORAGE_KEYS.theme) {
+        setAppState((prev) => ({ ...prev, theme: readInitialTheme() }));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   return (
     <main

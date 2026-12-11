@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { LatexEngine, LatexProject } from '@cbct/shared';
 import { LATEX_ENGINES } from '@cbct/shared';
 import { api } from '../../api/client';
-import { WorkspaceIcon } from '../WorkspaceIcon';
+import { Icon } from '../ui/Icon';
 
 /**
  * 项目列表：新建 / 从 ZIP 新建 / 删除。
@@ -150,7 +150,7 @@ export function LatexProjectList({ onOpen }: { onOpen: (project: LatexProject) =
                       }
                     }}
                   >
-                    <WorkspaceIcon name="download" size={17} />
+                    <Icon name="import" size={17} />
                   </button>
                   <button
                     type="button"
@@ -174,7 +174,7 @@ export function LatexProjectList({ onOpen }: { onOpen: (project: LatexProject) =
                       }
                     }}
                   >
-                    <WorkspaceIcon name="copy" size={17} />
+                    <Icon name="copy" size={17} />
                   </button>
                   <button
                     type="button"
@@ -185,7 +185,7 @@ export function LatexProjectList({ onOpen }: { onOpen: (project: LatexProject) =
                     disabled={!!actionBusy || busy}
                     onClick={() => setPendingDelete(project.id)}
                   >
-                    <WorkspaceIcon name="trash" size={17} />
+                    <Icon name="trash" size={17} />
                   </button>
                 </div>
               </div>

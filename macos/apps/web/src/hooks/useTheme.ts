@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { STORAGE_KEYS } from '../lib/storage';
+import { readString, STORAGE_KEYS, writeString } from '../lib/storage';
+import { setStoredPendantMascot } from '../components/slack/pendantMascots';
 
 export type ThemeChoice = 'light' | 'dark' | 'paper' | 'system';
+export type SkinChoice = 'none' | 'naiwa' | 'ggbond';
 export type InterfaceDensity = 'comfortable' | 'compact';
 export type ReadingFont = 'sans' | 'serif';
 
 const STORAGE_KEY = STORAGE_KEYS.theme;
+const SKIN_KEY = STORAGE_KEYS.skin;
 const APPEARANCE_KEY = 'cbct-v2-appearance';
 const CHOICES: ThemeChoice[] = ['light', 'dark', 'paper', 'system'];
+const SKINS: SkinChoice[] = ['none', 'naiwa', 'ggbond'];
 
 interface AppearanceState {
   density: InterfaceDensity;
@@ -25,6 +29,11 @@ function read(): ThemeChoice {
   if (typeof localStorage === 'undefined') return 'system';
   const stored = localStorage.getItem(STORAGE_KEY);
   return CHOICES.includes(stored as ThemeChoice) ? (stored as ThemeChoice) : 'system';
+}
+
+function readSkin(): SkinChoice {
+  const stored = readString(SKIN_KEY, 'none');
+  return SKINS.includes(stored as SkinChoice) ? (stored as SkinChoice) : 'none';
 }
 
 function readAppearance(): AppearanceState {
@@ -47,12 +56,13 @@ function systemPrefersDark(): boolean {
 }
 
 /**
- * 三主题 + 跟随系统 + 界面密度 / 译文字体 / 阅读字号偏好。
- * 主题写在 <html data-theme>，密度写在 <html data-density>，译文字体写在 <html data-reading>，
- * 阅读字号写在 --reading-font-size，CSS 变量据此统一切换。
+ * 三主题 + 跟随系统 + 角色皮肤 + 界面密度 / 译文字体 / 阅读字号偏好。
+ * 主题写在 <html data-theme>，皮肤写在 <html data-skin>，密度写在 <html data-density>，
+ * 译文字体写在 <html data-reading>，阅读字号写在 --reading-font-size，CSS 变量据此统一切换。
  */
 export function useTheme() {
   const [choice, setChoice] = useState<ThemeChoice>(read);
+  const [skin, setSkin] = useState<SkinChoice>(readSkin);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
   const [appearance, setAppearance] = useState<AppearanceState>(readAppearance);
 
@@ -69,10 +79,11 @@ export function useTheme() {
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute('data-theme', resolved);
+    root.setAttribute('data-skin', skin);
     root.setAttribute('data-density', appearance.density);
     root.setAttribute('data-reading', appearance.readingFont);
     root.style.setProperty('--reading-font-size', `${appearance.readingSize}px`);
-  }, [resolved, appearance]);
+  }, [resolved, skin, appearance]);
 
   const update = useCallback((next: ThemeChoice) => {
     setChoice(next);
@@ -81,6 +92,15 @@ export function useTheme() {
     } catch {
       /* 隐私模式下写不了 localStorage：本次会话仍生效。 */
     }
+  }, []);
+
+  const updateSkin = useCallback((next: SkinChoice) => {
+    setSkin(next);
+    writeString(SKIN_KEY, next);
+    // 角色主题同时决定挂绳造型：奶娃 / 猪猪侠上身，默认皮肤回到墨墨猫。
+    setStoredPendantMascot(next === 'none' ? 'kuro' : next);
+    // 桌面伴侣同步换装（默认皮肤不覆盖用户在伴侣里自选的猫）。
+    if (next !== 'none') void window.__READX_PET__?.updateSettings({ skin: next });
   }, []);
 
   const updateAppearance = useCallback((patch: Partial<AppearanceState>) => {
@@ -105,6 +125,8 @@ export function useTheme() {
     choice,
     resolved,
     setTheme: update,
+    skin,
+    setSkin: updateSkin,
     density: appearance.density,
     readingFont: appearance.readingFont,
     readingSize: appearance.readingSize,

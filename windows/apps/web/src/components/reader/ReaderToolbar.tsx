@@ -1,0 +1,242 @@
+import { memo, useMemo } from 'react';
+import type { RefObject } from 'react';
+import type { DocumentSummary } from '@cbct/shared';
+import type { ReadingMode } from '../../hooks/useReaderLayout';
+import type { AssistantTab } from '../AssistantPanels';
+import { ReaderToolbarMenus, type ReaderToolGroup } from '../ReaderToolbarMenus';
+import { IconButton, Segmented } from '../ui/Primitives';
+
+export interface ReaderToolbarProps {
+  toolbarRef: RefObject<HTMLElement | null>;
+  selected: DocumentSummary | null;
+  documentKey: string | null;
+  epub: boolean;
+  hasPdfDocument: boolean;
+  count: number;
+  mode: ReadingMode;
+  onSwitchMode: (mode: ReadingMode) => void;
+  toolMode: 'select' | 'snip' | 'ink';
+  onToggleSnip: () => void;
+  onToggleInk: () => void;
+  inkColor: 'rose' | 'sky' | 'amber' | 'green' | 'violet';
+  onInkColorChange: (color: 'rose' | 'sky' | 'amber' | 'green' | 'violet') => void;
+  actualLeftOpen: boolean;
+  actualRightOpen: boolean;
+  focusMode: boolean;
+  splitOpen: boolean;
+  findOpen: boolean;
+  tab: AssistantTab;
+  onBack: () => void;
+  onPopout: () => void;
+  onToggleLeftSidebar: () => void;
+  onToggleRightSidebar: () => void;
+  onToggleFocus: () => void;
+  onToggleSplit: () => void;
+  onToggleFind: () => void;
+  onOpenCitation: () => void;
+  onOpenNetwork: () => void;
+  onOpenGlossary: () => void;
+  onOpenExport: () => void;
+  onOpenListening: () => void;
+  onTogglePodcast: () => void;
+  onOpenFlashcards: () => void;
+  onToggleAssistant: (next: AssistantTab) => void;
+}
+
+export const ReaderToolbar = memo(function ReaderToolbar({
+  toolbarRef,
+  selected,
+  documentKey,
+  epub,
+  hasPdfDocument,
+  count,
+  mode,
+  onSwitchMode,
+  toolMode,
+  onToggleSnip,
+  onToggleInk,
+  inkColor,
+  onInkColorChange,
+  actualLeftOpen,
+  actualRightOpen,
+  focusMode,
+  splitOpen,
+  findOpen,
+  tab,
+  onBack,
+  onPopout,
+  onToggleLeftSidebar,
+  onToggleRightSidebar,
+  onToggleFocus,
+  onToggleSplit,
+  onToggleFind,
+  onOpenCitation,
+  onOpenNetwork,
+  onOpenGlossary,
+  onOpenExport,
+  onOpenListening,
+  onTogglePodcast,
+  onOpenFlashcards,
+  onToggleAssistant,
+}: ReaderToolbarProps) {
+  const toolGroups = useMemo<ReaderToolGroup[]>(() => {
+    const groups: ReaderToolGroup[] = [
+      {
+        id: 'reading',
+        label: '视图',
+        sections: [
+          {
+            tools: [
+              { id: 'toc', label: '目录', checked: actualLeftOpen, onSelect: onToggleLeftSidebar },
+              { id: 'focus', label: focusMode ? '退出专注' : '专注', shortcut: 'Ctrl+Shift+Enter', onSelect: onToggleFocus },
+              {
+                id: 'split',
+                label: splitOpen ? '关闭分屏对照' : '双篇分屏对照',
+                checked: splitOpen,
+                title: '并排打开第二篇论文原文进行跨篇对比阅读',
+                disabled: epub || !hasPdfDocument,
+                onSelect: onToggleSplit,
+              },
+              {
+                id: 'popout',
+                label: '弹出阅读窗口',
+                title: '在独立窗口中打开当前文档',
+                disabled: !selected,
+                onSelect: onPopout,
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    if (!epub) {
+      groups.push({
+        id: 'document',
+        label: '文献工具',
+        sections: [
+          {
+            tools: [
+              { id: 'find', label: '查找', shortcut: 'Ctrl+F', checked: findOpen, disabled: !hasPdfDocument, onSelect: onToggleFind },
+              { id: 'citation', label: '引用', title: '导出这篇论文的 BibTeX / RIS 条目', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenCitation },
+              { id: 'network', label: '引用网络', title: '查看这篇论文与本库其它论文的引用关系', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenNetwork },
+              { id: 'glossary', label: '学科术语库', title: '维护翻译与精读保护术语表', onSelect: onOpenGlossary },
+              { id: 'export', label: '导出译文 PDF', title: '交给 LeePDF 重新生成整本译文 PDF', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenExport },
+              {
+                id: 'snip',
+                label: toolMode === 'snip' ? '取消框选' : '框选转 LaTeX',
+                checked: toolMode === 'snip',
+                title: '框选页面中的公式或表格区域，识别为 LaTeX / Markdown',
+                disabled: !hasPdfDocument || !documentKey,
+                onSelect: onToggleSnip,
+              },
+              {
+                id: 'ink',
+                label: toolMode === 'ink' ? '结束手写' : '手写墨迹',
+                checked: toolMode === 'ink',
+                title: '在 PDF 原文页上自由手写墨迹批注',
+                disabled: !hasPdfDocument || !documentKey,
+                onSelect: onToggleInk,
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    const assistantTools: ReaderToolGroup['sections'][number]['tools'] = [
+      { id: 'listening', label: '语音速听', disabled: !documentKey || !count, onSelect: onOpenListening },
+      { id: 'podcast', label: '速听讲稿', title: '用 AI 生成 2 分钟速听讲稿', disabled: !documentKey, onSelect: onTogglePodcast },
+      { id: 'flashcards', label: '闪卡复习', title: '复习这篇论文的批注、精读与术语闪卡', disabled: !documentKey, onSelect: onOpenFlashcards },
+      { id: 'chat', label: 'AI 助教', checked: actualRightOpen && tab === 'chat', onSelect: () => onToggleAssistant('chat') },
+    ];
+    if (!epub) {
+      assistantTools.push({
+        id: 'close-reading',
+        label: '精读五重奏',
+        checked: actualRightOpen && tab === 'reading',
+        onSelect: () => onToggleAssistant('reading'),
+      });
+    }
+    groups.push({ id: 'assistant', label: '阅读辅助', sections: [{ tools: assistantTools }] });
+    return groups;
+  }, [
+    actualLeftOpen,
+    actualRightOpen,
+    count,
+    documentKey,
+    epub,
+    findOpen,
+    focusMode,
+    hasPdfDocument,
+    onOpenCitation,
+    onOpenExport,
+    onOpenFlashcards,
+    onOpenGlossary,
+    onOpenListening,
+    onOpenNetwork,
+    onPopout,
+    onToggleAssistant,
+    onToggleFind,
+    onToggleFocus,
+    onToggleInk,
+    onToggleLeftSidebar,
+    onTogglePodcast,
+    onToggleSnip,
+    onToggleSplit,
+    selected,
+    splitOpen,
+    tab,
+    toolMode,
+  ]);
+
+  return (
+    <header className="reader-toolbar" ref={toolbarRef}>
+      <div className="reader-title-group">
+        <IconButton
+          size="sm"
+          icon="sidebar"
+          label="开关左侧目录 (Ctrl+\)"
+          active={actualLeftOpen}
+          onClick={onToggleLeftSidebar}
+        />
+        <button type="button" onClick={onBack}>← 书库</button>
+        <span className="reader-title" title={[selected?.title, selected?.translatedTitle].filter(Boolean).join('\n')}>
+          {selected?.title ?? '未选择文档'}
+        </span>
+      </div>
+      <Segmented
+        ariaLabel="阅读模式"
+        value={mode}
+        onChange={onSwitchMode}
+        options={[
+          { value: 'parallel', label: '双语' },
+          { value: 'source', label: '原文' },
+          { value: 'translation', label: '译文', disabled: epub },
+        ]}
+      />
+      {toolMode === 'ink' ? (
+        <span className="reader-ink-palette" role="group" aria-label="墨迹颜色">
+          {(['rose', 'sky', 'amber', 'green', 'violet'] as const).map((c) => (
+            <button
+              key={c}
+              type="button"
+              className={`reader-ink-dot dot-${c}${inkColor === c ? ' active' : ''}`}
+              aria-label={c}
+              aria-pressed={inkColor === c}
+              onClick={() => onInkColorChange(c)}
+            />
+          ))}
+        </span>
+      ) : null}
+      <ReaderToolbarMenus groups={toolGroups} />
+      <IconButton
+        size="sm"
+        icon="panel"
+        label="开关右侧助教栏 (Ctrl+.)"
+        active={actualRightOpen}
+        onClick={onToggleRightSidebar}
+      />
+    </header>
+  );
+});

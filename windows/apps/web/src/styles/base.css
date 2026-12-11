@@ -109,17 +109,17 @@
 }
 
 /* 批注标记（动态类名：ann-<类型>-<颜色>，只改 token 兼容，保留类名） */
-.ann-highlight-amber { fill: #d99a2b; fill-opacity: .32; }
-.ann-highlight-rose { fill: #e0756b; fill-opacity: .3; }
-.ann-highlight-sky { fill: #5b9fe8; fill-opacity: .28; }
-.ann-highlight-green { fill: #5aa877; fill-opacity: .3; }
-.ann-highlight-violet { fill: #9b7fd4; fill-opacity: .28; }
+.ann-highlight-amber { fill: var(--ann-amber); fill-opacity: .32; }
+.ann-highlight-rose { fill: var(--ann-rose); fill-opacity: .3; }
+.ann-highlight-sky { fill: var(--ann-sky); fill-opacity: .28; }
+.ann-highlight-green { fill: var(--ann-green); fill-opacity: .3; }
+.ann-highlight-violet { fill: var(--ann-violet); fill-opacity: .28; }
 
-.ann-underline-amber { border-bottom: 2px solid #d99a2b; }
-.ann-underline-rose { border-bottom: 2px solid #e0756b; }
-.ann-underline-sky { border-bottom: 2px solid #5b9fe8; }
-.ann-underline-green { border-bottom: 2px solid #5aa877; }
-.ann-underline-violet { border-bottom: 2px solid #9b7fd4; }
+.ann-underline-amber { border-bottom: 2px solid var(--ann-amber); }
+.ann-underline-rose { border-bottom: 2px solid var(--ann-rose); }
+.ann-underline-sky { border-bottom: 2px solid var(--ann-sky); }
+.ann-underline-green { border-bottom: 2px solid var(--ann-green); }
+.ann-underline-violet { border-bottom: 2px solid var(--ann-violet); }
 
 .ann-question-amber,
 .ann-question-rose,
@@ -129,11 +129,11 @@
   border-bottom: 1.5px dashed currentColor;
 }
 
-.ann-question-amber { color: #a9762a; background: color-mix(in oklab, #d99a2b 16%, transparent); }
-.ann-question-rose { color: #ab4238; background: color-mix(in oklab, #e0756b 16%, transparent); }
-.ann-question-sky { color: #2f6ea8; background: color-mix(in oklab, #5b9fe8 16%, transparent); }
-.ann-question-green { color: #3f7d53; background: color-mix(in oklab, #5aa877 16%, transparent); }
-.ann-question-violet { color: #6d4fa3; background: color-mix(in oklab, #9b7fd4 16%, transparent); }
+.ann-question-amber { color: var(--ann-question-amber); background: color-mix(in oklab, var(--ann-amber) 16%, transparent); }
+.ann-question-rose { color: var(--ann-question-rose); background: color-mix(in oklab, var(--ann-rose) 16%, transparent); }
+.ann-question-sky { color: var(--ann-question-sky); background: color-mix(in oklab, var(--ann-sky) 16%, transparent); }
+.ann-question-green { color: var(--ann-question-green); background: color-mix(in oklab, var(--ann-green) 16%, transparent); }
+.ann-question-violet { color: var(--ann-question-violet); background: color-mix(in oklab, var(--ann-violet) 16%, transparent); }
 
 .ann-focused { outline: none; border-radius: 0; }
 

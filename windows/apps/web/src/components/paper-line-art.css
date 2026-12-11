@@ -15,7 +15,3 @@
 .book-cover.cover-1 { --paper-cover-bg: var(--color-blue); --paper-art-bg: var(--color-blue); }
 .book-cover.cover-2 { --paper-cover-bg: var(--color-clay); --paper-art-bg: var(--color-clay); }
 .book-cover.cover-3 { --paper-cover-bg: var(--color-forest); --paper-art-bg: var(--color-forest); }
-:root[data-theme=dark] .book-cover.cover-0 { --paper-cover-bg: #344a3a; --paper-art-bg: #344a3a; }
-:root[data-theme=dark] .book-cover.cover-1 { --paper-cover-bg: #30454b; --paper-art-bg: #30454b; }
-:root[data-theme=dark] .book-cover.cover-2 { --paper-cover-bg: #4c4036; --paper-art-bg: #4c4036; }
-:root[data-theme=dark] .book-cover.cover-3 { --paper-cover-bg: #3b5848; --paper-art-bg: #3b5848; }

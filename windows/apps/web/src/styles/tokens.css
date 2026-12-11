@@ -60,6 +60,18 @@
   --color-entity-4: #7454A8;
   --color-stage: #101211;
 
+  /* 批注色板 */
+  --ann-amber: #d99a2b;
+  --ann-rose: #e0756b;
+  --ann-sky: #5b9fe8;
+  --ann-green: #5aa877;
+  --ann-violet: #9b7fd4;
+  --ann-question-amber: #a9762a;
+  --ann-question-rose: #ab4238;
+  --ann-question-sky: #2f6ea8;
+  --ann-question-green: #3f7d53;
+  --ann-question-violet: #6d4fa3;
+
   /* 书封色板 & 旧语义别名 */
   --cover-1: #E4EFE8;
   --cover-1-ink: #1F4436;
@@ -147,6 +159,16 @@
   --reader-night-ink: #B9AF9D;
   --reader-night-soft: #8A8273;
 
+  /* 全局 z-index 层级阶梯 */
+  --z-topbar: 20;
+  --z-rail: 30;
+  --z-floating: 40;
+  --z-drawer: 50;
+  --z-toolbar: 55;
+  --z-popover: 70;
+  --z-overlay: 100;
+  --z-toast: 120;
+
   /* 断点 */
   --breakpoint-sm: 520px;
   --breakpoint-md: 760px;
@@ -193,6 +215,12 @@
     --cover-3-ink: #F0E4D8;
     --cover-4: #30493B;
     --cover-4-ink: #EDF3E8;
+
+    --ann-question-amber: #f0be64;
+    --ann-question-rose: #f29a92;
+    --ann-question-sky: #8bc2f5;
+    --ann-question-green: #85d4a3;
+    --ann-question-violet: #c4aef0;
 
     --elev-1: 0 0 0 1px var(--color-line);
     --elev-2: 0 6px 20px -6px rgb(0 0 0 / .5), 0 0 0 1px var(--color-line-strong);

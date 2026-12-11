@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import '../styles/components/ai-settings.css';
 import { api, type AISettings, type CodexModel, type OCRSettings, type WorkflowAISettingInput, type WorkflowKind } from '../api/client';
 import type { InterfaceDensity, ReadingFont, SkinChoice, ThemeChoice } from '../hooks/useTheme';
 import { reasoningOptionsForSelection } from './AIModelControls';

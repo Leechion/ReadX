@@ -1,5 +1,5 @@
 import type { ChatEditRequest } from '../hooks/useChat';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 
 export function ChatEditCard({ request, disabled, onApprove, onReject, onRollbackSnapshot, onOpenFile }: {
   request: ChatEditRequest;
@@ -21,7 +21,7 @@ export function ChatEditCard({ request, disabled, onApprove, onReject, onRollbac
   return (
     <section className="chat-edit-card" data-status={status} aria-label="文件修改请求">
       <header>
-        <span className="chat-edit-icon"><WorkspaceIcon name={status === 'applied' ? 'check' : 'hand'} size={19} /></span>
+        <span className="chat-edit-icon"><Icon name={status === 'applied' ? 'check' : 'hand'} size={19} /></span>
         <div>
           <strong>
             {autoApplied ? '智能体已更新源码' : isMulti ? `修改 ${items.length} 个项目文件` : proposal.original ? '修改文件' : '新建文件'}

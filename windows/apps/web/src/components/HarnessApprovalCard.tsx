@@ -1,5 +1,5 @@
 import type { HarnessPendingApproval } from '../hooks/useChat';
-import { WorkspaceIcon } from './WorkspaceIcon';
+import { Icon } from './ui/Icon';
 
 /**
  * 行内 Diff / 终端命令审批卡（复用 ReadX chat-edit-card 视觉规范）。
@@ -37,7 +37,7 @@ export function HarnessApprovalCard({
     >
       <header>
         <span className="chat-edit-icon">
-          <WorkspaceIcon name={approval.status === 'approved' ? 'check' : 'hand'} size={19} />
+          <Icon name={approval.status === 'approved' ? 'check' : 'hand'} size={19} />
         </span>
         <div>
           <strong>

@@ -81,7 +81,7 @@ function mountHook(relative, exported, api, args) {
       if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }), Fragment: 'fragment' };
       if (name.endsWith('/api/client')) return { api };
       if (name.endsWith('/lib/storage')) return storageModule;
-      if (name === './WorkspaceIcon') return { WorkspaceIcon: ({ name: iconName }) => ({ type: 'icon', props: { name: iconName } }) };
+      if (name === './ui/Icon') return { Icon: ({ name: iconName }) => ({ type: 'icon', props: { name: iconName } }) };
       throw new Error(`Unexpected dependency: ${name}`);
     },
   };
@@ -120,8 +120,8 @@ function loadComponent(relative) {
           Fragment: 'fragment',
         };
       }
-      if (name === './WorkspaceIcon') {
-        return { WorkspaceIcon: ({ name: iconName }) => ({ type: 'icon', props: { name: iconName } }) };
+      if (name === './ui/Icon') {
+        return { Icon: ({ name: iconName }) => ({ type: 'icon', props: { name: iconName } }) };
       }
       throw new Error(`Unexpected dependency: ${name}`);
     },

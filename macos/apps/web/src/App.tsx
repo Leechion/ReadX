@@ -587,7 +587,7 @@ export default function App() {
               </Activity>
             ) : null}
 
-            {readerActivated ? (
+            {(readerActivated || screen === 'reader') ? (
               <Activity mode={screen === 'reader' ? 'visible' : 'hidden'}>
                 <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
                   <ReaderScreen
@@ -616,7 +616,7 @@ export default function App() {
               </Activity>
             ) : null}
 
-            {latexActivated ? (
+            {(latexActivated || screen === 'latex') ? (
               <Activity mode={screen === 'latex' ? 'visible' : 'hidden'}>
                 <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
                   <LatexStudio
@@ -676,7 +676,7 @@ export default function App() {
             </Suspense>
 
             {phase.kind === 'error' ? (
-              <footer className="absolute inset-x-0 bottom-0 z-30 border-t border-bad/30 bg-bad-soft px-5 py-2">
+              <footer className="absolute inset-x-0 bottom-0 z-[var(--z-floating)] border-t border-bad/30 bg-bad-soft px-5 py-2">
                 <p className="text-xs leading-relaxed text-bad">
                   {phase.message}
                   <span className="mx-2 text-line-strong">|</span>

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { LauncherCatalog, LauncherEvent, LauncherTarget, LauncherWorkspace } from '@cbct/shared';
 import { innerWorkspaceAt, PROJECT_INNER_RADIUS, PROJECT_OUTER_RADIUS, PROJECTS_PER_PAGE, projectPlacement, projectSector, projectSlotAt, WHEEL_SIZE, WHEEL_WORKSPACES, wheelPoint, wheelSector } from '../lib/launcherGeometry';
+import { STORAGE_KEYS } from '../lib/storage';
 import { Icon } from './ui/Icon';
 import './launcher-wheel.css';
 
@@ -39,11 +40,28 @@ export function LauncherWheel() {
   useEffect(() => {
     document.title = 'ReadX · 快速轮盘';
     document.documentElement.classList.add('readx-launcher-window');
+    const syncThemeAndSkin = () => {
+      const root = document.documentElement;
+      try {
+        const savedTheme = localStorage.getItem(STORAGE_KEYS.theme);
+        const resolved = savedTheme === 'dark' || savedTheme === 'paper' || savedTheme === 'light'
+          ? savedTheme
+          : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        const savedSkin = localStorage.getItem(STORAGE_KEYS.skin);
+        root.setAttribute('data-theme', resolved);
+        root.setAttribute('data-skin', savedSkin === 'naiwa' || savedSkin === 'ggbond' ? savedSkin : 'none');
+      } catch {
+        /* ignore storage access errors */
+      }
+    };
+    syncThemeAndSkin();
     const bridge = window.__READX_LAUNCHER__;
     const resize = () => setSize(Math.min(window.innerWidth, window.innerHeight));
     window.addEventListener('resize', resize);
+    window.addEventListener('storage', syncThemeAndSkin);
     const off = bridge?.onEvent((event: LauncherEvent) => {
       if (event.type === 'show') {
+        syncThemeAndSkin();
         state.current = { catalog: event.catalog, active: event.catalog.current, page: 0, shown: true };
         pointer.current = { x: event.x, y: event.y };
         setCatalog(event.catalog); setActive(event.catalog.current); setPage(0); setHover(null); setShown(true);
@@ -69,7 +87,12 @@ export function LauncherWheel() {
       }
     });
     bridge?.ready();
-    return () => { off?.(); window.removeEventListener('resize', resize); document.documentElement.classList.remove('readx-launcher-window'); };
+    return () => {
+      off?.();
+      window.removeEventListener('resize', resize);
+      window.removeEventListener('storage', syncThemeAndSkin);
+      document.documentElement.classList.remove('readx-launcher-window');
+    };
   }, []);
   const workspace = WHEEL_WORKSPACES.find(item => item.id === active)!;
   const group = catalog.groups.find(item => item.workspace === active);

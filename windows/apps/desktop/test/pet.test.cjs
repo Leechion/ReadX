@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 
-function loadPetModule(t) {
+function loadPetModule(t, opts = {}) {
   const origLoad = Module._load;
   let hookStarts = 0;
   let hookStops = 0;
@@ -14,6 +14,7 @@ function loadPetModule(t) {
   let cursor = { x: 200, y: 200 };
   let displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }];
   let winBounds = { x: 100, y: 100, width: 192, height: 208 };
+  let trustedAccessibility = opts.trustedAccessibility ?? true;
   const fakeWindow = {
     setAlwaysOnTop() {},
     setVisibleOnAllWorkspaces() {},
@@ -52,7 +53,7 @@ function loadPetModule(t) {
       getPrimaryDisplay: () => displays[0],
       getAllDisplays: () => displays,
     },
-    systemPreferences: { isTrustedAccessibilityClient: () => true },
+    systemPreferences: { isTrustedAccessibilityClient: () => trustedAccessibility },
   };
   const fakeUiohook = {
     UiohookKey: { Alt: 56, AltRight: 3640, Ctrl: 29, CtrlRight: 3613, Shift: 42, ShiftRight: 54, Meta: 3675, MetaRight: 3676 },
@@ -79,6 +80,7 @@ function loadPetModule(t) {
     ipcHandlers,
     setCursor: (next) => { cursor = { ...next }; },
     setDisplays: (next) => { displays = next.map((workArea) => ({ workArea })); },
+    setTrustedAccessibility: (next) => { trustedAccessibility = Boolean(next); },
     getBounds: () => ({ ...winBounds }),
     stats: () => ({ hookStarts, hookStops, menuPopups, ipcHandlers: ipcHandlers.size, ipcListeners: ipcListeners.size }),
   };
@@ -301,6 +303,65 @@ test('dual-monitor drag crosses screens freely and mouseup terminates drag globa
   setCursor({ x: 300, y: 300 });
   listeners.get('mousemove')({});
   assert.equal(getBounds().x, settledX);
+
+  pet.dispose();
+});
+
+test('DesktopPet falls back to in-app keyboard input until Accessibility hook recovers', t => {
+  const { petMod, hostEvents, setTrustedAccessibility } = loadPetModule(t, { trustedAccessibility: false });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readx-pet-local-keys-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const logs = [];
+  const pet = new petMod.DesktopPet({
+    url: 'http://127.0.0.1:3000/',
+    preload: 'preload.js',
+    apiBase: 'http://127.0.0.1:3000',
+    token: 'test-token',
+    settingsFile: path.join(tmpDir, 'pet-settings.json'),
+    main: () => null,
+    restore: () => {},
+    showLauncher: () => {},
+    log: (msg) => logs.push(msg),
+  });
+  pet.onReady({ sender: pet.window.webContents });
+
+  if (process.platform === 'darwin') {
+    assert.equal(pet.isHookActive(), false);
+    assert.ok(logs.some((m) => m.includes('辅助功能权限')));
+  } else {
+    pet.disableHook();
+  }
+
+  hostEvents.length = 0;
+
+  // Empty/IME Process placeholder should be ignored cleanly
+  pet.handleLocalKeyInput({ type: 'keyDown', code: '', key: 'Process' });
+  assert.equal(hostEvents.length, 0);
+
+  // Normal keyDown + autoRepeat + keyUp + blur release
+  pet.handleLocalKeyInput({ type: 'keyDown', code: 'KeyA', key: 'a', isAutoRepeat: false, meta: true });
+  pet.handleLocalKeyInput({ type: 'keyDown', code: 'KeyA', key: 'a', isAutoRepeat: true, meta: true });
+  pet.handleLocalKeyInput({ type: 'keyDown', code: 'Space', key: ' ', isAutoRepeat: false });
+  assert.equal(hostEvents.filter((e) => e.type === 'keyPulse').length, 2);
+  assert.equal(hostEvents[0].keyId, 'KeyA');
+  assert.deepEqual(hostEvents[0].mods, ['Win']);
+  assert.equal(hostEvents[1].keyId, 'Space');
+
+  pet.handleLocalKeyInput({ type: 'keyUp', code: 'KeyA', key: 'a' });
+  assert.ok(hostEvents.some((e) => e.type === 'keyRelease' && e.keyId === 'KeyA'));
+
+  pet.releaseLocalKeys();
+  assert.ok(hostEvents.some((e) => e.type === 'keyRelease' && e.keyId === 'Space'));
+
+  // Once Accessibility permission is granted, enableHook attaches global hook and local fallback yields
+  setTrustedAccessibility(true);
+  pet.enableHook();
+  assert.equal(pet.isHookActive(), true);
+
+  hostEvents.length = 0;
+  pet.handleLocalKeyInput({ type: 'keyDown', code: 'KeyS', key: 's', isAutoRepeat: false });
+  assert.equal(hostEvents.length, 0);
 
   pet.dispose();
 });

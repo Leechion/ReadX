@@ -148,6 +148,7 @@ export function PetStage() {
   const spaceHandRef = useRef<PetKeyHand>('right');
   const keymapTimerRef = useRef<number | null>(null);
   const lastHostKeyAtRef = useRef(-10000);
+  const lastHostPointerAtRef = useRef(-10000);
 
   const renderStateRef = useRef<PetRenderState>({
     skin: settings.skin,
@@ -409,8 +410,28 @@ export function PetStage() {
       const spec = resolvePetKeyByDom(event.code, event.key);
       recordKeyRelease(spec.keyId);
     };
+    const onDomMouseMove = (event: globalThis.MouseEvent) => {
+      if (performance.now() - lastHostPointerAtRef.current < 120) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const inside = x >= 0 && y >= 0 && x <= rect.width && y <= rect.height;
+      renderStateRef.current.cursor = { x, y };
+      const overPet = inside
+        ? Boolean(activeRenderer()?.hitTest(x, y, canvas.clientWidth, canvas.clientHeight, renderStateRef.current.showKeymap))
+        : false;
+      syncInteractive(overPet || Boolean(bubbleRef.current) || Boolean(dragRef.current));
+    };
+    const onDomMouseLeave = () => {
+      if (performance.now() - lastHostPointerAtRef.current < 120) return;
+      syncInteractive(Boolean(bubbleRef.current) || Boolean(dragRef.current));
+    };
     window.addEventListener('keydown', onDomKeyDown);
     window.addEventListener('keyup', onDomKeyUp);
+    window.addEventListener('mousemove', onDomMouseMove);
+    window.addEventListener('mouseleave', onDomMouseLeave);
 
     const bridge = window.__READX_PET__;
     if (!bridge) {
@@ -476,6 +497,7 @@ export function PetStage() {
         settingsRef.current = { ...settingsRef.current, x: event.x, y: event.y, peekEdge: event.peekEdge };
         renderStateRef.current.peekEdge = event.peekEdge;
       } else if (event.type === 'pointer') {
+        lastHostPointerAtRef.current = performance.now();
         renderStateRef.current.cursor = { x: event.x, y: event.y };
         setAltHeld(event.altHeld);
         const canvas = canvasRef.current;
@@ -532,6 +554,8 @@ export function PetStage() {
       off();
       window.removeEventListener('keydown', onDomKeyDown);
       window.removeEventListener('keyup', onDomKeyUp);
+      window.removeEventListener('mousemove', onDomMouseMove);
+      window.removeEventListener('mouseleave', onDomMouseLeave);
       window.removeEventListener('blur', onWindowBlur);
       if (keymapTimerRef.current !== null) window.clearTimeout(keymapTimerRef.current);
       document.documentElement.classList.remove('readx-pet-window');

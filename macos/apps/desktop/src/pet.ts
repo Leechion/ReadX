@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   resolvePetKeyByCode,
+  resolvePetKeyByDom,
   type PetAccessory,
   type PetActionCommand,
   type PetAppState,
@@ -12,7 +13,7 @@ import {
   type PetSettings,
   type PetSkinId,
 } from '@cbct/shared';
-import { subscribeGlobalHook } from './hook-manager';
+import { canStartGlobalHook, subscribeGlobalHook } from './hook-manager';
 
 export const PET_BASE_WIDTH = 192;
 export const PET_BASE_HEIGHT = 208;
@@ -301,6 +302,8 @@ export class DesktopPet {
   private altHeld = false;
   private lastAppState: PetAppState = {};
   private stopHook: (() => void) | null = null;
+  private loggedAwaitingAccessibility = false;
+  private pressedLocalKeys = new Set<string>();
   private lastPointerAt = 0;
   private lastPointerPoint = { x: -9999, y: -9999 };
   private lastMenuAt = 0;
@@ -323,6 +326,7 @@ export class DesktopPet {
     main: () => BrowserWindow | null;
     restore: () => void;
     showLauncher: () => void;
+    requestAccessibility?: () => void;
     onSettingsChange?: (settings: PetSettings) => void;
     log: (message: string) => void;
   }) {
@@ -340,6 +344,62 @@ export class DesktopPet {
 
   isEnabled(): boolean {
     return this.settings.enabled;
+  }
+
+  isHookActive(): boolean {
+    return Boolean(this.stopHook);
+  }
+
+  /**
+   * 应用内窗口输入回退：在 macOS 尚未授予全局辅助功能权限（stopHook 未就绪）时，
+   * 仍能响应主窗口与阅读子窗内的键盘敲击动作。全局钩子就绪后自动让位避免重复。
+   */
+  handleLocalKeyInput(input: {
+    type: string;
+    code?: string;
+    key?: string;
+    isAutoRepeat?: boolean;
+    control?: boolean;
+    shift?: boolean;
+    alt?: boolean;
+    meta?: boolean;
+  }): void {
+    if (!this.settings.enabled || this.disposed || this.stopHook) return;
+    if (input.type !== 'keyDown' && input.type !== 'keyUp') return;
+    if (!input.code && (!input.key || input.key === 'Process' || input.key === 'Unidentified')) return;
+
+    const spec = resolvePetKeyByDom(input.code || '', input.key);
+    if (input.type === 'keyDown') {
+      if (input.isAutoRepeat) return;
+      this.pressedLocalKeys.add(spec.keyId);
+      const mods: string[] = [];
+      if (input.control && spec.keyId !== 'ControlLeft') mods.push('Ctrl');
+      if (input.alt && spec.keyId !== 'AltLeft') mods.push('Alt');
+      if (input.shift && spec.keyId !== 'ShiftLeft') mods.push('Shift');
+      if (input.meta && spec.keyId !== 'MetaLeft') mods.push('Win');
+      this.sendHost({
+        type: 'keyPulse',
+        code: spec.code,
+        keyId: spec.keyId,
+        label: spec.label,
+        hand: spec.hand,
+        row: spec.row,
+        col: spec.col,
+        mods: mods.length ? mods : undefined,
+      });
+      return;
+    }
+
+    this.pressedLocalKeys.delete(spec.keyId);
+    this.sendHost({ type: 'keyRelease', code: spec.code, keyId: spec.keyId });
+  }
+
+  releaseLocalKeys(): void {
+    if (!this.pressedLocalKeys.size) return;
+    for (const keyId of this.pressedLocalKeys) {
+      this.sendHost({ type: 'keyRelease', code: 0, keyId });
+    }
+    this.pressedLocalKeys.clear();
   }
 
   setEnabled(next: boolean): PetSettings {
@@ -415,6 +475,13 @@ export class DesktopPet {
 
   enableHook(): void {
     if (!this.settings.enabled || this.stopHook || this.disposed) return;
+    if (!canStartGlobalHook()) {
+      if (!this.loggedAwaitingAccessibility) {
+        this.loggedAwaitingAccessibility = true;
+        this.options.log('桌面伴侣全局键盘监听需要 macOS 辅助功能权限；当前仅同步 ReadX 应用内打字');
+      }
+      return;
+    }
     try {
       const { UiohookKey } = require('uiohook-napi') as typeof import('uiohook-napi');
       const alts = new Set<number>();
@@ -522,6 +589,10 @@ export class DesktopPet {
           this.sendHost({ type: 'dragEnded', ...finalPos });
         },
       }, (error) => this.options.log(`桌面伴侣全局监听启动失败：${String(error)}`));
+      if (this.stopHook) {
+        this.loggedAwaitingAccessibility = false;
+        this.releaseLocalKeys();
+      }
     } catch (error) {
       this.options.log(`桌面伴侣全局监听不可用：${String(error)}`);
     }
@@ -532,6 +603,7 @@ export class DesktopPet {
       this.stopHook();
       this.stopHook = null;
     }
+    this.releaseLocalKeys();
     this.altHeld = false;
   }
 
@@ -970,6 +1042,12 @@ export class DesktopPet {
         checked: this.settings.showKeymap !== false,
         click: (item) => this.updateSettings({ showKeymap: item.checked }),
       },
+      ...(process.platform === 'darwin' && !canStartGlobalHook()
+        ? [{
+            label: '开启跨应用打字同步（macOS 辅助功能权限）',
+            click: () => this.options.requestAccessibility?.(),
+          }]
+        : []),
       {
         label: '呼噜与提示音效',
         type: 'checkbox',

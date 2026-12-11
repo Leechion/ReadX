@@ -14,6 +14,7 @@ import { MacInstallerUpdater } from './mac-installer-update';
 import { createUpdateFetcher } from './update-fetch';
 import { DesktopLauncher } from './launcher';
 import { DesktopPet } from './pet';
+import { canStartGlobalHook } from './hook-manager';
 import { verifyBackup } from './backup';
 import { parseBrowserCapture } from './browser-capture';
 import { attachReloadShortcuts } from './reload-shortcuts';
@@ -45,6 +46,7 @@ let launcher: DesktopLauncher | null = null;
 let pet: DesktopPet | null = null;
 let launcherEnabled = true;
 let windowStateSaveTimer: NodeJS.Timeout | null = null;
+let accessibilityPollTimer: NodeJS.Timeout | null = null;
 let server: ServerHandle | null = null;
 let allowedOrigin = '';
 let stopping = false;
@@ -169,6 +171,7 @@ async function bootstrap(): Promise<void> {
     contents.on('did-create-window', (childWindow) => {
       if (process.platform !== 'darwin') childWindow.setMenu(null);
       attachReloadShortcuts(childWindow.webContents);
+      attachPetLocalKeySource(childWindow);
     });
   });
 
@@ -199,10 +202,15 @@ async function bootstrap(): Promise<void> {
     if (process.platform !== 'darwin') app.quit();
   });
   app.on('activate', () => {
+    refreshGlobalHooks();
     restoreMainWindow();
+  });
+  app.on('browser-window-focus', () => {
+    refreshGlobalHooks();
   });
   app.on('before-quit', (event) => {
     stopping = true;
+    stopAccessibilityWatcher();
     pet?.dispose();
     pet = null;
     launcher?.dispose();
@@ -260,9 +268,65 @@ function writeLauncherEnabled(enabled: boolean): void {
   }
 }
 
+function attachPetLocalKeySource(win: BrowserWindow): void {
+  win.webContents.on('before-input-event', (_event, input) => {
+    pet?.handleLocalKeyInput(input);
+  });
+  win.on('blur', () => {
+    pet?.releaseLocalKeys();
+  });
+}
+
+function stopAccessibilityWatcher(): void {
+  if (accessibilityPollTimer) {
+    clearInterval(accessibilityPollTimer);
+    accessibilityPollTimer = null;
+  }
+}
+
+function refreshGlobalHooks(): void {
+  if (stopping || stopRequested) return;
+  if (!canStartGlobalHook()) {
+    ensureAccessibilityWatcher();
+    return;
+  }
+  stopAccessibilityWatcher();
+  const petWasInactive = Boolean(pet?.isEnabled() && !pet.isHookActive());
+  launcher?.enableHook();
+  pet?.enableHook();
+  if (petWasInactive && pet?.isHookActive()) {
+    logLifecycle('macOS 辅助功能权限已就绪，桌面伴侣已恢复跨应用键鼠同步');
+  }
+  refreshTrayMenu();
+}
+
+function ensureAccessibilityWatcher(): void {
+  if (process.platform !== 'darwin' || stopping || stopRequested || accessibilityPollTimer) return;
+  if (canStartGlobalHook()) return;
+  if (!launcherEnabled && !pet?.isEnabled()) return;
+  accessibilityPollTimer = setInterval(() => {
+    if (stopping || stopRequested || (!launcherEnabled && !pet?.isEnabled())) {
+      stopAccessibilityWatcher();
+      return;
+    }
+    if (canStartGlobalHook()) {
+      refreshGlobalHooks();
+    }
+  }, 2000);
+}
+
+function requestMacAccessibilityPermission(): void {
+  if (process.platform !== 'darwin') return;
+  systemPreferences.isTrustedAccessibilityClient(true);
+  refreshGlobalHooks();
+  ensureAccessibilityWatcher();
+}
+
 function refreshTrayMenu(): void {
   if (!tray) return;
   const petSettings = pet?.getSettings();
+  const hasAccessibility = canStartGlobalHook();
+  const needGlobalFeature = launcherEnabled || (petSettings?.enabled ?? true);
   tray.setToolTip(launcherEnabled ? 'ReadX · 按住 Alt 呼出轮盘' : 'ReadX');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 ReadX', click: restoreMainWindow },
@@ -274,6 +338,7 @@ function refreshTrayMenu(): void {
       checked: petSettings?.enabled ?? true,
       click: (item) => {
         pet?.setEnabled(item.checked);
+        refreshGlobalHooks();
         refreshTrayMenu();
       },
     },
@@ -294,11 +359,15 @@ function refreshTrayMenu(): void {
         refreshTrayMenu();
       },
     },
-    ...(process.platform === 'darwin' ? [{ label: '启用 Alt 轮盘（辅助功能权限）', enabled: launcherEnabled, click: () => {
-      systemPreferences.isTrustedAccessibilityClient(true);
-      launcher?.enableHook();
-      pet?.enableHook();
-    } }] : []),
+    ...(process.platform === 'darwin'
+      ? [hasAccessibility
+          ? { label: '全局键鼠同步已启用（辅助功能已授权）', enabled: false }
+          : {
+              label: '启用桌面伴侣 / Alt 轮盘全局监听（辅助功能权限）',
+              enabled: needGlobalFeature,
+              click: () => requestMacAccessibilityPermission(),
+            }]
+      : []),
     { type: 'separator' },
     { label: '退出 ReadX', click: () => app.quit() },
   ]));
@@ -320,11 +389,13 @@ function setupLauncher(): void {
     main: () => mainWindow,
     restore: restoreMainWindow,
     showLauncher: () => launcher?.show(),
+    requestAccessibility: requestMacAccessibilityPermission,
     onSettingsChange: () => refreshTrayMenu(),
     log: logLifecycle,
   });
   tray = new Tray(nativeImage.createFromPath(APP_ICON).resize({ width: 18, height: 18 }));
   refreshTrayMenu();
+  ensureAccessibilityWatcher();
   tray.on('double-click', restoreMainWindow);
   if (process.platform !== 'darwin') tray.on('click', restoreMainWindow);
 }
@@ -805,6 +876,7 @@ function createWindow(): void {
   mainWindow.on('unmaximize', persist);
   if (process.platform !== 'darwin') mainWindow.setMenu(null);
   attachReloadShortcuts(mainWindow.webContents);
+  attachPetLocalKeySource(mainWindow);
   mainWindow.on('close', (event) => {
     if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
     windowStateSaveTimer = null;

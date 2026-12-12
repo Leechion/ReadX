@@ -89,6 +89,9 @@ func (r *Renderer) resolve() (engineDir, fontDir, script string, err error) {
 		if root := os.Getenv("READX_WORKSPACE_DIR"); root != "" {
 			candidates = append(candidates, filepath.Join(root, "resources", "rendering-engine"))
 		}
+		if root := os.Getenv("READX_RESOURCES_DIR"); root != "" {
+			candidates = append(candidates, filepath.Join(root, "rendering-engine"))
+		}
 		if root := os.Getenv("CBCT_APP_RESOURCES_DIR"); root != "" {
 			candidates = append(candidates, filepath.Join(root, "rendering-engine"))
 		}
@@ -129,6 +132,9 @@ func (r *Renderer) resolve() (engineDir, fontDir, script string, err error) {
 	if script == "" {
 		candidates := []string{}
 		if root := os.Getenv("READX_WORKSPACE_DIR"); root != "" {
+			candidates = append(candidates, filepath.Join(root, "scripts", "render-translated-pdf.cjs"))
+		}
+		if root := os.Getenv("READX_RESOURCES_DIR"); root != "" {
 			candidates = append(candidates, filepath.Join(root, "scripts", "render-translated-pdf.cjs"))
 		}
 		if r.DataRoot != "" {
@@ -176,6 +182,9 @@ func (r *Renderer) nodeBinary() (string, error) {
 func (r *Renderer) missingNodeModules() []string {
 	roots := []string{}
 	if root := os.Getenv("READX_WORKSPACE_DIR"); root != "" {
+		roots = append(roots, filepath.Join(root, "node_modules"))
+	}
+	if root := os.Getenv("READX_RESOURCES_DIR"); root != "" {
 		roots = append(roots, filepath.Join(root, "node_modules"))
 	}
 	if r.DataRoot != "" {
@@ -634,4 +643,24 @@ func replaceFile(source, target string) error {
 		return err
 	}
 	return os.Rename(temporary, target)
+}
+
+// RuntimeStatus 描述渲染资源（引擎、字体、脚本）的探测结果，
+// 供 /v1/lee/runtime 诊断接口与桌面端引导使用。
+type RuntimeStatus struct {
+	Ready     bool   `json:"ready"`
+	EngineDir string `json:"engineDir,omitempty"`
+	FontDir   string `json:"fontDir,omitempty"`
+	Script    string `json:"script,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// RuntimeStatus 探测渲染资源位置；错误文案与 Available 保持一致。
+func (r *Renderer) RuntimeStatus() RuntimeStatus {
+	engineDir, fontDir, script, err := r.resolve()
+	status := RuntimeStatus{Ready: err == nil, EngineDir: engineDir, FontDir: fontDir, Script: script}
+	if err != nil {
+		status.Error = err.Error()
+	}
+	return status
 }

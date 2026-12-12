@@ -215,6 +215,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/latex/projects/{id}/export-zip", withAuth(s.handleLatexExportZip))
 	mux.Handle("POST /v1/latex/projects/{id}/cite-library", withAuth(s.handleLatexCiteLibrary))
 	mux.Handle("GET /v1/latex/toolchains", withAuth(s.handleLatexToolchains))
+	mux.Handle("GET /v1/lee/runtime", withAuth(s.handleLeeRuntime))
 	mux.Handle("GET /v1/latex/realtime/runtime", withAuth(s.handleLatexRealtimeRuntime))
 	mux.Handle("POST /v1/latex/realtime/runtime", withAuth(s.handleLatexRealtimeRuntime))
 	mux.Handle("POST /v1/latex/projects/{id}/realtime", withAuth(s.handleLatexRealtime))

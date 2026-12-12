@@ -117,9 +117,20 @@ async function main() {
     }
     const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true });
     const evaluate = async (expression, awaitPromise = false) => {
-      const result = await cdp('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, sessionId);
-      if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
-      return result.result.value;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          const result = await cdp('Runtime.evaluate', { expression, awaitPromise, returnByValue: true }, sessionId);
+          if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+          return result.result.value;
+        } catch (err) {
+          const msg = String(err?.message || err);
+          if (attempt < 5 && (msg.includes('Execution context was destroyed') || msg.includes('Inspected target navigated or closed'))) {
+            await new Promise(resolve => setTimeout(resolve, 300));
+            continue;
+          }
+          throw err;
+        }
+      }
     };
     const results = await evaluate(`new Promise((resolve, reject) => {
       const deadline = Date.now() + 15000;

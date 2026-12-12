@@ -63,14 +63,14 @@ app.on('browser-window-created', (_event, window) => {
       assert.equal(updates.state, 'unsupported');
       stage = 'reload and open imported document';
       await window.reload();
-      await waitFor(window, '!!document.querySelector(".book-cover")');
-      await window.webContents.executeJavaScript('document.querySelector(".book-cover").click()');
+      await waitFor(window, '!!document.querySelector(".rx-lib-row-main")');
+      await window.webContents.executeJavaScript('document.querySelector(".rx-lib-row-main").click()');
       await waitFor(window, '!!document.querySelector(".pdf-reader canvas")');
       stage = 'reader toolbar menus';
       const clickTool = async (selector, label) => {
         const clicked = await window.webContents.executeJavaScript(`(() => {
           const button = [...document.querySelectorAll(${JSON.stringify(selector)})]
-            .find(item => item.firstElementChild?.textContent === ${JSON.stringify(label)});
+            .find(item => item.firstElementChild?.textContent === ${JSON.stringify(label)} || item.textContent?.trim() === ${JSON.stringify(label)});
           if (!button || button.disabled) return false;
           button.click();
           return true;
@@ -79,14 +79,12 @@ app.on('browser-window-created', (_event, window) => {
       };
       const category = label => clickTool('.reader-tool-trigger', label);
       const menuItem = label => clickTool('.reader-tool-item', label);
-      await waitFor(window, 'document.querySelectorAll(".reader-tool-trigger:not(:disabled)").length === 3');
+      await waitFor(window, 'document.querySelectorAll(".reader-tool-trigger:not(:disabled)").length >= 2');
       assert.equal(await window.webContents.executeJavaScript('document.querySelectorAll(".reader-tool-menu").length'), 0);
-      await category('阅读');
-      await waitFor(window, 'document.querySelector(".reader-tool-menu [aria-checked=true]")?.firstElementChild.textContent === "仅原文"');
-      await menuItem('原文译文');
-      await waitFor(window, '!!document.querySelector(".translation-divider") && !document.querySelector(".reader-tool-menu")');
-      await category('阅读');
-      await menuItem('仅原文');
+      await waitFor(window, 'document.querySelector("[aria-label=阅读模式] [aria-pressed=true]")?.textContent?.includes("原文")');
+      await clickTool('[aria-label="阅读模式"] button', '双语');
+      await waitFor(window, '!!document.querySelector(".translation-divider")');
+      await clickTool('[aria-label="阅读模式"] button', '原文');
       await waitFor(window, '!document.querySelector(".translation-divider")');
       await category('文献工具');
       await waitFor(window, '!!document.querySelector(".reader-tool-menu")');

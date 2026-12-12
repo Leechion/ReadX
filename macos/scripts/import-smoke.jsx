@@ -49,11 +49,11 @@ async function shoot(twice = false) {
   if (twice) pointer(window, 'pointerup', -0.02, 0.8);
 }
 async function enterLink(value) {
-  const input = query('input[placeholder^="https://"]');
+  const input = query('input[placeholder*="https://"]');
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
   await frame();
-  click('从链接或编号导入');
+  click('获取全文');
 }
 async function addFile(file) {
   const input = query('input[type="file"]');

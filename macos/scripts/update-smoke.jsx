@@ -40,17 +40,17 @@ async function mount(status, overrides = {}) {
 window.runUpdateSmoke = async () => {
   const passed = [];
   await mount({ state: 'current', currentVersion: '0.1.8', version: '0.1.8' });
-  assert(label().includes('已是最新版本 · v0.1.8'), 'Remote version must be visible');
+  assert(label().includes('已是最新 · v0.1.8'), 'Remote version must be visible');
   passed.push('current version is restored from main-process state');
 
   await mount({ state: 'current', currentVersion: '0.1.9', version: '0.1.8' });
   assert(!label().includes('已是最新'), 'Local newer build must not mislabel the remote version');
-  assert(document.body.textContent.includes('更新源最新版本 v0.1.8'), 'Remote version missing for a newer local build');
+  assert(button().title.includes('更新源最新版本 v0.1.8'), 'Remote version missing for a newer local build');
   passed.push('newer local builds show both versions accurately');
 
   await mount({ state: 'unavailable', currentVersion: '0.1.8', version: '0.1.9', message: 'macOS 更新清单尚未发布' });
   assert(label().includes('最新发布 · v0.1.9'), 'Missing feed must retain latest public version');
-  assert(document.body.textContent.includes('当前版本 v0.1.8'), 'Missing current version');
+  assert(button().title.includes('当前版本 v0.1.8'), 'Missing current version');
   assert(!document.querySelector('dialog').open, 'Unavailable releases must not offer installation');
   passed.push('missing platform feeds show versions without offering an update');
 
@@ -97,7 +97,7 @@ window.runUpdateSmoke = async () => {
   document.querySelector('.update-primary-button').click();
   await until(() => label().includes('打开安装包'));
   assert(!label().includes('重启'), 'Unsigned Mac updates must not promise restart installation');
-  assert(document.body.textContent.includes('退出 ReadX'), 'Downloaded Mac update must retain installation steps');
+  assert(button().title.includes('退出 ReadX'), 'Downloaded Mac update must retain installation steps');
   button().click();
   await until(() => label().includes('更新失败'));
   button().click();
@@ -118,7 +118,7 @@ window.runUpdateSmoke = async () => {
 
   await mount({ state: 'idle' }, { getStatus: async () => { throw new Error('IPC unavailable'); } });
   await until(() => label().includes('更新失败'));
-  assert(document.body.textContent.includes('无法读取更新状态'), 'Snapshot failure must be actionable');
+  assert(button().title.includes('无法读取更新状态'), 'Snapshot failure must be actionable');
   passed.push('IPC snapshot errors stay visible and retryable');
 
   root.render(<ReleaseNotesContent value={'<h3>Safe notes</h3><script>window.__unsafe=1</script><img src=x onerror="window.__unsafe=2"><a href="javascript:alert(1)">unsafe link</a><a href="https://example.com" onclick="window.__unsafe=3">valid link</a><iframe src="https://example.com"></iframe>'} />);

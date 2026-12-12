@@ -51,7 +51,6 @@ func TestCLIHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-
 func TestCodexAppServerHelperProcess(t *testing.T) {
 	if os.Getenv("CBCT_TEST_CODEX_APPSERVER") != "1" {
 		return

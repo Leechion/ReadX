@@ -158,6 +158,7 @@ func TestApplyAndVerifyValidatesInputs(t *testing.T) {
 	if _, err := service.ApplyAndVerify(ctx, project.ID, "../escape.tex", "x", "", AutoFixOptions{}); !errors.Is(err, ErrUnsafePath) {
 		t.Fatalf("逃逸路径必须拒绝，实际 %v", err)
 	}
+	requireTeX(t)
 	if _, err := service.ApplyAndVerify(ctx, project.ID, "nope.tex", "x", "", AutoFixOptions{}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("不存在的文件应当报 ErrNotFound，实际 %v", err)
 	}

@@ -42,6 +42,9 @@ func TestToolchainDetectionReportsUsableEngines(t *testing.T) {
 			t.Fatal("latexmk 不可用时必须给出原因")
 		}
 	}
+	if report.Strategy == "unavailable" {
+		t.Skip("本机没有可用的 TeX 引擎，跳过首选引擎校验")
+	}
 	if report.Preferred == "" {
 		t.Fatal("有可用引擎时必须给出首选")
 	}

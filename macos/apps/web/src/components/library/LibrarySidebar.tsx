@@ -122,18 +122,25 @@ export function UpdateControl() {
   };
 
   const busy = status.state === 'checking' || status.state === 'downloading';
+  const isNewerLocal = status.state === 'current' && Boolean(status.currentVersion && status.version && status.currentVersion !== status.version);
   const label = status.state === 'checking' ? '正在检查更新…'
-    : status.state === 'current' ? `已是最新 · v${status.version ?? status.currentVersion}`
+    : status.state === 'current'
+      ? (isNewerLocal ? `更新源 · v${status.version}` : `已是最新 · v${status.version ?? status.currentVersion}`)
       : status.state === 'available' ? `下载更新 · v${status.version}`
         : status.state === 'downloading' ? `正在下载 · ${Math.round(status.percent ?? 0)}%`
           : status.state === 'downloaded' ? `${status.installMode === 'manual-dmg' ? '打开安装包' : '重启并安装'}`
             : status.state === 'error' ? '更新失败 · 重试'
-              : status.state === 'unavailable' ? '检查更新'
-                : status.state === 'unsupported' ? '桌面版更新'
-                  : '检查更新';
+              : status.state === 'unavailable' && status.version ? `最新发布 · v${status.version}`
+                : status.state === 'unavailable' ? '检查更新'
+                  : status.state === 'unsupported' ? '桌面版更新'
+                    : '检查更新';
   const detail = status.installMode === 'manual-dmg' && status.message
     ? status.message
-    : status.state === 'error' || status.state === 'unsupported' ? status.message : undefined;
+    : isNewerLocal
+      ? `当前版本 v${status.currentVersion}，更新源最新版本 v${status.version}`
+      : status.state === 'unavailable' && status.currentVersion
+        ? `${status.message ? `${status.message} ` : ''}当前版本 v${status.currentVersion}`
+        : status.state === 'error' || status.state === 'unsupported' ? status.message : undefined;
   const disabled = !bridge || busy;
 
   return (

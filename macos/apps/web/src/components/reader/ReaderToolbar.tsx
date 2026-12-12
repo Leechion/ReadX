@@ -4,7 +4,8 @@ import type { DocumentSummary } from '@cbct/shared';
 import type { ReadingMode } from '../../hooks/useReaderLayout';
 import type { AssistantTab } from '../AssistantPanels';
 import { ReaderToolbarMenus, type ReaderToolGroup } from '../ReaderToolbarMenus';
-import { IconButton, Segmented } from '../ui/Primitives';
+import { Icon } from '../ui/Icon';
+import { Button, IconButton, Segmented } from '../ui/Primitives';
 
 export interface ReaderToolbarProps {
   toolbarRef: RefObject<HTMLElement | null>;
@@ -200,7 +201,10 @@ export const ReaderToolbar = memo(function ReaderToolbar({
           active={actualLeftOpen}
           onClick={onToggleLeftSidebar}
         />
-        <button type="button" onClick={onBack}>← 书库</button>
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          <Icon name="left" size={14} />
+          <span>书库</span>
+        </Button>
         <span className="reader-title" title={[selected?.title, selected?.translatedTitle].filter(Boolean).join('\n')}>
           {selected?.title ?? '未选择文档'}
         </span>

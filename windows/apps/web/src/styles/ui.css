@@ -310,7 +310,7 @@
 .rx-topbar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   height: var(--bar-height);
   min-height: var(--bar-height);
   padding: 0 16px;
@@ -322,6 +322,9 @@
 .rx-topbar h1,
 .rx-topbar h3 {
   margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--text-md);
   line-height: 24px;
   font-weight: 600;
@@ -343,7 +346,7 @@
   overflow: hidden;
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 1360px) {
   .rx-inspector--drawer {
     position: absolute;
     top: 0;
@@ -353,6 +356,8 @@
     width: min(360px, 88vw) !important;
     box-shadow: var(--elev-3);
   }
+}
+@media (max-width: 1100px) {
   .rx-ctx--drawer {
     position: absolute;
     top: 0;
@@ -416,7 +421,7 @@
   font-size: var(--text-xs);
 }
 .rx-btn.lg {
-  height: 40px;
+  height: 36px;
   padding: 0 16px;
   font-size: var(--text-base);
 }
@@ -714,7 +719,7 @@ textarea.rx-field-control {
   border: 1px solid var(--color-line);
   background: var(--color-surface);
   color: var(--color-ink-soft);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
@@ -773,7 +778,7 @@ textarea.rx-field-control {
   flex: 1 1 120px;
   min-width: 110px;
   max-width: 175px;
-  height: 26px;
+  height: 28px;
   padding: 0 8px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-sm);
@@ -844,7 +849,7 @@ textarea.rx-field-control {
 
 .rx-seg {
   display: inline-flex;
-  padding: 3px;
+  padding: 2px;
   gap: 2px;
   background: var(--color-surface-sunk);
   border-radius: var(--radius-md);
@@ -857,7 +862,8 @@ textarea.rx-field-control {
   gap: 5px;
   border: 0;
   background: transparent;
-  height: calc(var(--ctl-height) - 6px);
+  height: calc(var(--ctl-height) - 4px);
+  min-height: 26px;
   padding: 0 11px;
   border-radius: var(--radius-sm);
   color: var(--color-ink-soft);
@@ -1012,6 +1018,12 @@ textarea.rx-field-control {
   background: var(--color-surface-hover);
   color: var(--color-ink);
 }
+.rx-menu-item[aria-checked='true'],
+.rx-menu-item.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 500;
+}
 .rx-menu-group {
   margin: 6px 4px 2px;
   padding-top: 6px;
@@ -1042,13 +1054,14 @@ textarea.rx-field-control {
 
 .rx-switch {
   position: relative;
-  width: 30px;
-  height: 18px;
+  width: 34px;
+  height: 20px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-pill);
   background: var(--color-line-strong);
   cursor: pointer;
+  flex-shrink: 0;
   transition: background var(--dur-fast) var(--ease-out);
 }
 .rx-switch::after {
@@ -1056,8 +1069,8 @@ textarea.rx-field-control {
   position: absolute;
   left: 2px;
   top: 2px;
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   border-radius: var(--radius-pill);
   background: var(--color-surface);
   transition: transform var(--dur-fast) var(--ease-out);
@@ -1066,7 +1079,7 @@ textarea.rx-field-control {
   background: var(--color-accent);
 }
 .rx-switch[aria-checked='true']::after {
-  transform: translateX(12px);
+  transform: translateX(14px);
 }
 
 .rx-progress {
@@ -1470,12 +1483,12 @@ textarea.rx-field-control {
   padding: 8px 14px;
   border-top: 1px solid var(--color-line);
   background: var(--color-canvas);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--color-ink-faint);
 }
 .rx-onboarding-foot kbd {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 12px;
   padding: 1px 4px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--color-line-strong);

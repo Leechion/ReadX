@@ -8,7 +8,7 @@ import { AppDialog } from './AppDialog';
 import { ProcessingPolicySettings } from './ProcessingPolicySettings';
 import { SyncSettingsPane } from './SyncSettingsDialog';
 import { Icon } from './ui/Icon';
-import { Button, Segmented } from './ui/Primitives';
+import { Button, IconButton, Segmented } from './ui/Primitives';
 import { PENDANT_MASCOTS, usePendantMascot, type PendantMascotId } from './slack/pendantMascots';
 
 /**
@@ -1052,16 +1052,12 @@ export function AISettingsDialog({
                                   <option value="__custom__">自定义模型与渠道…</option>
                                 </select>
                                 {!wf.followGlobal ? (
-                                  <button
-                                    type="button"
-                                    className="rx-btn rx-btn-icon rx-btn-ghost"
-                                    title={`编辑${label}指定模型`}
-                                    aria-label={`编辑${label}指定模型`}
+                                  <IconButton
+                                    size="sm"
+                                    icon="sliders"
+                                    label={`编辑${label}指定模型`}
                                     onClick={() => setEditingWorkflow(kind)}
-                                    style={{ width: 24, height: 24 }}
-                                  >
-                                    <Icon name="sliders" size={12} />
-                                  </button>
+                                  />
                                 ) : null}
                               </div>
                             </td>

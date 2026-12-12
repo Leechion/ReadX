@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type GlossaryLevel, type GlossaryMatchMode, type GlossaryTerm } from '../api/client';
 import { AppDialog } from './AppDialog';
-import { Icon } from './ui/Icon';
-import { Button } from './ui/Primitives';
+import { Button, IconButton } from './ui/Primitives';
 
 const LEVEL_LABELS: Record<GlossaryLevel, string> = {
   canonical: '强制统一',
@@ -187,9 +186,7 @@ export function GlossaryDialog({
               翻译与校对阶段自动命中此词表，减少专有名词（如 CBCT / FDK / DVH / LoRA）在长篇论文中的译名漂移。
             </p>
           </div>
-          <button type="button" className="rx-icon-btn" onClick={onClose} aria-label="关闭术语库">
-            <Icon name="x" size={14} />
-          </button>
+          <IconButton size="sm" icon="x" label="关闭术语库" onClick={onClose} />
         </header>
 
         <section className="rounded-xl border border-line bg-surface-soft p-3 flex flex-col gap-2.5">

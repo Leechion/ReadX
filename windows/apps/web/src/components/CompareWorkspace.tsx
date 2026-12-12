@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type { ReadingField } from '../hooks/useReadings';
 import { buildSotaRows, formatSotaBooktabsLatex } from '../lib/sotaBenchmark';
 import { STORAGE_KEYS } from '../lib/storage';
+import { Button } from './ui/Primitives';
 
 /**
  * 跨文献对照：把 2–4 篇论文的「实验配置」精读抽取并排成一张表。
@@ -350,17 +351,17 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
               <option value="results">按结果字段丰富度</option>
               <option value="title">按标题 A–Z</option>
             </select>
-            <button
-              type="button"
-              className="rx-btn rx-btn-secondary rx-btn-sm"
+            <Button
+              variant="secondary"
+              size="sm"
               disabled={scanningSota}
               onClick={() => void scanLibraryForSota()}
             >
               {scanningSota ? `扫描中 (${scanProgress.done}/${scanProgress.total})…` : '刷新汇总'}
-            </button>
-            <button
-              type="button"
-              className="rx-btn rx-btn-primary rx-btn-sm"
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
               disabled={!sotaRows.length}
               onClick={() => {
                 void navigator.clipboard?.writeText(booktabsLatex);
@@ -368,15 +369,15 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
               }}
             >
               复制 LaTeX booktabs
-            </button>
-            <button
-              type="button"
-              className="rx-btn rx-btn-secondary rx-btn-sm"
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               disabled={!sotaRows.length}
               onClick={() => setLatexPreviewOpen((v) => !v)}
             >
               {latexPreviewOpen ? '隐藏 TeX 源码' : '预览 TeX 源码'}
-            </button>
+            </Button>
           </div>
 
           {notice ? <p className="compare-notice m-0" role="status">{notice}</p> : null}

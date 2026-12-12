@@ -13,7 +13,7 @@ import {
 } from '../../../lib/researchIdeas';
 import { AppDialog } from '../../AppDialog';
 import { Icon } from '../../ui/Icon';
-import { Button } from '../../ui/Primitives';
+import { Button, IconButton } from '../../ui/Primitives';
 
 export interface IdeaFormState {
   question: string;
@@ -127,14 +127,7 @@ export function IdeaComposerModal({
           <h3 className="m-0 text-base font-semibold text-ink">
             {editing ? '编辑研究想法' : '新建研究想法'}
           </h3>
-          <button
-            type="button"
-            className="rx-ibtn"
-            onClick={onClose}
-            aria-label="关闭编辑窗口"
-          >
-            <Icon name="x" size={15} />
-          </button>
+          <IconButton size="sm" icon="x" label="关闭编辑窗口" onClick={onClose} />
         </div>
 
         {shownError ? (

@@ -5,6 +5,7 @@ import { useLatexBuild } from '../../hooks/useLatexBuild';
 import { useLatexProject } from '../../hooks/useLatexProject';
 import { useLatexRealtime } from '../../hooks/useLatexRealtime';
 import { Icon } from '../ui/Icon';
+import { IconButton } from '../ui/Primitives';
 import { LATEX_BUILD_STATUS_LABEL, LatexBuildPanel } from './LatexBuildPanel';
 import { LatexAIAssistant } from './LatexAIAssistant';
 import { LatexAssetPreview } from './LatexAssetPreview';
@@ -687,15 +688,12 @@ export function LatexWorkspace({
               <span className="rx-topbar-spacer" />
 
               {activeBuild?.hasPdf ? (
-                <button
-                  type="button"
-                  className="rx-btn rx-btn-icon rx-btn-ghost"
+                <IconButton
+                  size="sm"
+                  icon="import"
+                  label="下载 PDF"
                   onClick={() => void api.latexDownloadPdf(activeBuild.id, `${current.title || 'document'}.pdf`)}
-                  title="下载 PDF"
-                  aria-label="下载 PDF"
-                >
-                  <Icon name="import" size={14} />
-                </button>
+                />
               ) : null}
             </header>
           ) : null}

@@ -21,8 +21,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 10px 20px;
+  gap: 8px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--color-line);
   background: var(--color-surface);
   flex-shrink: 0;
@@ -216,8 +216,8 @@
   padding: 20px;
 }
 .book-grid.density-compact {
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+  gap: 16px;
 }
 .book-card {
   display: flex;

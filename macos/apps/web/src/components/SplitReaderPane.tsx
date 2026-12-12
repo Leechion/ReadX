@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { isSectionFormat } from '@cbct/shared';
 import { PDFDocumentView, usePDF } from './PDFView';
-import { Icon } from './ui/Icon';
+import { IconButton } from './ui/Primitives';
 
 export function SplitReaderPane({
   documents,
@@ -97,20 +97,15 @@ export function SplitReaderPane({
         </button>
 
         {activeDoc && onOpenDocument ? (
-          <button
-            type="button"
-            className="rx-icon-btn"
+          <IconButton
+            size="sm"
+            icon="ext"
+            label="切换主论文"
             onClick={() => onOpenDocument(activeDoc.key)}
-            title="主窗口切换到此论文"
-            aria-label="切换主论文"
-          >
-            <Icon name="ext" size={13} />
-          </button>
+          />
         ) : null}
 
-        <button type="button" className="rx-icon-btn" onClick={onClose} title="关闭双篇分屏" aria-label="关闭分屏">
-          <Icon name="x" size={13} />
-        </button>
+        <IconButton size="sm" icon="x" label="关闭分屏" onClick={onClose} />
       </header>
 
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden relative bg-surface-soft">

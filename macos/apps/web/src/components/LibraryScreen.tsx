@@ -32,7 +32,7 @@ const DAILY_MIN_WIDTH = 280;
 const DAILY_MAX_WIDTH = 560;
 
 function readInspectorPanel(): { open: boolean; width: number } {
-  const fallback = { open: typeof window !== 'undefined' && window.innerWidth >= 1100, width: DAILY_DEFAULT_WIDTH };
+  const fallback = { open: typeof window !== 'undefined' && window.innerWidth >= 1360, width: DAILY_DEFAULT_WIDTH };
   if (typeof localStorage === 'undefined') return fallback;
   try {
     const value = JSON.parse(localStorage.getItem(DAILY_STORAGE) ?? 'null') as { open?: unknown; width?: unknown } | null;
@@ -228,7 +228,7 @@ export function LibraryScreen({
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [inspectorOpen, inspectorTab]);
 
-  useEffect(() => {
+ useEffect(() => {
     if (searchMode === 'meta' && debounced !== filters.q) setFilters({ q: debounced });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debounced, searchMode]);
@@ -571,7 +571,7 @@ export function LibraryScreen({
           onToggleColumn={toggleTableColumn}
           onOpenAtPage={onOpenAtPage}
         />
-      </main>
+     </main>
 
       <LibraryInspector
         open={inspectorOpen}

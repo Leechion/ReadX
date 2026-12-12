@@ -18,7 +18,6 @@ import { ReaderCanvas } from './reader/ReaderCanvas';
 import { ReaderModals, type ActiveListeningState, type IdeaDraft, type MarginDraft, type SnipDraft } from './reader/ReaderModals';
 import { ReaderToolbar } from './reader/ReaderToolbar';
 import { Icon } from './ui/Icon';
-
 interface Props {
   detail: DocumentPhase;
   selected: DocumentSummary | null;
@@ -952,7 +951,7 @@ export function ReaderScreen({
           <button className="reader-focus-edge reader-focus-edge--top" aria-label="显示阅读工具栏" onPointerEnter={() => setFocusEdge('top')} onFocus={() => setFocusEdge('top')} onClick={() => setFocusEdge('top')} />
           <button className="reader-focus-edge reader-focus-edge--left" aria-label="显示目录" onPointerEnter={() => setFocusEdge('left')} onFocus={() => setFocusEdge('left')} onClick={() => setFocusEdge('left')} />
           <button className="reader-focus-edge reader-focus-edge--right" aria-label="显示助教" onPointerEnter={() => setFocusEdge('right')} onFocus={() => setFocusEdge('right')} onClick={() => setFocusEdge('right')} />
-        </div>
+       </div>
       ) : null}
 
       <ReaderToolbar
@@ -1172,7 +1171,7 @@ export function ReaderScreen({
         <p className="reader-error" role="alert">
           {error}
         </p>
-      ) : null}
+     ) : null}
 
       <ReaderModals
         documentKey={documentKey}

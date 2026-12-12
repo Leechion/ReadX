@@ -96,16 +96,27 @@ export const LibraryToolbar = memo(function LibraryToolbar({
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const viewMenuRef = useRef<HTMLDivElement | null>(null);
+  const viewButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (!moreOpen) return;
+    if (!moreOpen && !viewMenuOpen) return;
     const closeOnOutside = (event: PointerEvent) => {
-      if (!moreRef.current?.contains(event.target as Node)) setMoreOpen(false);
+      const target = event.target as Node;
+      if (moreOpen && !moreRef.current?.contains(target)) setMoreOpen(false);
+      if (viewMenuOpen && !viewMenuRef.current?.contains(target)) setViewMenuOpen(false);
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      setMoreOpen(false);
-      moreButtonRef.current?.focus();
+      if (moreOpen) {
+        setMoreOpen(false);
+        moreButtonRef.current?.focus();
+      }
+      if (viewMenuOpen) {
+        setViewMenuOpen(false);
+        viewButtonRef.current?.focus();
+      }
     };
     document.addEventListener('pointerdown', closeOnOutside);
     document.addEventListener('keydown', closeOnEscape);
@@ -113,7 +124,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
       document.removeEventListener('pointerdown', closeOnOutside);
       document.removeEventListener('keydown', closeOnEscape);
     };
-  }, [moreOpen]);
+  }, [moreOpen, viewMenuOpen]);
 
   return (
     <>
@@ -133,7 +144,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
           onChange={onInputChange}
           placeholder={searchMode === 'meta' ? '搜索标题、作者或标签' : '全文正文检索（多词或短语）'}
           shortcut="Ctrl F"
-          className="w-[300px] max-w-[36vw]"
+          className="flex-1 min-w-[160px] max-w-[300px]"
           aria-label={searchMode === 'meta' ? '搜索文献标题、作者或标签' : '在全库正文里检索'}
         />
 
@@ -286,30 +297,75 @@ export const LibraryToolbar = memo(function LibraryToolbar({
           <option value="status:asc">按阅读状态</option>
         </select>
 
-        <div className="flex-1" />
-
-        {layout === 'grid' ? (
-          <Segmented
-            ariaLabel="封面密度"
-            value={gridDensity}
-            onChange={onGridDensityChange}
-            options={[
-              { value: 'comfortable', label: '舒适' },
-              { value: 'compact', label: '紧凑' },
-            ]}
-          />
-        ) : null}
-
-        <Segmented
-          ariaLabel="视图模式"
-          value={layout}
-          onChange={onLayoutChange}
-          options={[
-            { value: 'list', label: <><Icon name="list" size={14} /><span>列表</span></> },
-            { value: 'grid', label: <><Icon name="grid" size={14} /><span>封面</span></> },
-            { value: 'table', label: <><Icon name="compare" size={14} /><span>表格</span></> },
-          ]}
-        />
+        <div className="relative" ref={viewMenuRef}>
+          <Button
+            ref={viewButtonRef}
+            variant="secondary"
+            size="sm"
+            aria-expanded={viewMenuOpen}
+            aria-haspopup="menu"
+            onClick={() => setViewMenuOpen((v) => !v)}
+          >
+            <Icon name={layout === 'list' ? 'list' : layout === 'grid' ? 'grid' : 'compare'} size={14} />
+            <span>{layout === 'list' ? '列表' : layout === 'grid' ? (gridDensity === 'compact' ? '封面 · 紧凑' : '封面') : '表格'}</span>
+            <Icon name="down" size={12} />
+          </Button>
+          {viewMenuOpen ? (
+            <div className="rx-menu absolute right-0 top-[calc(100%+6px)] z-40 min-w-[172px]" role="menu" aria-label="视图与密度">
+              <div className="px-2.5 py-1 text-xs font-medium text-ink-faint">视图模式</div>
+              {(
+                [
+                  ['list', 'list', '列表'],
+                  ['grid', 'grid', '封面'],
+                  ['table', 'compare', '表格'],
+                ] as const
+              ).map(([value, iconName, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={layout === value}
+                  className={`rx-menu-item${layout === value ? ' active' : ''}`}
+                  onClick={() => {
+                    onLayoutChange(value);
+                    if (value !== 'grid') setViewMenuOpen(false);
+                  }}
+                >
+                  <Icon name={iconName} size={14} />
+                  <span className="flex-1">{label}</span>
+                  {layout === value ? <Icon name="check" size={13} /> : null}
+                </button>
+              ))}
+              {layout === 'grid' ? (
+                <>
+                  <div className="my-1 h-px bg-line" />
+                  <div className="px-2.5 py-1 text-xs font-medium text-ink-faint">封面密度</div>
+                  {(
+                    [
+                      ['comfortable', '舒适'],
+                      ['compact', '紧凑'],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={gridDensity === value}
+                      className={`rx-menu-item${gridDensity === value ? ' active' : ''}`}
+                      onClick={() => {
+                        onGridDensityChange(value);
+                        setViewMenuOpen(false);
+                      }}
+                    >
+                      <span className="flex-1">{label}</span>
+                      {gridDensity === value ? <Icon name="check" size={13} /> : null}
+                    </button>
+                  ))}
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       </div>
     </>
   );

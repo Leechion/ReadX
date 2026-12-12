@@ -14,7 +14,7 @@ import { GlossaryDialog } from '../GlossaryDialog';
 import { ListeningDialog } from '../ListeningDialog';
 import { ParagraphActions, type SelectedParagraph } from '../ParagraphActions';
 import type { PendingSelection } from '../PDFView';
-import { Icon } from '../ui/Icon';
+import { Button, IconButton } from '../ui/Primitives';
 
 export interface MarginDraft {
   page: number;
@@ -361,12 +361,10 @@ export const ReaderModals = memo(function ReaderModals({
           <div className="flex flex-col gap-3">
             <header className="flex items-start justify-between gap-2">
               <div>
-                <p className="text-[11px] uppercase tracking-wider text-ink-faint m-0">QUICK IDEA CAPTURE</p>
+                <p className="text-xs uppercase tracking-wider text-ink-faint m-0">QUICK IDEA CAPTURE</p>
                 <h2 className="text-base font-semibold text-ink m-0 mt-0.5">沉淀为研究想法</h2>
               </div>
-              <button type="button" className="rx-icon-btn" onClick={() => onIdeaDraftChange(null)} aria-label="关闭">
-                <Icon name="x" size={14} />
-              </button>
+              <IconButton size="sm" icon="x" label="关闭" onClick={() => onIdeaDraftChange(null)} />
             </header>
             <div className="rounded-lg bg-surface-soft border border-line p-2.5 text-xs text-ink-muted">
               <strong className="text-ink">关联原文（P{ideaDraft.page ?? current}）：</strong>
@@ -388,10 +386,10 @@ export const ReaderModals = memo(function ReaderModals({
             />
             {ideaDraft.error ? <p role="alert" className="text-xs text-bad m-0">{ideaDraft.error}</p> : null}
             <div className="flex items-center justify-end gap-2">
-              <button type="button" className="rx-btn rx-btn-ghost rx-btn-sm" onClick={() => onIdeaDraftChange(null)}>取消</button>
-              <button
-                type="button"
-                className="rx-btn rx-btn-primary rx-btn-sm"
+              <Button variant="ghost" size="sm" onClick={() => onIdeaDraftChange(null)}>取消</Button>
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={ideaDraft.saving}
                 onClick={() => {
                   const snap = ideaDraft;
@@ -416,7 +414,7 @@ export const ReaderModals = memo(function ReaderModals({
                 }}
               >
                 {ideaDraft.saving ? '保存中…' : '保存到研究想法画布'}
-              </button>
+              </Button>
             </div>
           </div>
         </AppDialog>

@@ -3,6 +3,7 @@ import type { LatexEngine, LatexNode, LatexProject, LatexToolchainReport } from 
 import { LATEX_ENGINES } from '@cbct/shared';
 import { useConfirm } from '../ConfirmDialog';
 import { Icon } from '../ui/Icon';
+import { IconButton } from '../ui/Primitives';
 
 /**
  * LaTeX 顶部精简工具栏：
@@ -85,15 +86,12 @@ export function LatexToolbar({
   return (
     <header className="latex-toolbar">
       <div className="latex-toolbar-row">
-        <button
-          type="button"
-          className="rx-btn rx-btn-icon rx-btn-ghost"
+        <IconButton
+          size="md"
+          icon="left"
+          label="回到项目列表"
           onClick={onBack}
-          title="回到项目列表"
-          aria-label="回到项目列表"
-        >
-          <Icon name="left" size={14} />
-        </button>
+        />
 
         <input
           className="latex-title-input"

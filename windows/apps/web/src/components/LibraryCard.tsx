@@ -79,7 +79,7 @@ export function LibraryCard({
           <button
             type="button"
             onClick={() => onOpenReproduction(doc.key)}
-            className="rounded-md px-1 text-[10px] text-ink-faint transition hover:text-accent"
+            className="rounded-md px-2 py-0.5 text-xs text-ink-faint transition hover:bg-surface-hover hover:text-accent"
             title="复现准备"
           >
             复现
@@ -97,7 +97,7 @@ export function LibraryCard({
           {/* 已归入书架的论文：标签本身就是可点按的入口，不再重复显示「＋ 归入书架」。
               未归入的才需要这个提示。 */}
           <summary
-            className={`w-fit cursor-pointer list-none ${assigned.length ? 'flex flex-wrap gap-1' : 'rounded-md border border-line px-2 py-1 text-[10px] text-ink-faint hover:text-accent'}`}
+            className={`w-fit cursor-pointer list-none ${assigned.length ? 'flex flex-wrap gap-1' : 'rounded-md border border-line px-2 py-1 text-xs text-ink-faint hover:text-accent'}`}
             title={assigned.length ? '点按调整所属书架' : '归入书架'}
           >
             {assigned.length ? (
@@ -106,7 +106,7 @@ export function LibraryCard({
                 return (
                   <span
                     key={name}
-                    className="flex items-center gap-1 rounded-pill border border-line bg-surface-sunk px-1.5 py-0.5 text-[10px] text-ink-soft hover:text-accent"
+                    className="flex items-center gap-1 rounded-pill border border-line bg-surface-sunk px-2 py-0.5 text-xs text-ink-soft hover:text-accent"
                   >
                     <span
                       className="ann-color-dot"

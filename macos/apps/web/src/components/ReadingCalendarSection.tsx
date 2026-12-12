@@ -4,7 +4,7 @@ import type { CalendarDay, CalendarPaper, CalendarResponse, StatsResponse, Trend
 import { api } from '../api/client';
 import type { WorkspacePhase } from '../hooks/useWorkspace';
 import { Icon } from './ui/Icon';
-import { Segmented } from './ui/Primitives';
+import { IconButton, Segmented } from './ui/Primitives';
 import { LibraryStatsPanel } from './LibraryStatsPanel';
 
 /**
@@ -210,15 +210,12 @@ export function ReadingCalendarSection({ phase, onBack, onOpenDocument, document
     <div className="heat-section">
       <header className="rx-topbar">
         {onBack ? (
-          <button
-            type="button"
-            className="rx-btn rx-btn-icon rx-btn-ghost"
+          <IconButton
+            size="md"
+            icon="left"
+            label="返回书库"
             onClick={onBack}
-            aria-label="返回书库"
-            title="返回书库"
-          >
-            <Icon name="left" size={14} />
-          </button>
+          />
         ) : null}
         <h1 className="rx-topbar-title">阅读日历</h1>
 
@@ -234,25 +231,19 @@ export function ReadingCalendarSection({ phase, onBack, onOpenDocument, document
 
         {rangeMode === 'year' ? (
           <div className="heat-year-nav" role="group" aria-label="切换年份">
-            <button
-              type="button"
-              className="rx-btn rx-btn-icon rx-btn-ghost"
-              title="上一年"
-              aria-label="上一年"
+            <IconButton
+              size="sm"
+              icon="left"
+              label="上一年"
               onClick={() => setYear((v) => v - 1)}
-            >
-              ‹
-            </button>
-            <button
-              type="button"
-              className="rx-btn rx-btn-icon rx-btn-ghost"
-              title="下一年"
-              aria-label="下一年"
+            />
+            <IconButton
+              size="sm"
+              icon="right"
+              label="下一年"
               disabled={year >= currentYear}
               onClick={() => setYear((v) => v + 1)}
-            >
-              ›
-            </button>
+            />
           </div>
         ) : null}
 

@@ -4,7 +4,7 @@ import { prepareServerRuntime } from './server-runtime.mjs';
 import { runGo, v2Paths } from './go.mjs';
 
 const rebuild = process.argv.includes('--force');
-const args = ['build', '-trimpath', '-o', v2Paths.serverBin, './cmd/server'];
+const args = ['build', '-trimpath', '-ldflags', '-s -w', '-o', v2Paths.serverBin, './cmd/server'];
 
 if (!rebuild && fs.existsSync(v2Paths.serverBin)) {
   const binaryTime = fs.statSync(v2Paths.serverBin).mtimeMs;

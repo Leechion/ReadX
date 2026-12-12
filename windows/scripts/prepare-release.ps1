@@ -50,8 +50,29 @@ New-Item -ItemType Directory -Path $pythonSite -Force | Out-Null
   --target $pythonSite Pillow==10.4.0 PyMuPDF==1.26.5 pikepdf==10.13.0.post1 requests==2.32.5 urllib3==2.5.0
 if ($LASTEXITCODE -ne 0) { throw 'Installing bundled Lee Python wheels failed.' }
 
+# Trim content the bundled pipeline never loads: tk/IDLE/venv bootstrap, doc
+# caches, leftover bytecode caches from the host runtime and the wheels.
+$pythonPruneDirs = @('tkinter', 'idlelib', 'ensurepip', 'venv', 'turtledemo', 'pydoc_data', 'lib2to3', 'test')
+foreach ($name in $pythonPruneDirs) {
+  $target = Join-Path $portablePython "Lib/$name"
+  if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+}
+foreach ($name in @('tk86t.dll', 'tcl86t.dll', '_tkinter.pyd')) {
+  $target = Join-Path $portablePython "DLLs/$name"
+  if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+}
+Get-ChildItem -LiteralPath (Join-Path $portablePython 'Lib') -Directory -Recurse -Filter '__pycache__' -ErrorAction SilentlyContinue |
+  Remove-Item -Recurse -Force
+
 $backendSource = Join-Path $windowsRoot 'vendor/retainpdf/backend'
-Copy-Item -Path $backendSource -Destination (Join-Path $resourceRoot 'vendor/retainpdf/backend') -Recurse -Force
+$backendTarget = Join-Path $resourceRoot 'vendor/retainpdf/backend'
+# ReadX only imports these four Python packages at runtime (see scripts/runtime-check.mjs);
+# the upstream Rust/Node/ai trees and the duplicated rendering-engine stay out of the installer.
+foreach ($backendPackage in @('pipeline', 'translation', 'base', 'math')) {
+  Copy-Item -Path (Join-Path $backendSource $backendPackage) -Destination (Join-Path $backendTarget $backendPackage) -Recurse -Force
+}
+Get-ChildItem -LiteralPath $backendTarget -Directory -Recurse -Filter 'tests' -ErrorAction SilentlyContinue |
+  Remove-Item -Recurse -Force
 Copy-Item -Path (Join-Path $windowsRoot 'resources/rendering-engine') -Destination (Join-Path $resourceRoot 'rendering-engine') -Recurse -Force
 Copy-Item -Path (Join-Path $windowsRoot 'resources/fonts') -Destination (Join-Path $resourceRoot 'fonts') -Recurse -Force
 Copy-Item -Path (Join-Path $windowsRoot 'resources/realtime-tex') -Destination (Join-Path $resourceRoot 'realtime-tex') -Recurse -Force
@@ -124,5 +145,17 @@ finally {
   if ($null -ne $inheritedAllowScripts) { $env:npm_config_allow_scripts = $inheritedAllowScripts }
 }
 if ($runtimeInstallExit -ne 0) { throw 'Installing bundled Node.js rendering dependencies failed.' }
+
+# Ship only what render-translated-pdf.cjs / rpr-retain.js require at runtime:
+# mathjax-full/js, pdf-lib/cjs and fontkit. The other builds of both packages
+# (es5/mjs/ts/components, browser bundles, sources, TS helpers) are dead weight.
+$releaseNodeModules = Join-Path $resourceRoot 'node_modules'
+foreach ($relative in @(
+  'mathjax-full/es5', 'mathjax-full/ts', 'mathjax-full/components', 'mathjax-full/mjs',
+  'pdf-lib/dist', 'pdf-lib/es', 'pdf-lib/src', 'pdf-lib/ts3.4'
+)) {
+  $target = Join-Path $releaseNodeModules $relative
+  if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+}
 
 Write-Host "Release runtime prepared: $resourceRoot"

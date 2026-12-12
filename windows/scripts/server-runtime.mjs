@@ -51,5 +51,25 @@ export function prepareServerRuntime(source) {
   } catch {
     // Cache metadata is optional.
   }
+  pruneServerRuntimeCache(runtimeRoot, hash);
   return target;
+}
+
+// Old content-addressed copies accumulated across upgrades forever (each
+// server.exe is ~26 MB); keep only the hash the current binary resolves to.
+function pruneServerRuntimeCache(runtimeRoot, keepHash) {
+  let entries;
+  try {
+    entries = fs.readdirSync(runtimeRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name) || entry.name === keepHash) continue;
+    try {
+      fs.rmSync(path.join(runtimeRoot, entry.name), { recursive: true, force: true });
+    } catch {
+      // A previous server binary may still be running; leave it for the next run.
+    }
+  }
 }

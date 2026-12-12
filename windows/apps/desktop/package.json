@@ -24,6 +24,10 @@
     "productName": "ReadX",
     "asar": true,
     "npmRebuild": false,
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "directories": {
       "output": "../../release"
     },
@@ -53,13 +57,6 @@
       {
         "from": "../../.release-staging/resources",
         "to": "."
-      },
-      {
-        "from": "../../.release-staging/resources/node_modules",
-        "to": "node_modules",
-        "filter": [
-          "**/*"
-        ]
       }
     ],
     "win": {

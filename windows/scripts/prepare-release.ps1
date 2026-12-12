@@ -170,7 +170,8 @@ $releaseDir = Join-Path $windowsRoot 'release'
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 $packArchive = Join-Path $releaseDir "ReadX-Translate-Pack-win32-x64-$packVersion.tar.gz"
 if (Test-Path -LiteralPath $packArchive) { Remove-Item -LiteralPath $packArchive -Force }
-$tar = (Get-Command tar.exe -ErrorAction Stop).Source
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+if (-not (Test-Path -LiteralPath $tar)) { $tar = (Get-Command tar.exe -ErrorAction Stop).Source }
 & $tar -czf $packArchive -C $stageRoot 'translate-pack'
 if ($LASTEXITCODE -ne 0) { throw 'Building the translate pack archive failed.' }
 $packHasher = [System.Security.Cryptography.SHA256]::Create()

@@ -13,3 +13,5 @@
 .DS_Store
 **/__pycache__/
 *.py[cod]
+
+.retain-pytools/

@@ -16,6 +16,7 @@ import { OnboardingGuide } from './components/OnboardingGuide';
 import { Icon } from './components/ui/Icon';
 import type { SettingsTab } from './components/AISettingsDialog';
 const ImportDialog = lazy(() => import('./components/ImportDialog').then((module) => ({ default: module.ImportDialog })));
+const TranslatePackGate = lazy(() => import('./components/TranslatePackGate').then((module) => ({ default: module.TranslatePackGate })));
 const RetranslateDialog = lazy(() => import('./components/RetranslateDialog').then((module) => ({ default: module.RetranslateDialog })));
 const DocumentJobDialog = lazy(() => import('./components/DocumentJobDialog').then((module) => ({ default: module.DocumentJobDialog })));
 const AISettingsDialog = lazy(() => import('./components/AISettingsDialog').then((module) => ({ default: module.AISettingsDialog })));
@@ -865,6 +866,9 @@ export default function App() {
           <div className="mode-curtain__valance" />
         </div>
       ) : null}
+      <Suspense fallback={null}>
+        <TranslatePackGate />
+      </Suspense>
     </div>
   );
 }

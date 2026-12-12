@@ -66,6 +66,17 @@ export function isTransportFailure(error: unknown): boolean {
   );
 }
 
+const TRANSLATE_PACK_MARKER = 'READX_TRANSLATE_PACK_MISSING';
+
+/**
+ * server 侧缺失翻译排版引擎时，错误文案带稳定标记；这里转成全局事件，
+ * 由 TranslatePackGate 弹出安装对话框，业务调用方无需各自处理。
+ */
+function notifyTranslatePackMissing(message: string): void {
+  if (typeof window === 'undefined' || !message.includes(TRANSLATE_PACK_MARKER)) return;
+  window.dispatchEvent(new CustomEvent('readx:translate-pack-missing'));
+}
+
 export async function request<T>(
   path: string,
   init?: { signal?: AbortSignal; method?: string; body?: unknown },
@@ -103,6 +114,7 @@ export async function request<T>(
     const message = isApiFailure(payload)
       ? (payload as ApiFailure).error
       : `HTTP ${response.status}`;
+    notifyTranslatePackMissing(message);
     throw new ApiError(message, response.status);
   }
   if (payload === null)
@@ -345,6 +357,7 @@ async function fetchSSE(endpoint: string, requestBody: unknown, signal?: AbortSi
     } catch {
       if (text) message = text.slice(0, 200);
     }
+    notifyTranslatePackMissing(message);
     throw new ApiError(message, response.status);
   }
   return response;

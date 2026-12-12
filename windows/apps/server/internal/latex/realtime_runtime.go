@@ -71,7 +71,7 @@ func DetectRealtime(ctx context.Context, dataRoot string) RealtimeRuntime {
 		}
 	}
 	r.Installed = r.Engine != ""
-	for _, base := range []string{os.Getenv("READX_RESOURCES_DIR"), filepath.Join(os.Getenv("READX_RESOURCES_DIR"), "resources"), filepath.Join(os.Getenv("READX_WORKSPACE_DIR"), "resources"), "resources", "../../resources"} {
+	for _, base := range []string{os.Getenv("READX_RESOURCES_DIR"), filepath.Join(os.Getenv("READX_RESOURCES_DIR"), "resources"), filepath.Join(os.Getenv("READX_WORKSPACE_DIR"), "resources"), filepath.Join(os.Getenv("CBCT_APP_RESOURCES_DIR"), "resources"), "resources", "../../resources"} {
 		p := filepath.Join(base, "realtime-tex", "bridge.mjs")
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 			r.Bridge, _ = filepath.Abs(p)

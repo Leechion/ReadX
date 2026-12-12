@@ -17,6 +17,7 @@ import { DesktopPet } from './pet';
 import { canStartGlobalHook } from './hook-manager';
 import { verifyBackup } from './backup';
 import { parseBrowserCapture } from './browser-capture';
+import { chooseTranslatePackArchive, installTranslatePack, installTranslatePackFromFile, resolveTranslatePackRoot, translatePackStatus, type TranslatePackContext } from './translate-pack';
 import { attachReloadShortcuts } from './reload-shortcuts';
 import { APP_ORIGIN, APP_SCHEME, createAppProtocolHandler } from './app-protocol';
 import { migrationSnapshotFile, runLegacyOriginMigration } from './origin-migration';
@@ -490,6 +491,34 @@ function setupUpdater(): void {
     assertDesktopControl(event);
     return updates.install();
   });
+  const publishTranslatePackStatus = (): void => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('readx-translate-pack:status', translatePackStatus(translatePackContext()));
+    }
+  };
+  const publishTranslatePackProgress = (percent: number): void => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('readx-translate-pack:progress', percent);
+    }
+  };
+  ipcMain.handle('readx-translate-pack:status', (event) => {
+    assertDesktopControl(event);
+    return translatePackStatus(translatePackContext());
+  });
+  ipcMain.handle('readx-translate-pack:install', async (event) => {
+    assertDesktopControl(event);
+    await installTranslatePack(translatePackContext(), publishTranslatePackProgress);
+    publishTranslatePackStatus();
+    return translatePackStatus(translatePackContext());
+  });
+  ipcMain.handle('readx-translate-pack:install-file', async (event) => {
+    assertDesktopControl(event);
+    const archive = await chooseTranslatePackArchive(mainWindow);
+    if (!archive) return translatePackStatus(translatePackContext());
+    await installTranslatePackFromFile(archive, 'local-import', publishTranslatePackProgress);
+    publishTranslatePackStatus();
+    return translatePackStatus(translatePackContext());
+  });
   ipcMain.handle('readx-sync:choose-folder', async (event) => {
     assertDesktopControl(event);
     const options: OpenDialogOptions = {
@@ -689,23 +718,35 @@ async function startServer(previous?: ReadyInfo): Promise<ServerHandle> {
 
 /**
  * Go server 需要知道渲染引擎、字体与脚本在哪；Electron 自带 Node 22，直接复用它，
- * 不要求用户另装 Node。仓库开发态下这些资源就在 windows/ 下；打包态同样按相对
- * 目录探测，找不到时不注入，server 会给出可执行的缺失提示。
+ * 不要求用户另装 Node。这些重资源随翻译排版引擎包分发：安装器自带（bundled）优先，
+ * 其次是用户按需安装到本机的 translate-pack 目录，最后是开发态 workspace。
+ * 找不到时不注入，server 会给出可执行的缺失提示。
  */
+function translatePackContext(): TranslatePackContext {
+  return {
+    bundledRoot: process.resourcesPath ?? '',
+    devRoot: path.join(path.resolve(app.getAppPath(), '..', '..'), 'resources'),
+    version: app.getVersion(),
+  };
+}
+
 function renderEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   env.CBCT_NODE_BIN = process.execPath;
   env.CBCT_ELECTRON_AS_NODE = '1';
   // Bundled Python must not create bytecode inside the sealed application.
   if (app.isPackaged) env.PYTHONDONTWRITEBYTECODE = '1';
-  if (process.resourcesPath) {
-    env.READX_RESOURCES_DIR = process.resourcesPath;
-    const portablePython = path.join(process.resourcesPath, 'python', ...(process.platform === 'win32' ? ['python.exe'] : ['bin', 'python3']));
+  env.CBCT_APP_RESOURCES_DIR = process.resourcesPath ?? '';
+  const workspaceRoot = path.resolve(app.getAppPath(), '..', '..');
+  const pack = resolveTranslatePackRoot(translatePackContext());
+  const resourcesRoot = pack?.root ?? process.resourcesPath ?? '';
+  if (resourcesRoot) {
+    env.READX_RESOURCES_DIR = resourcesRoot;
+    const portablePython = path.join(resourcesRoot, 'python', ...(process.platform === 'win32' ? ['python.exe'] : ['bin', 'python3']));
     if (fs.existsSync(portablePython)) env.READX_PYTHON = portablePython;
-    const bundledTypst = path.join(process.resourcesPath, 'typst', process.platform === 'win32' ? 'typst.exe' : 'typst');
+    const bundledTypst = path.join(resourcesRoot, 'typst', process.platform === 'win32' ? 'typst.exe' : 'typst');
     if (fs.existsSync(bundledTypst)) env.TYPST_BIN = bundledTypst;
   }
-  const workspaceRoot = path.resolve(app.getAppPath(), '..', '..');
   // Finder launches omit Homebrew and user CLI locations. Preserve explicit PATH first.
   if (process.platform === 'darwin') {
     env.PATH = [env.PATH, '/opt/homebrew/bin', '/usr/local/bin', path.join(os.homedir(), '.local', 'bin'), path.join(os.homedir(), '.npm-global', 'bin')].filter(Boolean).join(path.delimiter);
@@ -722,6 +763,9 @@ function renderEnvironment(): NodeJS.ProcessEnv {
     path.join(process.resourcesPath ?? '', 'resources', 'rendering-engine'),
     path.join(process.resourcesPath ?? '', 'rendering-engine'),
   ];
+  if (pack && !candidates.includes(path.join(pack.root, 'rendering-engine'))) {
+    candidates.unshift(path.join(pack.root, 'rendering-engine'));
+  }
   const engine = candidates.find((candidate) =>
     fs.existsSync(path.join(candidate, 'engine', 'bin', 'rpr-retain.js')),
   );
@@ -729,10 +773,12 @@ function renderEnvironment(): NodeJS.ProcessEnv {
   const resources = path.dirname(engine);
   env.CBCT_RENDER_ENGINE_DIR = engine;
   env.CBCT_TRANSLATED_PDF_FONT_DIR = path.join(resources, 'fonts');
-  const packagedScript = path.join(process.resourcesPath ?? '', 'scripts', 'render-translated-pdf.cjs');
-  const script = fs.existsSync(packagedScript)
-    ? packagedScript
-    : path.join(workspaceRoot, 'scripts', 'render-translated-pdf.cjs');
+  const scriptCandidates = [
+    path.join(resources, 'scripts', 'render-translated-pdf.cjs'),
+    path.join(process.resourcesPath ?? '', 'scripts', 'render-translated-pdf.cjs'),
+  ];
+  const script = scriptCandidates.find((candidate) => candidate && fs.existsSync(candidate))
+    ?? path.join(workspaceRoot, 'scripts', 'render-translated-pdf.cjs');
   if (fs.existsSync(script)) env.CBCT_RENDER_SCRIPT = script;
   return env;
 }

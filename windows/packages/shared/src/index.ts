@@ -192,6 +192,7 @@ declare global {
     __CBCT_V2__?: BootstrapInfo;
     __READX_DESKTOP_UPDATES__?: DesktopUpdateBridge;
     __READX_SYNC__?: DesktopSyncBridge;
+    __READX_TRANSLATE_PACK__?: DesktopTranslatePackBridge;
     __READX_BACKUP__?: DesktopBackupBridge;
     __READX_CAPTURE__?: { enable(): Promise<boolean> };
     __READX_LAUNCHER__?: DesktopLauncherBridge;
@@ -222,6 +223,21 @@ export interface DesktopSyncBridge {
   chooseFolder(): Promise<string | null>;
   getNutstorePassword(): Promise<string>;
   setNutstorePassword(password: string): Promise<void>;
+}
+
+export interface TranslatePackStatus {
+  installed: boolean;
+  version: string | null;
+  root: string | null;
+  bundledWithApp: boolean;
+}
+
+export interface DesktopTranslatePackBridge {
+  getStatus(): Promise<TranslatePackStatus>;
+  install(): Promise<TranslatePackStatus>;
+  installFromFile(): Promise<TranslatePackStatus>;
+  onStatus(callback: (status: TranslatePackStatus) => void): () => void;
+  onProgress(callback: (percent: number) => void): () => void;
 }
 
 export interface DesktopBackupBridge {

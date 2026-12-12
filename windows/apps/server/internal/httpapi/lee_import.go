@@ -529,7 +529,7 @@ func leePipelinePython(dataRoot string) (string, []string, string, error) {
 			}
 		}
 	}
-	return "", nil, "", errors.New("LeePDF 需要 Python 3.11 或 3.12；可设置 READX_PYTHON 指向已安装 Lee 依赖的 Python 解释器")
+	return "", nil, "", errors.New("READX_TRANSLATE_PACK_MISSING: 未找到翻译排版引擎（需要 Python 3.11/3.12）。请安装翻译排版引擎包，或设置 READX_PYTHON 指向已装好依赖的解释器")
 }
 
 // venvBasePython 读取 pyvenv.cfg 的 home，返回 venv 背后的基础解释器与 site-packages。

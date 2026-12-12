@@ -89,6 +89,9 @@ func (r *Renderer) resolve() (engineDir, fontDir, script string, err error) {
 		if root := os.Getenv("READX_WORKSPACE_DIR"); root != "" {
 			candidates = append(candidates, filepath.Join(root, "resources", "rendering-engine"))
 		}
+		if root := os.Getenv("CBCT_APP_RESOURCES_DIR"); root != "" {
+			candidates = append(candidates, filepath.Join(root, "rendering-engine"))
+		}
 		if r.DataRoot != "" {
 			candidates = append(candidates, filepath.Join(r.DataRoot, "windows", "resources", "rendering-engine"))
 			candidates = append(candidates, filepath.Join(r.DataRoot, "resources", "rendering-engine"))
@@ -111,7 +114,7 @@ func (r *Renderer) resolve() (engineDir, fontDir, script string, err error) {
 		}
 	}
 	if engineDir == "" || !fileExists(filepath.Join(engineDir, "engine", "src", "retain", "run.js")) {
-		return "", "", "", errors.New("未找到排版引擎：请确认 resources/rendering-engine 已随应用安装")
+		return "", "", "", errors.New("READX_TRANSLATE_PACK_MISSING: 未找到排版引擎（rendering-engine）。请安装翻译排版引擎包")
 	}
 
 	fontDir = os.Getenv("CBCT_TRANSLATED_PDF_FONT_DIR")
@@ -119,7 +122,7 @@ func (r *Renderer) resolve() (engineDir, fontDir, script string, err error) {
 		fontDir = filepath.Join(filepath.Dir(engineDir), "fonts")
 	}
 	if !fileExists(filepath.Join(fontDir, "SourceHanSerifSC-Regular.otf")) {
-		return "", "", "", errors.New("未找到排版字体：请确认 resources/fonts/SourceHanSerifSC-Regular.otf 已安装")
+		return "", "", "", errors.New("READX_TRANSLATE_PACK_MISSING: 未找到排版字体（resources/fonts）。请安装翻译排版引擎包")
 	}
 
 	script = os.Getenv("CBCT_RENDER_SCRIPT")
@@ -143,7 +146,7 @@ func (r *Renderer) resolve() (engineDir, fontDir, script string, err error) {
 		}
 	}
 	if script == "" || !fileExists(script) {
-		return "", "", "", errors.New("未找到渲染脚本 render-translated-pdf.cjs")
+		return "", "", "", errors.New("READX_TRANSLATE_PACK_MISSING: 未找到渲染脚本 render-translated-pdf.cjs。请安装翻译排版引擎包")
 	}
 
 	if _, lookErr := r.nodeBinary(); lookErr != nil {

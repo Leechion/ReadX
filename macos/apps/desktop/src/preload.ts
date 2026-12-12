@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { DesktopLauncherBridge, DesktopPetBridge, DesktopSyncBridge, DesktopUpdateBridge, DesktopUpdateStatus, PetAppState, PetHostEvent, PetNavigateTarget, PetSettings } from '@cbct/shared';
+import type { DesktopLauncherBridge, DesktopPetBridge, DesktopSyncBridge, DesktopTranslatePackBridge, DesktopUpdateBridge, DesktopUpdateStatus, PetAppState, PetHostEvent, PetNavigateTarget, PetSettings, TranslatePackStatus } from '@cbct/shared';
 
 /**
  * 唯一的渲染进程入口凭据通道：主进程用 additionalArguments 传进来，
@@ -55,6 +55,23 @@ if (isMainWindow) {
     setNutstorePassword: (password) => ipcRenderer.invoke('readx-sync:set-nutstore-password', password) as Promise<void>,
   };
   contextBridge.exposeInMainWorld('__READX_SYNC__', syncBridge);
+
+  const translatePackBridge: DesktopTranslatePackBridge = {
+    getStatus: () => ipcRenderer.invoke('readx-translate-pack:status') as Promise<TranslatePackStatus>,
+    install: () => ipcRenderer.invoke('readx-translate-pack:install') as Promise<TranslatePackStatus>,
+    installFromFile: () => ipcRenderer.invoke('readx-translate-pack:install-file') as Promise<TranslatePackStatus>,
+    onStatus: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, status: TranslatePackStatus) => callback(status);
+      ipcRenderer.on('readx-translate-pack:status', listener);
+      return () => ipcRenderer.removeListener('readx-translate-pack:status', listener);
+    },
+    onProgress: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, percent: number) => callback(percent);
+      ipcRenderer.on('readx-translate-pack:progress', listener);
+      return () => ipcRenderer.removeListener('readx-translate-pack:progress', listener);
+    },
+  };
+  contextBridge.exposeInMainWorld('__READX_TRANSLATE_PACK__', translatePackBridge);
   contextBridge.exposeInMainWorld('__READX_CAPTURE__', { enable: () => ipcRenderer.invoke('readx-capture:enable') });
   contextBridge.exposeInMainWorld('__READX_BACKUP__', {
     prepare: (action: 'create' | 'restore') => ipcRenderer.invoke('readx-backup:prepare', action),

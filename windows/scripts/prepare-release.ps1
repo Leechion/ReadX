@@ -79,6 +79,31 @@ Get-ChildItem -LiteralPath $backendTarget -Directory -Recurse -Filter 'tests' -E
   Remove-Item -Recurse -Force
 Copy-Item -Path (Join-Path $windowsRoot 'resources/rendering-engine') -Destination (Join-Path $packRoot 'rendering-engine') -Recurse -Force
 Copy-Item -Path (Join-Path $windowsRoot 'resources/fonts') -Destination (Join-Path $packRoot 'fonts') -Recurse -Force
+
+# Subset the bundled fonts to the committed academic charset (subset-chars.txt):
+# ~50 MB of full Source Han Serif drops to ~10 MB. Coverage for the translation
+# overlay is preserved (GB2312 + name/technical supplement + Latin/Greek/
+# Cyrillic/math/punctuation); extend subset-chars.txt if documents ever need
+# more, then re-run packaging.
+$fontToolsTarget = Join-Path $windowsRoot '.retain-pytools'
+& $python -m pip install --upgrade --disable-pip-version-check --target $fontToolsTarget 'fonttools'
+if ($LASTEXITCODE -ne 0) { throw 'Installing fonttools for font subsetting failed.' }
+$charsetFile = Join-Path $windowsRoot 'resources/fonts/subset-chars.txt'
+$previousPythonPath = $env:PYTHONPATH
+$env:PYTHONPATH = $fontToolsTarget
+try {
+  Get-ChildItem -LiteralPath (Join-Path $packRoot 'fonts') -Filter 'SourceHanSerifSC-*.otf' -File | ForEach-Object {
+    $subsetPath = "$($_.FullName).subset"
+    & $python -m fontTools.subset $_.FullName "--text-file=$charsetFile" '--layout-features=*' '--glyph-names' '--notdef-outline' "--output-file=$subsetPath" '--drop-tables+=DSIG'
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $subsetPath)) { throw "Font subsetting failed for $($_.Name)." }
+    Move-Item -LiteralPath $subsetPath -Destination $_.FullName -Force
+    Write-Host "Subset font: $($_.Name)"
+  }
+}
+finally {
+  if ($null -ne $previousPythonPath) { $env:PYTHONPATH = $previousPythonPath } else { Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue }
+}
+
 Copy-Item -Path (Join-Path $windowsRoot 'resources/realtime-tex') -Destination (Join-Path $resourceRoot 'realtime-tex') -Recurse -Force
 New-Item -ItemType Directory -Path (Join-Path $packRoot 'licenses') -Force | Out-Null
 Copy-Item -Path (Join-Path $windowsRoot 'vendor/retainpdf/LICENSE') -Destination (Join-Path $packRoot 'licenses/retainpdf-LICENSE') -Force
@@ -142,7 +167,7 @@ $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
 $inheritedAllowScripts = $env:npm_config_allow_scripts
 Remove-Item Env:\npm_config_allow_scripts -ErrorAction SilentlyContinue
 try {
-  & $npm install --prefix $resourceRoot --omit=dev --no-audit --no-fund --ignore-scripts
+  & $npm install --prefix $packRoot --omit=dev --no-audit --no-fund --ignore-scripts
   $runtimeInstallExit = $LASTEXITCODE
 }
 finally {
@@ -152,11 +177,15 @@ if ($runtimeInstallExit -ne 0) { throw 'Installing bundled Node.js rendering dep
 
 # Ship only what render-translated-pdf.cjs / rpr-retain.js require at runtime:
 # mathjax-full/js, pdf-lib/cjs and fontkit. The other builds of both packages
-# (es5/mjs/ts/components, browser bundles, sources, TS helpers) are dead weight.
+# (es5/mjs/ts/components, browser bundles, sources, TS helpers) are dead weight,
+# and the RPR engine never loads mathjax's a11y layer (speech-rule-engine) or
+# its context menu (mj-context-menu) — verified against the engine's import
+# closure plus a TeX->SVG compile smoke test.
 $releaseNodeModules = Join-Path $packRoot 'node_modules'
 foreach ($relative in @(
   'mathjax-full/es5', 'mathjax-full/ts', 'mathjax-full/components', 'mathjax-full/mjs',
-  'pdf-lib/dist', 'pdf-lib/es', 'pdf-lib/src', 'pdf-lib/ts3.4'
+  'pdf-lib/dist', 'pdf-lib/es', 'pdf-lib/src', 'pdf-lib/ts3.4',
+  'speech-rule-engine', 'mj-context-menu'
 )) {
   $target = Join-Path $releaseNodeModules $relative
   if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }

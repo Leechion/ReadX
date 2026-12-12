@@ -10,6 +10,7 @@ export const READY_PREFIX = 'CBCT_V2_READY ';
 
 export * from './text.js';
 export * from './annotate.js';
+export * from './browserBackup.js';
 
 /** dev 模式下 server 写出的就绪文件，Vite proxy 靠它注入本地 token。 */
 export const DEV_INFO_FILE = 'apps/server/dev-info.json';
@@ -106,6 +107,8 @@ export interface ApiFailure {
 export interface BootstrapInfo {
   apiBase: string;
   token: string;
+  getApiBase?: () => string;
+  getToken?: () => string;
 }
 
 export function isApiFailure(value: unknown): value is ApiFailure {
@@ -227,6 +230,8 @@ export interface DesktopBackupBridge {
   run(action: 'create' | 'restore', browserState: string): Promise<boolean>;
   pendingBrowserState(): Promise<string | null>;
   acknowledgeBrowserState(): Promise<void>;
+  pendingOriginMigration?(): Promise<string | null>;
+  acknowledgeOriginMigration?(): Promise<void>;
 }
 
 export type LauncherWorkspace = 'library' | 'research' | 'presentation' | 'latex' | 'slack';

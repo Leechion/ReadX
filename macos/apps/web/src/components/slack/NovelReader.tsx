@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { SlackAsset, SlackChapter, SlackItem, SlackProgress } from './types';
 import { STORAGE_KEYS } from '../../lib/storage';
+import { Icon } from '../ui/Icon';
+import { Button, IconButton, SearchInput, Segmented } from '../ui/Primitives';
 import { recordChapters } from './stats';
+import type { SlackAsset, SlackChapter, SlackItem, SlackProgress } from './types';
 
 type ProseMode = 'paper' | 'ink' | 'plain' | 'night';
+type ReadingLayout = 'paged' | 'scroll';
 type PageTurn = { from: number; to: number; direction: 1 | -1 };
 
 interface NovelPrefs {
@@ -11,6 +14,7 @@ interface NovelPrefs {
   lineHeight: number;
   width: number;
   mode: ProseMode;
+  layout: ReadingLayout;
 }
 
 const PREFS_KEY = STORAGE_KEYS.novelPrefs;
@@ -21,7 +25,7 @@ const MODE_LABEL: Record<ProseMode, string> = { paper: '纸张', ink: '水墨屏
 const WIDTH_LABEL: Record<number, string> = { 640: '窄', 760: '中', 900: '宽' };
 
 function readPrefs(): NovelPrefs {
-  const fallback: NovelPrefs = { fontSize: 19, lineHeight: 1.9, width: 760, mode: 'paper' };
+  const fallback: NovelPrefs = { fontSize: 19, lineHeight: 1.9, width: 760, mode: 'paper', layout: 'paged' };
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return fallback;
@@ -36,6 +40,7 @@ function readPrefs(): NovelPrefs {
         : fallback.lineHeight,
       width: WIDTHS.includes(Number(parsed.width)) ? Number(parsed.width) : fallback.width,
       mode: MODES.includes(parsed.mode as ProseMode) ? (parsed.mode as ProseMode) : fallback.mode,
+      layout: parsed.layout === 'scroll' ? 'scroll' : 'paged',
     };
   } catch {
     return fallback;
@@ -43,6 +48,7 @@ function readPrefs(): NovelPrefs {
 }
 
 export function NovelReader({
+  active = true,
   item,
   chapters,
   assets,
@@ -50,6 +56,7 @@ export function NovelReader({
   onNeedChapter,
   onRefreshToc,
 }: {
+  active?: boolean;
   item: SlackItem;
   chapters: SlackChapter[];
   assets: SlackAsset[];
@@ -65,16 +72,22 @@ export function NovelReader({
     return Math.min(Math.max(item.progress.chapter, 0), last);
   });
   const [tocOpen, setTocOpen] = useState(false);
+  const [tocQuery, setTocQuery] = useState('');
+  const [tocReversed, setTocReversed] = useState(false);
   const [displayOpen, setDisplayOpen] = useState(false);
   const aaPanel = useRef<HTMLDivElement>(null);
+  const activeTocRef = useRef<HTMLButtonElement | null>(null);
   const [scrollRatio, setScrollRatio] = useState(item.progress.scroll);
   const [spread, setSpread] = useState({ page: 0, count: 1, step: 0 });
   const [pageTurn, setPageTurn] = useState<PageTurn | null>(null);
   const turning = useRef(false);
   const turnTimer = useRef<number | undefined>(undefined);
+  const tocMsgTimer = useRef<number | undefined>(undefined);
+  const scrollSaveTimer = useRef<number | undefined>(undefined);
   const requestedRatio = useRef<number | null>(null);
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
+  const verticalScrollRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef(onProgress);
   const indexRef = useRef(index);
   const initialChapter = useRef(index);
@@ -111,6 +124,12 @@ export function NovelReader({
     }
   }, [prefs]);
 
+  useEffect(() => () => {
+    window.clearTimeout(tocMsgTimer.current);
+    window.clearTimeout(scrollSaveTimer.current);
+    window.clearTimeout(turnTimer.current);
+  }, []);
+
   // 摸鱼周报：正向翻了几章就记几章，回翻不重复计。
   const statChapter = useRef(index);
   useEffect(() => {
@@ -128,7 +147,9 @@ export function NovelReader({
     };
   }, [assets]);
 
+  // 翻页模式排版测量
   useLayoutEffect(() => {
+    if (prefs.layout !== 'paged') return;
     const element = scrollRef.current;
     if (!element) return;
     if (assets.some((asset) => !assetUrls[asset.id])) return;
@@ -181,6 +202,34 @@ export function NovelReader({
     };
   }, [assetUrls, assets, html, index, chapter, prefs, loadingChapter, chapterError]);
 
+  // 纵向滚动模式位置恢复
+  useLayoutEffect(() => {
+    if (prefs.layout !== 'scroll') return;
+    const container = verticalScrollRef.current;
+    if (!container) return;
+    if (!restored.current) {
+      ratioRef.current = index === initialChapter.current ? initialScroll.current : 0;
+    } else if (displayedChapter.current !== index) {
+      ratioRef.current = requestedRatio.current ?? 0;
+    }
+    requestedRatio.current = null;
+    displayedChapter.current = index;
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    container.scrollTop = Math.round(ratioRef.current * maxScroll);
+    setScrollRatio(ratioRef.current);
+    restored.current = true;
+    restoring.current = false;
+  }, [prefs.layout, index, html, loadingChapter, chapterError]);
+
+  // 目录打开时自动滚到当前在读章节
+  useEffect(() => {
+    if (!tocOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      activeTocRef.current?.scrollIntoView({ block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [tocOpen]);
+
   useEffect(() => {
     setChapterError('');
     const current = chapters[index];
@@ -204,8 +253,9 @@ export function NovelReader({
     setChapterError('');
     try {
       const count = await onRefreshToc();
+      window.clearTimeout(tocMsgTimer.current);
       setTocMessage(`目录已更新，共 ${count} 章`);
-      window.setTimeout(() => setTocMessage(''), 4000);
+      tocMsgTimer.current = window.setTimeout(() => setTocMessage(''), 4000);
     } catch (cause) {
       setChapterError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -213,8 +263,8 @@ export function NovelReader({
     }
   }, [onRefreshToc, refreshTocBusy]);
 
-  const setProgress = useCallback((chapter: number, scroll: number) => {
-    progressRef.current({ chapter, page: 0, scroll });
+  const setProgress = useCallback((nextChapter: number, scroll: number) => {
+    progressRef.current({ chapter: nextChapter, page: 0, scroll });
   }, []);
 
   const finishTurn = useCallback(() => {
@@ -244,6 +294,13 @@ export function NovelReader({
   );
 
   const turnPage = useCallback((delta: number) => {
+    if (prefs.layout === 'scroll') {
+      const container = verticalScrollRef.current;
+      if (!container) return;
+      const stepY = Math.max(200, container.clientHeight * 0.85);
+      container.scrollBy({ top: delta * stepY, behavior: 'smooth' });
+      return;
+    }
     if (restoring.current || turning.current || tocOpen || loadingChapter !== null || chapterError) return;
     const current = spreadRef.current;
     const page = Math.min(Math.max(current.page + delta, 0), current.count - 1);
@@ -263,7 +320,7 @@ export function NovelReader({
     setSpread(next);
     setScrollRatio(ratio);
     setProgress(indexRef.current, ratio);
-  }, [setProgress, go, finishTurn, tocOpen, loadingChapter, chapterError]);
+  }, [prefs.layout, setProgress, go, finishTurn, tocOpen, loadingChapter, chapterError]);
 
   useEffect(() => {
     if (!displayOpen) return;
@@ -276,18 +333,26 @@ export function NovelReader({
   }, [displayOpen]);
 
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      const target = event.target as HTMLElement | null;
-      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return;
       if (event.key === 'Escape') {
-        // 排版弹层开着时，Esc 先收弹层，而不是退出摸鱼界面。
         if (displayOpen) {
           event.preventDefault();
+          event.stopPropagation();
           setDisplayOpen(false);
+          return;
+        }
+        if (tocOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          setTocOpen(false);
+          return;
         }
         return;
       }
+      const target = event.target as HTMLElement | null;
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return;
       if (event.key === 'ArrowRight' || event.key === 'PageDown') {
         event.preventDefault();
         turnPage(1);
@@ -300,21 +365,34 @@ export function NovelReader({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [turnPage, displayOpen]);
+  }, [active, turnPage, displayOpen, tocOpen]);
 
   const paragraphs = useMemo(
     () => (chapter?.text ?? '').split(/\n+/).map((line) => line.trim()).filter(Boolean),
     [chapter],
   );
 
+  const tocEntries = useMemo(() => {
+    const keyword = tocQuery.trim().toLowerCase();
+    const mapped = chapters.map((entry, order) => ({ entry, order }));
+    const filtered = keyword
+      ? mapped.filter(({ entry, order }) => `${order + 1} ${entry.title}`.toLowerCase().includes(keyword))
+      : mapped;
+    return tocReversed ? [...filtered].reverse() : filtered;
+  }, [chapters, tocQuery, tocReversed]);
+
   const overall = Math.min(1, (index + scrollRatio) / Math.max(chapters.length, 1));
-  // EPUB 章节自带标题时不再重复渲染我们自己的 h2，只保留书名小字。
   const htmlHasHeading = /^\s*<h[1-6][\s>]/i.test(html);
 
-  const renderPage = (page: number) => (
+  const renderArticle = (translateX?: number, widthPx?: number) => (
     <article
       className="slack-prose"
-      style={{ fontSize: `${prefs.fontSize}px`, lineHeight: prefs.lineHeight, transform: `translateX(-${page * spread.step}px)` }}
+      style={{
+        fontSize: `${prefs.fontSize}px`,
+        lineHeight: prefs.lineHeight,
+        ...(translateX !== undefined ? { transform: `translateX(-${translateX}px)` } : {}),
+        ...(widthPx !== undefined ? { maxWidth: `${widthPx}px` } : {}),
+      }}
     >
       <header className={`slack-prose__head${htmlHasHeading ? ' slack-prose__head--compact' : ''}`}>
         <small>{item.title}{item.serial ? ' · 连载' : ''}</small>
@@ -325,16 +403,15 @@ export function NovelReader({
       ) : chapterError ? (
         <div className="slack-chapter-error" role="alert">
           <p>{chapterError}</p>
-          <button
-            type="button"
-            className="slack-primary"
+          <Button
+            variant="primary"
             onClick={() => {
               setChapterError('');
               setRetryToken((value) => value + 1);
             }}
           >
             重试
-          </button>
+          </Button>
         </div>
       ) : html ? (
         <div className="slack-prose__html" dangerouslySetInnerHTML={{ __html: html }} />
@@ -348,7 +425,9 @@ export function NovelReader({
       )}
       <footer className="slack-prose__foot">
         {index < chapters.length - 1 ? (
-          <button type="button" className="slack-primary" onClick={() => go(1)}>继续阅读下一章 →</button>
+          <Button variant="primary" onClick={() => go(1)}>
+            继续阅读下一章 <Icon name="right" size={14} />
+          </Button>
         ) : item.serial ? (
           <span>— 已是最新一章 —</span>
         ) : (
@@ -361,28 +440,32 @@ export function NovelReader({
   return (
     <div className={`slack-novel slack-novel--${prefs.mode}`}>
       <div className="slack-reader-toolbar">
-        <button
-          type="button"
+        <Button
+          size="sm"
           className={tocOpen ? 'active' : ''}
           onClick={() => setTocOpen((value) => !value)}
           aria-expanded={tocOpen}
         >
-          ☰ 目录
-        </button>
+          <Icon name="menu" size={14} /> 目录
+        </Button>
         {onRefreshToc ? (
-          <button type="button" disabled={refreshTocBusy} onClick={() => void refreshToc()}>
+          <Button size="sm" disabled={refreshTocBusy} onClick={() => void refreshToc()}>
             {refreshTocBusy ? '更新中…' : '更新目录'}
-          </button>
+          </Button>
         ) : null}
         {tocMessage ? <span className="slack-reader-toolbar__notice">{tocMessage}</span> : null}
         <div className="slack-reader-toolbar__nav">
-          <button type="button" disabled={index <= 0} onClick={() => go(-1)}>← 上一章</button>
+          <Button size="sm" disabled={index <= 0} onClick={() => go(-1)}>
+            <Icon name="left" size={13} /> 上一章
+          </Button>
           <span>{index + 1} / {chapters.length}</span>
-          <button type="button" disabled={index >= chapters.length - 1} onClick={() => go(1)}>下一章 →</button>
+          <Button size="sm" disabled={index >= chapters.length - 1} onClick={() => go(1)}>
+            下一章 <Icon name="right" size={13} />
+          </Button>
         </div>
         <div className="slack-aa" ref={aaPanel}>
-          <button
-            type="button"
+          <Button
+            size="sm"
             className={displayOpen ? 'active' : ''}
             aria-expanded={displayOpen}
             aria-haspopup="dialog"
@@ -390,9 +473,22 @@ export function NovelReader({
             onClick={() => setDisplayOpen((value) => !value)}
           >
             Aa
-          </button>
+          </Button>
           {displayOpen ? (
             <div className="slack-aa__panel" role="dialog" aria-label="排版设置">
+              <div className="slack-aa__row">
+                <span className="slack-aa__label">阅读模式</span>
+                <Segmented<ReadingLayout>
+                  ariaLabel="阅读模式"
+                  className="slack-seg"
+                  value={prefs.layout}
+                  onChange={(layout) => setPrefs((current) => ({ ...current, layout }))}
+                  options={[
+                    { value: 'paged', label: '双栏翻页' },
+                    { value: 'scroll', label: '纵向滚动' },
+                  ]}
+                />
+              </div>
               <div className="slack-aa__row">
                 <span className="slack-aa__label">字号</span>
                 <div className="slack-font-control" role="group" aria-label="正文字号">
@@ -423,7 +519,7 @@ export function NovelReader({
                     disabled={prefs.fontSize >= 34}
                     onClick={() => setPrefs((current) => ({ ...current, fontSize: Math.min(34, current.fontSize + 1) }))}
                   >
-                    A＋
+                    A<Icon name="plus" size={11} />
                   </button>
                 </div>
               </div>
@@ -483,105 +579,153 @@ export function NovelReader({
             <div className="slack-toc__scrim" onClick={() => setTocOpen(false)} />
             <aside className="slack-toc" aria-label="目录">
               <header>
-                <strong>目录</strong>
-                <button type="button" onClick={() => setTocOpen(false)} aria-label="收起目录">×</button>
+                <strong>目录（{chapters.length} 章）</strong>
+                <div className="slack-toc__head-actions">
+                  <Button size="sm" variant="ghost" onClick={() => setTocReversed((v) => !v)} title="切换正序 / 倒序">
+                    {tocReversed ? '倒序' : '正序'}
+                  </Button>
+                  <IconButton size="sm" icon="x" onClick={() => setTocOpen(false)} label="收起目录" />
+                </div>
               </header>
+              {chapters.length > 12 ? (
+                <div className="slack-toc__search">
+                  <SearchInput
+                    value={tocQuery}
+                    onChange={setTocQuery}
+                    placeholder="筛选章节名或序号…"
+                    aria-label="搜索章节"
+                  />
+                </div>
+              ) : null}
               <div className="slack-toc__list">
-                {chapters.map((entry, order) => (
-                  <button
-                    key={`${order}-${entry.title}`}
-                    type="button"
-                    className={order === index ? 'active' : ''}
-                    onClick={() => {
-                      ratioRef.current = 0;
-                      setIndex(order);
-                      setTocOpen(false);
-                      setProgress(order, 0);
-                    }}
-                  >
-                    <span>{String(order + 1).padStart(2, '0')}</span>
-                    {entry.title}
-                  </button>
-                ))}
+                {tocEntries.map(({ entry, order }) => {
+                  const activeItem = order === index;
+                  return (
+                    <button
+                      key={`${order}-${entry.title}`}
+                      ref={activeItem ? activeTocRef : undefined}
+                      type="button"
+                      className={activeItem ? 'active' : ''}
+                      onClick={() => {
+                        ratioRef.current = 0;
+                        setIndex(order);
+                        setTocOpen(false);
+                        setProgress(order, 0);
+                      }}
+                    >
+                      <span>{String(order + 1).padStart(2, '0')}</span>
+                      {entry.title}
+                    </button>
+                  );
+                })}
+                {!tocEntries.length ? <p className="slack-toc__empty">没有匹配章节</p> : null}
               </div>
             </aside>
           </>
         ) : null}
 
-        <div className="slack-reader-scroll slack-reader-scroll--paged" onClick={(event) => {
-          if (event.target !== event.currentTarget) return;
-          const bounds = event.currentTarget.getBoundingClientRect();
-          turnPage(event.clientX < bounds.left + bounds.width / 2 ? -1 : 1);
-        }}>
-          <button
-            type="button"
-            className="slack-novel__edge slack-novel__edge--previous"
-            aria-label="点击左侧，上一页"
-            title="上一页"
-            disabled={spread.page <= 0 && index <= 0}
-            onClick={() => turnPage(-1)}
-          ><span aria-hidden="true">‹</span></button>
-          <button
-            type="button"
-            className="slack-novel__edge slack-novel__edge--next"
-            aria-label="点击右侧，下一页"
-            title="下一页"
-            disabled={spread.page >= spread.count - 1 && index >= chapters.length - 1}
-            onClick={() => turnPage(1)}
-          ><span aria-hidden="true">›</span></button>
+        {prefs.layout === 'scroll' ? (
           <div
-            className="slack-novel__pages"
-            ref={scrollRef}
-            style={{ maxWidth: `${prefs.width * 2}px` }}
-            onClick={(event) => {
-              if ((event.target as Element).closest('a, button, input, select, textarea, summary, [role="button"]')) return;
-              if (window.getSelection()?.toString()) return;
-              const bounds = event.currentTarget.getBoundingClientRect();
-              const position = (event.clientX - bounds.left) / bounds.width;
-              if (position <= 0.2) turnPage(-1);
-              else if (position >= 0.8) turnPage(1);
-            }}
-            onWheel={(event) => {
-              const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-              if (event.ctrlKey || Math.abs(delta) < 12 || Date.now() - wheelTime.current < 600) return;
-              wheelTime.current = Date.now();
-              turnPage(delta > 0 ? 1 : -1);
-            }}
-            onTouchStart={(event) => {
-              const touch = event.touches[0];
-              touchStart.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
-            }}
-            onTouchEnd={(event) => {
-              const start = touchStart.current;
-              const touch = event.changedTouches[0];
-              touchStart.current = null;
-              if (!start || !touch) return;
-              const dx = touch.clientX - start.x;
-              if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(touch.clientY - start.y)) turnPage(dx < 0 ? 1 : -1);
+            ref={verticalScrollRef}
+            className="slack-reader-scroll slack-reader-scroll--vertical"
+            onScroll={(event) => {
+              if (restoring.current) return;
+              const el = event.currentTarget;
+              const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+              const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, el.scrollTop / maxScroll)) : 0;
+              ratioRef.current = ratio;
+              setScrollRatio(ratio);
+              window.clearTimeout(scrollSaveTimer.current);
+              scrollSaveTimer.current = window.setTimeout(() => {
+                setProgress(indexRef.current, ratioRef.current);
+              }, 240);
             }}
           >
-            {renderPage(spread.page)}
-            {pageTurn ? (
-              <div
-                className={`slack-book-turn slack-book-turn--${pageTurn.direction > 0 ? 'next' : 'previous'}`}
-                aria-hidden="true"
-                ref={(node) => { node?.setAttribute('inert', ''); }}
-              >
-                <div className="slack-book-turn__stationary">{renderPage(pageTurn.from)}</div>
-                <div className="slack-book-turn__leaf" onAnimationEnd={(event) => {
-                  if (event.target === event.currentTarget) finishTurn();
-                }}>
-                  <div className="slack-book-turn__face slack-book-turn__face--front">
-                    <div className="slack-book-turn__spread">{renderPage(pageTurn.from)}</div>
-                  </div>
-                  <div className="slack-book-turn__face slack-book-turn__face--back">
-                    <div className="slack-book-turn__spread">{renderPage(pageTurn.to)}</div>
+            {renderArticle(undefined, prefs.width)}
+          </div>
+        ) : (
+          <div
+            className="slack-reader-scroll slack-reader-scroll--paged"
+            onClick={(event) => {
+              if (event.target !== event.currentTarget) return;
+              const bounds = event.currentTarget.getBoundingClientRect();
+              turnPage(event.clientX < bounds.left + bounds.width / 2 ? -1 : 1);
+            }}
+          >
+            <button
+              type="button"
+              className="slack-novel__edge slack-novel__edge--previous"
+              aria-label="点击左侧，上一页"
+              title="上一页"
+              disabled={spread.page <= 0 && index <= 0}
+              onClick={() => turnPage(-1)}
+            >
+              <span aria-hidden="true"><Icon name="left" size={24} /></span>
+            </button>
+            <button
+              type="button"
+              className="slack-novel__edge slack-novel__edge--next"
+              aria-label="点击右侧，下一页"
+              title="下一页"
+              disabled={spread.page >= spread.count - 1 && index >= chapters.length - 1}
+              onClick={() => turnPage(1)}
+            >
+              <span aria-hidden="true"><Icon name="right" size={24} /></span>
+            </button>
+            <div
+              className="slack-novel__pages"
+              ref={scrollRef}
+              style={{ maxWidth: `${prefs.width * 2}px` }}
+              onClick={(event) => {
+                if ((event.target as Element).closest('a, button, input, select, textarea, summary, [role="button"]')) return;
+                if (window.getSelection()?.toString()) return;
+                const bounds = event.currentTarget.getBoundingClientRect();
+                const position = (event.clientX - bounds.left) / bounds.width;
+                if (position <= 0.2) turnPage(-1);
+                else if (position >= 0.8) turnPage(1);
+              }}
+              onWheel={(event) => {
+                const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+                if (event.ctrlKey || Math.abs(delta) < 12 || Date.now() - wheelTime.current < 420) return;
+                wheelTime.current = Date.now();
+                turnPage(delta > 0 ? 1 : -1);
+              }}
+              onTouchStart={(event) => {
+                const touch = event.touches[0];
+                touchStart.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+              }}
+              onTouchEnd={(event) => {
+                const start = touchStart.current;
+                const touch = event.changedTouches[0];
+                touchStart.current = null;
+                if (!start || !touch) return;
+                const dx = touch.clientX - start.x;
+                if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(touch.clientY - start.y)) turnPage(dx < 0 ? 1 : -1);
+              }}
+            >
+              {renderArticle(spread.page * spread.step)}
+              {pageTurn ? (
+                <div
+                  className={`slack-book-turn slack-book-turn--${pageTurn.direction > 0 ? 'next' : 'previous'}`}
+                  aria-hidden="true"
+                  ref={(node) => { node?.setAttribute('inert', ''); }}
+                >
+                  <div className="slack-book-turn__stationary">{renderArticle(pageTurn.from * spread.step)}</div>
+                  <div className="slack-book-turn__leaf" onAnimationEnd={(event) => {
+                    if (event.target === event.currentTarget) finishTurn();
+                  }}>
+                    <div className="slack-book-turn__face slack-book-turn__face--front">
+                      <div className="slack-book-turn__spread">{renderArticle(pageTurn.from * spread.step)}</div>
+                    </div>
+                    <div className="slack-book-turn__face slack-book-turn__face--back">
+                      <div className="slack-book-turn__spread">{renderArticle(pageTurn.to * spread.step)}</div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ) : null}
+              ) : null}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       <footer className="slack-novel__footer" aria-label="阅读翻页与进度">
@@ -590,9 +734,15 @@ export function NovelReader({
         </div>
         <span className="slack-novel__footer-chapter" title={chapter?.title ?? ''}>{chapter?.title ?? ''}</span>
         <div className="slack-novel__footer-nav">
-          <button type="button" disabled={spread.page <= 0 && index <= 0} onClick={() => turnPage(-1)} aria-label="上一页">← 上一页</button>
-          <span aria-live="polite">{spread.page + 1} / {spread.count}</span>
-          <button type="button" disabled={spread.page >= spread.count - 1 && index >= chapters.length - 1} onClick={() => turnPage(1)} aria-label="下一页">下一页 →</button>
+          <Button size="sm" disabled={prefs.layout === 'paged' ? (spread.page <= 0 && index <= 0) : index <= 0} onClick={() => prefs.layout === 'scroll' ? go(-1) : turnPage(-1)} aria-label={prefs.layout === 'scroll' ? '上一章' : '上一页'}>
+            <Icon name="left" size={13} /> {prefs.layout === 'scroll' ? '上一章' : '上一页'}
+          </Button>
+          <span aria-live="polite">
+            {prefs.layout === 'scroll' ? `${index + 1} / ${chapters.length} 章` : `${spread.page + 1} / ${spread.count}`}
+          </span>
+          <Button size="sm" disabled={prefs.layout === 'paged' ? (spread.page >= spread.count - 1 && index >= chapters.length - 1) : index >= chapters.length - 1} onClick={() => prefs.layout === 'scroll' ? go(1) : turnPage(1)} aria-label={prefs.layout === 'scroll' ? '下一章' : '下一页'}>
+            {prefs.layout === 'scroll' ? '下一章' : '下一页'} <Icon name="right" size={13} />
+          </Button>
         </div>
         <span className="slack-novel__footer-percent">{Math.round(overall * 100)}%</span>
       </footer>

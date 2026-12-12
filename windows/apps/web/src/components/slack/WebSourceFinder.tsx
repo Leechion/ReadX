@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api } from '../../api/client';
+import { Icon } from '../ui/Icon';
+import { Button, Checkbox, SearchInput, Select, Textarea } from '../ui/Primitives';
 import { searchWebSource } from './sources/web-engine';
 import {
   loadWebSources,
@@ -10,6 +12,8 @@ import {
 } from './sources/web-store';
 import { WEB_SOURCE_HELP, WEB_SOURCE_SAMPLE } from './sources/web-sample';
 import type { WebBookSource, WebSearchResult } from './sources/web-types';
+
+const ALL_SOURCES_ID = '__all__';
 
 function WebCover({ url }: { url: string }) {
   const holder = useRef<HTMLDivElement>(null);
@@ -82,21 +86,46 @@ export function WebSourceFinder({
   const [pasteText, setPasteText] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
   const requestId = useRef(0);
+  const searchRun = useRef<AbortController | null>(null);
+  const noticeTimer = useRef<number | undefined>(undefined);
 
-  const enabledCount = useMemo(() => sources.filter((source) => source.enabled).length, [sources]);
+  const enabledSources = useMemo(() => sources.filter((source) => source.enabled), [sources]);
+  const enabledCount = enabledSources.length;
 
   useEffect(() => {
     if (sources.length === 0) {
       setSelectedId('');
       return;
     }
+    if (selectedId === ALL_SOURCES_ID && enabledCount > 1) return;
     if (sources.some((source) => source.id === selectedId && source.enabled)) return;
-    setSelectedId(sources.find((source) => source.enabled)?.id ?? sources[0]?.id ?? '');
-  }, [sources, selectedId]);
+    setSelectedId(enabledCount > 1 ? ALL_SOURCES_ID : (enabledSources[0]?.id ?? sources[0]?.id ?? ''));
+  }, [sources, selectedId, enabledCount, enabledSources]);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(noticeTimer.current);
+      searchRun.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pasteOpen && !templateOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setPasteOpen(false);
+      setTemplateOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pasteOpen, templateOpen]);
 
   const announce = (message: string) => {
+    window.clearTimeout(noticeTimer.current);
     setNotice(message);
-    window.setTimeout(() => setNotice(''), 4000);
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 4000);
   };
 
   const importText = (text: string) => {
@@ -146,9 +175,11 @@ export function WebSourceFinder({
 
   const search = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const source = sources.find((entry) => entry.id === selectedId);
-    if (!source) {
-      setError('先导入并选择一个书源');
+    const targets = selectedId === ALL_SOURCES_ID
+      ? enabledSources
+      : sources.filter((entry) => entry.id === selectedId);
+    if (!targets.length) {
+      setError('先导入并启用至少一个书源');
       return;
     }
     const value = query.trim();
@@ -156,22 +187,68 @@ export function WebSourceFinder({
       setError('输入书名或作者再搜索');
       return;
     }
+    searchRun.current?.abort();
+    const controller = new AbortController();
+    searchRun.current = controller;
     const currentRequest = requestId.current + 1;
     requestId.current = currentRequest;
     setLoading(true);
     setError('');
     setResults([]);
-    void searchWebSource(source, value, AbortSignal.timeout(60_000))
-      .then((found) => {
-        if (requestId.current !== currentRequest) return;
-        setResults(found);
-        if (!found.length) {
-          setError('没有搜到结果：书源规则可能不匹配，或站点需要登录/验证。');
+
+    const timeoutSignal = AbortSignal.timeout(60_000);
+    const signal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([controller.signal, timeoutSignal])
+      : controller.signal;
+
+    if (targets.length === 1) {
+      void searchWebSource(targets[0]!, value, signal)
+        .then((found) => {
+          if (requestId.current !== currentRequest) return;
+          setResults(found);
+          if (!found.length) {
+            setError('没有搜到结果：书源规则可能不匹配，或站点需要登录/验证。');
+          }
+        })
+        .catch((cause: unknown) => {
+          if (requestId.current !== currentRequest || controller.signal.aborted) return;
+          setError(cause instanceof Error ? cause.message : String(cause));
+        })
+        .finally(() => {
+          if (requestId.current === currentRequest) setLoading(false);
+        });
+      return;
+    }
+
+    void Promise.allSettled(targets.map((src) => searchWebSource(src, value, signal)))
+      .then((settled) => {
+        if (requestId.current !== currentRequest || controller.signal.aborted) return;
+        const merged: WebSearchResult[] = [];
+        const seen = new Set<string>();
+        const failedNames: string[] = [];
+        settled.forEach((outcome, idx) => {
+          if (outcome.status === 'fulfilled') {
+            for (const book of outcome.value) {
+              const key = `${book.sourceId}:${book.bookUrl}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                merged.push(book);
+              }
+            }
+          } else {
+            failedNames.push(targets[idx]!.name);
+          }
+        });
+        setResults(merged);
+        if (!merged.length) {
+          setError(
+            failedNames.length === targets.length
+              ? '所有启用书源均搜索失败，请检查网络或书源规则。'
+              : '未在启用书源中搜到匹配结果。',
+          );
+        } else if (failedNames.length) {
+          announce(`已聚合 ${merged.length} 条结果（${failedNames.join('、')} 暂未响应）`);
         }
-      })
-      .catch((cause: unknown) => {
-        if (requestId.current !== currentRequest) return;
-        setError(cause instanceof Error ? cause.message : String(cause));
       })
       .finally(() => {
         if (requestId.current === currentRequest) setLoading(false);
@@ -208,16 +285,16 @@ export function WebSourceFinder({
           </small>
         </div>
         <div className="slack-web__actions">
-          <button type="button" onClick={() => fileInput.current?.click()}>导入 JSON</button>
-          <button type="button" onClick={() => setPasteOpen(true)}>粘贴 JSON</button>
-          <button type="button" onClick={() => setTemplateOpen(true)}>示例</button>
-          <button
-            type="button"
-            className={manageOpen ? 'active' : ''}
+          <Button size="sm" onClick={() => fileInput.current?.click()}>导入 JSON</Button>
+          <Button size="sm" onClick={() => setPasteOpen(true)}>粘贴 JSON</Button>
+          <Button size="sm" onClick={() => setTemplateOpen(true)}>示例</Button>
+          <Button
+            size="sm"
+            variant={manageOpen ? 'primary' : 'secondary'}
             onClick={() => setManageOpen((value) => !value)}
           >
             {manageOpen ? '收起管理' : '管理书源'}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -248,15 +325,12 @@ export function WebSourceFinder({
                   ) : null}
                 </div>
                 <div className="slack-web__source-actions">
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={source.enabled}
-                      onChange={() => toggleSource(source.id)}
-                    />
-                    启用
-                  </label>
-                  <button type="button" onClick={() => removeSource(source.id)}>删除</button>
+                  <Checkbox
+                    checked={source.enabled}
+                    onChange={() => toggleSource(source.id)}
+                    label="启用"
+                  />
+                  <Button size="sm" variant="ghost" onClick={() => removeSource(source.id)}>删除</Button>
                 </div>
               </article>
             ))
@@ -267,28 +341,32 @@ export function WebSourceFinder({
       ) : null}
 
       <form className="slack-web__search" onSubmit={search}>
-        <select
+        <Select
           value={selectedId}
           onChange={(event) => setSelectedId(event.target.value)}
           disabled={!sources.length}
           aria-label="选择书源"
         >
-          {sources.length ? null : <option value="">没有书源</option>}
+          {!sources.length ? <option value="">没有书源</option> : null}
+          {enabledCount > 1 ? (
+            <option value={ALL_SOURCES_ID}>全部启用书源（并发 {enabledCount} 个）</option>
+          ) : null}
           {sources.map((source) => (
             <option key={source.id} value={source.id} disabled={!source.enabled}>
               {source.name}{source.enabled ? '' : '（已停用）'}
             </option>
           ))}
-        </select>
-        <input
+        </Select>
+        <SearchInput
+          className="slack-web__search-input"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={setQuery}
           placeholder="输入书名或作者，例如：剑来、诡秘之主"
           aria-label="搜索连载小说"
         />
-        <button type="submit" disabled={loading || !sources.length}>
+        <Button type="submit" variant="primary" disabled={loading || !sources.length}>
           {loading ? '搜索中…' : '搜索'}
-        </button>
+        </Button>
       </form>
 
       {error ? <p className="slack-finder__error" role="alert">{error}</p> : null}
@@ -312,14 +390,15 @@ export function WebSourceFinder({
                 <p className="slack-finder__author">{book.author || '作者未知'}</p>
                 {book.intro ? <p className="slack-finder__description">{book.intro}</p> : null}
                 <div className="slack-finder__actions">
-                  <button
-                    type="button"
-                    className="slack-primary slack-finder__download"
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    className="slack-finder__download"
                     disabled={importingKey !== ''}
                     onClick={() => void addToShelf(book)}
                   >
                     {importingKey === book.bookUrl ? '解析目录并加入中…' : '加入书架'}
-                  </button>
+                  </Button>
                   {/^https?:\/\//i.test(book.bookUrl) ? (
                     <a
                       className="slack-finder__open"
@@ -327,7 +406,7 @@ export function WebSourceFinder({
                       target="_blank"
                       rel="noreferrer"
                     >
-                      在网页中打开 ↗
+                      在网页中打开 <Icon name="ext" size={13} />
                     </a>
                   ) : null}
                 </div>
@@ -339,13 +418,13 @@ export function WebSourceFinder({
 
       {!sources.length ? (
         <div className="slack-finder__note">
-          <span aria-hidden="true">✦</span>
+          <Icon name="sparkles" size={16} />
           <p>
             导入 Legado 书源 JSON 后即可搜索中文连载小说。书源由你自己提供，ReadX 只负责按规则抓取和本地缓存。
           </p>
-          <button type="button" className="slack-web__link" onClick={() => setTemplateOpen(true)}>
+          <Button size="sm" variant="ghost" className="slack-web__link" onClick={() => setTemplateOpen(true)}>
             查看规则示例
-          </button>
+          </Button>
         </div>
       ) : null}
 
@@ -354,22 +433,21 @@ export function WebSourceFinder({
           <div className="slack-modal__card slack-web__modal" onClick={(event) => event.stopPropagation()}>
             <h2 id="slack-web-paste-title">粘贴书源 JSON</h2>
             <p>支持单个书源、数组，或 <code>{'{"bookSources":[...]}'}</code>；也接受 Legado 的 `bookSourceName` / `ruleSearch` 字段。</p>
-            <textarea
+            <Textarea
               value={pasteText}
               onChange={(event) => setPasteText(event.target.value)}
               placeholder="在这里粘贴书源 JSON…"
               spellCheck={false}
             />
             <div className="slack-modal__actions">
-              <button type="button" onClick={() => setPasteOpen(false)}>取消</button>
-              <button
-                type="button"
-                className="slack-primary"
+              <Button onClick={() => setPasteOpen(false)}>取消</Button>
+              <Button
+                variant="primary"
                 disabled={!pasteText.trim()}
                 onClick={() => importText(pasteText)}
               >
                 导入
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -382,13 +460,12 @@ export function WebSourceFinder({
             <p className="slack-web__help">{WEB_SOURCE_HELP}</p>
             <pre className="slack-web__template">{WEB_SOURCE_SAMPLE}</pre>
             <div className="slack-modal__actions">
-              <button
-                type="button"
+              <Button
                 onClick={() => void navigator.clipboard?.writeText(WEB_SOURCE_SAMPLE).catch(() => {})}
               >
                 复制
-              </button>
-              <button type="button" onClick={() => setTemplateOpen(false)}>关闭</button>
+              </Button>
+              <Button onClick={() => setTemplateOpen(false)}>关闭</Button>
             </div>
           </div>
         </div>

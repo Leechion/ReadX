@@ -684,6 +684,17 @@ export class DesktopPet {
     });
   }
 
+  updateEndpoint(apiBase: string, token: string): void {
+    this.options.apiBase = apiBase;
+    this.options.token = token;
+    if (this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send('readx-runtime:endpoint-updated', {
+        apiBase,
+        token,
+      });
+    }
+  }
+
   private closeWindow(): void {
     this.ready = false;
     const win = this.window;

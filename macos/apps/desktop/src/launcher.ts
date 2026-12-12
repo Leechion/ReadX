@@ -63,6 +63,17 @@ export class DesktopLauncher {
     return this.enabled;
   }
 
+  updateEndpoint(apiBase: string, token: string): void {
+    this.options.apiBase = apiBase;
+    this.options.token = token;
+    if (!this.window.isDestroyed()) {
+      this.window.webContents.send('readx-runtime:endpoint-updated', {
+        apiBase,
+        token,
+      });
+    }
+  }
+
   setEnabled(next: boolean): void {
     this.enabled = next;
     if (next) this.enableHook();

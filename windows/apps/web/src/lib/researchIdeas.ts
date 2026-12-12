@@ -3,10 +3,10 @@ import type { IdeaEvidence, IdeaEvidenceOrigin, IdeaStatus, ResearchIdea } from 
 export const IDEA_STATUS_ORDER: IdeaStatus[] = ['Idea', 'Planned', 'Running', 'Adopted', 'Rejected'];
 
 export const IDEA_STATUS_META: Record<IdeaStatus, { label: string; badgeClass: string }> = {
-  Idea: { label: '想法孵化', badgeClass: 'bg-surface-soft text-ink-muted border-line' },
+  Idea: { label: '想法孵化', badgeClass: 'bg-surface-sunk text-ink-muted border-line' },
   Planned: { label: '待实验', badgeClass: 'bg-warn-soft text-warn border-warn/30' },
   Running: { label: '实验中', badgeClass: 'bg-accent-soft text-accent border-accent/30' },
-  Adopted: { label: '已采纳', badgeClass: 'bg-ok-soft text-ok border-ok/30' },
+  Adopted: { label: '已采纳', badgeClass: 'bg-good-soft text-good border-good/30' },
   Rejected: { label: '已否定', badgeClass: 'bg-bad-soft text-bad border-bad/30' },
 };
 
@@ -55,14 +55,21 @@ export function formatIdeaChecklistMarkdown(idea: ResearchIdea): string {
   return lines.join('\n');
 }
 
+const LATEX_ESCAPE_MAP: Record<string, string> = {
+  '\\': '\\textbackslash{}',
+  '{': '\\{',
+  '}': '\\}',
+  '&': '\\&',
+  '%': '\\%',
+  '$': '\\$',
+  '#': '\\#',
+  _: '\\_',
+  '^': '\\textasciicircum{}',
+  '~': '\\textasciitilde{}',
+};
+
 function escapeLatexText(value: string): string {
-  return value
-    .replaceAll('\\', '\\textbackslash{}')
-    .replaceAll('&', '\\&')
-    .replaceAll('%', '\\%')
-    .replaceAll('$', '\\$')
-    .replaceAll('#', '\\#')
-    .replaceAll('_', '\\_');
+  return value.replace(/[\\{}&%$#_^~]/g, (ch) => LATEX_ESCAPE_MAP[ch] ?? ch);
 }
 
 export function formatIdeaLatexDraft(idea: ResearchIdea): string {

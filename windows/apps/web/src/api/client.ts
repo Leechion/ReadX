@@ -42,7 +42,10 @@ import type { RealtimeEvent } from '../lib/rtex/wire';
 function bootstrap(): BootstrapInfo {
   const injected =
     typeof window === 'undefined' ? undefined : window.__CBCT_V2__;
-  return { apiBase: injected?.apiBase ?? '', token: injected?.token ?? '' };
+  return {
+    apiBase: injected?.getApiBase?.() ?? injected?.apiBase ?? '',
+    token: injected?.getToken?.() ?? injected?.token ?? '',
+  };
 }
 
 export class ApiError extends Error {
@@ -992,6 +995,58 @@ export interface ResearchIdea {
   updatedAt: string;
 }
 
+export type IdeaCanvasNodeKind =
+  | 'status_region'
+  | 'custom_region'
+  | 'idea'
+  | 'note'
+  | 'paper';
+
+export interface IdeaCanvasNode {
+  id: string;
+  kind: IdeaCanvasNodeKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color?: string;
+  title?: string;
+  collapsed?: boolean;
+  gridColumns?: number;
+  gridRows?: number;
+  status?: IdeaStatus;
+  memberIds?: string[];
+  ideaId?: string;
+  content?: string;
+  paperKey?: string;
+}
+
+export interface IdeaCanvasEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: string;
+  targetHandle?: string;
+  label?: string;
+  kind?: 'inspires' | 'supports' | 'derives' | 'contrasts';
+}
+
+export interface IdeaCanvasBoard {
+  id: string;
+  name: string;
+  description?: string;
+  color?: string;
+  updatedAt: string;
+  nodes: IdeaCanvasNode[];
+  edges: IdeaCanvasEdge[];
+}
+
+export interface IdeaCanvasState {
+  version: number;
+  activeBoardId: string;
+  boards: IdeaCanvasBoard[];
+}
+
 export interface OCRRegionResult {
   detectedKind: 'formula' | 'table' | 'text' | string;
   latex: string;
@@ -1535,7 +1590,6 @@ export const api = {
       `/v1/books/fetch-web?mode=page&url=${encodeURIComponent(url)}`,
       { signal },
     );
-    if (!response.ok) throw new Error(await response.text());
     return {
       bytes: await response.arrayBuffer(),
       contentType: response.headers.get('content-type') ?? '',
@@ -1546,7 +1600,6 @@ export const api = {
       `/v1/books/fetch-web?mode=image&url=${encodeURIComponent(url)}`,
       { signal },
     );
-    if (!response.ok) throw new Error(await response.text());
     return response.blob();
   },
   settings: () => request<AISettings>('/v1/ai/settings'),
@@ -1731,29 +1784,11 @@ export const api = {
       `/v1/annotation/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),
-  /** 批注导出为 Markdown：走带 token 的 fetch 拿 blob，再由渲染进程触发下载（直链拿不到 token）。 */
+  /** 批注导出为 Markdown：走带 token 的 authenticatedFetch 拿 blob，再由渲染进程触发下载（直链拿不到 token）。 */
   exportAnnotations: async (key: string): Promise<string> => {
-    const { apiBase, token } = bootstrap();
-    const headers = new Headers();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(
-      `${apiBase}/v1/annotations/${encodeURIComponent(key)}/export`,
-      {
-        headers,
-        credentials: 'omit',
-      },
+    const response = await authenticatedFetch(
+      `/v1/annotations/${encodeURIComponent(key)}/export`,
     );
-    if (!response.ok) {
-      const text = await response.text();
-      let message = `HTTP ${response.status}`;
-      try {
-        const parsed = JSON.parse(text) as ApiFailure;
-        if (isApiFailure(parsed)) message = parsed.error;
-      } catch {
-        /* 非 JSON 错误体：保留兜底文案 */
-      }
-      throw new ApiError(message, response.status);
-    }
     const disposition = response.headers.get('Content-Disposition') ?? '';
     const filename =
       /filename="([^"]+)"/.exec(disposition)?.[1] ?? `${key}-annotations.md`;
@@ -1789,24 +1824,7 @@ export const api = {
     keys?: string[];
     category?: string;
   }): Promise<CitationExportResult> => {
-    const { apiBase, token } = bootstrap();
-    const headers = new Headers();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(`${apiBase}/v1/citations${citationQuery(params)}`, {
-      headers,
-      credentials: 'omit',
-    });
-    if (!response.ok) {
-      const text = await response.text();
-      let message = `HTTP ${response.status}`;
-      try {
-        const parsed = JSON.parse(text) as ApiFailure;
-        if (isApiFailure(parsed)) message = parsed.error;
-      } catch {
-        /* 非 JSON 错误体：保留兜底文案 */
-      }
-      throw new ApiError(message, response.status);
-    }
+    const response = await authenticatedFetch(`/v1/citations${citationQuery(params)}`);
     const disposition = response.headers.get('Content-Disposition') ?? '';
     const filename =
       /filename="([^"]+)"/.exec(disposition)?.[1] ??
@@ -1827,25 +1845,10 @@ export const api = {
       signal,
     }),
   downloadTranslatedPDF: async (key: string, signal?: AbortSignal): Promise<Blob> => {
-    const { apiBase, token } = bootstrap();
-    const headers = new Headers();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-    const response = await fetch(`${apiBase}/v1/documents/${encodeURIComponent(key)}/translated-pdf`, {
-      headers,
-      signal,
-      credentials: 'omit',
-    });
-    if (!response.ok) {
-      const text = await response.text();
-      let message = `HTTP ${response.status}`;
-      try {
-        const parsed = JSON.parse(text) as ApiFailure;
-        if (isApiFailure(parsed)) message = parsed.error;
-      } catch {
-        /* 非 JSON 错误体：保留兜底文案 */
-      }
-      throw new ApiError(message, response.status);
-    }
+    const response = await authenticatedFetch(
+      `/v1/documents/${encodeURIComponent(key)}/translated-pdf`,
+      { signal },
+    );
     return response.blob();
   },
   /** 全部文档的处理任务，包含尚未入库的上传任务。 */
@@ -2400,6 +2403,10 @@ export const api = {
   ) => request<ResearchIdea>(`/v1/idea/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
   deleteIdea: (id: string) =>
     request<{ id: string; deleted: boolean }>(`/v1/idea/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  ideaCanvas: (signal?: AbortSignal) =>
+    request<IdeaCanvasState>('/v1/idea-canvas', { signal }),
+  saveIdeaCanvas: (state: IdeaCanvasState) =>
+    request<IdeaCanvasState>('/v1/idea-canvas', { method: 'PUT', body: state }),
 
   /** AI Harness 交互式审批（含 Always Allow）、30 步撤销与会话持久化管理。 */
   harnessApprove: (body: { approvalId: string; approved: boolean; scope?: 'once' | 'session'; reason?: string }) =>

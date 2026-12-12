@@ -1,25 +1,35 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ThemeChoice } from '../../hooks/useTheme';
+import type { SkinChoice, ThemeChoice } from '../../hooks/useTheme';
 import { useSlackLibrary } from '../../hooks/useSlackLibrary';
 import { readString, writeString, STORAGE_KEYS } from '../../lib/storage';
+import { Icon } from '../ui/Icon';
+import { Button, IconButton, Select } from '../ui/Primitives';
 import { BookFinder } from './BookFinder';
 import { CountdownWidget } from './CountdownWidget';
-import { GAME_TABS, GameHub } from './GameHub';
+import { GAME_TABS } from './gameCatalog';
+import { GameHub } from './GameHub';
 import { SlackLibrary, type SlackFilter } from './SlackLibrary';
 import { SlackReader } from './SlackReader';
 import { recordReading, weekStats, type SlackStatsWeek } from './stats';
 import type { SlackItem } from './types';
 import type { LauncherOpenRequest } from '@cbct/shared';
+import '../../styles/screens/leisure-workspace.css';
 
 export function SlackWorkspace({
+  active = true,
   onExit,
   theme,
   onThemeChange,
+  skin,
+  onSkinChange,
   launchRequest,
 }: {
+  active?: boolean;
   onExit: () => void;
   theme: ThemeChoice;
   onThemeChange: (theme: ThemeChoice) => void;
+  skin: SkinChoice;
+  onSkinChange: (skin: SkinChoice) => void;
   launchRequest?: LauncherOpenRequest | null;
 }) {
   const {
@@ -48,27 +58,34 @@ export function SlackWorkspace({
   const uploadInput = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const handledLaunch = useRef<number | null>(null);
+
   useEffect(() => {
     if (!launchRequest || !ready || handledLaunch.current === launchRequest.nonce) return;
     handledLaunch.current = launchRequest.nonce;
     if (launchRequest.id === 'section:game' || launchRequest.id === 'section:find') {
-      setOpenId(null); setSection(launchRequest.id === 'section:game' ? 'game' : 'find');
-    } else if (launchRequest.id && items.some(item => item.id === launchRequest.id)) {
-      setSection('shelf'); setOpenId(launchRequest.id); void open(launchRequest.id);
-    } else { setOpenId(null); setSection('shelf'); }
+      setOpenId(null);
+      setSection(launchRequest.id === 'section:game' ? 'game' : 'find');
+    } else if (launchRequest.id && items.some((item) => item.id === launchRequest.id)) {
+      setSection('shelf');
+      setOpenId(launchRequest.id);
+      void open(launchRequest.id);
+    } else {
+      setOpenId(null);
+      setSection('shelf');
+    }
   }, [launchRequest, ready, items, open]);
 
   const current = useMemo(() => items.find((item) => item.id === openId) ?? null, [items, openId]);
 
-  // 摸鱼周报：回到书架时重算（current 变化必然触发），阅读中每 30 秒记一次时长。
+  // 摸鱼周报：回到书架时重算（current 变化必然触发），阅读中每 30 秒记一次时长；切回科研模式时暂停计时。
   const stats: SlackStatsWeek = useMemo(() => weekStats(), [current, section, items.length]);
   useEffect(() => {
-    if (!current) return;
+    if (!active || !current) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) recordReading(30);
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [current]);
+  }, [active, current]);
 
   const hideCountdown = () => {
     writeString(STORAGE_KEYS.slackCountdownOff, '1');
@@ -80,6 +97,7 @@ export function SlackWorkspace({
   };
 
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (event.defaultPrevented) return;
@@ -88,8 +106,13 @@ export function SlackWorkspace({
         setConfirmItem(null);
         return;
       }
-      // Esc 分层退出：小游戏先回书架，再按才离开摸鱼界面。
-      if (section === 'game') {
+      // 统一分层 Esc：先关正在读的书 -> 找书/游戏子页回书架 -> 书架主页才退出摸鱼模式。
+      if (current) {
+        event.preventDefault();
+        setOpenId(null);
+        return;
+      }
+      if (section === 'game' || section === 'find') {
         event.preventDefault();
         setSection('shelf');
         return;
@@ -99,7 +122,7 @@ export function SlackWorkspace({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmItem, onExit, section]);
+  }, [active, confirmItem, current, onExit, section]);
 
   const handleOpen = (id: string) => {
     setOpenId(id);
@@ -115,13 +138,13 @@ export function SlackWorkspace({
     <div
       className="slack-workspace"
       onDragEnter={(event) => {
-        if (!event.dataTransfer.types.includes('Files')) return;
+        if (!active || !event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
         dragDepth.current += 1;
         setDragging(true);
       }}
       onDragOver={(event) => {
-        if (!event.dataTransfer.types.includes('Files')) return;
+        if (!active || !event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = 'copy';
       }}
@@ -130,6 +153,7 @@ export function SlackWorkspace({
         if (!dragDepth.current) setDragging(false);
       }}
       onDrop={(event) => {
+        if (!active) return;
         event.preventDefault();
         dragDepth.current = 0;
         setDragging(false);
@@ -158,9 +182,11 @@ export function SlackWorkspace({
             setOpenId(null);
             setSection('shelf');
           }}
-          title="回到资料书架"
+          title="回到摸鱼书架"
         >
-          <span className="slack-brand__mark" aria-hidden="true">◈</span>
+          <span className="slack-brand__mark" aria-hidden="true">
+            <Icon name="fish" size={20} />
+          </span>
           <span>
             <strong>ReadX</strong>
           </span>
@@ -169,9 +195,9 @@ export function SlackWorkspace({
         <div className="slack-topbar__title">
           {current ? (
             <>
-              <button type="button" className="slack-topbar__back" onClick={() => setOpenId(null)}>
-                ← 文库
-              </button>
+              <Button size="sm" className="slack-topbar__back" onClick={() => setOpenId(null)}>
+                <Icon name="left" size={14} /> 摸鱼书架
+              </Button>
               <span className="slack-topbar__divider" aria-hidden="true" />
               <strong>{current.title}</strong>
               <small>{current.kind === 'comic' ? '漫画' : '小说'}</small>
@@ -179,32 +205,44 @@ export function SlackWorkspace({
           ) : (
             <>
               <nav className="slack-section-nav" aria-label="摸鱼界面导航">
-                <button type="button" className={section === 'shelf' ? 'active' : ''} aria-current={section === 'shelf' ? 'page' : undefined} onClick={() => setSection('shelf')}>我的书架</button>
+                <button type="button" className={section === 'shelf' ? 'active' : ''} aria-current={section === 'shelf' ? 'page' : undefined} onClick={() => setSection('shelf')}>摸鱼书架</button>
                 <button type="button" className={section === 'find' ? 'active' : ''} aria-current={section === 'find' ? 'page' : undefined} onClick={() => setSection('find')}>找书</button>
                 <button type="button" className={section === 'game' ? 'active' : ''} aria-current={section === 'game' ? 'page' : undefined} onClick={() => setSection('game')}>小游戏</button>
               </nav>
-              <small>{section === 'find' ? '多书源 · 直接导入本地' : section === 'game' ? `${GAME_TABS.length} 款桌面小游戏` : '本地书架'}</small>
+              <small>{section === 'find' ? '多书源 · 直接导入本地' : section === 'game' ? `${GAME_TABS.length} 款桌面小游戏` : '离线书架'}</small>
             </>
           )}
         </div>
 
         <div className="slack-topbar__actions">
           {current ? null : (
-            <select
-              className="slack-theme"
-              aria-label="界面主题"
-              value={theme}
-              onChange={(event) => onThemeChange(event.target.value as ThemeChoice)}
-            >
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-              <option value="paper">纸张</option>
-              <option value="system">跟随系统</option>
-            </select>
+            <>
+              <Select
+                className="slack-theme"
+                aria-label="界面主题"
+                value={theme}
+                onChange={(event) => onThemeChange(event.target.value as ThemeChoice)}
+              >
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+                <option value="paper">纸张</option>
+                <option value="system">跟随系统</option>
+              </Select>
+              <Select
+                className="slack-theme"
+                aria-label="角色皮肤"
+                value={skin}
+                onChange={(event) => onSkinChange(event.target.value as SkinChoice)}
+              >
+                <option value="none">默认皮肤</option>
+                <option value="naiwa">像素奶娃</option>
+                <option value="ggbond">猪猪侠</option>
+              </Select>
+            </>
           )}
-          <button type="button" className="slack-boss" onClick={onExit} title="立即返回科研工作台（Ctrl+Shift+M / Esc）">
-            ← 返回工作区
-          </button>
+          <Button size="sm" className="slack-boss" onClick={onExit} title="立即返回科研工作台（Ctrl+Shift+M / Esc）">
+            <Icon name="left" size={14} /> 返回工作区
+          </Button>
         </div>
       </header>
 
@@ -212,6 +250,7 @@ export function SlackWorkspace({
         {current ? (
           <SlackReader
             key={current.id}
+            active={active}
             item={current}
             onProgress={(progress) => void saveProgress(current.id, progress)}
             onLoadChapter={(chapter) => loadWebChapter(current.id, chapter)}
@@ -236,7 +275,7 @@ export function SlackWorkspace({
             }}
           />
         ) : section === 'game' ? (
-          <GameHub onEscape={() => setSection('shelf')} />
+          <GameHub active={active} onEscape={() => setSection('shelf')} />
         ) : (
           <SlackLibrary
             items={items}
@@ -261,8 +300,8 @@ export function SlackWorkspace({
       {dragging ? (
         <div className="slack-drop" aria-hidden="true">
           <div>
-            <span>＋</span>
-            <strong>松手就加入本地书架</strong>
+            <Icon name="plus" size={34} />
+            <strong>松手就加入摸鱼书架</strong>
             <small>TXT / EPUB / 图片 / ZIP / CBZ</small>
           </div>
         </div>
@@ -271,7 +310,7 @@ export function SlackWorkspace({
       {error ? (
         <div className="slack-error-banner" role="alert">
           <span>{error}</span>
-          <button type="button" onClick={() => setError('')} aria-label="关闭提示">×</button>
+          <IconButton size="sm" icon="x" label="关闭提示" onClick={() => setError('')} />
         </div>
       ) : null}
 
@@ -279,7 +318,7 @@ export function SlackWorkspace({
         <div className="slack-jobs" role="status" aria-live="polite">
           <header>
             <strong>导入队列</strong>
-            <button type="button" onClick={dismissJobs}>收起</button>
+            <Button size="sm" variant="ghost" onClick={dismissJobs}>收起</Button>
           </header>
           <ul>
             {jobs.map((job) => (
@@ -307,10 +346,9 @@ export function SlackWorkspace({
             <h2 id="slack-delete-title">删除《{confirmItem.title}》？</h2>
             <p>只会从本机浏览器里删除，服务端和原文件都不受影响。此操作无法撤销。</p>
             <div className="slack-modal__actions">
-              <button type="button" onClick={() => setConfirmItem(null)}>取消</button>
-              <button
-                type="button"
-                className="danger"
+              <Button onClick={() => setConfirmItem(null)}>取消</Button>
+              <Button
+                variant="danger"
                 onClick={() => {
                   const target = confirmItem;
                   setConfirmItem(null);
@@ -318,7 +356,7 @@ export function SlackWorkspace({
                 }}
               >
                 删除
-              </button>
+              </Button>
             </div>
           </div>
         </div>

@@ -135,12 +135,6 @@
   filter: drop-shadow(2px 2px 0 rgb(40 28 8 / 0.24));
 }
 
-:root[data-skin='naiwa'] .rx-ctx,
-:root[data-skin='naiwa'] .rx-rail,
-:root[data-skin='naiwa'] .rx-lib-body {
-  image-rendering: pixelated;
-}
-
 :root[data-skin='naiwa'] .rx-card,
 :root[data-skin='naiwa'] .rx-menu,
 :root[data-skin='naiwa'] .rx-dialog {
@@ -168,13 +162,16 @@
   --skin-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='92' height='92' viewBox='0 0 92 92'%3E%3Cg fill='%23FF5A4A' fill-opacity='0.08' fill-rule='evenodd'%3E%3Cpath d='M10 24a12 8.5 0 1 0 24 0a12 8.5 0 1 0-24 0zM15 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0zM23.6 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0z'/%3E%3Cpath transform='translate(46 50) scale(.78)' d='M10 24a12 8.5 0 1 0 24 0a12 8.5 0 1 0-24 0zM15 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0zM23.6 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0z'/%3E%3Cpath d='M78 12l1.7 4.3 4.3 1.7-4.3 1.7L78 24l-1.7-4.3L72 18l4.3-1.7z'/%3E%3C/g%3E%3C/svg%3E");
 }
 
-/* 侧栏与书库画布铺角色纹理（纹理在卡片之下，不压文字）。 */
+/* 侧栏与书库/摸鱼书架画布铺角色纹理（纹理在卡片之下，不压文字）。
+   注意：不得在列表父容器上设置可继承的 image-rendering: pixelated，以免污染书籍封面与插图缩略图。 */
 :root[data-skin='naiwa'] .rx-ctx,
 :root[data-skin='naiwa'] .rx-rail,
 :root[data-skin='naiwa'] .rx-lib-body,
+:root[data-skin='naiwa'] .slack-library,
 :root[data-skin='ggbond'] .rx-ctx,
 :root[data-skin='ggbond'] .rx-rail,
-:root[data-skin='ggbond'] .rx-lib-body {
+:root[data-skin='ggbond'] .rx-lib-body,
+:root[data-skin='ggbond'] .slack-library {
   background-image: var(--skin-texture);
   background-size: var(--skin-texture-size);
 }

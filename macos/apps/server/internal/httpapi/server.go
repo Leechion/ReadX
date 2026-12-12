@@ -314,6 +314,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /v1/ideas", withAuth(s.handleIdeaCreate))
 	mux.Handle("PATCH /v1/idea/{id}", withAuth(s.handleIdeaPatch))
 	mux.Handle("DELETE /v1/idea/{id}", withAuth(s.handleIdeaDelete))
+	mux.Handle("GET /v1/idea-canvas", withAuth(s.handleIdeaCanvasGet))
+	mux.Handle("PUT /v1/idea-canvas", withAuth(s.handleIdeaCanvasPut))
 	mux.Handle("GET /v1/duplicates", withAuth(s.handleDuplicates))
 	mux.Handle("GET /v1/citations", withAuth(s.handleCitations))
 	mux.Handle("GET /v1/citations/preview", withAuth(s.handleCitationPreview))
@@ -337,10 +339,37 @@ func (s *Server) Handler() http.Handler {
 		})
 	}
 
-	return s.withCommonHeaders(s.requireLoopbackHost(mux))
+	return s.withCommonHeaders(s.requireLoopbackHost(s.withCORS(mux)))
 }
 
 // ---- 中间件 ----
+
+func isAllowedCORSOrigin(origin string) bool {
+	// 严格白名单：仅允许 ReadX 桌面端固定特权协议 Origin，拒绝通配符 *。
+	return origin == "readx://app"
+}
+
+// withCORS 为 readx://app 桌面端提供精确 CORS 白名单与非默认响应头暴露，
+// 并直接响应 OPTIONS 预检，不要求预检携带 Authorization。
+func (s *Server) withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && isAllowedCORSOrigin(origin) {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Vary", "Origin")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-ReadX-Processing-Grant")
+			h.Set("Access-Control-Expose-Headers", "Content-Disposition, Content-Length, X-Content-SHA256, X-Publication-Name, X-Publication-Source, X-ReadX-Exported, X-ReadX-Skipped")
+			h.Set("Access-Control-Max-Age", "600")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // requireLoopbackHost 挡 DNS rebinding：即便本机某个页面把域名指到 127.0.0.1，
 // Host 不是回环名也直接拒绝。

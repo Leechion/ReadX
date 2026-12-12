@@ -10,12 +10,29 @@ function readArg(prefix: string): string {
   return hit ? hit.slice(prefix.length) : '';
 }
 
-const apiBase = readArg('--cbct-api-base=');
-const token = readArg('--cbct-token=');
+let currentApiBase = readArg('--cbct-api-base=');
+let currentToken = readArg('--cbct-token=');
 const isMainWindow = readArg('--readx-main-window=') === '1';
 
-if (token) {
-  contextBridge.exposeInMainWorld('__CBCT_V2__', { apiBase, token });
+ipcRenderer.on(
+  'readx-runtime:endpoint-updated',
+  (_event, payload: { apiBase?: unknown; token?: unknown }) => {
+    if (typeof payload?.apiBase === 'string') {
+      currentApiBase = payload.apiBase;
+    }
+    if (typeof payload?.token === 'string') {
+      currentToken = payload.token;
+    }
+  },
+);
+
+if (currentToken) {
+  contextBridge.exposeInMainWorld('__CBCT_V2__', {
+    apiBase: currentApiBase,
+    token: currentToken,
+    getApiBase: () => currentApiBase,
+    getToken: () => currentToken,
+  });
 }
 
 if (isMainWindow) {
@@ -45,6 +62,10 @@ if (isMainWindow) {
     run: (action: 'create' | 'restore', browserState: string) => ipcRenderer.invoke('readx-backup:run', action, browserState),
     pendingBrowserState: () => ipcRenderer.invoke('readx-backup:browser-state'),
     acknowledgeBrowserState: () => ipcRenderer.invoke('readx-backup:acknowledge'),
+    pendingOriginMigration: () =>
+      ipcRenderer.invoke('readx-backup:origin-migration'),
+    acknowledgeOriginMigration: () =>
+      ipcRenderer.invoke('readx-backup:acknowledge-origin-migration'),
   });
 }
 

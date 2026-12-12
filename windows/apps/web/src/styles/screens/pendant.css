@@ -1,0 +1,231 @@
+/* 顶部模式挂件与幕布转场（随科研首屏按需加载，保持轻量化） */
+
+.mode-pendant {
+  position: fixed;
+  top: 0;
+  right: auto;
+  z-index: var(--z-floating);
+  width: 68px;
+  pointer-events: none;
+  font-family: var(--font-sans);
+}
+
+.mode-pendant__swing {
+  position: relative;
+  width: 68px;
+  height: 96px;
+  transform-origin: 50% 0;
+  animation: slack-sway 5.2s ease-in-out infinite;
+}
+
+.mode-pendant__handle {
+  display: block;
+  width: 68px;
+  height: 96px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+  filter: drop-shadow(0 7px 11px rgb(20 30 25 / 0.2));
+}
+
+.mode-pendant__handle:active {
+  cursor: pointer;
+}
+
+.mode-pendant__handle img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: top center;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  transition: transform 0.16s ease;
+}
+
+.mode-pendant__handle:hover img {
+  transform: scale(1.045);
+}
+
+.mode-pendant[data-mode='slack'] .mode-pendant__handle img {
+  filter: saturate(1.08) drop-shadow(0 0 7px color-mix(in srgb, var(--color-accent) 55%, transparent));
+}
+
+.mode-pendant__tag {
+  position: absolute;
+  top: 82px;
+  right: -4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size:12px;
+  font-weight: 650;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+}
+
+.mode-pendant__menu {
+  position: absolute;
+  top: 98px;
+  right: 0;
+  min-width: 142px;
+  padding: 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-md, 0 10px 28px rgb(20 30 25 / 0.16));
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mode-pendant__menu--left {
+  right: auto;
+  left: 0;
+}
+
+.mode-pendant__menu-title {
+  padding: 4px 8px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-ink-soft);
+}
+
+.mode-pendant__menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mode-pendant__menu-item:hover {
+  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
+}
+
+.mode-pendant__menu-item.is-active {
+  background: color-mix(in srgb, var(--color-accent) 14%, transparent);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.mode-pendant__menu-item img {
+  width: 20px;
+  height: 26px;
+  object-fit: contain;
+  object-position: top center;
+  flex-shrink: 0;
+}
+
+.mode-pendant__menu-check {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+/* ---- 漫画幕布：淡绿平涂、描边褶皱与网点，合幕后换景再揭幕 --------------- */
+.mode-curtain {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  overflow: hidden;
+  cursor: wait;
+}
+
+.mode-curtain__panel {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: calc(50% + 2px);
+  background: color-mix(in oklab, var(--color-accent-soft) 92%, var(--color-surface)) url('/curtain-comic-folds.svg') repeat-x;
+  background-size: 168px 100%;
+  will-change: transform;
+  animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1);
+  animation-fill-mode: both;
+}
+
+.mode-curtain__panel--left {
+  left: 0;
+  --curtain-open: -103%;
+  border-right: 2px solid var(--color-accent);
+}
+
+.mode-curtain__panel--right {
+  right: 0;
+  --curtain-open: 103%;
+  border-left: 2px solid var(--color-accent);
+  background-position: right top;
+}
+
+.mode-curtain--closing .mode-curtain__panel {
+  animation-name: mode-curtain-close;
+  animation-duration: 450ms;
+}
+
+.mode-curtain--opening .mode-curtain__panel {
+  animation-name: mode-curtain-open;
+  animation-duration: 620ms;
+}
+
+.mode-curtain__valance {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 78px;
+  background: url('/curtain-comic-valance.svg') repeat-x top left / 240px 78px;
+}
+
+.mode-curtain--closing .mode-curtain__valance {
+  animation: mode-valance-in 450ms both;
+}
+
+.mode-curtain--opening .mode-curtain__valance {
+  animation: mode-valance-in 620ms reverse both;
+}
+
+@keyframes mode-curtain-close {
+  from { transform: translateX(var(--curtain-open)); }
+  to { transform: translateX(0); }
+}
+
+@keyframes mode-curtain-open {
+  0%, 14% { transform: translateX(0); }
+  100% { transform: translateX(var(--curtain-open)); }
+}
+
+@keyframes mode-valance-in {
+  from { opacity: 0; transform: translateY(-100%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* 挂件占住右上角，导航栏留出空间。 */
+.app-header {
+  padding-right: 104px;
+}
+
+
+@keyframes slack-sway {
+  0%, 100% { transform: rotate(-2.2deg); }
+  50% { transform: rotate(2.2deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mode-pendant__swing { animation: none; }
+}
+
+@media (max-width: 760px) {
+  .app-header { padding-right: 88px; }
+}

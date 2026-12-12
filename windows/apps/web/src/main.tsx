@@ -23,6 +23,12 @@ async function mount(): Promise<void> {
       await restoreBrowserBackup(pending);
       await window.__READX_BACKUP__.acknowledgeBrowserState();
     }
+    const originMigration =
+      await window.__READX_BACKUP__.pendingOriginMigration?.();
+    if (originMigration) {
+      await restoreBrowserBackup(originMigration, { merge: true });
+      await window.__READX_BACKUP__.acknowledgeOriginMigration?.();
+    }
   }
   createRoot(container!).render(
   <StrictMode>

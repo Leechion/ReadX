@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, screen, shell, systemPreferences, Tray, type OpenDialogOptions } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, safeStorage, screen, shell, systemPreferences, Tray, type OpenDialogOptions } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -18,6 +18,21 @@ import { canStartGlobalHook } from './hook-manager';
 import { verifyBackup } from './backup';
 import { parseBrowserCapture } from './browser-capture';
 import { attachReloadShortcuts } from './reload-shortcuts';
+import { APP_ORIGIN, APP_SCHEME, createAppProtocolHandler } from './app-protocol';
+import { migrationSnapshotFile, runLegacyOriginMigration } from './origin-migration';
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
 
 /**
  * Electron 壳只做三件事：拉起 Go server、等就绪、把本地 token 交给渲染进程。
@@ -61,7 +76,7 @@ async function receiveBrowserCaptures(): Promise<void> {
   for (const raw of pendingBrowserCaptures.splice(0, 10)) {
     try {
       const capture = parseBrowserCapture(raw);
-      const response = await net.fetch(originOf(startUrl(server)) + '/v1/capture/inbox', { method: 'POST', headers: { Authorization: `Bearer ${server.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(capture) });
+      const response = await net.fetch(apiBaseOf(server) + '/v1/capture/inbox', { method: 'POST', headers: { Authorization: `Bearer ${server.info.token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(capture) });
       if (!response.ok) throw new Error('本地服务未保存采集信息');
       restoreMainWindow();
       await dialog.showMessageBox(mainWindow, { message: '采集已保存', detail: '打开「导入文档 → 浏览器采集收件箱」即可查看来源并选择下载。尚未发送至题录或 AI 服务。' });
@@ -94,6 +109,16 @@ function assertMainWindowSender(event: Electron.IpcMainInvokeEvent, message: str
 
 async function bootstrap(): Promise<void> {
   await app.whenReady();
+  const webDist = resolveWebDist();
+  if (!usesExternalOrigin()) {
+    protocol.handle(APP_SCHEME, createAppProtocolHandler(webDist));
+  }
+  allowedOrigin = originOf(startUrl());
+  let startupInProgress = true;
+  app.on('window-all-closed', () => {
+    if (startupInProgress) return;
+    if (process.platform !== 'darwin') app.quit();
+  });
   launcherEnabled = readLauncherEnabled();
   setupUpdater();
   setupBackup();
@@ -145,7 +170,7 @@ async function bootstrap(): Promise<void> {
               nodeIntegration: false,
               sandbox: true,
               spellcheck: false,
-              additionalArguments: server ? [`--cbct-api-base=${allowedOrigin}`, `--cbct-token=${server.info.token}`] : [],
+              additionalArguments: server ? [`--cbct-api-base=${apiBaseOf(server)}`, `--cbct-token=${server.info.token}`] : [],
             },
           },
         };
@@ -178,13 +203,25 @@ async function bootstrap(): Promise<void> {
   try {
     server = await startServer();
     allowedOrigin = originOf(startUrl(server));
+    const dataRoot = process.env.CBCT_DATA_ROOT || app.getPath('userData');
+    fs.mkdirSync(dataRoot, { recursive: true });
+    if (!usesExternalOrigin()) {
+      await runLegacyOriginMigration({
+        userData: app.getPath('userData'),
+        dataRoot,
+        migratePreloadPath: path.join(__dirname, 'migrate-preload.js'),
+        log: logLifecycle,
+      });
+    }
   } catch (error) {
+    startupInProgress = false;
     dialog.showErrorBox('ReadX 启动失败', describe(error));
     app.quit();
     return;
   }
 
   createWindow();
+  startupInProgress = false;
   void receiveBrowserCaptures();
   // Defer the secondary Alt-wheel window & global hook until the main window is shown
   // so two renderer processes do not compete for CPU/disk/IPC during cold start.
@@ -198,9 +235,6 @@ async function bootstrap(): Promise<void> {
     setupLauncher();
   }
 
-  app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
-  });
   app.on('activate', () => {
     refreshGlobalHooks();
     restoreMainWindow();
@@ -375,15 +409,17 @@ function refreshTrayMenu(): void {
 
 function setupLauncher(): void {
   if (!server) return;
+  const url = startUrl(server);
+  const apiBase = apiBaseOf(server);
   launcher = new DesktopLauncher({
-    url: startUrl(server), preload: path.join(__dirname, 'preload.js'),
-    apiBase: allowedOrigin, token: server.info.token, enabled: launcherEnabled,
+    url, preload: path.join(__dirname, 'preload.js'),
+    apiBase, token: server.info.token, enabled: launcherEnabled,
     main: () => mainWindow, restore: restoreMainWindow, log: logLifecycle,
   });
   pet = new DesktopPet({
-    url: startUrl(server),
+    url,
     preload: path.join(__dirname, 'preload.js'),
-    apiBase: allowedOrigin,
+    apiBase,
     token: server.info.token,
     settingsFile: path.join(app.getPath('userData'), 'pet-settings.json'),
     main: () => mainWindow,
@@ -492,6 +528,7 @@ function publishUpdateStatus(status: DesktopUpdateStatus): void {
 
 function setupBackup(): void {
   const pending = path.join(app.getPath('userData'), 'readx-browser-restore.json');
+  const originMigrationPending = migrationSnapshotFile(app.getPath('userData'));
   const checkSender = (event: Electron.IpcMainInvokeEvent) => {
     assertMainWindowSender(event, '只允许主窗口执行备份操作');
   };
@@ -502,6 +539,14 @@ function setupBackup(): void {
   ipcMain.handle('readx-backup:acknowledge', event => {
     checkSender(event);
     if (fs.existsSync(pending)) fs.unlinkSync(pending);
+  });
+  ipcMain.handle('readx-backup:origin-migration', event => {
+    checkSender(event);
+    return fs.existsSync(originMigrationPending) ? fs.readFileSync(originMigrationPending, 'utf8') : null;
+  });
+  ipcMain.handle('readx-backup:acknowledge-origin-migration', event => {
+    checkSender(event);
+    if (fs.existsSync(originMigrationPending)) fs.unlinkSync(originMigrationPending);
   });
   let busy = false;
   let prepared: { action: 'create' | 'restore'; archive: string } | null = null;
@@ -558,36 +603,10 @@ function setupBackup(): void {
   });
 }
 
-function preferredPortFile(dataRoot: string): string {
-  return path.join(dataRoot, 'app', 'server-port.json');
-}
-
-function readPreferredPort(dataRoot: string): number {
-  try {
-    const raw = fs.readFileSync(preferredPortFile(dataRoot), 'utf8');
-    const parsed = JSON.parse(raw) as { port?: unknown };
-    const port = typeof parsed.port === 'number' ? parsed.port : Number(parsed.port);
-    return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function writePreferredPort(dataRoot: string, port: number): void {
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
-  try {
-    const target = preferredPortFile(dataRoot);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, JSON.stringify({ port }, null, 2) + '\n', { mode: 0o600 });
-  } catch { /* Port cache failure must never block server startup. */ }
-}
-
-async function spawnServerProcess(binary: string, dataRoot: string, webDist: string, port: number, token?: string): Promise<ServerHandle> {
+async function spawnServerProcess(binary: string, dataRoot: string, port: number, token?: string): Promise<ServerHandle> {
   const args: string[] = ['--exit-on-stdin-eof'];
   if (port > 0) args.push('--port', String(port));
   args.push('--data-root', dataRoot);
-  // dev 下前端由 Vite 提供；只有直接跑壳（npm start / 打包）才让 server 托管静态页。
-  if (!process.env.ELECTRON_START_URL && fs.existsSync(webDist)) args.push('--static', webDist);
 
   const child = spawn(binary, args, {
     cwd: dataRoot ?? app.getAppPath(),
@@ -654,23 +673,17 @@ async function startServer(previous?: ReadyInfo): Promise<ServerHandle> {
   // development still defaults to the repository root via the Go server.
   const dataRoot = process.env.CBCT_DATA_ROOT || app.getPath('userData');
   fs.mkdirSync(dataRoot, { recursive: true });
-  const webDist = app.isPackaged
-    ? path.join(process.resourcesPath, 'web', 'dist')
-    : path.resolve(app.getAppPath(), '..', 'web', 'dist');
 
-  // Keep loopback HTTP origin stable across cold restarts so localStorage/IndexedDB
-  // (AI chat history, GameHub library, manual figure selections) never fragment.
-  const preferredPort = previous?.port || readPreferredPort(dataRoot);
+  // Standalone desktop pages use the fixed readx://app Origin, so Go can safely
+  // bind an ephemeral loopback port; recovery still tries the previous port first.
+  if (!previous) {
+    return await spawnServerProcess(binary, dataRoot, 0);
+  }
   try {
-    const handle = await spawnServerProcess(binary, dataRoot, webDist, preferredPort, previous?.token);
-    writePreferredPort(dataRoot, handle.info.port);
-    return handle;
+    return await spawnServerProcess(binary, dataRoot, previous.port, previous.token);
   } catch (error) {
-    if (!preferredPort || previous) throw error;
-    logLifecycle(`上次端口 ${preferredPort} 不可用，改用动态端口：${describe(error)}`);
-    const handle = await spawnServerProcess(binary, dataRoot, webDist, 0);
-    writePreferredPort(dataRoot, handle.info.port);
-    return handle;
+    logLifecycle(`原后端端口 ${previous.port} 恢复失败，改用动态端口与新令牌：${describe(error)}`);
+    return await spawnServerProcess(binary, dataRoot, 0);
   }
 }
 
@@ -820,6 +833,18 @@ async function recoverServer(child: ChildProcessWithoutNullStreams, reason: stri
           return;
         }
         server = replacement;
+        const nextApiBase = apiBaseOf(replacement);
+        const nextToken = replacement.info.token;
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) {
+            win.webContents.send('readx-runtime:endpoint-updated', {
+              apiBase: nextApiBase,
+              token: nextToken,
+            });
+          }
+        }
+        launcher?.updateEndpoint(nextApiBase, nextToken);
+        pet?.updateEndpoint(nextApiBase, nextToken);
         mainWindow?.setTitle('ReadX');
         logLifecycle('本地服务已自动恢复');
         return;
@@ -843,7 +868,7 @@ async function recoverServer(child: ChildProcessWithoutNullStreams, reason: stri
 function createWindow(): void {
   if (!server) return;
   const url = startUrl(server);
-  const injected: BootstrapInfo = { apiBase: originOf(url), token: server.info.token };
+  const injected: BootstrapInfo = { apiBase: apiBaseOf(server), token: server.info.token };
   const saved = readWindowState();
 
   mainWindow = new BrowserWindow({
@@ -973,12 +998,30 @@ function isAllowedReaderPopup(target: string): boolean {
   }
 }
 
-function startUrl(handle: ServerHandle): string {
+function resolveWebDist(): string {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'web', 'dist')
+    : path.resolve(app.getAppPath(), '..', 'web', 'dist');
+}
+
+function usesExternalOrigin(): boolean {
+  return !app.isPackaged && Boolean(process.env.ELECTRON_START_URL || process.env.CBCT_V2_BROWSER_PROXY);
+}
+
+function apiBaseOf(handle: ServerHandle): string {
+  if (!app.isPackaged) {
+    if (process.env.ELECTRON_START_URL) return originOf(process.env.ELECTRON_START_URL);
+    if (process.env.CBCT_V2_BROWSER_PROXY) return originOf(process.env.CBCT_V2_BROWSER_PROXY);
+  }
+  return `http://${handle.info.host}:${handle.info.port}`;
+}
+
+function startUrl(_handle?: ServerHandle | null): string {
   if (!app.isPackaged) {
     if (process.env.ELECTRON_START_URL) return process.env.ELECTRON_START_URL;
     if (process.env.CBCT_V2_BROWSER_PROXY) return process.env.CBCT_V2_BROWSER_PROXY;
   }
-  return `http://${handle.info.host}:${handle.info.port}/`;
+  return `${APP_ORIGIN}/`;
 }
 
 function sameOrigin(target: string): boolean {

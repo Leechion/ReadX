@@ -444,3 +444,68 @@ func TestBearerTokenExtraction(t *testing.T) {
 		}
 	}
 }
+
+func TestCORSMiddleware(t *testing.T) {
+	bundle := newS6Server(t)
+
+	// 1. readx://app preflight OPTIONS should return 204 without requiring Authorization.
+	req, err := http.NewRequest(http.MethodOptions, bundle.frontend.URL+"/v1/documents", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "readx://app")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, X-ReadX-Processing-Grant")
+	res, err := bundle.frontend.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("readx://app preflight 应返回 204，实际 %d", res.StatusCode)
+	}
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "readx://app" {
+		t.Fatalf("Access-Control-Allow-Origin 应为 readx://app，实际 %q", got)
+	}
+	exposed := res.Header.Get("Access-Control-Expose-Headers")
+	for _, want := range []string{"Content-Disposition", "Content-Length", "X-Content-SHA256", "X-Publication-Name", "X-Publication-Source", "X-ReadX-Exported", "X-ReadX-Skipped"} {
+		if !strings.Contains(exposed, want) {
+			t.Fatalf("Access-Control-Expose-Headers 缺少 %q，实际 %q", want, exposed)
+		}
+	}
+
+	// 2. readx://app GET /v1/meta carries CORS headers.
+	getReq, err := http.NewRequest(http.MethodGet, bundle.frontend.URL+"/v1/meta", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getReq.Header.Set("Origin", "readx://app")
+	getReq.Header.Set("Authorization", "Bearer "+bundle.token)
+	getRes, err := bundle.frontend.Client().Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getRes.Body.Close()
+	if getRes.StatusCode != http.StatusOK {
+		t.Fatalf("readx://app GET /v1/meta 应 200，实际 %d", getRes.StatusCode)
+	}
+	if got := getRes.Header.Get("Access-Control-Allow-Origin"); got != "readx://app" {
+		t.Fatalf("GET 响应缺少 Allow-Origin: %q", got)
+	}
+
+	// 3. Untrusted origin must NOT receive Access-Control-Allow-Origin.
+	evilReq, err := http.NewRequest(http.MethodGet, bundle.frontend.URL+"/v1/meta", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilReq.Header.Set("Authorization", "Bearer "+bundle.token)
+	evilRes, err := bundle.frontend.Client().Do(evilReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilRes.Body.Close()
+	if got := evilRes.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("非法 Origin 不应返回 Allow-Origin，实际 %q", got)
+	}
+}

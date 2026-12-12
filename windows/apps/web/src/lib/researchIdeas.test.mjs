@@ -45,8 +45,15 @@ test('formatIdeaChecklistMarkdown generates checklist and evidence lines', () =>
 });
 
 test('formatIdeaLatexDraft includes escaped paragraphs and citations', () => {
-  const tex = formatIdeaLatexDraft(SAMPLE_IDEA);
-  assert.match(tex, /\\section\{Can sparse-view CBCT/);
+  const tex = formatIdeaLatexDraft({
+    ...SAMPLE_IDEA,
+    question: 'Can ~20% doses & {x_i}^2 generalize via \\prior?',
+  });
+  assert.ok(
+    tex.includes(
+      '\\section{Can \\textasciitilde{}20\\% doses \\& \\{x\\_i\\}\\textasciicircum{}2 generalize via \\textbackslash{}prior?}',
+    ),
+  );
   assert.match(tex, /~\\cite\{fdk-2025\}/);
 });
 

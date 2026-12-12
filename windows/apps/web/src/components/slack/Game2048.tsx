@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createGame2048, moveGame2048, type Game2048Direction, type Game2048State } from '@cbct/shared';
 import { STORAGE_KEYS, writeJSON } from '../../lib/storage';
+import { Button, IconButton } from '../ui/Primitives';
 
 const KEY_MAP: Record<string, Game2048Direction> = {
   ArrowLeft: 'left',
@@ -37,7 +38,7 @@ function loadSaved(): Game2048State | null {
   };
 }
 
-export function Game2048() {
+export function Game2048({ active = true }: { active?: boolean }) {
   const [state, setState] = useState<Game2048State>(() => loadSaved() ?? createGame2048());
   const history = useRef<Game2048State[]>([]);
   const touchStart = useRef<{ x: number; y: number } | null>(null);
@@ -57,6 +58,7 @@ export function Game2048() {
   }, [state]);
 
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
@@ -68,7 +70,7 @@ export function Game2048() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [doMove]);
+  }, [active, doMove]);
 
   const undo = () => {
     const previous = history.current.pop();
@@ -126,7 +128,7 @@ export function Game2048() {
           <div className="slack-game__overlay" role="status">
             <strong>走不动了</strong>
             <span>本局 {state.score} 分</span>
-            <button type="button" className="slack-primary" onClick={restart}>再来一局</button>
+            <Button variant="primary" onClick={restart}>再来一局</Button>
           </div>
         ) : null}
       </div>
@@ -134,15 +136,15 @@ export function Game2048() {
       <div className="slack-game__controls">
         <div className="slack-game__pad" aria-label="方向按钮">
           <span />
-          <button type="button" onClick={() => doMove('up')} aria-label="上移">↑</button>
+          <IconButton icon="up" onClick={() => doMove('up')} label="上移" />
           <span />
-          <button type="button" onClick={() => doMove('left')} aria-label="左移">←</button>
-          <button type="button" onClick={() => doMove('down')} aria-label="下移">↓</button>
-          <button type="button" onClick={() => doMove('right')} aria-label="右移">→</button>
+          <IconButton icon="left" onClick={() => doMove('left')} label="左移" />
+          <IconButton icon="down" onClick={() => doMove('down')} label="下移" />
+          <IconButton icon="right" onClick={() => doMove('right')} label="右移" />
         </div>
         <div className="slack-game__actions">
-          <button type="button" onClick={undo} disabled={!history.current.length}>撤销一步</button>
-          <button type="button" onClick={restart}>新的一局</button>
+          <Button size="sm" onClick={undo} disabled={!history.current.length}>撤销一步</Button>
+          <Button size="sm" onClick={restart}>新的一局</Button>
           {notice ? <span className="slack-game__notice" role="status">{notice}</span> : null}
         </div>
       </div>

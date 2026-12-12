@@ -24,7 +24,7 @@ const CompareWorkspace = lazy(() => import('./components/CompareWorkspace').then
 const LatexStudio = lazy(() => import('./components/latex/LatexStudio').then((module) => ({ default: module.LatexStudio })));
 const SlackWorkspace = lazy(() => import('./components/slack/SlackWorkspace').then((module) => ({ default: module.SlackWorkspace })));
 import { ModePendant, type WorkspaceMode } from './components/slack/ModePendant';
-import './components/slack/slack.css';
+import './styles/screens/pendant.css';
 import { readString, STORAGE_KEYS, writeString } from './lib/storage';
 import { ResearchWorkbench } from './components/ResearchWorkbench';
 import { FocusPendant } from './components/research/FocusPendant';
@@ -104,8 +104,13 @@ export default function App() {
   const [libraryView, setLibraryView] = useState<'all' | 'favorite' | 'trash' | 'shelves'>('all');
   const [graphIdeaPrefill, setGraphIdeaPrefill] = useState<GraphIdeaPrefill | null>(null);
   const [mode, setMode] = useState<WorkspaceMode>(readWorkspaceMode);
+  const [slackActivated, setSlackActivated] = useState(() => readWorkspaceMode() === 'slack');
   const [curtain, setCurtain] = useState<{ target: WorkspaceMode; phase: 'closing' | 'opening' } | null>(null);
   const changingMode = useRef(false);
+
+  useEffect(() => {
+    if (mode === 'slack') setSlackActivated(true);
+  }, [mode]);
 
   const switchMode = useCallback((next: WorkspaceMode) => {
     if (changingMode.current || next === mode) return;
@@ -515,15 +520,20 @@ export default function App() {
         }
       }}
     >
-      {mode === 'slack' ? (
-        <Suspense fallback={<p className="p-6" role="status">加载中…</p>}>
-          <SlackWorkspace
-            onExit={returnToResearch}
-            theme={theme.choice}
-            onThemeChange={theme.setTheme}
-            launchRequest={launcherRequest?.workspace === 'slack' ? launcherRequest : null}
-          />
-        </Suspense>
+      {slackActivated ? (
+        <Activity mode={mode === 'slack' ? 'visible' : 'hidden'}>
+          <Suspense fallback={<p className="p-6" role="status">加载中…</p>}>
+            <SlackWorkspace
+              active={mode === 'slack'}
+              onExit={returnToResearch}
+              theme={theme.choice}
+              onThemeChange={theme.setTheme}
+              skin={theme.skin}
+              onSkinChange={theme.setSkin}
+              launchRequest={launcherRequest?.workspace === 'slack' ? launcherRequest : null}
+            />
+          </Suspense>
+        </Activity>
       ) : null}
 
       <Activity mode={mode === 'research' ? 'visible' : 'hidden'}>

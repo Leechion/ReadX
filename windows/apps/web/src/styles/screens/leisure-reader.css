@@ -1,0 +1,1035 @@
+/* 摸鱼小说与漫画阅读器 */
+
+/* ---- 阅读器公共 ---------------------------------------------------------- */
+.slack-reader-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  /* 右侧给下拉挂件留出悬挂空间，避免压住字号/宽度按钮。 */
+  padding: 10px 104px 10px 18px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.slack-reader-toolbar button {
+  padding: 6px 9px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.slack-reader-toolbar button:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.slack-reader-toolbar button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.slack-reader-toolbar button.active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.slack-reader-toolbar__nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-ink-faint);
+  font-size: 11px;
+}
+
+/* 排版控件收进 Aa 弹层：工具栏一行稳定放得下，也躲开右上挂件的悬挂区。 */
+.slack-aa {
+  position: relative;
+  margin-left: auto;
+}
+
+.slack-aa > button {
+  min-width: 34px;
+  font-weight: 650;
+  letter-spacing: 0.5px;
+}
+
+.slack-aa__panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 264px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-md);
+  animation: slack-pop-in 0.14s ease-out;
+}
+
+/* 标签独占一行、控件吃满整行：窄面板里横向塞「标签 + 滑杆」会把字号控件挤出去。 */
+.slack-aa__row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.slack-aa__label {
+  color: var(--color-ink-faint);
+  font-size:12px;
+  letter-spacing: 0.8px;
+}
+
+.slack-aa__row .slack-font-control input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.slack-aa__row .slack-font-control output {
+  min-width: 36px;
+  text-align: right;
+}
+
+.slack-seg {
+  display: flex;
+  flex: 1;
+  gap: 3px;
+  padding: 2px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-canvas);
+}
+
+.slack-seg button {
+  flex: 1;
+  padding: 5px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink-faint);
+  font-size:12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.slack-seg button.active {
+  background: var(--color-surface);
+  color: var(--color-accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+@keyframes slack-pop-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+.slack-font-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.slack-font-control input[type="range"] {
+  width: 94px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.slack-font-control output {
+  min-width: 34px;
+  color: var(--color-ink-soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.slack-reader-loading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--color-ink-faint);
+  font-size: 12px;
+}
+
+.slack-spinner {
+  width: 26px;
+  height: 26px;
+  border: 2px solid var(--color-line);
+  border-top-color: var(--color-accent);
+  border-radius: 50%;
+  animation: slack-spin 0.8s linear infinite;
+}
+
+/* ---- 小说阅读 ------------------------------------------------------------ */
+.slack-novel {
+  --slack-page-paper: var(--color-canvas);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.slack-novel__body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.slack-reader-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 42px 28px 90px;
+  transition: background 0.2s, color 0.2s;
+}
+
+.slack-prose {
+  margin: 0 auto;
+  color: var(--color-ink);
+  font-family: var(--font-serif);
+  overflow-wrap: anywhere;
+}
+
+.slack-reader-scroll--paged {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  padding: clamp(18px, 3vh, 38px) clamp(18px, 3vw, 48px);
+}
+
+.slack-novel__edge {
+  position: absolute;
+  inset-block: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: clamp(18px, 3vw, 48px);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink-soft);
+  font-size: 32px;
+  cursor: pointer;
+}
+
+.slack-novel__edge--previous { left: 0; }
+.slack-novel__edge--next { right: 0; }
+.slack-novel__edge span { opacity: 0; }
+.slack-novel__edge:hover:not(:disabled) span,
+.slack-novel__edge:focus-visible span { opacity: 0.65; }
+.slack-novel__edge:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -3px; }
+.slack-novel__edge:disabled { cursor: default; }
+
+.slack-book-turn {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  perspective: 1800px;
+  pointer-events: none;
+}
+
+.slack-book-turn__stationary {
+  position: absolute;
+  inset: 0;
+  background: var(--slack-page-paper);
+  clip-path: inset(0 50% 0 0);
+}
+
+.slack-book-turn--previous .slack-book-turn__stationary {
+  clip-path: inset(0 0 0 50%);
+}
+
+.slack-book-turn__leaf {
+  position: absolute;
+  inset: 0 0 0 50%;
+  transform-origin: left center;
+  transform-style: preserve-3d;
+  animation: slack-book-next 560ms cubic-bezier(0.32, 0.05, 0.3, 1) both;
+}
+
+.slack-book-turn--previous .slack-book-turn__leaf {
+  inset: 0 50% 0 0;
+  transform-origin: right center;
+  animation-name: slack-book-previous;
+}
+
+.slack-book-turn__face {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--slack-page-paper);
+  backface-visibility: hidden;
+  box-shadow: 0 0 18px rgb(0 0 0 / 0.12);
+}
+
+.slack-book-turn__face--back { transform: rotateY(180deg); }
+
+.slack-book-turn__spread {
+  position: absolute;
+  top: 0;
+  left: -100%;
+  width: 200%;
+  height: 100%;
+}
+
+.slack-book-turn__face--back .slack-book-turn__spread,
+.slack-book-turn--previous .slack-book-turn__face--front .slack-book-turn__spread {
+  left: 0;
+}
+
+.slack-book-turn--previous .slack-book-turn__face--back .slack-book-turn__spread {
+  left: -100%;
+}
+
+@keyframes slack-book-next {
+  from { transform: rotateY(0deg); }
+  to { transform: rotateY(-180deg); }
+}
+
+@keyframes slack-book-previous {
+  from { transform: rotateY(0deg); }
+  to { transform: rotateY(180deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slack-book-turn { display: none; }
+}
+
+.slack-novel__pages {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+  margin: 0 auto;
+  touch-action: pan-y;
+}
+
+.slack-novel__pages::after {
+  position: absolute;
+  inset: 0 auto 0 50%;
+  width: 1px;
+  background: color-mix(in srgb, var(--color-ink-faint) 20%, transparent);
+  content: '';
+  pointer-events: none;
+}
+
+.slack-novel__pages .slack-prose {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  column-count: 2;
+  column-gap: clamp(28px, 4vw, 64px);
+  column-fill: auto;
+  orphans: 2;
+  widows: 2;
+}
+
+.slack-novel__pages .slack-prose__head,
+.slack-novel__pages .slack-prose__foot,
+.slack-novel__pages img,
+.slack-novel__pages tr {
+  break-inside: avoid;
+}
+
+.slack-novel__pages img {
+  max-height: max(1em, calc(var(--slack-page-height, 60vh) - 3em));
+  object-fit: contain;
+}
+
+/* 单行底栏：章节名 / 翻页 / 百分比一次读完，进度压成顶端细线。 */
+.slack-novel__footer {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-shrink: 0;
+  padding: 9px 18px;
+  border-top: 1px solid var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.slack-novel__footer-progress {
+  position: absolute;
+  top: -1px;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  background: var(--color-surface-sunk);
+}
+
+.slack-novel__footer-progress span {
+  display: block;
+  height: 100%;
+  background: var(--color-accent);
+  transition: width 0.15s;
+}
+
+.slack-novel__footer-chapter {
+  overflow: hidden;
+  max-width: 42%;
+  min-width: 0;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slack-novel__footer-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.slack-novel__footer-nav button {
+  padding: 5px 11px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  cursor: pointer;
+}
+
+.slack-novel__footer-nav button:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.slack-novel__footer-nav button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.slack-novel__footer-percent {
+  flex-shrink: 0;
+  min-width: 34px;
+  text-align: right;
+}
+
+.slack-novel--paper .slack-reader-scroll {
+  background: radial-gradient(125% 120% at 50% 0%, color-mix(in srgb, var(--reader-paper-bg) 82%, white) 0%, var(--reader-paper-bg) 100%);
+}
+
+.slack-novel--paper { --slack-page-paper: var(--reader-paper-bg); }
+.slack-novel--night { --slack-page-paper: var(--reader-night-bg); }
+
+.slack-novel--ink {
+  --slack-page-paper: var(--reader-eink-bg);
+  --color-surface: color-mix(in srgb, var(--reader-eink-bg) 92%, white);
+  --color-canvas: var(--reader-eink-bg);
+  --color-line: color-mix(in srgb, var(--reader-eink-soft) 40%, var(--reader-eink-bg));
+  --color-ink: var(--reader-eink-ink);
+  --color-ink-soft: var(--reader-eink-soft);
+  --color-ink-faint: var(--reader-eink-soft);
+  --color-accent: var(--reader-eink-ink);
+  --color-accent-soft: color-mix(in srgb, var(--reader-eink-soft) 24%, var(--reader-eink-bg));
+  --color-surface-sunk: color-mix(in srgb, var(--reader-eink-soft) 28%, var(--reader-eink-bg));
+}
+
+.slack-novel--ink .slack-reader-scroll {
+  background: var(--slack-page-paper);
+}
+
+.slack-novel--ink .slack-prose {
+  color: var(--color-ink);
+}
+
+.slack-novel--ink .slack-prose img { filter: grayscale(1); }
+.slack-novel--ink .slack-prose a { color: inherit; }
+
+.slack-novel--paper .slack-prose {
+  color: var(--reader-paper-ink);
+}
+
+.slack-novel--plain .slack-reader-scroll {
+  background: var(--color-canvas);
+}
+
+.slack-novel--night .slack-reader-scroll {
+  background: var(--reader-night-bg);
+}
+
+.slack-novel--night .slack-prose {
+  color: var(--reader-night-ink);
+}
+
+.slack-prose__head {
+  margin-bottom: 34px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.slack-prose__head small {
+  display: block;
+  margin-bottom: 8px;
+  font-family: var(--font-sans);
+  font-size:12px;
+  letter-spacing: 1.4px;
+  opacity: 0.55;
+  text-transform: uppercase;
+}
+
+.slack-prose__head h2 {
+  margin: 0;
+  font-size: 1.55em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+}
+
+.slack-prose__head--compact {
+  margin-bottom: 6px;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.slack-prose__html p:empty {
+  display: none;
+}
+
+.slack-prose__text p,
+.slack-prose__html p {
+  margin: 0 0 1.05em;
+  text-indent: 2em;
+}
+
+.slack-prose__text p:first-of-type {
+  text-indent: 0;
+}
+
+.slack-prose__html h1,
+.slack-prose__html h2,
+.slack-prose__html h3,
+.slack-prose__html h4,
+.slack-prose__html h5,
+.slack-prose__html h6 {
+  margin: 1.6em 0 0.8em;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  line-height: 1.35;
+  text-indent: 0;
+}
+
+.slack-prose__html blockquote {
+  margin: 1.4em 0;
+  padding: 0.2em 0 0.2em 1.2em;
+  border-left: 3px solid var(--color-accent);
+  color: color-mix(in srgb, currentColor 80%, transparent);
+  text-indent: 0;
+}
+
+.slack-prose__html img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.4em auto;
+  border-radius: 8px;
+}
+
+.slack-prose__html ul,
+.slack-prose__html ol {
+  margin: 0 0 1.1em;
+  padding-left: 1.6em;
+}
+
+.slack-prose__html li {
+  margin: 0.25em 0;
+}
+
+.slack-prose__html hr {
+  margin: 2em 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.slack-prose__html table {
+  width: 100%;
+  margin: 1.2em 0;
+  border-collapse: collapse;
+  font-size: 0.86em;
+}
+
+.slack-prose__html td,
+.slack-prose__html th {
+  padding: 0.4em 0.6em;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.slack-prose__html pre {
+  overflow-x: auto;
+  padding: 1em;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  font-size: 0.82em;
+  white-space: pre-wrap;
+}
+
+.slack-prose__foot {
+  margin-top: 48px;
+  padding-top: 24px;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  opacity: 0.82;
+  text-align: center;
+}
+
+.slack-muted {
+  color: var(--color-ink-faint);
+}
+
+.slack-toc__scrim {
+  position: absolute;
+  inset: 0;
+  z-index: calc(var(--z-drawer) - 1);
+  background: rgb(10 16 12 / 0.28);
+}
+
+.slack-toc {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: var(--z-drawer);
+  display: flex;
+  flex-direction: column;
+  width: 300px;
+  border-right: 1px solid var(--color-line);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-lg);
+  animation: slack-slide-in 0.18s ease;
+}
+
+.slack-toc header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.slack-toc header strong {
+  color: var(--color-ink-soft);
+  font-size: 12px;
+  letter-spacing: 1px;
+}
+
+.slack-toc header button {
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--color-line);
+  border-radius: 7px;
+  background: var(--color-surface);
+  color: var(--color-ink-faint);
+  cursor: pointer;
+}
+
+.slack-toc__list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+}
+
+.slack-toc__list button {
+  display: flex;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-soft);
+  font-size:12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.slack-toc__list button span {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--color-ink-faint);
+  font-size:12px;
+}
+
+.slack-toc__list button:hover {
+  background: var(--color-canvas);
+}
+
+.slack-toc__list button.active {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+/* ---- 漫画阅读 ------------------------------------------------------------ */
+.slack-comic {
+  --comic-bar-bg: var(--color-stage);
+  --comic-ctrl-bg: color-mix(in srgb, var(--color-stage) 88%, white);
+  --comic-border: color-mix(in srgb, var(--color-stage) 76%, white);
+  --comic-ink: var(--reader-night-ink);
+  --comic-ink-soft: var(--reader-night-soft);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--color-stage);
+}
+
+.slack-comic__stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  /* 顶部 34px 让开挂件的摆锤，避免遮住漫画第一页的右上角。 */
+  padding: 34px 72px 18px;
+  overflow: hidden;
+}
+
+.slack-comic--width .slack-comic__stage {
+  align-items: flex-start;
+  padding: 18px 40px;
+  overflow: auto;
+}
+
+.slack-comic__image {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 2px;
+  background: var(--color-surface);
+  box-shadow: 0 16px 40px rgb(0 0 0 / 0.45);
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.slack-comic--width .slack-comic__image {
+  max-width: none;
+  max-height: none;
+  height: auto;
+  margin: 0 auto;
+}
+
+.slack-comic__zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 27%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.slack-comic__zone--left {
+  left: 0;
+}
+
+.slack-comic__zone--right {
+  right: 0;
+}
+
+.slack-comic__zone:hover {
+  background: linear-gradient(to right, rgb(255 255 255 / 0.05), transparent);
+}
+
+.slack-comic__zone--right:hover {
+  background: linear-gradient(to left, rgb(255 255 255 / 0.05), transparent);
+}
+
+.slack-comic__preload {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.slack-comic__loading {
+  color: var(--comic-ink-soft);
+  font-size: 12px;
+}
+
+.slack-comic__error {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  color: var(--color-bad);
+  font-size: 12px;
+}
+
+.slack-comic__single {
+  position: absolute;
+  top: 16px;
+  right: 20px;
+  color: var(--comic-ink-soft);
+  font-size:12px;
+}
+
+.slack-comic__bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-shrink: 0;
+  padding: 10px 18px;
+  border-top: 1px solid var(--comic-border);
+  background: var(--comic-bar-bg);
+  transition: opacity 0.22s, transform 0.22s;
+}
+
+/* 底栏藏起来把整页图让给画面；键盘聚焦滑杆时必须回来。 */
+.slack-comic--bar-hidden .slack-comic__bar {
+  opacity: 0;
+  transform: translateY(100%);
+  pointer-events: none;
+}
+
+.slack-comic__bar:focus-within {
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+/* 双页并排：日漫 RTL 时当前页在右，视觉顺序用 row-reverse 翻转。 */
+.slack-comic__spread {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.slack-comic__spread--rtl {
+  flex-direction: row-reverse;
+}
+
+.slack-comic__spread .slack-comic__image {
+  max-width: calc(50% - 5px);
+  max-height: 100%;
+}
+
+.slack-comic__blank {
+  flex: 1;
+  align-self: stretch;
+  max-width: calc(50% - 5px);
+  border: 1px dashed var(--comic-border);
+  border-radius: 2px;
+}
+
+/* 底栏藏起时的翻页反馈：页码短暂浮现后淡出。 */
+.slack-comic__pip {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgb(16 19 18 / 0.82);
+  color: var(--comic-ink);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: slack-pip 1.7s ease-out forwards;
+}
+
+@keyframes slack-pip {
+  0% { opacity: 0; }
+  12% { opacity: 1; }
+  70% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+.slack-comic__nav {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.slack-comic__nav button {
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--comic-border);
+  border-radius: 50%;
+  background: var(--comic-ctrl-bg);
+  color: var(--comic-ink);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.slack-comic__nav button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.slack-comic__nav input[type='range'] {
+  flex: 1;
+  min-width: 80px;
+  accent-color: var(--color-accent);
+}
+
+.slack-comic__count {
+  color: var(--comic-ink-soft);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.slack-comic__tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.slack-comic__tools button {
+  padding: 6px 9px;
+  border: 1px solid var(--comic-border);
+  border-radius: 8px;
+  background: var(--comic-ctrl-bg);
+  color: var(--comic-ink);
+  font-size:12px;
+  cursor: pointer;
+}
+
+.slack-comic__tools button:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.slack-comic__tools button.active {
+  border-color: color-mix(in srgb, var(--color-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--color-accent) 22%, var(--comic-ctrl-bg));
+  color: var(--color-accent);
+}
+
+.slack-comic__zoom {
+  min-width: 34px;
+  color: var(--comic-ink-soft);
+  font-size:12px;
+  text-align: center;
+}
+
+
+.slack-chapter-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--color-bad) 30%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-bad) 7%, var(--color-surface));
+  color: var(--color-bad);
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.slack-chapter-error p {
+  margin: 0;
+}
+
+.slack-reader-toolbar__notice {
+  color: var(--color-good);
+  font-size:12px;
+}
+
+
+
+.slack-toc__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.slack-toc__search {
+  padding: 10px 12px 6px;
+  border-bottom: 1px solid var(--color-line);
+}
+.slack-toc__search .rx-input {
+  width: 100%;
+  height: 32px;
+}
+.slack-toc__empty {
+  padding: 20px 12px;
+  color: var(--color-ink-faint);
+  font-size: 12px;
+  text-align: center;
+}
+.slack-reader-scroll--vertical {
+  overflow-y: auto;
+  padding: clamp(24px, 4vh, 48px) clamp(20px, 4vw, 56px) 96px;
+}
+.slack-comic--strip .slack-comic__stage {
+  align-items: flex-start;
+  justify-content: center;
+  overflow-y: auto;
+  padding: 36px 24px 88px;
+}
+.slack-comic__strip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: min(960px, 100%);
+}
+.slack-comic__strip-slot {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+.slack-comic__strip-slot .slack-comic__image {
+  max-height: none;
+  height: auto;
+}
+.slack-comic__strip-placeholder {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 62vh;
+  border: 1px dashed var(--comic-border);
+  color: var(--comic-ink-soft);
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .slack-reader-toolbar {
+    padding-right: 88px;
+  }
+}
+
+@media (max-width: 760px) {
+  .slack-comic__stage {
+    padding: 12px 36px;
+  }
+
+  .slack-comic__bar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .slack-comic__tools {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+

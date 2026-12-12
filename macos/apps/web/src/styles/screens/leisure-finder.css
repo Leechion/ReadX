@@ -1,0 +1,802 @@
+/* 摸鱼找书与网文书源 */
+
+.zlibrary-connection { margin:20px 0; padding:20px; border:1px solid var(--color-line); border-radius:16px; background:var(--color-surface); color:var(--color-ink); }
+.zlibrary-connection header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
+.zlibrary-connection header span { border-radius:99px; padding:4px 10px; background:var(--color-canvas); font-size:12px; color:var(--color-accent); }
+.zlibrary-connection label { display:grid; gap:6px; min-width:0; font-size:12px; color:var(--color-ink-soft); }
+.zlibrary-connection input, .zlibrary-connection textarea, .zlibrary-connection select { box-sizing:border-box; width:100%; min-width:0; padding:10px 12px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); font:inherit; font-size:14px; }
+.zlibrary-connection textarea { min-height:76px; resize:vertical; }
+.zlibrary-connection form { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; align-items:end; margin:16px 0; }
+.zlibrary-connection button { padding:9px 13px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); cursor:pointer; font-size:12px; }
+.zlibrary-connection button.slack-primary { background:var(--color-accent); color:var(--color-on-accent); }
+.zlibrary-connection button:disabled { opacity:.5; cursor:wait; }
+.zlibrary-connection__actions { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
+.zlibrary-connection details { margin-top:12px; font-size:12px; color:var(--color-ink-soft); }
+.zlibrary-connection details summary { cursor:pointer; }
+.zlibrary-connection p { line-height:1.7; font-size:12px; overflow-wrap:anywhere; }
+.zlibrary-connection small { color:var(--color-ink-faint); font-size:11px; line-height:1.7; }
+.zlibrary-rights-confirm { display:flex; align-items:flex-start; gap:8px; padding:14px 0; font-size:12px; line-height:1.6; }
+.zlibrary-rights-confirm input { margin-top:3px; accent-color:var(--color-accent); }
+.book-source-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+.book-source-heading > button, .book-source-dialog button, .book-source-dialog select { border:1px solid var(--color-line); border-radius:9px; padding:8px 12px; background:var(--color-surface); color:var(--color-ink); cursor:pointer; }
+.book-source-heading > button:hover, .book-source-dialog button:hover { border-color:var(--color-accent); }
+/* 书源设置弹窗：加宽 + 每个书源独立成段，长说明和凭据表单不再挤成一团。 */
+.book-source-dialog { width:min(780px,calc(100vw - 48px)); max-height:calc(100dvh - 48px); overflow:auto; overflow-wrap:anywhere; padding:26px 30px; }
+.book-source-dialog h2 { margin-bottom:16px; }
+.book-source-dialog > p { white-space:pre-line; line-height:1.7; }
+.book-source-dialog section { padding:18px 2px; border-bottom:1px solid var(--color-line); }
+.book-source-dialog section:last-of-type { border-bottom:0; }
+.book-source-dialog section strong { display:block; margin-bottom:6px; }
+.book-source-dialog section small { display:block; margin-top:8px; line-height:1.8; }
+.book-source-dialog section p, .book-source-dialog small { color:var(--color-ink-soft); }
+.book-source-dialog .zlibrary-connection { margin:16px 0 6px; padding:18px 20px; }
+.book-source-dialog dl { display:grid; grid-template-columns:96px minmax(0,1fr); gap:10px 14px; margin:20px 0; font-size:13px; line-height:1.7; }
+.book-source-dialog dt { color:var(--color-ink-soft); }
+.book-source-dialog dd { margin:0; }
+.book-source-dialog .slack-modal__actions { flex-wrap:wrap; align-items:center; }
+.book-source-dialog a { color:var(--color-accent); font-size:13px; }
+.book-source-dialog button:disabled { cursor:default; opacity:.5; }
+.book-source-dialog .slack-primary { background:var(--color-accent); color:var(--color-on-accent); }
+.book-download-progress { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:16px 0; }
+.book-download-progress p { width:100%; margin:0; }
+.book-download-progress progress { flex:1; min-width:100px; accent-color:var(--color-accent); }
+.book-download-progress span { font-size:12px; color:var(--color-ink-soft); }
+
+.slack-finder {
+  flex: 1;
+  overflow-y: auto;
+  padding: 30px 36px 72px;
+}
+
+.slack-finder > * {
+  width: 100%;
+  max-width: 1560px;
+  margin-right: auto;
+  margin-left: auto;
+}
+
+.slack-finder__hero {
+  margin-bottom: 24px;
+  padding: 30px 32px;
+  border: 1px solid var(--color-line);
+  border-radius: 20px;
+  background:
+    radial-gradient(120% 150% at 0% 0%, var(--color-accent-soft), transparent 58%),
+    var(--color-surface);
+}
+
+.slack-finder__hero h1 {
+  margin: 0 0 8px;
+  color: var(--color-ink);
+  font-size: 30px;
+  font-weight: 650;
+  letter-spacing: -0.8px;
+}
+
+.slack-finder__hero > p:not(.slack-eyebrow) {
+  margin: 0;
+  color: var(--color-ink-soft);
+  font-size: 12px;
+  line-height: 1.8;
+}
+
+.slack-finder__search {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-top: 22px;
+  padding: 5px 6px 5px 13px;
+  border: 1px solid var(--color-line);
+  border-radius: 11px;
+  background: var(--color-canvas);
+  color: var(--color-ink-faint);
+}
+
+.slack-finder__search input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 12px;
+}
+
+.slack-finder__search button,
+.slack-finder__pages button {
+  padding: 8px 15px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.slack-finder__search button:disabled,
+.slack-finder__pages button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.slack-finder__summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 0 14px;
+  color: var(--color-ink-faint);
+  font-size: 11px;
+}
+
+.slack-finder__summary strong {
+  color: var(--color-ink);
+  font-size: 14px;
+}
+
+.slack-finder__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 480px), 1fr));
+  gap: 14px;
+}
+
+.slack-finder__card {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 16px;
+  min-height: 150px;
+  padding: 15px;
+  border: 1px solid var(--color-line);
+  border-radius: 15px;
+  background: var(--color-surface);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: border-color 0.16s, box-shadow 0.16s, transform 0.16s;
+}
+
+.slack-finder__card:hover,
+.slack-finder__card:focus-visible {
+  border-color: var(--color-line-strong);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+
+.slack-finder__cover {
+  display: grid;
+  place-items: center;
+  width: 92px;
+  height: 132px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.slack-finder__cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.slack-finder__details {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.slack-finder__details h2 {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0 0 4px;
+  color: var(--color-ink);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.slack-finder__author,
+.slack-finder__description {
+  margin: 0;
+  color: var(--color-ink-soft);
+  font-size:12px;
+  line-height: 1.6;
+}
+
+.slack-finder__description {
+  display: -webkit-box;
+  overflow: hidden;
+  margin-top: 6px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.slack-finder__open {
+  margin-top: auto;
+  padding-top: 8px;
+  color: var(--color-accent);
+  font-size:12px;
+}
+
+.slack-finder__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  margin-top: auto;
+  padding: 8px 0;
+  color: var(--color-ink-faint);
+  font-size:12px;
+}
+
+.slack-finder__download {
+  margin-top: 3px;
+  padding: 7px 10px;
+  font-size:12px;
+}
+
+.slack-finder__download:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.slack-finder__error {
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-bad) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-bad) 8%, var(--color-surface));
+  color: var(--color-bad);
+  font-size: 11px;
+}
+
+.slack-finder__pages {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.slack-finder__note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  margin-top: 22px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: 11px;
+  color: var(--color-ink-faint);
+  font-size:12px;
+}
+
+.slack-finder__note > span {
+  color: var(--color-accent);
+}
+
+.slack-finder__note p {
+  flex: 1;
+  margin: 0;
+  line-height: 1.6;
+}
+
+.slack-finder__note a {
+  color: var(--color-accent);
+  text-decoration: none;
+}
+
+/* 多书源：Gutenberg / Legado */
+/* 书源标签与搜索框不再限宽：整行铺开，宽屏不留右侧空洞。 */
+.slack-finder__sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.slack-finder__sources button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 11px;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-surface) 72%, transparent);
+  color: var(--color-ink-soft);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.slack-finder__sources button:hover {
+  border-color: var(--color-line-strong);
+  color: var(--color-ink);
+}
+
+.slack-finder__sources button.active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.slack-finder__sources strong {
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.slack-finder__sources small {
+  color: var(--color-ink-faint);
+  font-size:12px;
+  letter-spacing: 0.6px;
+}
+
+.slack-finder__warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0 0 14px;
+  padding: 10px 13px;
+  border: 1px solid color-mix(in srgb, var(--color-warn) 32%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-warn) 7%, var(--color-surface));
+  color: var(--color-ink-soft);
+  font-size:12px;
+  line-height: 1.7;
+}
+
+.slack-finder__warning span {
+  color: var(--color-warn);
+}
+
+.slack-finder__warning a {
+  margin-left: auto;
+  color: var(--color-accent);
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.slack-finder__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+}
+
+.slack-finder__source-badge,
+.slack-finder__format,
+.slack-finder__size {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size:12px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.slack-finder__source-badge {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.slack-finder__format {
+  border: 1px solid var(--color-line);
+  color: var(--color-ink-soft);
+}
+
+.slack-finder__format.unsupported {
+  border-style: dashed;
+  color: var(--color-ink-faint);
+  text-decoration: line-through;
+}
+
+.slack-finder__size {
+  color: var(--color-ink-faint);
+}
+
+.slack-finder__meta {
+  display: block;
+  overflow: hidden;
+  margin: 5px 0 0;
+  padding: 0;
+  color: var(--color-ink-faint);
+  font-size:12px;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slack-finder__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  margin-top: auto;
+  padding-top: 8px;
+}
+
+.slack-finder__open {
+  color: var(--color-accent);
+  font-size:12px;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.slack-finder__legal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 28px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-line);
+  color: var(--color-ink-faint);
+  font-size:12px;
+  line-height: 1.7;
+}
+
+.slack-finder__legal p {
+  flex: 1;
+  margin: 0;
+}
+
+.slack-finder__legal a {
+  color: var(--color-accent);
+  text-decoration: none;
+}
+
+.slack-finder__legal button {
+  padding: 5px 9px;
+  border: 1px solid var(--color-line);
+  border-radius: 7px;
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size:12px;
+  cursor: pointer;
+}
+
+.slack-finder__legal button:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.slack-license {
+  width: min(560px, 94vw);
+}
+
+.slack-license ul {
+  margin: 12px 0;
+  padding-left: 18px;
+  color: var(--color-ink-soft);
+  font-size: 11px;
+  line-height: 1.9;
+}
+
+.slack-license li span {
+  color: var(--color-ink-faint);
+  font-size:12px;
+}
+
+.slack-license a {
+  color: var(--color-accent);
+}
+
+.slack-license code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--color-canvas);
+  font-size: 0.92em;
+}
+
+/* 中文连载书源 */
+.slack-web {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.slack-web__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+
+.slack-web__head strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.slack-web__head small {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-ink-faint);
+  font-size:12px;
+}
+
+.slack-web__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.slack-web__actions button,
+.slack-web__source-actions button {
+  padding: 6px 9px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size:12px;
+  cursor: pointer;
+}
+
+.slack-web__actions button:hover,
+.slack-web__source-actions button:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.slack-web__actions button.active {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.slack-web__notice {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size:12px;
+}
+
+.slack-web__sources {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.slack-web__source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 11px;
+  background: var(--color-surface);
+}
+
+.slack-web__source-copy {
+  flex: 1;
+  min-width: 180px;
+}
+
+.slack-web__source-copy strong {
+  display: block;
+  font-size:12px;
+  font-weight: 600;
+}
+
+.slack-web__source-copy small {
+  display: block;
+  margin-top: 2px;
+  color: var(--color-ink-faint);
+  font-size:12px;
+}
+
+.slack-web__badge {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-bad) 10%, transparent);
+  color: var(--color-bad);
+  font-size:12px;
+}
+
+.slack-web__source-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--color-ink-soft);
+  font-size:12px;
+}
+
+.slack-web__source-actions label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.slack-web__empty {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px dashed var(--color-line-strong);
+  border-radius: 10px;
+  color: var(--color-ink-faint);
+  font-size:12px;
+  line-height: 1.7;
+}
+
+.slack-web__search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.slack-web__search select {
+  max-width: 220px;
+  min-height: 36px;
+  padding: 0 9px;
+  border: 1px solid var(--color-line);
+  border-radius: 9px;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 11px;
+}
+
+.slack-web__search input {
+  flex: 1;
+  min-width: 200px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 9px;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 12px;
+}
+
+.slack-web__search input:focus,
+.slack-web__search select:focus {
+  border-color: var(--color-accent);
+  outline: 2px solid color-mix(in srgb, var(--color-accent) 20%, transparent);
+}
+
+.slack-web__search button {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.slack-web__search button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.slack-web__results {
+  margin-top: 2px;
+}
+
+.slack-web__modal {
+  width: min(680px, 94vw);
+}
+
+.slack-web__modal p {
+  font-size: 11px;
+}
+
+.slack-web__modal textarea {
+  width: 100%;
+  min-height: 220px;
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid var(--color-line);
+  border-radius: 9px;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.slack-web__help {
+  margin: 0;
+  color: var(--color-ink-soft);
+  font-size:12px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+}
+
+.slack-web__template {
+  max-height: 42vh;
+  overflow: auto;
+  margin: 12px 0 0;
+  padding: 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 9px;
+  background: var(--color-canvas);
+  color: var(--color-ink-soft);
+  font-family: Consolas, monospace;
+  font-size:12px;
+  line-height: 1.6;
+  white-space: pre;
+}
+
+.slack-web__link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-accent);
+  font-size:12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+
+@media (max-width: 900px) {
+  .slack-finder { padding: 20px 18px 60px; }
+}
+
+@media (max-width: 760px) {
+  .slack-section-nav { gap: 1px; }
+  .slack-section-nav button { padding: 6px 8px; font-size:12px; }
+  .slack-finder__hero { padding: 22px 18px; }
+  .slack-finder__card { grid-template-columns: 72px minmax(0, 1fr); gap: 12px; padding: 11px; }
+  .slack-finder__cover { width: 72px; height: 108px; }
+  .slack-web__search select,
+  .slack-web__search input { width: 100%; max-width: none; }
+  .slack-web__head { padding: 12px; }
+}
+
+
+
+.slack-finder__search .rx-input.slack-finder__search-input {
+  flex: 1;
+  min-width: 180px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+
+.slack-web__search .rx-field-control {
+  width: auto;
+  max-width: 240px;
+  min-height: 36px;
+}
+
+.slack-web__search .rx-input.slack-web__search-input {
+  flex: 1;
+  min-width: 180px;
+  height: 36px;
+}
+
+.slack-web__search .rx-input.slack-web__search-input input {
+  border: 0;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+}
+

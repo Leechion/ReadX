@@ -27,7 +27,9 @@ async function waitFor(window, expression) {
 }
 async function api(window, route, method = 'GET', body) {
   const result = await window.webContents.executeJavaScript(`(async()=>{try{
-    const {apiBase,token}=window.__CBCT_V2__;
+    const b=window.__CBCT_V2__;
+    const apiBase=b.getApiBase?b.getApiBase():b.apiBase;
+    const token=b.getToken?b.getToken():b.token;
     const response=await fetch(apiBase+${JSON.stringify(route)}, {method:${JSON.stringify(method)},signal:AbortSignal.timeout(10000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:${body === undefined ? 'undefined' : JSON.stringify(JSON.stringify(body))}});
     if(!response.ok) throw new Error('HTTP '+response.status+' '+await response.text());
     return await response.json();
@@ -42,9 +44,12 @@ app.on('browser-window-created', (_event, window) => {
   window.webContents.once('did-finish-load', async () => {
     let stage = 'initial reader readiness';
     try {
-      await waitFor(window, '!!window.__CBCT_V2__ && !!document.querySelector(".library-sidebar")');
+      await waitFor(window, '!!window.__CBCT_V2__ && !!document.querySelector(".rx-ctx")');
+      stage = 'fixed desktop origin';
+      const origin = await window.webContents.executeJavaScript('window.location.origin');
+      assert.equal(origin, 'readx://app');
       stage = 'unauthenticated API rejection';
-      const unauthorized = await window.webContents.executeJavaScript('fetch("/v1/documents").then(r=>r.status)');
+      const unauthorized = await window.webContents.executeJavaScript('fetch((window.__CBCT_V2__.getApiBase?window.__CBCT_V2__.getApiBase():window.__CBCT_V2__.apiBase)+"/v1/documents").then(r=>r.status)');
       assert.equal(unauthorized, 401);
       stage = 'legacy fixture import';
       await api(window, '/v1/import', 'POST', {});
@@ -181,7 +186,7 @@ app.on('browser-window-created', (_event, window) => {
       assert(!window.isDestroyed(), 'Closing must preserve the main window');
       assert(!window.isVisible(), 'Closing must hide the main window to the tray');
       app.emit('activate');
-      await waitFor(window, '!!window.__CBCT_V2__ && !!document.querySelector(".library-sidebar, .pdf-reader")');
+      await waitFor(window, '!!window.__CBCT_V2__ && !!document.querySelector(".rx-ctx, .pdf-reader")');
       assert(window.isVisible(), 'Activation must restore the main window');
       assert(!window.isMinimized(), 'Activation must restore the main window');
       assert.equal((await api(window, '/v1/documents')).total, 1);

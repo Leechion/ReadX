@@ -11,7 +11,7 @@ const trees = ['apps/server', 'apps/web', 'apps/desktop/src', 'apps/desktop/test
 const files = ['apps/desktop/tsconfig.json', 'config.example.json', 'package-lock.json',
   ...['build-server.mjs', 'dev.mjs', 'ensure-built.mjs', 'gen-fixtures.mjs', 'go.mjs',
     'prepare-pdf.mjs', 'render-translated-pdf.cjs', 'server-runtime.mjs', 'import-smoke.cjs', 'update-smoke.jsx', 'latex-state.test.cjs',
-    'desktop-smoke.cjs', 'launcher-smoke.cjs', 'run-desktop-smoke.mjs', 'import-smoke.jsx', 'platform-runtime.mjs', 'runtime-check.mjs', 'book-sources.test.cjs', 'margin-note.test.cjs', 'processing-jobs.test.cjs'].map(name => `scripts/${name}`)];
+    'desktop-smoke.cjs', 'launcher-smoke.cjs', 'run-desktop-smoke.mjs', 'import-smoke.jsx', 'platform-runtime.mjs', 'runtime-check.mjs', 'book-sources.test.cjs', 'browser-backup.test.cjs', 'origin-persistence-smoke.cjs', 'margin-note.test.cjs', 'processing-jobs.test.cjs'].map(name => `scripts/${name}`)];
 const differences = [];
 let checked = 0;
 

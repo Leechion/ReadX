@@ -832,6 +832,7 @@ export interface GraphNode {
   label: string;
   kind: GraphNodeKind;
   docs: string[];
+  hidden?: boolean;
   /** 模型给出的同义写法；两个不同 label 靠别名相交被视为同一实体。 */
   aliases?: string[];
 }
@@ -854,12 +855,60 @@ export interface GraphPaper {
   dropped: number;
 }
 
+/** 单篇抽取质量统计，与 POST /v1/graph/extract 的 stats 对应。 */
+export interface GraphStats {
+  entities: number;
+  relations: number;
+  conclusions: number;
+  conclusionLinks: number;
+  conclusionRatio: number;
+  conclusionQuotaMet: boolean;
+  mergedEntities: number;
+  dropped: number;
+  droppedVocabulary: number;
+  droppedEndpoint: number;
+  droppedEvidence: number;
+  droppedOther: number;
+}
+
+/** 全图统计，与 GET /v1/graph 的 stats 对应。 */
+export interface GraphHealth {
+  promptVersion: string;
+  documents: number;
+  nodes: number;
+  edges: number;
+  crossDocumentNodes: number;
+  crossDocumentEdges: number;
+  conclusions: number;
+  conclusionLinks: number;
+  conclusionRatio: number;
+  mergedEntities: number;
+}
+
 export interface KnowledgeGraphResponse {
   nodes: GraphNode[];
   edges: GraphEdge[];
   papers: GraphPaper[];
+  pendingKeys?: string[];
   /** 有正文缓存的文档总数；papers 更少说明还有论文没抽取。 */
   totalDocuments: number;
+  scopeCategory?: string;
+  stats?: GraphHealth;
+}
+
+export interface GraphBatchJob {
+  id: string;
+  kind: string;
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  percent?: number;
+  progress?: string;
+  error?: string;
+}
+
+export interface GraphOverrides {
+  renames: Record<string, string>;
+  merges: string[][];
+  hidden: string[];
 }
 
 export interface AnnotationRect { x: number; y: number; width: number; height: number }
@@ -1962,8 +2011,17 @@ export const api = {
       groups: { primaryKey: string; keys: string[] }[];
       total: number;
     }>('/v1/duplicates', { signal }),
-  graph: (signal?: AbortSignal) =>
-    request<KnowledgeGraphResponse>('/v1/graph', { signal }),
+  graph: (scope: { category?: string; keys?: string[] } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (scope.category) params.set('category', scope.category);
+    if (scope.keys?.length) params.set('keys', scope.keys.join(','));
+    const rendered = params.toString();
+    return request<KnowledgeGraphResponse>(`/v1/graph${rendered ? `?${rendered}` : ''}`, { signal });
+  },
+  graphOverrides: (signal?: AbortSignal) =>
+    request<GraphOverrides>('/v1/graph/overrides', { signal }),
+  saveGraphOverrides: (body: GraphOverrides) =>
+    request<GraphOverrides>('/v1/graph/overrides', { method: 'PUT', body }),
   /** 阅读日历：按"每篇最近一次阅读"聚合，覆盖面见 basis。 */
   calendar: (signal?: AbortSignal) =>
     request<CalendarResponse>('/v1/calendar', { signal }),
@@ -1981,10 +2039,16 @@ export const api = {
     ),
   /** 对一篇论文跑图谱抽取；已有结果时 force=true 才会重新调模型。 */
   graphExtract: (key: string, force = false) =>
-    request<{ skipped: boolean; paper: GraphPaper }>(
+    request<{ skipped: boolean; paper: GraphPaper; stats: GraphStats }>(
       '/v1/graph/extract',
       { method: 'POST', body: { key, force } },
     ),
+  graphExtractBatch: (body: { category?: string; keys?: string[]; force?: boolean }) =>
+    request<GraphBatchJob>('/v1/graph/jobs', { method: 'POST', body }),
+  graphBatchJob: (id: string, signal?: AbortSignal) =>
+    request<GraphBatchJob>(`/v1/graph/jobs/${encodeURIComponent(id)}`, { signal }),
+  graphBatchCancel: (id: string) =>
+    request<GraphBatchJob>(`/v1/graph/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   graphRemove: (key: string) =>
     request<{ key: string; deleted: boolean }>(
       `/v1/graph/${encodeURIComponent(key)}`,

@@ -15,7 +15,7 @@ export interface PendantMascotOption {
 
 export const PENDANT_MASCOTS: readonly PendantMascotOption[] = [
   { id: 'kuro', label: '墨墨猫', src: '/slack/qwen.png' },
-  { id: 'naiwa', label: '奶娃', src: '/slack/naiwa.png' },
+  { id: 'naiwa', label: '像素奶娃', src: '/slack/naiwa.png' },
   { id: 'ggbond', label: '猪猪侠', sprite: 'ggbond' },
 ];
 

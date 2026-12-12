@@ -29,6 +29,10 @@ interface DraftForm {
   evidence: IdeaEvidence[];
 }
 
+export interface GraphIdeaPrefill extends Omit<DraftForm, 'status' | 'evidence'> {
+  evidence: Omit<IdeaEvidence, 'id'>[];
+}
+
 const EMPTY_FORM: DraftForm = {
   question: '',
   observation: '',
@@ -43,10 +47,14 @@ export function ResearchIdeas({
   documents,
   onOpenAtPage,
   onOpenDocument,
+  prefill,
+  onConsumePrefill,
 }: {
   documents: DocumentSummary[];
   onOpenAtPage?: (key: string, page: number, query: string) => void;
   onOpenDocument: (id: string) => void;
+  prefill?: GraphIdeaPrefill | null;
+  onConsumePrefill?: () => void;
 }) {
   const [ideas, setIdeas] = useState<ResearchIdea[]>([]);
   const [loading, setLoading] = useState(true);
@@ -83,6 +91,24 @@ export function ResearchIdeas({
   useEffect(() => {
     void loadIdeas();
   }, [loadIdeas]);
+
+  useEffect(() => {
+    if (!prefill) return;
+    setEditingId(null);
+    setForm({
+      ...EMPTY_FORM,
+      question: prefill.question,
+      observation: prefill.observation,
+      hypothesis: prefill.hypothesis,
+      method: prefill.method,
+      experiment: prefill.experiment,
+      evidence: prefill.evidence.map((item) => ({ ...item, id: createEvidenceID() })).slice(0, 8),
+    });
+    setComposerOpen(true);
+    setEvDraft({ paperKey: documents[0]?.key ?? '', origin: '个人笔记', page: '', excerpt: '' });
+    setNotice('已从知识图谱带入问题线索与原文依据，保存前请补充和核对。');
+    onConsumePrefill?.();
+  }, [prefill, onConsumePrefill, documents]);
 
   const countsByStatus = useMemo(() => {
     const counts: Record<IdeaStatus, number> = { Idea: 0, Planned: 0, Running: 0, Adopted: 0, Rejected: 0 };

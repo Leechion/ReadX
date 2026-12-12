@@ -38,7 +38,7 @@ type pendingApprovalEntry struct {
 	ch  chan ApprovalDecision
 }
 
-// ApprovalBroker coordinates interactive Ask approvals & Always Allow grants.
+// ApprovalBroker coordinates interactive approvals and in-process grants.
 type ApprovalBroker struct {
 	mu      sync.Mutex
 	pending map[string]pendingApprovalEntry
@@ -64,7 +64,7 @@ func (b *ApprovalBroker) SeedSessionGrants(sessionID string, allowed map[string]
 		b.grants[sessionID] = table
 	}
 	for k, v := range allowed {
-		if v {
+		if v && k == ApprovalCategoryFileWrite {
 			table[k] = true
 		}
 	}

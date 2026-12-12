@@ -21,9 +21,9 @@ const FRAME_ANGRY = 4;
 const FRAME_SLEEP = 5;
 
 /**
- * 3D 场景中的「奶娃」原画帧动画角色（与 3D 机械键盘无缝组合）：
- * - 6 帧透明 WebP 表情/动作表（待机、左手敲键、右手敲键、开心大笑、生气咬牙、闭眼打盹/眨眼）
- * - 原生响应真实敲键左右手交替、鼠标视线微倾、呼吸弹跳、生气抖动与 ×N COMBO 徽标
+ * 3D 场景中的「像素风奶娃」原画帧动画角色（与 3D 机械键盘无缝组合）：
+ * - 6 帧像素风透明精灵表（待机、左手敲键、右手敲键、开心大笑、生气咬牙、闭眼打盹）
+ * - 使用 NearestFilter 保持像素点阵锐利，原生响应敲键、视线微倾、呼吸弹跳与 ×N COMBO 徽标
  */
 export class NaiwaRig3D implements CustomSpriteRig3D {
   public readonly torsoRoot = new THREE.Group();
@@ -50,8 +50,8 @@ export class NaiwaRig3D implements CustomSpriteRig3D {
     const loader = new THREE.TextureLoader();
     this.sheetTex = loader.load(naiwaAnimUrl);
     this.sheetTex.colorSpace = THREE.SRGBColorSpace;
-    this.sheetTex.minFilter = THREE.LinearFilter;
-    this.sheetTex.magFilter = THREE.LinearFilter;
+    this.sheetTex.minFilter = THREE.NearestFilter;
+    this.sheetTex.magFilter = THREE.NearestFilter;
     this.sheetTex.generateMipmaps = false;
     this.sheetTex.wrapS = THREE.ClampToEdgeWrapping;
     this.sheetTex.wrapT = THREE.ClampToEdgeWrapping;

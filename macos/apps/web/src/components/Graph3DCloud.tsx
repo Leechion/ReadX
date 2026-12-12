@@ -141,7 +141,9 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
   const selectedRef = useRef<string | null>(selectedId);
   selectedRef.current = selectedId;
   const applyFocusRef = useRef<((id: string | null) => void) | null>(null);
+  const animateFocusRef = useRef<((id: string | null) => void) | null>(null);
   const resetViewRef = useRef<(() => void) | null>(null);
+  const requestRenderRef = useRef<(() => void) | null>(null);
 
   // 布局：分批推进，每帧给 10ms 预算，避免阻塞界面。
   const layout = useMemo(
@@ -195,7 +197,7 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
     const element = host.current;
     if (!element || !layout || phase !== 'ready') return;
 
-    const palette = readPalette();
+    let palette = readPalette();
     const radius = layout.radius;
     let renderer: THREE.WebGLRenderer;
     try {
@@ -263,6 +265,7 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
     const sizes = new Float32Array(count);
     const baseSizes = new Float32Array(count);
     const alphas = new Float32Array(count);
+    const baseAlphas = new Float32Array(count);
     const colors = new Float32Array(count * 3);
     layout.nodes.forEach((node, index) => {
       positions[index * 3] = node.x;
@@ -273,6 +276,7 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
       baseSizes[index] = node.size * ringBoost;
       sizes[index] = baseSizes[index]!;
       alphas[index] = node.ring === 'paper' ? (palette.additive ? 0.72 : 0.8) : 1;
+      baseAlphas[index] = alphas[index]!;
       const color = kindColor(node);
       colors[index * 3] = color.r;
       colors[index * 3 + 1] = color.g;
@@ -464,6 +468,25 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
       linksByNode.get(link.to)!.push(link);
     });
     const indexById = new Map(layout.nodes.map((node, index) => [node.id, index]));
+    let scheduleRender = () => {};
+    const relationMaterial = relationLines.material as THREE.LineBasicMaterial;
+    const memberMaterial = memberLines.material as THREE.LineBasicMaterial;
+    const updateLineColors = (
+      lines: THREE.LineSegments,
+      links: CloudLayout['links'],
+      color: THREE.Color,
+      brightenCrossPaper: boolean,
+    ) => {
+      const lineColors = new Float32Array(links.length * 6);
+      links.forEach((link, index) => {
+        const tint =
+          brightenCrossPaper && link.docs.length > 1
+            ? color.clone().offsetHSL(0, 0.05, 0.12)
+            : color;
+        lineColors.set([tint.r, tint.g, tint.b, tint.r, tint.g, tint.b], index * 6);
+      });
+      lines.geometry.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
+    };
 
     const applyFocus = (id: string | null) => {
       if (!id || !indexById.has(id)) {
@@ -471,7 +494,12 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
         highlightGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
         focusGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
         sizes.set(baseSizes);
+        alphas.set(baseAlphas);
         pointGeometry.attributes.size!.needsUpdate = true;
+        pointGeometry.attributes.alpha!.needsUpdate = true;
+        relationMaterial.opacity = palette.additive ? 0.72 : 0.72 * 0.72;
+        memberMaterial.opacity = palette.additive ? 0.34 : 0.34 * 0.72;
+        scheduleRender();
         return;
       }
       const index = indexById.get(id)!;
@@ -491,11 +519,17 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
       // 被照亮的邻居也放大：一眼看清「这个点和谁相连」。
       sizes.set(baseSizes);
       sizes[index] = baseSizes[index]! * 2.1;
+      alphas.fill(0.15);
+      alphas[index] = baseAlphas[index]!;
       for (const link of links) {
         const other = link.from === index ? link.to : link.from;
         sizes[other] = baseSizes[other]! * 1.45;
+        alphas[other] = baseAlphas[other]!;
       }
       pointGeometry.attributes.size!.needsUpdate = true;
+      pointGeometry.attributes.alpha!.needsUpdate = true;
+      relationMaterial.opacity = palette.additive ? 0.1 : 0.08;
+      memberMaterial.opacity = palette.additive ? 0.06 : 0.045;
       focusGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([node.x, node.y, node.z]), 3));
       focusGeometry.setAttribute('size', new THREE.BufferAttribute(new Float32Array([baseSizes[index]! * 3.4]), 1));
       focusGeometry.setAttribute('alpha', new THREE.BufferAttribute(new Float32Array([1]), 1));
@@ -504,6 +538,7 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
         'pointColor',
         new THREE.BufferAttribute(new Float32Array([focusColor.r, focusColor.g, focusColor.b]), 3),
       );
+      scheduleRender();
     };
     applyFocusRef.current = applyFocus;
 
@@ -534,6 +569,12 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
       if (!first || first.index === undefined) return null;
       return layout.nodes[first.index]?.id ?? null;
     };
+    let pointerDown: { x: number; y: number; pointerId: number } | null = null;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      pointerDown = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+      renderer.domElement.setPointerCapture?.(event.pointerId);
+    };
     const onPointerMove = (event: PointerEvent) => {
       const bounds = renderer.domElement.getBoundingClientRect();
       pointer.x = ((event.clientX - bounds.left) / bounds.width) * 2 - 1;
@@ -547,8 +588,22 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
         setHovered(next);
         hoverRef.current?.(next);
         applyFocus(next ?? selectedRef.current);
+        scheduleRender();
       });
     };
+    const onPointerUp = (event: PointerEvent) => {
+      const down = pointerDown;
+      pointerDown = null;
+      if (!down || down.pointerId !== event.pointerId) return;
+      const moved = Math.hypot(event.clientX - down.x, event.clientY - down.y);
+      if (moved >= 5) return;
+      const bounds = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((event.clientX - bounds.left) / bounds.width) * 2 - 1;
+      pointer.y = -((event.clientY - bounds.top) / bounds.height) * 2 + 1;
+      const id = pick();
+      if (id) pickRef.current(id);
+    };
+    const onPointerCancel = () => { pointerDown = null; };
     const onPointerLeave = () => {
       pointerInside = false;
       if (hoverId === null) return;
@@ -557,34 +612,26 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
       hoverRef.current?.(null);
       applyFocus(selectedRef.current);
     };
-    const onClick = () => {
-      const id = pick();
-      if (id) pickRef.current(id);
-    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerCancel);
     renderer.domElement.addEventListener('pointerleave', onPointerLeave);
-    renderer.domElement.addEventListener('click', onClick);
 
     // ---- 尺寸与渲染循环 ----
-    const resize = () => {
-      const width = element.clientWidth;
-      const height = Math.max(1, element.clientHeight);
-      renderer.setSize(width, height, false);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
-      // 像素基准与景深基准都不随画布尺寸变，所以缩放时不用改 uniform。
-    };
-    const observer = new ResizeObserver(resize);
-    observer.observe(element);
-
     let frame = 0;
+    let disposed = false;
+    let focusAnimating = false;
+    let focusAnimationFrame = 0;
     const projected = new THREE.Vector3();
     // 标签尺寸只量一次：每帧读 offsetWidth 会触发同步布局，十几帧下来就是浪费。
     const labelSize = new Map<string, { w: number; h: number }>();
     const placedBoxes: { x: number; y: number; w: number; h: number }[] = [];
-    const tick = () => {
-      controls.autoRotate = autoRotateRef.current;
-      controls.update();
+    const renderFrame = () => {
+      frame = 0;
+      if (disposed) return;
+      controls.autoRotate = autoRotateRef.current && !focusAnimating;
+      const controlsChanged = controls.update();
       renderer.render(scene, camera);
       // 标签跟着三维位置走：直接改 DOM，不走 React，免得每帧重渲染组件。
       const labelHost = labelsHost.current;
@@ -611,13 +658,9 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
           }
           const box = { x: x - size.w / 2, y: y - size.h / 2, w: size.w, h: size.h };
           const selected = el.classList.contains('selected');
-          // 标签互相压住时，后放的让位（选中那个永远保留）。
           const collides = placedBoxes.some(
-            (other) =>
-              box.x < other.x + other.w &&
-              box.x + box.w > other.x &&
-              box.y < other.y + other.h &&
-              box.y + box.h > other.y,
+            (other) => box.x < other.x + other.w && box.x + box.w > other.x &&
+              box.y < other.y + other.h && box.y + box.h > other.y,
           );
           if (collides && !selected) {
             el.style.opacity = '0';
@@ -630,9 +673,100 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
           el.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px)`;
         }
       }
-      frame = requestAnimationFrame(tick);
+      if ((autoRotateRef.current && !focusAnimating) || focusAnimating || controlsChanged) scheduleRender();
     };
-    frame = requestAnimationFrame(tick);
+    scheduleRender = () => {
+      if (!frame && !disposed) frame = requestAnimationFrame(renderFrame);
+    };
+    requestRenderRef.current = scheduleRender;
+    const animateFocus = (id: string | null) => {
+      const index = id ? indexById.get(id) : undefined;
+      if (index === undefined || !id) return;
+      cancelAnimationFrame(focusAnimationFrame);
+      const node = layout.nodes[index]!;
+      const fromTarget = controls.target.clone();
+      const fromPosition = camera.position.clone();
+      const direction = camera.position.clone().sub(controls.target).normalize();
+      const toTarget = new THREE.Vector3(node.x * stretch, node.y, node.z);
+      const currentDistance = camera.position.distanceTo(controls.target);
+      const targetDistance = Math.max(bound * 0.7, Math.min(currentDistance, bound * 1.5));
+      const toPosition = toTarget.clone().add(direction.multiplyScalar(targetDistance));
+      const started = performance.now();
+      const duration = 520;
+      focusAnimating = true;
+      controls.autoRotate = false;
+      const step = () => {
+        if (disposed) return;
+        const raw = Math.min(1, (performance.now() - started) / duration);
+        const eased = 1 - (1 - raw) ** 3;
+        controls.target.lerpVectors(fromTarget, toTarget, eased);
+        camera.position.lerpVectors(fromPosition, toPosition, eased);
+        controls.update();
+        scheduleRender();
+        if (raw < 1) {
+          focusAnimationFrame = requestAnimationFrame(step);
+        } else {
+          focusAnimating = false;
+          controls.autoRotate = autoRotateRef.current;
+          scheduleRender();
+        }
+      };
+      focusAnimationFrame = requestAnimationFrame(step);
+    };
+    animateFocusRef.current = animateFocus;
+    controls.addEventListener('change', scheduleRender);
+    const resize = () => {
+      const width = element.clientWidth;
+      const height = Math.max(1, element.clientHeight);
+      renderer.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+      // 像素基准与景深基准都不随画布尺寸变，所以缩放时不用改 uniform。
+      scheduleRender();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(element);
+    scheduleRender();
+
+    const refreshPalette = () => {
+      palette = readPalette();
+      layout.nodes.forEach((node, index) => {
+        const color = kindColor(node);
+        colors.set([color.r, color.g, color.b], index * 3);
+        alphas[index] = node.ring === 'paper' ? (palette.additive ? 0.72 : 0.8) : 1;
+        baseAlphas[index] = alphas[index]!;
+      });
+      pointGeometry.attributes.pointColor!.needsUpdate = true;
+      pointGeometry.attributes.alpha!.needsUpdate = true;
+      if (haloGeometry) {
+        coreIndices.forEach((nodeIndex, position) => {
+          const color = kindColor(layout.nodes[nodeIndex]!);
+          haloGeometry!.attributes.pointColor!.array.set([color.r, color.g, color.b], position * 3);
+          haloGeometry!.attributes.alpha!.array[position] = palette.additive ? 0.3 : 0.16;
+        });
+        haloGeometry.attributes.pointColor!.needsUpdate = true;
+        haloGeometry.attributes.alpha!.needsUpdate = true;
+      }
+      updateLineColors(relationLines, relationDrawn, palette.link, true);
+      updateLineColors(memberLines, memberDrawn, palette.linkMember, false);
+      relationMaterial.opacity = palette.additive ? 0.72 : 0.72 * 0.72;
+      memberMaterial.opacity = palette.additive ? 0.34 : 0.34 * 0.72;
+      guideMaterial.color.copy(palette.link);
+      guideMaterial.opacity = palette.additive ? 0.2 : 0.32;
+      const blending = palette.additive ? THREE.AdditiveBlending : THREE.NormalBlending;
+      for (const material of [pointMaterial, haloMaterial, relationMaterial, memberMaterial, guideMaterial, highlightMaterial, focusMaterial]) {
+        if (!material) continue;
+        material.blending = blending;
+        material.needsUpdate = true;
+      }
+      applyFocus(hoverId ?? selectedRef.current);
+      scheduleRender();
+    };
+    const themeObserver = new MutationObserver(refreshPalette);
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-skin'],
+    });
 
     resetViewRef.current = () => {
       camera.position.copy(home);
@@ -649,16 +783,24 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
     );
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(frame);
+      cancelAnimationFrame(focusAnimationFrame);
       cancelAnimationFrame(pointerFrame);
+      themeObserver.disconnect();
       observer.disconnect();
+      controls.removeEventListener('change', scheduleRender);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onPointerCancel);
       renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
-      renderer.domElement.removeEventListener('click', onClick);
       controls.dispose();
       scene.clear();
       applyFocusRef.current = null;
+      animateFocusRef.current = null;
       resetViewRef.current = null;
+      requestRenderRef.current = null;
       pointGeometry.dispose();
       pointMaterial.dispose();
       focusGeometry.dispose();
@@ -688,7 +830,12 @@ export function Graph3DCloud({ nodes, edges, papers, selectedId, onPick, onHover
     if (phase !== 'ready') return;
     if (hovered) return;
     applyFocusRef.current?.(selectedId);
+    animateFocusRef.current?.(selectedId);
   }, [selectedId, phase, hovered]);
+
+  useEffect(() => {
+    requestRenderRef.current?.();
+  }, [autoRotate]);
 
   const resetView = useCallback(() => resetViewRef.current?.(), []);
 

@@ -608,11 +608,14 @@ export function ChatWorkspace({
                     </button>
                   ))}
                 </div>
+                <small className="harness-security-note">
+                  Auto 自动写入工作区文件；内置终端命令默认仍需审批。内置命令以当前用户权限运行，ReadX 未提供系统级隔离；本地 CLI 的隔离由其自身策略决定。
+                </small>
                 {chat.activeAlwaysAllow?.file_write ? (
                   <span className="harness-grant-pill" title="当前会话内修改或新建文件已免重复确认">已免批:改写</span>
                 ) : null}
                 {chat.activeAlwaysAllow?.command ? (
-                  <span className="harness-grant-pill" title="当前会话内运行终端命令已免重复确认">已免批:命令</span>
+                  <span className="harness-grant-pill" title="仅在 ReadX 当前运行期间的本对话内生效；重启后需重新批准">已免批:命令</span>
                 ) : null}
                 {latestUndoCount > 0 ? (
                   <button type="button" className="harness-mini-btn" disabled={chat.busy || undoBusy} onClick={() => void handleUndoHarness()}>
@@ -656,7 +659,7 @@ export function ChatWorkspace({
             <span className="harness-grant-pill" title="当前会话内修改或新建文件已免重复确认">已免批:改写</span>
           ) : null}
           {chat.activeAlwaysAllow?.command ? (
-            <span className="harness-grant-pill" title="当前会话内运行终端命令已免重复确认">已免批:命令</span>
+            <span className="harness-grant-pill" title="仅在 ReadX 当前运行期间的本对话内生效；重启后需重新批准">已免批:命令</span>
           ) : null}
         </div>
         )}

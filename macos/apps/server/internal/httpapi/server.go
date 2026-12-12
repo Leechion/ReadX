@@ -70,6 +70,8 @@ type Server struct {
 	// comparisonJobs 统一走 tasks.Registry：并发槽/超时/容量/TTL 清理/取消。
 	// （原先这里是 mu + map 手写状态机：无取消、条目从不清理、零测试。）
 	comparisonJobs *tasks.Registry
+	graphJobsOnce  sync.Once
+	graphJobs      *tasks.Registry
 	// appStateStore 是 app_state 表的每 key 锁入口（internal/appstate）。
 	// 原先的 appStateMu/graphMu 全局锁已随各业务文件迁移删除。
 	appStateStore *appstate.Store
@@ -319,7 +321,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/stats", withAuth(s.handleStats))
 	mux.Handle("GET /v1/documents/{key}/citations", withAuth(s.handleCitationNetwork))
 	mux.Handle("GET /v1/graph", withAuth(s.handleGraphList))
+	mux.Handle("GET /v1/graph/overrides", withAuth(s.handleGraphOverrides))
+	mux.Handle("PUT /v1/graph/overrides", withAuth(s.handleGraphOverrides))
 	mux.Handle("POST /v1/graph/extract", withAuth(s.handleGraphExtract))
+	mux.Handle("POST /v1/graph/jobs", withAuth(s.handleGraphBatchJob))
+	mux.Handle("GET /v1/graph/jobs/{id}", withAuth(s.handleGraphBatchJob))
+	mux.Handle("DELETE /v1/graph/jobs/{id}", withAuth(s.handleGraphBatchJob))
 	mux.Handle("DELETE /v1/graph/{key}", withAuth(s.handleGraphDelete))
 
 	if s.cfg.StaticDir != "" {

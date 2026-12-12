@@ -8,14 +8,15 @@
 // 抽取质量的三道约束（v2 起）：
 //  1. 规范术语 + 别名：模型尽量用领域通行术语做 label，并把同义写法/中英对照填进 aliases；
 //     归一化时 label 与 aliases 一起折成键，键相交即同一实体（同篇在写入时就并，跨篇在
-//     GET 读取时并）。逐篇抽取看不到别的篇，所以跨文献合并只能发生在读取侧。
+//     GET 读取时并）。新抽取会参考本库高频实体名称以统一命名，但这些名称不是事实依据，
+//     跨文献合并仍由读取侧根据已核验实体完成。
 //  2. 受控关系词表：关系 label 必须落在少量正交动词内，词表外的关系丢弃并计入 dropped，
 //     而不是整篇 502——一条措辞跑偏的关系不值得让整篇抽取白跑。
 //  3. 结论压力：提示词要求至少 3 条该论文自己的 conclusion、且 ≥30% 的关系指向 conclusion；
 //     服务端只统计（响应 stats + 日志）不硬性拒绝，避免过度拒绝抽出一张空图。
 //
 // 存储：app_state['knowledge-graph']（经 appStateStore，每 key 锁），顶层带
-// promptVersion；版本不一致的旧记录整份视为「没抽过」（见 loadGraph 的版本门）。
+// promptVersion；结构兼容的 v2 记录继续展示并在写回时升级，v1 或无版本记录视为「没抽过」。
 // 读-改-写在 mutateGraph 的每 key 锁内原子完成。模型调用长达 180s，绝不能在
 // 锁内跨 AI 请求——闭包只包住读-改-写本身，否则一次抽取会把图谱读写和其它
 // app_state 功能一起卡死。
@@ -33,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"cbctv2/server/internal/ai"
 	"cbctv2/server/internal/appstate"
@@ -45,19 +47,18 @@ var errGraphDocMissing = errors.New("这篇论文还没有抽取过知识图谱"
 const (
 	// graphStateKey 是知识图谱在 app_state 里的唯一键。
 	graphStateKey = "knowledge-graph"
-	// graphPromptVersion 是「提示词 + 归一化/合并规则」的版本号，写在存储契约顶层（与 docs 同级）。
+	// graphPromptVersion 是「提示词 + 材料采样 + 归一化/合并规则」的版本号，写在存储契约顶层。
 	//
-	// 版本门：loadGraph 读出的版本与此不一致（含旧记录根本没这个字段）时，整份图谱按空图处理——
-	// GET 返回空、POST extract 的幂等检查也会认为没抽过从而重抽。旧提示词产出的实体名、关系
-	// 词表都不满足当前契约，继续展示只会误导；而「哪些旧记录过期」必须由数据自己声明，
-	// 不能靠人去猜。刻意不删除旧数据本身：重抽成功时由 replaceGraph 覆盖同一把 key。
-	// 改提示词、改归一化/合并规则时必须同步改这里，否则旧记录会被继续当成有效结果。
-	graphPromptVersion = "v2"
+	// v2 的输出结构与逐字证据契约仍兼容，读取时安全提升到 v3；更早版本或无版本记录
+	// 仍按过期数据处理。改抽取策略时必须同步审查 supportedGraphPromptVersion 的兼容范围。
+	graphPromptVersion = "v3"
 	// graphMaxEntities / graphMaxRelations 是单篇抽取的硬上限：超出按模型输出顺序取前 N
 	//（截断是截断，不计入 dropped——dropped 只数「核验丢弃」，两者混在一起就没法解释）。
-	graphMaxEntities   = 60
-	graphMaxRelations  = 120
-	graphMaterialLimit = 50000
+	graphMaxEntities       = 60
+	graphMaxRelations      = 120
+	graphMaterialLimit     = 50000
+	graphSeedExistingLimit = 45
+	graphSeedGlossaryLimit = 15
 	// graphMaxAliases 是单个实体落库的别名条数上限。提示词要求 ≤4，这里再兜一层：
 	// aliases 会进归一化键表，超长输入不该把键表撑爆。
 	graphMaxAliases = 12
@@ -165,7 +166,7 @@ var graphRelationAliases = map[string]string{
 // ---- 存储契约（app_state['knowledge-graph'] 的 value_json）----
 //
 // {
-//   "promptVersion": "v2",
+//   "promptVersion": "v3",
 //   "docs": {"<docKey>": {"title":"","extractedAt":"",
 //     "entities":[{"id":"","label":"","kind":"","aliases":[]}],
 //     "relations":[{"from":"<id>","to":"<id>","label":"<受控词>","evidence":[{"page":1,"excerpt":""}]}],
@@ -175,15 +176,27 @@ var graphRelationAliases = map[string]string{
 // 向后兼容约定（旧记录不许报错）：
 //   - 实体没有 aliases 字段 → 读出来是 nil，按空数组参与合并与展示；
 //   - 文档没有 stats 字段 → 读出来全零，graphStatsOf 会重算可推导的部分；
-//   - 顶层没有/不是 promptVersion="v2" → 整份图谱视为过期（loadGraph 的版本门）。
+//   - 顶层为 v2 → 兼容读取并提升到当前版本；更早版本或无版本视为过期。
 
-// graphEntity 是一个已核验归属的节点：id 归一化后跨文献合并，label 保留原样展示。
+// graphEntity 是一个已核验归属的节点：id 按规范 label 生成，结论节点带类型后缀避免撞 id。
 // Aliases 是模型给出的同义写法（含中英对照）：它们与 label 一起参与归一化合并。
 type graphEntity struct {
 	ID      string   `json:"id"`
 	Label   string   `json:"label"`
 	Kind    string   `json:"kind"`
 	Aliases []string `json:"aliases"`
+}
+
+type graphSeedTerm struct {
+	Label    string
+	Kind     string
+	Aliases  []string
+	Priority int
+}
+
+type graphSeedVocabulary struct {
+	Glossary []graphSeedTerm
+	Existing []graphSeedTerm
 }
 
 // graphEvidence 是一条已通过逐字核验的原文摘录（页码 + 摘录）。
@@ -220,7 +233,7 @@ type graphDocExtraction struct {
 	Stats       graphExtractionStats `json:"stats"`
 }
 
-// knowledgeGraph 是 app_state 值的顶层形状：{"promptVersion":"v2","docs":{<docKey>: ...}}。
+// knowledgeGraph 是 app_state 值的顶层形状：{"promptVersion":"v3","docs":{<docKey>: ...}}。
 type knowledgeGraph struct {
 	PromptVersion string                        `json:"promptVersion"`
 	Docs          map[string]graphDocExtraction `json:"docs"`
@@ -230,13 +243,18 @@ func newKnowledgeGraph() *knowledgeGraph {
 	return &knowledgeGraph{PromptVersion: graphPromptVersion, Docs: map[string]graphDocExtraction{}}
 }
 
+func supportedGraphPromptVersion(version string) bool {
+	return version == graphPromptVersion || version == "v2"
+}
+
 // ---- 响应形状 ----
 
 type graphNode struct {
-	ID    string   `json:"id"`
-	Label string   `json:"label"`
-	Kind  string   `json:"kind"`
-	Docs  []string `json:"docs"`
+	ID     string   `json:"id"`
+	Label  string   `json:"label"`
+	Kind   string   `json:"kind"`
+	Docs   []string `json:"docs"`
+	Hidden bool     `json:"hidden,omitempty"`
 	// Aliases 是合并后节点保留的全部同义写法（已剔除与 label 同键的项）；旧客户端可忽略。
 	Aliases []string `json:"aliases"`
 }
@@ -367,6 +385,85 @@ type graphModelOutput struct {
 
 // ---- handler ----
 
+func (s *Server) graphDocumentScope(ctx context.Context, category, rawKeys string) (map[string]bool, int, int, error) {
+	category = strings.TrimSpace(category)
+	rawKeys = strings.TrimSpace(rawKeys)
+	if category != "" && rawKeys != "" {
+		return nil, 0, http.StatusBadRequest, errors.New("category 与 keys 不能同时指定")
+	}
+	requested := map[string]bool{}
+	if rawKeys != "" {
+		parts := strings.Split(rawKeys, ",")
+		if len(parts) > 200 {
+			return nil, 0, http.StatusBadRequest, errors.New("keys 最多允许 200 篇论文")
+		}
+		for _, part := range parts {
+			key, err := safeKey(strings.TrimSpace(part), "论文键")
+			if err != nil {
+				return nil, 0, http.StatusBadRequest, err
+			}
+			requested[key] = true
+		}
+	}
+	categoryKnown := category == ""
+	if category != "" {
+		categories, err := s.loadCategories(ctx)
+		if err != nil {
+			return nil, 0, http.StatusInternalServerError, err
+		}
+		for _, item := range categories {
+			if item.Name == category {
+				categoryKnown = true
+				break
+			}
+		}
+		if !categoryKnown {
+			return nil, 0, http.StatusBadRequest, errors.New("没有这个书架")
+		}
+	}
+	var cachedKeys []string
+	rows, err := s.handle.QueryContext(ctx,
+		`SELECT DISTINCT document_id FROM document_pages WHERE length(text) > 0 ORDER BY document_id`)
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError, fmt.Errorf("统计正文缓存失败: %w", err)
+	}
+	for rows.Next() {
+		var key string
+		if err = rows.Scan(&key); err != nil {
+			break
+		}
+		cachedKeys = append(cachedKeys, key)
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError, fmt.Errorf("统计正文缓存失败: %w", err)
+	}
+	metas, err := s.loadAllMeta(ctx)
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError, err
+	}
+	allowed := make(map[string]bool, len(cachedKeys))
+	for _, key := range cachedKeys {
+		if rawKeys != "" && !requested[key] {
+			continue
+		}
+		meta := metas[key]
+		if meta.Deleted {
+			continue
+		}
+		if category != "" {
+			if !hasString(meta.Categories, category) {
+				continue
+			}
+		}
+		allowed[key] = true
+	}
+	return allowed, len(allowed), http.StatusOK, nil
+}
+
 // handleGraphList 合并所有文档的抽取结果成一张跨文献图谱。
 func (s *Server) handleGraphList(w http.ResponseWriter, r *http.Request) {
 	// 读走 appStateStore 的每 key 读锁（原先的 graphMu 短锁），合并与计数都在锁外做。
@@ -375,21 +472,28 @@ func (s *Server) handleGraphList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// 有正文缓存的文档总数：前端用它算「未抽取 N 篇」。
-	var totalDocuments int
-	if err := s.handle.QueryRowContext(r.Context(),
-		`SELECT COUNT(DISTINCT document_id) FROM document_pages WHERE length(text) > 0`).
-		Scan(&totalDocuments); err != nil {
-		writeError(w, http.StatusInternalServerError, "统计正文缓存失败: "+err.Error())
+	allowedKeys, totalDocuments, status, err := s.graphDocumentScope(r.Context(),
+		r.URL.Query().Get("category"), r.URL.Query().Get("keys"))
+	if err != nil {
+		writeError(w, status, err.Error())
 		return
 	}
 
-	// 按 docKey 升序遍历：节点 label/kind 取按序第一篇的贡献，证据排序也依赖这个顺序。
+	// 按 docKey 升序遍历，保证证据排序稳定；节点 label 按跨文献频次选举，同频时首见优先。
 	docKeys := make([]string, 0, len(graph.Docs))
 	for key := range graph.Docs {
-		docKeys = append(docKeys, key)
+		if allowedKeys[key] {
+			docKeys = append(docKeys, key)
+		}
 	}
 	sort.Strings(docKeys)
+	pendingKeys := make([]string, 0)
+	for key := range allowedKeys {
+		if _, extracted := graph.Docs[key]; !extracted {
+			pendingKeys = append(pendingKeys, key)
+		}
+	}
+	sort.Strings(pendingKeys)
 
 	// 把所有篇的实体铺平成一条序列（docKey 升序、篇内按模型输出顺序）后统一归并：
 	// 归并规则与写入侧 parseGraphModelOutput 用的是同一个函数，同篇/跨篇不会出现两套判定。
@@ -407,14 +511,21 @@ func (s *Server) handleGraphList(w http.ResponseWriter, r *http.Request) {
 			ID: node.ID, Label: node.Label, Kind: node.Kind, Docs: node.Docs, Aliases: node.Aliases,
 		})
 	}
+	overrides, _, err := appstate.Load[graphOverrides](r.Context(), s.appStateStore, graphOverridesKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取图谱整理规则失败: "+err.Error())
+		return
+	}
+	nodes, overrideRemap := applyGraphOverrides(nodes, overrides)
 
 	// 端点改写表：篇内实体 id（以及任何 label/别名折叠键，兼容手写/历史记录）→ 全局节点 id。
 	// 两篇的同一实体并成一个节点后，关系端点必须跟着改写，否则边会挂在已被并掉的旧 id 上
 	// 变成悬空边——跨文献的边正是靠这一步才连得起来。
 	globalIDByDoc := map[string]map[string]string{}
 	globalIDByKey := map[string]string{}
+	ambiguousGlobalKeys := map[string]bool{}
 	for position, entry := range entries {
-		globalID := merged[groupOfEntry[position]].ID
+		globalID := graphOverrideID(merged[groupOfEntry[position]].ID, overrideRemap)
 		byDoc := globalIDByDoc[entry.DocKey]
 		if byDoc == nil {
 			byDoc = map[string]string{}
@@ -422,16 +533,29 @@ func (s *Server) handleGraphList(w http.ResponseWriter, r *http.Request) {
 		}
 		byDoc[graphEntityID(entry.Entity)] = globalID
 		for _, key := range entityKeys(entry.Entity.Label, entry.Entity.Aliases) {
-			if _, ok := globalIDByKey[key]; !ok {
+			if ambiguousGlobalKeys[key] {
+				continue
+			}
+			if existingID, ok := globalIDByKey[key]; ok && existingID != globalID {
+				delete(globalIDByKey, key)
+				ambiguousGlobalKeys[key] = true
+			} else if !ok {
 				globalIDByKey[key] = globalID
 			}
 		}
+	}
+	for key, id := range globalIDByKey {
+		globalIDByKey[key] = graphOverrideID(id, overrideRemap)
 	}
 	resolveEndpoint := func(docKey, endpoint string) (string, bool) {
 		if globalID, ok := globalIDByDoc[docKey][endpoint]; ok {
 			return globalID, true
 		}
-		globalID, ok := globalIDByKey[normalizeEntityID(endpoint)]
+		key := normalizeEntityID(endpoint)
+		if ambiguousGlobalKeys[key] {
+			return "", false
+		}
+		globalID, ok := globalIDByKey[key]
 		return globalID, ok
 	}
 
@@ -523,8 +647,8 @@ func (s *Server) handleGraphList(w http.ResponseWriter, r *http.Request) {
 	health.ConclusionRatio = conclusionRatio(health.ConclusionLinks, len(edges))
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"nodes": nodes, "edges": edges, "papers": papers, "totalDocuments": totalDocuments,
-		"stats": health,
+		"nodes": nodes, "edges": edges, "papers": papers, "pendingKeys": pendingKeys, "totalDocuments": totalDocuments,
+		"stats": health, "scopeCategory": r.URL.Query().Get("category"),
 	})
 }
 
@@ -545,63 +669,91 @@ func (s *Server) handleGraphExtract(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	doc, err := s.loadDocument(r.Context(), key)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "没有这篇文档")
-		return
-	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	skipped, record, stats, status, err := s.extractGraphDocument(r.Context(), key, body.Force)
+	if err != nil {
+		writeError(w, status, err.Error())
 		return
 	}
-	source, err := s.sourceText(r.Context(), key)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"skipped": skipped, "paper": newGraphPaper(key, record), "stats": stats,
+	})
+}
+
+func (s *Server) extractGraphDocument(ctx context.Context, key string, force bool) (bool, graphDocExtraction, graphStats, int, error) {
+	doc, err := s.loadDocument(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, graphDocExtraction{}, graphStats{}, http.StatusNotFound, errors.New("没有这篇文档")
+	} else if err != nil {
+		return false, graphDocExtraction{}, graphStats{}, http.StatusInternalServerError, err
+	}
+	source, err := s.sourceText(ctx, key)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusInternalServerError, err
 	}
 	if strings.TrimSpace(source) == "" {
 		// 没有正文就没有可核验的证据来源，抽出来的东西无法回到原文。
-		writeError(w, http.StatusConflict, "这篇论文还没有正文缓存，无法抽取知识图谱（证据必须能回到原文）")
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusConflict, errors.New("这篇论文还没有正文缓存，无法抽取知识图谱（证据必须能回到原文）")
 	}
 	// AI 未配置同样 409：与「先完成前置条件再重试」的语义一致（先配置 AI 设置）。
-	config, err := s.aiConfig()
+	config, err := s.workflowAIConfig(WorkflowReading)
 	if err != nil {
-		writeError(w, http.StatusConflict, err.Error())
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusServiceUnavailable, err
 	}
 	if !config.Ready() {
-		writeError(w, http.StatusConflict, "还没配置 AI 助教的 API Key：编辑 app/config.json 填入 Key，保存即生效。")
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusConflict, errors.New("还没配置 AI 助教的 API Key：编辑 app/config.json 填入 Key，保存即生效。")
 	}
 
 	// 幂等：已有结果且未要求重抽 → 直接回当前 paper，不调模型、不烧额度。
 	// 这个短锁只覆盖读检查，不含模型调用。旧 promptVersion 的记录在 loadGraph 里已被
 	// 当作空图，所以过期的记录不会让这里误判成「已抽过」。
-	existing, loadErr := s.loadGraph(r.Context())
+	existing, loadErr := s.loadGraph(ctx)
 	if loadErr != nil {
-		writeError(w, http.StatusInternalServerError, loadErr.Error())
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusInternalServerError, loadErr
 	}
-	if record, found := existing.Docs[key]; found && !body.Force {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"skipped": true, "paper": newGraphPaper(key, record), "stats": graphStatsOf(record),
-		})
-		return
+	if record, found := existing.Docs[key]; found && !force {
+		return true, record, graphStatsOf(record), http.StatusOK, nil
 	}
 
-	// 材料容量控制：全文 scope 按页序取满 50000 字符，截断时 ScopingNote 如实披露子集。
-	material := ai.ScopingNote(ai.SelectWithMeta(source, "", "全文", graphMaterialLimit))
-	// 不持锁调模型。
-	raw, err := ai.NewClient(config).Generate(r.Context(), graphSystemPrompt(), graphUserPrompt(doc.Title, material), 0)
+	material, materialErr := selectGraphMaterial(source)
+	if materialErr != nil {
+		return false, graphDocExtraction{}, graphStats{}, http.StatusConflict, materialErr
+	}
+	glossary, err := s.translationGlossary(ctx)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "知识图谱抽取失败: "+err.Error())
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusInternalServerError, fmt.Errorf("读取术语表失败: %w", err)
+	}
+	glossarySeeds := make([]graphSeedTerm, 0, len(glossary))
+	for _, term := range glossary {
+		level := strings.ToLower(strings.TrimSpace(term.Level))
+		if level != "canonical" && level != "preferred" && level != "preserve" {
+			continue
+		}
+		label := term.Target
+		if level == "preserve" {
+			label = term.Source
+		}
+		priority := 2
+		switch level {
+		case "canonical":
+			priority = 0
+		case "preserve":
+			priority = 1
+		}
+		aliases := []string{term.Source, term.Target}
+		glossarySeeds = append(glossarySeeds, graphSeedTerm{
+			Label: label, Kind: "glossary", Aliases: cleanAliases(aliases, label), Priority: priority,
+		})
+	}
+	vocabulary := buildGraphSeedVocabulary(existing, key, glossarySeeds)
+	// 不持锁调模型。
+	raw, err := ai.NewClient(config).Generate(ctx, graphSystemPrompt(), graphUserPrompt(doc.Title, material, vocabulary), 0)
+	if err != nil {
+		return false, graphDocExtraction{}, graphStats{}, http.StatusBadGateway, fmt.Errorf("知识图谱抽取失败: %w", err)
 	}
 	record, err := parseGraphModelOutput(raw, key, doc.Title, source)
 	if err != nil {
 		// 解析失败：错误里带模型原文摘要（截断 200 字），否则用户只能看到「解析失败」无从排错。
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusBadGateway, err
 	}
 	stats := graphStatsOf(record)
 	// 结论占比是提示词配额，服务端不拒绝不达标的输出，但必须让它可见（日志 + 响应 stats）。
@@ -612,16 +764,13 @@ func (s *Server) handleGraphExtract(w http.ResponseWriter, r *http.Request) {
 		stats.DroppedVocabulary, stats.DroppedEndpoint, stats.DroppedEvidence)
 
 	// 模型调用已结束；读-改-写收进 mutateGraph 的每 key 锁内原子完成。
-	if err := s.mutateGraph(r.Context(), func(graph *knowledgeGraph) (*knowledgeGraph, error) {
+	if err := s.mutateGraph(ctx, func(graph *knowledgeGraph) (*knowledgeGraph, error) {
 		graph.Docs[key] = record
 		return graph, nil
 	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "保存知识图谱失败: "+err.Error())
-		return
+		return false, graphDocExtraction{}, graphStats{}, http.StatusInternalServerError, fmt.Errorf("保存知识图谱失败: %w", err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"skipped": false, "paper": newGraphPaper(key, record), "stats": stats,
-	})
+	return false, record, stats, http.StatusOK, nil
 }
 
 // handleGraphDelete 移除一篇论文的抽取结果（图上该篇的节点/边随合并消失）。
@@ -665,6 +814,7 @@ func graphSystemPrompt() string {
 2. aliases 填该实体的常见别名、同义写法、中英对照（≤4 个，没有就填 []）。
    服务端把 label 与 aliases 一起归一化，归一化后完全相等即视为同一实体，所以中英对照一定要写进来。
    例：{"label":"稀疏视角 CT","kind":"concept","aliases":["sparse-view CT","limited-angle CT"]}
+   若用户消息提供了术语表或本库高频术语，只在正文确实出现且含义一致时沿用其规范 label；术语表不是本文事实来源。
 3. kind 只能是 concept（概念）/ method（方法）/ conclusion（结论）三选一。
 4. label 简短：中文 ≤12 字，或 ≤6 个英文词。
 
@@ -691,15 +841,365 @@ func graphSystemPrompt() string {
 实体 ≤60 个、关系 ≤120 条。`
 }
 
-func graphUserPrompt(title, material string) string {
-	return "论文标题：" + title +
-		"\n\n请从下面的正文缓存中抽取实体与带证据的关系（【材料范围】说明了是否为子集）。\n" +
-		"要求：label 用领域规范术语并写清 aliases（中英对照必填）；关系只用受控词表" +
-		"（基于/使用/改进/解决/应用于/属于/对比/优于/支持/导致/产生/评估/包含/得出）；" +
-		"至少 3 条 conclusion，且至少 30% 的关系指向 conclusion；" +
-		"每条关系 1-4 条证据，page 写「第 N 页」，excerpt 必须逐字来自该页。\n" +
-		"上限：实体 ≤60 个、关系 ≤120 条。\n\n" +
-		material
+func graphUserPrompt(title, material string, vocabulary graphSeedVocabulary) string {
+	var prompt strings.Builder
+	prompt.WriteString("论文标题：")
+	prompt.WriteString(title)
+	prompt.WriteString("\n\n请从下方正文中抽取实体与带证据的关系。以下已有术语只用于统一命名，不代表它们一定出现在本文中；必须先在正文里找到依据，严禁仅凭词表新增实体或关系。\n")
+	if len(vocabulary.Glossary) > 0 {
+		prompt.WriteString("\n用户术语表（优先使用其规范 label；别名仅用于识别同一术语）：\n")
+		for _, term := range vocabulary.Glossary {
+			prompt.WriteString("- ")
+			prompt.WriteString(formatGraphSeedTerm(term))
+			prompt.WriteByte('\n')
+		}
+	}
+	if len(vocabulary.Existing) > 0 {
+		prompt.WriteString("\n本库已抽取的高频概念/方法（本文确实讨论同一实体时优先沿用 label，不要为了匹配而改变语义）：\n")
+		for _, term := range vocabulary.Existing {
+			prompt.WriteString("- ")
+			prompt.WriteString(formatGraphSeedTerm(term))
+			prompt.WriteByte('\n')
+		}
+	}
+	prompt.WriteString("\n要求：label 用领域规范术语并写清 aliases（中英对照必填）；关系只用受控词表")
+	prompt.WriteString("（基于/使用/改进/解决/应用于/属于/对比/优于/支持/导致/产生/评估/包含/得出）；")
+	prompt.WriteString("至少 3 条 conclusion，且至少 30% 的关系指向 conclusion；")
+	prompt.WriteString("每条关系 1-4 条证据，page 写「第 N 页」，excerpt 必须逐字来自该页。\n")
+	prompt.WriteString("上限：实体 ≤60 个、关系 ≤120 条。材料范围说明了本次采样的页码；不得把未提供页面当作否定证据。\n\n")
+	prompt.WriteString(material)
+	return prompt.String()
+}
+
+func formatGraphSeedTerm(term graphSeedTerm) string {
+	label := strings.TrimSpace(term.Label)
+	if len(term.Aliases) == 0 {
+		return label
+	}
+	return label + "（别名：" + strings.Join(term.Aliases, " / ") + "）"
+}
+
+var graphMethodSignalTerms = []string{
+	"method", "methodology", "approach", "architecture", "framework", "proposed", "network",
+	"方法", "方法论", "架构", "框架", "提出", "模型", "网络", "模块",
+}
+
+var graphResultSignalTerms = []string{
+	"result", "discussion", "conclusion", "experiment", "ablation", "performance", "finding",
+	"结果", "讨论", "结论", "实验", "消融", "性能", "指标", "发现",
+}
+
+func graphPageBlock(page validate.Page) string {
+	return fmt.Sprintf("=== Page %d ===%s", page.Number, page.Text)
+}
+
+func graphPageSignalScore(text string, terms []string) int {
+	lower := strings.ToLower(text)
+	score := 0
+	for _, term := range terms {
+		count := strings.Count(lower, term)
+		if count > 3 {
+			count = 3
+		}
+		score += count
+	}
+	return score
+}
+
+func graphReferenceStart(pages []validate.Page) int {
+	for index, page := range pages {
+		for _, line := range strings.Split(page.Text, "\n") {
+			line = strings.ToLower(strings.TrimSpace(line))
+			line = strings.TrimLeft(line, "0123456789. )、\t")
+			if line == "references" || line == "bibliography" || line == "参考文献" || line == "参考资料" {
+				return index
+			}
+		}
+	}
+	return len(pages)
+}
+
+func graphPageRanges(numbers []int) string {
+	if len(numbers) == 0 {
+		return "无"
+	}
+	ordered := append([]int(nil), numbers...)
+	sort.Ints(ordered)
+	unique := ordered[:0]
+	for _, number := range ordered {
+		if len(unique) == 0 || unique[len(unique)-1] != number {
+			unique = append(unique, number)
+		}
+	}
+	parts := make([]string, 0, len(unique))
+	for index := 0; index < len(unique); {
+		start, end := unique[index], unique[index]
+		for index+1 < len(unique) && unique[index+1] == end+1 {
+			index++
+			end = unique[index]
+		}
+		if start == end {
+			parts = append(parts, strconv.Itoa(start))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d-%d", start, end))
+		}
+		index++
+	}
+	return strings.Join(parts, "、")
+}
+
+func truncateGraphUTF8(value string, maxBytes int) string {
+	if maxBytes >= len(value) {
+		return value
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	for maxBytes > 0 && maxBytes < len(value) && !utf8.RuneStart(value[maxBytes]) {
+		maxBytes--
+	}
+	return value[:maxBytes]
+}
+
+// selectGraphMaterial keeps the document head, method-signal pages and the final result/conclusion
+// pages under one input budget. It always retains whole pages unless a single page exceeds the
+// entire budget; every omitted page number is disclosed to the model.
+func selectGraphMaterial(source string) (string, error) {
+	pages := validate.Pages(source)
+	if len(pages) == 0 {
+		return "", errors.New("正文缓存缺少可识别的页码标记，无法为图谱证据定位原文页")
+	}
+	if len(source) <= graphMaterialLimit {
+		return source, nil
+	}
+
+	budget := graphMaterialLimit - 3000 // 留空间给采样说明与每页标记。
+	if budget < 1 {
+		budget = graphMaterialLimit / 2
+	}
+	bodyEnd := graphReferenceStart(pages)
+	if bodyEnd == 0 {
+		bodyEnd = len(pages)
+	}
+	selected := make([]bool, len(pages))
+	used := 0
+	addPages := func(indices []int, target int) {
+		passUsed := 0
+		for _, index := range indices {
+			if index < 0 || index >= len(pages) || selected[index] {
+				continue
+			}
+			cost := len(graphPageBlock(pages[index]))
+			if passUsed+cost > target || used+cost > budget {
+				continue
+			}
+			selected[index] = true
+			passUsed += cost
+			used += cost
+		}
+	}
+
+	head := make([]int, 0, bodyEnd)
+	for index := 0; index < bodyEnd; index++ {
+		head = append(head, index)
+	}
+	addPages(head, budget*28/100)
+
+	methodPages := make([]int, 0, bodyEnd)
+	methodScore := make(map[int]int, bodyEnd)
+	for index := 0; index < bodyEnd; index++ {
+		methodScore[index] = graphPageSignalScore(pages[index].Text, graphMethodSignalTerms)
+		if methodScore[index] > 0 {
+			methodPages = append(methodPages, index)
+		}
+	}
+	sort.SliceStable(methodPages, func(i, j int) bool {
+		left, right := methodPages[i], methodPages[j]
+		if methodScore[left] == methodScore[right] {
+			return left < right
+		}
+		return methodScore[left] > methodScore[right]
+	})
+	addPages(methodPages, budget*32/100)
+
+	tailStart := bodyEnd - (bodyEnd+2)/3
+	if tailStart < 0 {
+		tailStart = 0
+	}
+	tail := make([]int, 0, bodyEnd-tailStart)
+	for index := tailStart; index < bodyEnd; index++ {
+		tail = append(tail, index)
+	}
+	tailResultScore := make(map[int]int, len(tail))
+	for _, index := range tail {
+		tailResultScore[index] = graphPageSignalScore(pages[index].Text, graphResultSignalTerms)
+	}
+	sort.SliceStable(tail, func(i, j int) bool {
+		left, right := tail[i], tail[j]
+		if tailResultScore[left] == tailResultScore[right] {
+			return left > right
+		}
+		return tailResultScore[left] > tailResultScore[right]
+	})
+	addPages(tail, budget*30/100)
+
+	fill := make([]int, 0, bodyEnd)
+	resultScore := make(map[int]int, bodyEnd)
+	for index := 0; index < bodyEnd; index++ {
+		if selected[index] {
+			continue
+		}
+		resultScore[index] = graphPageSignalScore(pages[index].Text, graphResultSignalTerms)
+		fill = append(fill, index)
+	}
+	sort.SliceStable(fill, func(i, j int) bool {
+		left, right := fill[i], fill[j]
+		if resultScore[left] == resultScore[right] {
+			return left < right
+		}
+		return resultScore[left] > resultScore[right]
+	})
+	addPages(fill, budget-used)
+
+	partialPage := false
+	if used == 0 {
+		page := pages[0]
+		prefixBudget := budget - len(fmt.Sprintf("=== Page %d ===", page.Number))
+		if prefixBudget < 0 {
+			prefixBudget = 0
+		}
+		page.Text = truncateGraphUTF8(page.Text, prefixBudget)
+		pages[0] = page
+		selected[0] = true
+		partialPage = true
+	}
+
+	blocks := make([]string, 0, len(pages))
+	included, skipped := []int{}, []int{}
+	for index, page := range pages {
+		if selected[index] {
+			blocks = append(blocks, graphPageBlock(page))
+			included = append(included, page.Number)
+		} else {
+			skipped = append(skipped, page.Number)
+		}
+	}
+	note := fmt.Sprintf("【材料范围】原文共 %d 页，本次采样 %d 页（页码：%s）；未提供页码：%s。采样优先覆盖论文首部、方法相关页及文末结果/结论区域。未提供页面同样属于论文，不能据此断言全文没有相关内容。",
+		len(pages), len(included), graphPageRanges(included), graphPageRanges(skipped))
+	if partialPage {
+		note += " 超长页仅提供了开头片段。"
+	}
+	return note + "\n\n" + strings.Join(blocks, "\n\n"), nil
+}
+
+func compactGraphSeedTerms(terms []graphSeedTerm, limit int) []graphSeedTerm {
+	cleaned := make([]graphSeedTerm, 0, min(len(terms), limit))
+	indexByKey := map[string]int{}
+	for _, term := range terms {
+		term.Label = strings.TrimSpace(term.Label)
+		if term.Label == "" {
+			continue
+		}
+		term.Aliases = cleanAliases(term.Aliases, term.Label)
+		keys := entityKeys(term.Label, term.Aliases)
+		match := -1
+		for _, key := range keys {
+			if index, ok := indexByKey[key]; ok {
+				match = index
+				break
+			}
+		}
+		if match >= 0 {
+			merged := append([]string{}, cleaned[match].Aliases...)
+			merged = append(merged, term.Label)
+			merged = append(merged, term.Aliases...)
+			cleaned[match].Aliases = cleanAliases(merged, cleaned[match].Label)
+			for _, key := range keys {
+				indexByKey[key] = match
+			}
+			continue
+		}
+		if len(cleaned) >= limit {
+			continue
+		}
+		index := len(cleaned)
+		cleaned = append(cleaned, term)
+		for _, key := range keys {
+			indexByKey[key] = index
+		}
+	}
+	return cleaned
+}
+
+func buildGraphSeedVocabulary(existing *knowledgeGraph, currentKey string, glossary []graphSeedTerm) graphSeedVocabulary {
+	orderedGlossary := append([]graphSeedTerm(nil), glossary...)
+	sort.SliceStable(orderedGlossary, func(i, j int) bool {
+		if orderedGlossary[i].Priority == orderedGlossary[j].Priority {
+			return normalizeEntityID(orderedGlossary[i].Label) < normalizeEntityID(orderedGlossary[j].Label)
+		}
+		return orderedGlossary[i].Priority < orderedGlossary[j].Priority
+	})
+	vocabulary := graphSeedVocabulary{
+		Glossary: compactGraphSeedTerms(orderedGlossary, graphSeedGlossaryLimit),
+	}
+	if existing == nil || len(existing.Docs) == 0 {
+		return vocabulary
+	}
+
+	docKeys := make([]string, 0, len(existing.Docs))
+	for key := range existing.Docs {
+		if key != currentKey {
+			docKeys = append(docKeys, key)
+		}
+	}
+	sort.Strings(docKeys)
+	entries := make([]graphEntityEntry, 0)
+	for _, key := range docKeys {
+		for _, entity := range existing.Docs[key].Entities {
+			if entity.Kind == "concept" || entity.Kind == "method" {
+				entries = append(entries, graphEntityEntry{DocKey: key, Entity: entity})
+			}
+		}
+	}
+	merged, groupOfEntry := mergeGraphEntities(entries)
+	mentions := make([]int, len(merged))
+	for _, group := range groupOfEntry {
+		mentions[group]++
+	}
+	type rankedSeed struct {
+		Node     graphGlobalNode
+		Mentions int
+	}
+	ranked := make([]rankedSeed, 0, len(merged))
+	for index, node := range merged {
+		ranked = append(ranked, rankedSeed{Node: node, Mentions: mentions[index]})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		left, right := ranked[i], ranked[j]
+		if len(left.Node.Docs) != len(right.Node.Docs) {
+			return len(left.Node.Docs) > len(right.Node.Docs)
+		}
+		if left.Mentions != right.Mentions {
+			return left.Mentions > right.Mentions
+		}
+		if normalizeEntityID(left.Node.Label) != normalizeEntityID(right.Node.Label) {
+			return normalizeEntityID(left.Node.Label) < normalizeEntityID(right.Node.Label)
+		}
+		return left.Node.Label < right.Node.Label
+	})
+	known := make([]graphSeedTerm, 0, len(ranked))
+	for _, item := range ranked {
+		known = append(known, graphSeedTerm{
+			Label: item.Node.Label, Kind: item.Node.Kind, Aliases: item.Node.Aliases,
+		})
+	}
+	known = compactGraphSeedTerms(known, graphSeedExistingLimit)
+	combined := append(append([]graphSeedTerm(nil), vocabulary.Glossary...), known...)
+	combined = compactGraphSeedTerms(combined, graphSeedGlossaryLimit+graphSeedExistingLimit)
+	glossaryCount := min(len(vocabulary.Glossary), len(combined))
+	vocabulary.Glossary = combined[:glossaryCount]
+	vocabulary.Existing = combined[glossaryCount:]
+	return vocabulary
 }
 
 // ---- 归一化与合并 ----
@@ -788,7 +1288,7 @@ func cleanAliases(values []string, finalLabel string) []string {
 	return cleaned
 }
 
-// graphEntityID 返回实体的归一化 id：落库时已经算好；手写/历史记录缺 id 时按 label 现算。
+// graphEntityID 返回实体的落库 id；手写/历史记录缺 id 时按 label 归一化回退。
 func graphEntityID(entity graphEntity) string {
 	if id := strings.TrimSpace(entity.ID); id != "" {
 		return id
@@ -814,51 +1314,215 @@ type graphGlobalNode struct {
 	Docs    []string
 }
 
-// mergeGraphEntities 按「label 与 aliases 折叠成键后相交」把各篇的实体归并成全局节点，
-// 并返回每个输入项所属的组下标（写入侧要靠它把关系端点改写到组 id 上）。
-//
-// 输入必须已按 docKey 升序、篇内按模型输出顺序铺平：组内首个出现者决定 id/label/kind
-// （既有展示约定「首个出现者赢」），docs 去重升序，aliases 取全组并集并剔除与最终 label
-// 同键的项。判定只用「折叠后完全相等」，不做子串/编辑距离之类的模糊匹配。
+func graphKindsCanMerge(left, right string) bool {
+	if left == "conclusion" || right == "conclusion" {
+		return left == "conclusion" && right == "conclusion"
+	}
+	return true
+}
+
+func graphLabelIsAbbreviation(label string) bool {
+	letters, uppercase := 0, 0
+	for _, r := range label {
+		if !unicode.IsLetter(r) {
+			continue
+		}
+		letters++
+		if unicode.IsUpper(r) {
+			uppercase++
+		}
+	}
+	return letters >= 2 && letters <= 10 && letters == uppercase
+}
+
+func graphNodeID(label, kind string) string {
+	id := normalizeEntityID(label)
+	if kind == "conclusion" {
+		return id + "#conclusion"
+	}
+	return id
+}
+
+func graphKindRank(kind string) int {
+	switch kind {
+	case "concept":
+		return 0
+	case "method":
+		return 1
+	case "conclusion":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func chooseGraphPrimaryLabel(entries []graphEntityEntry, members []int) (string, string) {
+	type labelVariant struct {
+		Label string
+		Docs  map[string]bool
+		First int
+	}
+	type labelVote struct {
+		Key      string
+		Docs     map[string]bool
+		Variants map[string]*labelVariant
+		First    int
+	}
+	labels := map[string]*labelVote{}
+	kindDocs := map[string]map[string]bool{}
+	for _, position := range members {
+		entry := entries[position]
+		kind := entry.Entity.Kind
+		if kindDocs[kind] == nil {
+			kindDocs[kind] = map[string]bool{}
+		}
+		kindDocs[kind][entry.DocKey] = true
+		label := strings.TrimSpace(entry.Entity.Label)
+		key := normalizeEntityID(label)
+		if key == "" {
+			continue
+		}
+		vote := labels[key]
+		if vote == nil {
+			vote = &labelVote{Key: key, Docs: map[string]bool{}, Variants: map[string]*labelVariant{}, First: position}
+			labels[key] = vote
+		}
+		vote.Docs[entry.DocKey] = true
+		variant := vote.Variants[label]
+		if variant == nil {
+			variant = &labelVariant{Label: label, Docs: map[string]bool{}, First: position}
+			vote.Variants[label] = variant
+		}
+		variant.Docs[entry.DocKey] = true
+	}
+
+	kind := "concept"
+	bestKindDocs := -1
+	for candidate, docs := range kindDocs {
+		if len(docs) > bestKindDocs || (len(docs) == bestKindDocs && graphKindRank(candidate) < graphKindRank(kind)) {
+			kind = candidate
+			bestKindDocs = len(docs)
+		}
+	}
+
+	var bestVote *labelVote
+	var bestLabel string
+	for _, vote := range labels {
+		variantLabel := ""
+		var bestVariant *labelVariant
+		for _, variant := range vote.Variants {
+			if bestVariant == nil || len(variant.Docs) > len(bestVariant.Docs) ||
+				(len(variant.Docs) == len(bestVariant.Docs) && graphLabelIsAbbreviation(bestVariant.Label) && !graphLabelIsAbbreviation(variant.Label)) ||
+				(len(variant.Docs) == len(bestVariant.Docs) && graphLabelIsAbbreviation(bestVariant.Label) == graphLabelIsAbbreviation(variant.Label) && variant.First < bestVariant.First) {
+				bestVariant = variant
+			}
+		}
+		if bestVariant != nil {
+			variantLabel = bestVariant.Label
+		}
+		if bestVote == nil || len(vote.Docs) > len(bestVote.Docs) ||
+			(len(vote.Docs) == len(bestVote.Docs) && graphLabelIsAbbreviation(bestLabel) && !graphLabelIsAbbreviation(variantLabel)) ||
+			(len(vote.Docs) == len(bestVote.Docs) && graphLabelIsAbbreviation(bestLabel) == graphLabelIsAbbreviation(variantLabel) && vote.First < bestVote.First) {
+			bestVote = vote
+			bestLabel = variantLabel
+		}
+	}
+	return bestLabel, kind
+}
+
+// mergeGraphEntities computes the transitive closure of intersecting normalized label/alias keys.
+// Conclusions only merge with other conclusions; concept/method entities may share a component.
+// Labels are elected by distinct-document frequency, then by preferring a non-abbreviation, with
+// first appearance as a deterministic final tie-breaker.
 func mergeGraphEntities(entries []graphEntityEntry) ([]graphGlobalNode, []int) {
-	nodes := []graphGlobalNode{}
+	parent := make([]int, len(entries))
+	rank := make([]int, len(entries))
+	for index := range parent {
+		parent[index] = index
+	}
+	var find func(int) int
+	find = func(index int) int {
+		if parent[index] != index {
+			parent[index] = find(parent[index])
+		}
+		return parent[index]
+	}
+	union := func(left, right int) {
+		leftRoot, rightRoot := find(left), find(right)
+		if leftRoot == rightRoot {
+			return
+		}
+		if rank[leftRoot] < rank[rightRoot] {
+			leftRoot, rightRoot = rightRoot, leftRoot
+		}
+		parent[rightRoot] = leftRoot
+		if rank[leftRoot] == rank[rightRoot] {
+			rank[leftRoot]++
+		}
+	}
+
+	type keyOwners struct {
+		general    int
+		conclusion int
+	}
+	ownersByKey := map[string]keyOwners{}
+	for index, entry := range entries {
+		for _, key := range entityKeys(entry.Entity.Label, entry.Entity.Aliases) {
+			owners, exists := ownersByKey[key]
+			if !exists {
+				owners.general = -1
+				owners.conclusion = -1
+			}
+			if graphKindsCanMerge(entry.Entity.Kind, "conclusion") {
+				if owners.conclusion >= 0 {
+					union(index, owners.conclusion)
+				} else {
+					owners.conclusion = index
+				}
+			} else if owners.general >= 0 {
+				union(index, owners.general)
+			} else {
+				owners.general = index
+			}
+			ownersByKey[key] = owners
+		}
+	}
+
 	groupOfEntry := make([]int, len(entries))
-	indexByKey := map[string]int{}
-	for position, entry := range entries {
-		keys := entityKeys(entry.Entity.Label, entry.Entity.Aliases)
-		match := -1
-		for _, key := range keys {
-			if index, ok := indexByKey[key]; ok {
-				match = index
-				break
-			}
+	memberGroups := [][]int{}
+	groupByRoot := map[int]int{}
+	for index := range entries {
+		root := find(index)
+		group, ok := groupByRoot[root]
+		if !ok {
+			group = len(memberGroups)
+			groupByRoot[root] = group
+			memberGroups = append(memberGroups, []int{})
 		}
-		if match < 0 {
-			label := strings.TrimSpace(entry.Entity.Label)
-			nodes = append(nodes, graphGlobalNode{
-				ID: graphEntityID(entry.Entity), Label: label, Kind: entry.Entity.Kind,
-				Aliases: cleanAliases(entry.Entity.Aliases, label),
-				Docs:    []string{entry.DocKey},
-			})
-			match = len(nodes) - 1
-		} else {
-			node := &nodes[match]
-			if !hasString(node.Docs, entry.DocKey) {
-				node.Docs = append(node.Docs, entry.DocKey)
-			}
-			// 被并进来的 label 本身也是别名候选：两篇各写一个中英 label 时，全局节点要把
-			// 另一个 label 收进 aliases，合并才不至于丢信息。
-			merged := append([]string{}, node.Aliases...)
-			merged = append(merged, entry.Entity.Label)
-			merged = append(merged, entry.Entity.Aliases...)
-			node.Aliases = cleanAliases(merged, node.Label)
+		groupOfEntry[index] = group
+		memberGroups[group] = append(memberGroups[group], index)
+	}
+
+	nodes := make([]graphGlobalNode, 0, len(memberGroups))
+	for _, members := range memberGroups {
+		label, kind := chooseGraphPrimaryLabel(entries, members)
+		docSet := map[string]bool{}
+		aliases := []string{}
+		for _, position := range members {
+			entry := entries[position]
+			docSet[entry.DocKey] = true
+			aliases = append(aliases, entry.Entity.Label)
+			aliases = append(aliases, entry.Entity.Aliases...)
 		}
-		groupOfEntry[position] = match
-		for _, key := range keys {
-			if _, ok := indexByKey[key]; !ok {
-				indexByKey[key] = match
-			}
+		docs := make([]string, 0, len(docSet))
+		for doc := range docSet {
+			docs = append(docs, doc)
 		}
+		sort.Strings(docs)
+		nodes = append(nodes, graphGlobalNode{
+			ID: graphNodeID(label, kind), Label: label, Kind: kind,
+			Aliases: cleanAliases(aliases, label), Docs: docs,
+		})
 	}
 	return nodes, groupOfEntry
 }
@@ -968,10 +1632,17 @@ func parseGraphModelOutput(raw, key, title, source string) (graphDocExtraction, 
 	}
 	// 端点解析表：label 与 alias 都能指回组 id（模型拿别名当端点也认）。
 	idByKey := map[string]string{}
+	ambiguousIDKeys := map[string]bool{}
 	for position, entry := range entries {
 		groupID := merged[groupOfEntry[position]].ID
 		for _, candidateKey := range entityKeys(entry.Entity.Label, entry.Entity.Aliases) {
-			if _, ok := idByKey[candidateKey]; !ok {
+			if ambiguousIDKeys[candidateKey] {
+				continue
+			}
+			if existingID, ok := idByKey[candidateKey]; ok && existingID != groupID {
+				delete(idByKey, candidateKey)
+				ambiguousIDKeys[candidateKey] = true
+			} else if !ok {
 				idByKey[candidateKey] = groupID
 			}
 		}
@@ -990,8 +1661,15 @@ func parseGraphModelOutput(raw, key, title, source string) (graphDocExtraction, 
 			droppedVocabulary++
 			continue
 		}
-		from, fromOK := idByKey[normalizeEntityID(relation.From)]
-		to, toOK := idByKey[normalizeEntityID(relation.To)]
+		fromKey, toKey := normalizeEntityID(relation.From), normalizeEntityID(relation.To)
+		from, fromOK := idByKey[fromKey]
+		to, toOK := idByKey[toKey]
+		if ambiguousIDKeys[fromKey] {
+			fromOK = false
+		}
+		if ambiguousIDKeys[toKey] {
+			toOK = false
+		}
 		if !fromOK || !toOK {
 			// 端点找不到 → 丢关系，计入 dropped（不算整体失败）。
 			droppedEndpoint++
@@ -1111,12 +1789,11 @@ func graphStatsOf(record graphDocExtraction) graphStats {
 
 // ---- 数据访问 ----
 
-// loadGraph 读 app_state['knowledge-graph']。
+// loadGraph 读 app_state['knowledge-graph']。v2 存储结构仍与当前证据契约兼容，提升版本号后
+// 继续展示并使用新的归并规则；v1 或无版本数据仍视为过期。
 //
-// 版本门：记录里的 promptVersion 与当前 graphPromptVersion 不一致（含旧记录缺该字段）时，
-// 整份图谱按「没抽过」返回空图——旧提示词抽出的实体名与关系词表都不满足当前契约，展示出来
-// 只会误导；同时 POST extract 的幂等检查看到空图自然会重抽。刻意不删除旧数据本身：
-// 重抽成功时由 replaceGraph 覆盖同一把 key。
+// 版本门：只接受当前 v3 与结构兼容的 v2；更早版本或缺少 promptVersion 时按空图返回，
+// 让 POST extract 的幂等检查自然触发重抽。刻意不删除旧数据本身，重抽成功时再覆盖同一把 key。
 func (s *Server) loadGraph(ctx context.Context) (*knowledgeGraph, error) {
 	stored, exists, err := appstate.Load[knowledgeGraph](ctx, s.appStateStore, graphStateKey)
 	if err != nil {
@@ -1126,9 +1803,10 @@ func (s *Server) loadGraph(ctx context.Context) (*knowledgeGraph, error) {
 		}
 		return nil, fmt.Errorf("读取知识图谱失败: %w", err)
 	}
-	if !exists || stored.PromptVersion != graphPromptVersion {
+	if !exists || !supportedGraphPromptVersion(stored.PromptVersion) {
 		return newKnowledgeGraph(), nil
 	}
+	stored.PromptVersion = graphPromptVersion
 	if stored.Docs == nil {
 		stored.Docs = map[string]graphDocExtraction{}
 	}
@@ -1146,7 +1824,7 @@ func (s *Server) mutateGraph(ctx context.Context, fn func(graph *knowledgeGraph)
 				return nil, fmt.Errorf("知识图谱数据已损坏（app_state.%s 不是 JSON 对象）: %w", graphStateKey, err)
 			}
 		}
-		if stored.PromptVersion != graphPromptVersion {
+		if !supportedGraphPromptVersion(stored.PromptVersion) {
 			stored = *newKnowledgeGraph()
 		}
 		if stored.Docs == nil {

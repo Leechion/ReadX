@@ -56,6 +56,8 @@ export function LibraryChatDialog({
   documents,
   categories,
   activeCategory,
+  initialKeys = [],
+  initialQuestion = '',
   onClose,
   onOpenAtPage,
 }: {
@@ -63,14 +65,16 @@ export function LibraryChatDialog({
   documents: DocumentSummary[];
   categories: string[];
   activeCategory: string;
+  initialKeys?: string[];
+  initialQuestion?: string;
   onClose: () => void;
   onOpenAtPage: (key: string, page: number, query: string) => void;
 }) {
-  const [scope, setScope] = useState<'all' | 'category' | 'keys'>(() => (activeCategory ? 'category' : 'all'));
+  const [scope, setScope] = useState<'all' | 'category' | 'keys'>(() => initialKeys.length ? 'keys' : activeCategory ? 'category' : 'all');
   const [category, setCategory] = useState(activeCategory || categories[0] || '');
-  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>(initialKeys.slice(0, 6));
   const [keyFilter, setKeyFilter] = useState('');
-  const [question, setQuestion] = useState('');
+  const [question, setQuestion] = useState(initialQuestion);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);

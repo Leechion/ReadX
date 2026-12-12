@@ -7,17 +7,20 @@ import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchAcademics } from './research/ResearchAcademics';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { ResearchNews } from './research/ResearchNews';
+import type { GraphIdeaPrefill } from './research/ResearchIdeas';
 import { Icon } from './ui/Icon';
 import { Button, Segmented } from './ui/Primitives';
 import './research-workbench.css';
 
-export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onReload, onOpenLibrary, onOpenLatexProject, controller, launchRequest }: {
+export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onReload, onOpenLibrary, onOpenLatexProject, controller, launchRequest, ideaPrefill, onConsumeIdeaPrefill }: {
   documents: DocumentSummary[]; onOpenDocument: (id: string) => void;
   onOpenAtPage?: (key: string, page: number, query: string) => void;
   onReload: () => void; onOpenLibrary: () => void;
   onOpenLatexProject?: (projectId: string) => void;
   controller: ResearchWorkbenchController;
   launchRequest?: LauncherOpenRequest | null;
+  ideaPrefill?: GraphIdeaPrefill | null;
+  onConsumeIdeaPrefill?: () => void;
 }) {
   const { data, setData } = controller;
   const now = useFocusClock(data.focusSession);
@@ -85,6 +88,8 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
             documents={documents}
             onOpenAtPage={onOpenAtPage}
             onOpenDocument={onOpenDocument}
+            prefill={ideaPrefill}
+            onConsumePrefill={onConsumeIdeaPrefill}
           />
         ) : tab === 'academics' ? (
           <ResearchAcademics

@@ -1238,7 +1238,7 @@ export function AISettingsDialog({
                 <div className="rx-setting-row">
                   <div className="rx-setting-label">
                     <strong>角色主题</strong>
-                    <span>叠加在明暗主题之上的角色配色，奶娃与猪猪侠（2008 初代造型）</span>
+                    <span>叠加在明暗主题之上的角色配色，像素风奶娃与猪猪侠（2008 初代造型）</span>
                   </div>
                   <Segmented<SkinChoice>
                     ariaLabel="角色主题"
@@ -1246,7 +1246,7 @@ export function AISettingsDialog({
                     onChange={(next) => appearance?.onSkinChange(next)}
                     options={[
                       { value: 'none', label: '默认' },
-                      { value: 'naiwa', label: '奶娃' },
+                      { value: 'naiwa', label: '像素奶娃' },
                       { value: 'ggbond', label: '猪猪侠' },
                     ]}
                   />

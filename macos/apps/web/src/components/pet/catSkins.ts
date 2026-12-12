@@ -297,7 +297,7 @@ export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
   },
   {
     id: 'naiwa',
-    name: '奶娃（呆萌黄宝）',
+    name: '奶娃（像素黄宝）',
     emoji: '🦎',
     builtin: true,
     furColor: '#f7cf46',

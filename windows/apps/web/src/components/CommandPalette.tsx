@@ -89,7 +89,7 @@ export function CommandPalette({
       { id: 'theme-paper', group: '主题', label: '切换主题：纸张', onSelect: () => { onThemeChange('paper'); onClose(); } },
       { id: 'theme-system', group: '主题', label: '切换主题：跟随系统', onSelect: () => { onThemeChange('system'); onClose(); } },
       { id: 'skin-none', group: '主题', label: '角色主题：默认', onSelect: () => { onSkinChange('none'); onClose(); } },
-      { id: 'skin-naiwa', group: '主题', label: '角色主题：奶娃', onSelect: () => { onSkinChange('naiwa'); onClose(); } },
+      { id: 'skin-naiwa', group: '主题', label: '角色主题：像素奶娃', onSelect: () => { onSkinChange('naiwa'); onClose(); } },
       { id: 'skin-ggbond', group: '主题', label: '角色主题：猪猪侠', onSelect: () => { onSkinChange('ggbond'); onClose(); } },
     );
 

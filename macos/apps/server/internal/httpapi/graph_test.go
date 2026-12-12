@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -469,7 +470,7 @@ func TestGraphListedEvidenceAlwaysRevalidates(t *testing.T) {
 	}
 }
 
-// ---- v2：规范术语/别名合并、受控关系词表、结论压力、缓存失效 ----
+// ---- 图谱契约：规范术语/别名合并、受控关系词表、结论压力、缓存失效 ----
 
 // insertGraphSecondPaper 造第二篇「正文与 2209.14540 逐字相同」的论文：
 // 同一份模型输出对两篇都能通过逐字核验，跨文献合并才测得出东西。
@@ -674,6 +675,21 @@ func TestGraphStalePromptVersionIsIgnored(t *testing.T) {
 	}
 }
 
+// TestGraphV2PromptVersionRemainsVisible locks the intentional migration path:
+// v2 output/evidence is still compatible with the current response contract.
+func TestGraphV2PromptVersionRemainsVisible(t *testing.T) {
+	bundle := newS6Server(t)
+	v2 := strings.Replace(legacyGraphJSONV1, `"v1"`, `"v2"`, 1)
+	seedGraphState(t, bundle, v2)
+
+	graph := decode(t, get(t, bundle.frontend, "/v1/graph", bundle.token))
+	nodes, _ := graph["nodes"].([]any)
+	edges, _ := graph["edges"].([]any)
+	if len(nodes) != 2 || len(edges) != 1 {
+		t.Fatalf("v2 图谱应继续显示并使用新合并逻辑，节点=%d 关系=%d", len(nodes), len(edges))
+	}
+}
+
 // offVocabularyGraphJSON：中间那条关系用了词表外的口语说法，其余两条合法。
 const offVocabularyGraphJSON = `{
 	"entities": [
@@ -777,10 +793,10 @@ func TestGraphNormalizesEnglishRelationSynonyms(t *testing.T) {
 	}
 }
 
-// aliasFreeGraphJSON 是一份「promptVersion 已经是 v2、但实体没有 aliases 字段」的记录：
+// aliasFreeGraphJSON 是一份「promptVersion 已经是 v3、但实体没有 aliases 字段」的记录：
 // aliases 是可选字段，缺了必须按空数组处理，绝不能报错。
 const aliasFreeGraphJSON = `{
-	"promptVersion": "v2",
+	"promptVersion": "v3",
 	"docs": {
 		"2209.14540": {
 			"title": "NAF: Neural Attenuation Fields",
@@ -825,6 +841,99 @@ func TestGraphToleratesLegacyRecordWithoutAliases(t *testing.T) {
 	}
 	if edges, _ := graph["edges"].([]any); len(edges) != 1 {
 		t.Fatalf("旧记录里的边应照常展示，实际 %v", graph["edges"])
+	}
+}
+
+func TestGraphMergeUsesTransitiveClosureKindBoundaryAndFrequencyLabel(t *testing.T) {
+	entries := []graphEntityEntry{
+		{DocKey: "a", Entity: graphEntity{Label: "NAF", Kind: "concept", Aliases: []string{"Sparse-view CT"}}},
+		{DocKey: "b", Entity: graphEntity{Label: "Sparse-View CT", Kind: "method", Aliases: []string{"Limited-angle CT"}}},
+		{DocKey: "c", Entity: graphEntity{Label: "Limited-angle CT", Kind: "concept"}},
+		{DocKey: "d", Entity: graphEntity{Label: "Sparse-view CT", Kind: "method"}},
+		{DocKey: "e", Entity: graphEntity{Label: "Sparse-View CT", Kind: "concept"}},
+		{DocKey: "f", Entity: graphEntity{Label: "Sparse-View CT", Kind: "conclusion"}},
+	}
+	nodes, groups := mergeGraphEntities(entries)
+	if len(nodes) != 2 {
+		t.Fatalf("alias chain should form one non-conclusion node plus one conclusion node: %+v", nodes)
+	}
+	for index := 0; index < 5; index++ {
+		if groups[index] != groups[0] {
+			t.Fatalf("transitive alias chain failed to merge entry %d: %v", index, groups)
+		}
+	}
+	if groups[5] == groups[0] {
+		t.Fatalf("conclusion must remain isolated from concepts/methods: %v", groups)
+	}
+	main := nodes[groups[0]]
+	conclusion := nodes[groups[5]]
+	if main.Label != "Sparse-View CT" || main.Kind != "concept" || len(main.Docs) != 5 {
+		t.Fatalf("primary label/kind should reflect frequency and stable kind vote: %+v", main)
+	}
+	if conclusion.Kind != "conclusion" || conclusion.ID == main.ID {
+		t.Fatalf("conclusion should have an isolated, collision-free id: %+v / %+v", main, conclusion)
+	}
+}
+
+func TestGraphMaterialSamplingKeepsHeadMethodAndConclusionPages(t *testing.T) {
+	pages := make([]string, 20)
+	for page := 1; page <= len(pages); page++ {
+		body := strings.Repeat("neutral filler ", 320)
+		switch page {
+		case 1:
+			body = "Abstract HEAD_MARKER\n" + body
+		case 10:
+			body = "Methods\nMETHOD_CORE_MARKER\n" + body
+		case 12:
+			body = "ONLY_MID_PAGE_MARKER\n" + body
+		case 20:
+			body = "Results and Conclusion TAIL_MARKER\n" + body
+		}
+		pages[page-1] = fmt.Sprintf("=== Page %d ===\n%s", page, body)
+	}
+	material, err := selectGraphMaterial(strings.Join(pages, "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(material) > graphMaterialLimit {
+		t.Fatalf("sample exceeded graph input limit: %d bytes", len(material))
+	}
+	for _, marker := range []string{"HEAD_MARKER", "=== Page 10 ===", "METHOD_CORE_MARKER", "TAIL_MARKER", "未提供页码"} {
+		if !strings.Contains(material, marker) {
+			t.Fatalf("sampling dropped required section marker %q", marker)
+		}
+	}
+	if strings.Contains(material, "ONLY_MID_PAGE_MARKER") {
+		t.Fatal("sampling unexpectedly included the low-signal middle page fixture")
+	}
+}
+
+func TestGraphSeedVocabularyUsesGlossaryAndSharedExistingTerms(t *testing.T) {
+	existing := newKnowledgeGraph()
+	existing.Docs["paper-a"] = graphDocExtraction{Entities: []graphEntity{{
+		Label: "Filtered Back Projection", Kind: "method", Aliases: []string{"FBP"},
+	}}}
+	existing.Docs["paper-b"] = graphDocExtraction{Entities: []graphEntity{{
+		Label: "Filtered Back Projection", Kind: "method", Aliases: []string{"FBP"},
+	}}}
+	existing.Docs["current-paper"] = graphDocExtraction{Entities: []graphEntity{{
+		Label: "Current Paper Only", Kind: "method",
+	}}}
+
+	vocabulary := buildGraphSeedVocabulary(existing, "current-paper", []graphSeedTerm{{
+		Label: "稀疏视角 CT", Kind: "glossary", Aliases: []string{"sparse-view CT"}, Priority: 0,
+	}})
+	if len(vocabulary.Glossary) != 1 || vocabulary.Glossary[0].Label != "稀疏视角 CT" {
+		t.Fatalf("canonical glossary term missing: %+v", vocabulary.Glossary)
+	}
+	if len(vocabulary.Existing) != 1 || vocabulary.Existing[0].Label != "Filtered Back Projection" {
+		t.Fatalf("shared existing term missing or current paper leaked into seeds: %+v", vocabulary.Existing)
+	}
+	prompt := graphUserPrompt("A paper", "=== Page 1 ===\nSparse-view CT is evaluated.", vocabulary)
+	for _, required := range []string{"稀疏视角 CT", "Filtered Back Projection", "严禁仅凭词表新增实体或关系"} {
+		if !strings.Contains(prompt, required) {
+			t.Fatalf("seeded prompt missing safety or vocabulary text %q", required)
+		}
 	}
 }
 

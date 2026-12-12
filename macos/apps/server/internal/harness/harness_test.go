@@ -40,6 +40,10 @@ func TestSandboxRejectsTraversalAndSymlinkEscape(t *testing.T) {
 		if _, _, err := ResolveInWorkspace(ws, "escape.txt", false, false); err == nil {
 			t.Fatalf("expected symlink escape to be rejected")
 		}
+		grep := execGrepSearch(ws, `{"pattern":"top-secret","path":"."}`)
+		if grep.IsError || strings.Contains(grep.Output, "top-secret") || !strings.Contains(grep.Output, "未检索到") {
+			t.Fatalf("grep_search leaked a symlink target outside the workspace: %+v", grep)
+		}
 	}
 
 	// 3. Valid read inside workspace
@@ -147,7 +151,17 @@ func TestRunCommandStreamingAndProcessTreeTimeout(t *testing.T) {
 	cmd := "echo harness-ok"
 	args, _ := json.Marshal(map[string]any{"command": cmd, "timeout_sec": 5})
 	var logs []string
-	out := execRunCommand(ctx, ws, broker, "sess-cmd", ModeAuto, "cmd-1", string(args), nil, func(tail string) {
+	approvals := 0
+	approveCommand := func(req ApprovalRequest) {
+		approvals++
+		if req.Category != ApprovalCategoryCommand {
+			t.Errorf("unexpected approval category: %q", req.Category)
+		}
+		if _, err := broker.Resolve(req.ID, true, "once", ""); err != nil {
+			t.Errorf("failed to approve command: %v", err)
+		}
+	}
+	out := execRunCommand(ctx, ws, broker, "sess-cmd", ModeAuto, "cmd-1", string(args), approveCommand, func(tail string) {
 		logs = append(logs, tail)
 	})
 	if out.IsError || !strings.Contains(out.Output, "harness-ok") {
@@ -164,12 +178,84 @@ func TestRunCommandStreamingAndProcessTreeTimeout(t *testing.T) {
 	}
 	longArgs, _ := json.Marshal(map[string]any{"command": longCmd, "timeout_sec": 1})
 	started := time.Now()
-	timeoutOut := execRunCommand(ctx, ws, broker, "sess-cmd", ModeAuto, "cmd-2", string(longArgs), nil, nil)
+	timeoutOut := execRunCommand(ctx, ws, broker, "sess-cmd", ModeAuto, "cmd-2", string(longArgs), approveCommand, nil)
 	if !timeoutOut.IsError || !strings.Contains(timeoutOut.Output, "超时") {
 		t.Fatalf("expected timeout error, got %+v", timeoutOut)
 	}
+	if approvals != 2 {
+		t.Fatalf("expected Auto mode to request approval for both commands, got %d approvals", approvals)
+	}
 	if time.Since(started) > 4*time.Second {
 		t.Fatalf("process tree termination took too long: %s", time.Since(started))
+	}
+}
+
+func TestFilteredCommandEnvironmentRemovesSecrets(t *testing.T) {
+	env := filteredCommandEnvironment([]string{
+		"PATH=/usr/bin",
+		"HOME=/tmp/home",
+		"OPENAI_API_KEY=secret",
+		"AWS_SECRET_ACCESS_KEY=secret",
+		"CBCT_SERVER_TOKEN=secret",
+		"SSH_AUTH_SOCK=/tmp/agent.sock",
+		"NODE_OPTIONS=--require=secret.js",
+	})
+	joined := strings.Join(env, "\n")
+	if !strings.Contains(joined, "PATH=/usr/bin") || !strings.Contains(joined, "HOME=/tmp/home") {
+		t.Fatalf("filtered environment dropped expected runtime variables: %v", env)
+	}
+	for _, secret := range []string{"OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "CBCT_SERVER_TOKEN", "SSH_AUTH_SOCK", "NODE_OPTIONS"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("sensitive environment variable %q was retained: %v", secret, env)
+		}
+	}
+}
+
+func TestCommandApprovalGrantIsNotPersisted(t *testing.T) {
+	ctx := context.Background()
+	sessions := NewSessionStore(nil)
+	sessions.mem["legacy-command-grant"] = SessionRecord{
+		SessionID: "legacy-command-grant",
+		AlwaysAllow: map[string]bool{
+			ApprovalCategoryFileWrite: true,
+			ApprovalCategoryCommand:   true,
+		},
+	}
+	legacy, ok, err := sessions.Load(ctx, "legacy-command-grant")
+	if err != nil || !ok || legacy.AlwaysAllow[ApprovalCategoryCommand] {
+		t.Fatalf("legacy command grant was restored: session=%+v ok=%v err=%v", legacy, ok, err)
+	}
+	if sessions.mem["legacy-command-grant"].AlwaysAllow[ApprovalCategoryCommand] {
+		t.Fatal("legacy command grant was not cleared from the in-memory session")
+	}
+	if err := sessions.Save(ctx, SessionRecord{
+		SessionID: "persist-command-grant",
+		AlwaysAllow: map[string]bool{
+			ApprovalCategoryFileWrite: true,
+			ApprovalCategoryCommand:   true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok, err := sessions.Load(ctx, "persist-command-grant")
+	if err != nil || !ok {
+		t.Fatalf("session load failed: ok=%v err=%v", ok, err)
+	}
+	if loaded.AlwaysAllow[ApprovalCategoryCommand] || !loaded.AlwaysAllow[ApprovalCategoryFileWrite] {
+		t.Fatalf("unexpected persisted approvals: %+v", loaded.AlwaysAllow)
+	}
+	if err := sessions.GrantAlwaysAllow(ctx, "persist-command-grant", ApprovalCategoryCommand); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, _ = sessions.Load(ctx, "persist-command-grant")
+	if loaded.AlwaysAllow[ApprovalCategoryCommand] {
+		t.Fatalf("command approval was persisted after explicit grant: %+v", loaded.AlwaysAllow)
+	}
+
+	broker := NewApprovalBroker()
+	broker.SeedSessionGrants("persist-command-grant", map[string]bool{ApprovalCategoryCommand: true})
+	if broker.IsSessionAllowed("persist-command-grant", ApprovalCategoryCommand) {
+		t.Fatal("persisted command grant was restored into the broker")
 	}
 }
 

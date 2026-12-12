@@ -1,7 +1,7 @@
 /* ==========================================================================
    角色皮肤 — 形象层
-   色板在 tokens.css；这里负责角色原版 PNG、庆祝动效与画布纹理。
-   纹理全部是内联 SVG 图案（奶娃三趾爪印 / 猪猪侠胸前猪鼻），不引入外部图片。
+   色板在 tokens.css；这里负责角色资产、庆祝动效与画布纹理。
+   奶娃主题采用 16-bit 像素风角色与硬边像素控件纹理。
    ========================================================================== */
 
 .rx-char {
@@ -120,13 +120,43 @@
   margin: 0 auto;
 }
 
-/* ---------- 奶娃：奶龙错位水印 ---------- */
+/* ---------- 奶娃：像素风奶龙错位水印与像素控件质感 ---------- */
 :root[data-skin='naiwa'] {
   --skin-texture: url('/skins/naiwa-pattern.png');
   --skin-texture-size: 144px 144px;
 }
 :root[data-skin='naiwa'][data-theme='dark'] {
   --skin-texture: url('/skins/naiwa-pattern-dark.png');
+}
+
+.rx-char__asset[src*='naiwa'],
+.mode-pendant__handle img[src*='naiwa'] {
+  image-rendering: pixelated;
+  filter: drop-shadow(2px 2px 0 rgb(40 28 8 / 0.24));
+}
+
+:root[data-skin='naiwa'] .rx-ctx,
+:root[data-skin='naiwa'] .rx-rail,
+:root[data-skin='naiwa'] .rx-lib-body {
+  image-rendering: pixelated;
+}
+
+:root[data-skin='naiwa'] .rx-card,
+:root[data-skin='naiwa'] .rx-menu,
+:root[data-skin='naiwa'] .rx-dialog {
+  border-width: 2px;
+  border-color: var(--color-line-strong);
+  box-shadow: var(--elev-2);
+}
+
+:root[data-skin='naiwa'] .rx-btn,
+:root[data-skin='naiwa'] .rx-rail-btn[data-active='true'] {
+  box-shadow: var(--elev-1);
+}
+
+:root[data-skin='naiwa'] .rx-btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: none;
 }
 
 /* ---------- 猪猪侠（2008 初代）：胸前黄色猪鼻标志 ---------- */

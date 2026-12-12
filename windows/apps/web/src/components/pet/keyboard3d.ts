@@ -356,25 +356,38 @@ function getKeycapAtlas(
     const ox = col * CELL;
     const oy = row * CELL;
 
-    if (warmHero) {
-      g.fillStyle =
-        item.accent === 'orange' ? '#f7c93e' : item.accent === 'mod' ? '#f3ece0' : '#faf7f0';
+    const isPixelNaiwa = theme === 'naiwa';
+    if (isPixelNaiwa) {
+      g.fillStyle = item.accent === 'orange' ? '#ffd228' : item.accent === 'mod' ? '#f5df9c' : '#fff8e2';
+      g.fillRect(ox, oy, CELL, CELL);
+      g.fillStyle = item.accent === 'orange' ? '#ffe854' : '#ffffff';
+      g.fillRect(ox + PAD, oy + PAD, CELL - PAD * 2, 6);
+      g.fillStyle = item.accent === 'orange' ? '#d48a10' : '#d6bb78';
+      g.fillRect(ox + PAD, oy + CELL - PAD - 6, CELL - PAD * 2, 6);
+      g.strokeStyle = '#3e290c';
+      g.lineWidth = 4;
+      g.strokeRect(ox + PAD + 2, oy + PAD + 2, CELL - PAD * 2 - 4, CELL - PAD * 2 - 4);
     } else {
-      g.fillStyle =
-        item.accent === 'orange' ? '#f2f7f3' : item.accent === 'mod' ? '#edf5ef' : '#ffffff';
-    }
-    g.fillRect(ox, oy, CELL, CELL);
+      if (warmHero) {
+        g.fillStyle =
+          item.accent === 'orange' ? '#f7c93e' : item.accent === 'mod' ? '#f3ece0' : '#faf7f0';
+      } else {
+        g.fillStyle =
+          item.accent === 'orange' ? '#f2f7f3' : item.accent === 'mod' ? '#edf5ef' : '#ffffff';
+      }
+      g.fillRect(ox, oy, CELL, CELL);
 
-    const grad = g.createLinearGradient(0, oy + PAD, 0, oy + CELL - PAD);
-    grad.addColorStop(0, 'rgba(255,255,255,0.38)');
-    grad.addColorStop(
-      1,
-      warmHero
-        ? (item.accent === 'orange' ? 'rgba(176,118,12,0.18)' : 'rgba(165,145,115,0.14)')
-        : 'rgba(130,162,140,0.10)',
-    );
-    g.fillStyle = grad;
-    g.fillRect(ox, oy, CELL, CELL);
+      const grad = g.createLinearGradient(0, oy + PAD, 0, oy + CELL - PAD);
+      grad.addColorStop(0, 'rgba(255,255,255,0.38)');
+      grad.addColorStop(
+        1,
+        warmHero
+          ? (item.accent === 'orange' ? 'rgba(176,118,12,0.18)' : 'rgba(165,145,115,0.14)')
+          : 'rgba(130,162,140,0.10)',
+      );
+      g.fillStyle = grad;
+      g.fillRect(ox, oy, CELL, CELL);
+    }
 
     if (item.label) {
       g.save();
@@ -382,11 +395,15 @@ function getKeycapAtlas(
       if (rotated180) g.rotate(Math.PI);
       const len = item.label.length;
       const fontSize = len >= 4 ? 22 : len === 3 ? 26 : len === 2 ? 32 : 39;
-      g.font = `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
+      g.font = isPixelNaiwa
+        ? `700 ${fontSize}px "JetBrains Mono", "Consolas", monospace`
+        : `700 ${fontSize}px "Segoe UI", system-ui, sans-serif`;
       g.fillStyle =
-        warmHero
-          ? (item.accent === 'orange' ? '#4a2e06' : '#40342a')
-          : '#2d4539';
+        isPixelNaiwa
+          ? '#2a1c08'
+          : warmHero
+            ? (item.accent === 'orange' ? '#4a2e06' : '#40342a')
+            : '#2d4539';
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText(item.label, 0, 1.5);
@@ -414,8 +431,8 @@ function getKeycapAtlas(
 
   const tex = new THREE.CanvasTexture(c);
   tex.generateMipmaps = false;
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = theme === 'naiwa' ? THREE.NearestFilter : THREE.LinearFilter;
+  tex.magFilter = theme === 'naiwa' ? THREE.NearestFilter : THREE.LinearFilter;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   const entry: KeyAtlasData = { tex, rects };

@@ -4,13 +4,22 @@ import type { SkinChoice } from '../../hooks/useTheme';
 export type MascotMood = 'idle' | 'happy';
 
 const SKIN_ASSETS = {
-  naiwa: { src: '/skins/naiwa.png', label: '奶娃', aspect: 792 / 953 },
+  naiwa: { src: '/skins/naiwa.png', label: '像素奶娃', aspect: 792 / 960 },
   ggbond: { src: '/skins/ggbond-2008.png', label: '猪猪侠', aspect: 996 / 1024 },
 } as const;
 
 const CHEER_MS = 2600;
 
-function Spark({ x, y, r, delay }: { x: number; y: number; r: number; delay: string }) {
+function Spark({ x, y, r, delay, pixel }: { x: number; y: number; r: number; delay: string; pixel?: boolean }) {
+  if (pixel) {
+    const u = Math.max(2, Math.round(r * 0.45));
+    return (
+      <g className="rx-char__spark" style={{ animationDelay: delay }}>
+        <rect x={x - u * 0.5} y={y - u * 1.5} width={u} height={u * 3} />
+        <rect x={x - u * 1.5} y={y - u * 0.5} width={u * 3} height={u} />
+      </g>
+    );
+  }
   const k = r * 0.36;
   return (
     <path
@@ -60,9 +69,9 @@ export function SkinMascot({
     >
       <img className="rx-char__asset" src={asset.src} alt="" draggable={false} />
       <svg className="rx-char__sparks" viewBox="0 0 100 100" aria-hidden="true">
-        <Spark x={18} y={24} r={9} delay="0s" />
-        <Spark x={84} y={17} r={6} delay=".25s" />
-        <Spark x={91} y={52} r={5} delay=".5s" />
+        <Spark x={18} y={24} r={9} delay="0s" pixel={skin === 'naiwa'} />
+        <Spark x={84} y={17} r={6} delay=".25s" pixel={skin === 'naiwa'} />
+        <Spark x={91} y={52} r={5} delay=".5s" pixel={skin === 'naiwa'} />
       </svg>
     </span>
   );

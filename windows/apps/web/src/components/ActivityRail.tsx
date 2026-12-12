@@ -41,7 +41,7 @@ const THEME_LABELS: Record<ThemeChoice, string> = {
 
 const SKIN_LABELS: Record<SkinChoice, string> = {
   none: '默认',
-  naiwa: '奶娃',
+  naiwa: '像素奶娃',
   ggbond: '猪猪侠',
 };
 

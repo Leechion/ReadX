@@ -250,7 +250,7 @@ func (s *Server) buildLatexHarnessContext(ctx context.Context, projectID, active
 	return strings.Join(parts, "\n\n")
 }
 
-// handleHarnessApprove resolves a pending Ask-mode file write or command execution.
+// handleHarnessApprove resolves a pending file write or command execution.
 func (s *Server) handleHarnessApprove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "只允许 POST")
@@ -278,10 +278,10 @@ func (s *Server) handleHarnessApprove(w http.ResponseWriter, r *http.Request) {
 		_ = s.harness().Sessions.GrantAlwaysAllow(r.Context(), req.SessionID, req.Category)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"approvalId": id,
-		"approved":   body.Approved,
-		"scope":      scope,
+		"ok":          true,
+		"approvalId":  id,
+		"approved":    body.Approved,
+		"scope":       scope,
 		"alwaysAllow": s.harness().Broker.SessionGrantsSnapshot(req.SessionID),
 	})
 }

@@ -47,6 +47,35 @@ var ignoredDirs = map[string]bool{
 	"__pycache__":  true,
 }
 
+func filteredCommandEnvironment(environ []string) []string {
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || sensitiveCommandEnvironmentKey(key) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+func sensitiveCommandEnvironmentKey(key string) bool {
+	key = strings.ToUpper(key)
+	if strings.HasPrefix(key, "CBCT_") {
+		return true
+	}
+	for _, marker := range []string{
+		"API_KEY", "APIKEY", "ACCESS_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+		"CREDENTIAL", "PRIVATE_KEY", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "OPENAI",
+		"ANTHROPIC", "MINERU", "PADDLE", "WORKBUDDY", "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS",
+	} {
+		if strings.Contains(key, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // ToolSpecs returns JSON Schemas for the 6 core ReadX Harness workspace tools.
 func ToolSpecs() []ai.ToolSpec {
 	return []ai.ToolSpec{
@@ -117,7 +146,7 @@ func ToolSpecs() []ai.ToolSpec {
 		},
 		{
 			Name:        "run_command",
-			Description: "Execute a shell command in workspaceRoot with bounded timeout and process-tree cleanup.",
+			Description: "Execute a shell command in workspaceRoot with bounded timeout and process-tree cleanup. Uses the current user permissions and is not OS-sandboxed by ReadX; approval is required unless granted for the current running session.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -313,7 +342,10 @@ func execGrepSearch(workspaceRoot, argsJSON string) ToolOutcome {
 
 	var hits []string
 	var locs []string
-	rootResolved, _ := ResolveWorkspaceRoot(workspaceRoot)
+	rootResolved, rootErr := ResolveWorkspaceRoot(workspaceRoot)
+	if rootErr != nil {
+		return ToolOutcome{}.toolError(rootErr.Error())
+	}
 
 	scanFile := func(filePath string) {
 		if len(hits) >= MaxGrepMatches {
@@ -325,12 +357,24 @@ func execGrepSearch(workspaceRoot, argsJSON string) ToolOutcome {
 				return
 			}
 		}
-		info, sErr := os.Stat(filePath)
-		if sErr != nil || info.IsDir() || info.Size() > MaxGrepFileBytes {
+		info, sErr := os.Lstat(filePath)
+		if sErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > MaxGrepFileBytes {
 			return
 		}
-		data, rErr := os.ReadFile(filePath)
-		if rErr != nil || bytes.IndexByte(data, 0) >= 0 {
+		if err := ensureWithinRoot(rootResolved, filePath, false); err != nil {
+			return
+		}
+		file, openErr := os.Open(filePath)
+		if openErr != nil {
+			return
+		}
+		defer file.Close()
+		openedInfo, statErr := file.Stat()
+		if statErr != nil || !os.SameFile(info, openedInfo) || !openedInfo.Mode().IsRegular() || openedInfo.Size() > MaxGrepFileBytes {
+			return
+		}
+		data, rErr := io.ReadAll(io.LimitReader(file, MaxGrepFileBytes+1))
+		if rErr != nil || len(data) > MaxGrepFileBytes || bytes.IndexByte(data, 0) >= 0 {
 			return
 		}
 		rel, _ := filepath.Rel(rootResolved, filePath)
@@ -371,6 +415,9 @@ func execGrepSearch(workspaceRoot, argsJSON string) ToolOutcome {
 	} else {
 		_ = filepath.WalkDir(abs, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
+				return nil
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
 				return nil
 			}
 			if d.IsDir() {
@@ -722,9 +769,9 @@ func execRunCommand(
 		return ToolOutcome{}.toolError(err.Error())
 	}
 
-	if mode != ModeAuto && (broker == nil || !broker.IsSessionAllowed(sessionID, ApprovalCategoryCommand)) {
+	if broker == nil || !broker.IsSessionAllowed(sessionID, ApprovalCategoryCommand) {
 		if broker == nil {
-			return ToolOutcome{}.toolError("未配置审批通道，Ask 模式下拒绝静默执行命令")
+			return ToolOutcome{}.toolError("未配置审批通道，拒绝静默执行终端命令")
 		}
 		decision, wErr := broker.Wait(ctx, ApprovalRequest{
 			ToolCallID:    toolCallID,
@@ -766,6 +813,7 @@ func execRunCommand(
 		cmd = exec.CommandContext(runCtx, "sh", "-c", command)
 	}
 	cmd.Dir = rootResolved
+	cmd.Env = filteredCommandEnvironment(os.Environ())
 	proctree.Configure(cmd)
 
 	outBuf := cappedBuffer{

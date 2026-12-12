@@ -908,7 +908,7 @@ export class DesktopPet {
       { label: '墨墨（书房黑猫）', value: 'kuro' },
       { label: '团子（布偶奶猫）', value: 'mochi' },
       { label: '猪猪侠（超人战衣）', value: 'ggbond' },
-      { label: '奶娃（呆萌黄宝）', value: 'naiwa' },
+      { label: '奶娃（像素黄宝）', value: 'naiwa' },
     ];
     const accessoryChoices: Array<{ label: string; value: PetAccessory }> = [
       { label: '墨绿书房领结', value: 'bowtie' },

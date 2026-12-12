@@ -520,6 +520,7 @@
 .harness-mode-toggle button { height:24px; padding:0 8px; border:0; background:transparent; color:var(--color-ink-soft); font:inherit; font-size:11px; cursor:pointer; }
 .harness-mode-toggle button.active { background:var(--color-accent-soft); color:var(--color-accent); font-weight:600; }
 .harness-mode-toggle button:disabled { opacity:.5; cursor:default; }
+.harness-security-note { flex-basis:100%; color:var(--color-ink-faint); font-size:10.5px; line-height:1.45; }
 .harness-path-editor { margin-bottom:6px; }
 .harness-path-editor input { width:100%; height:30px; padding:0 10px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface); color:var(--color-ink); font-family:var(--font-mono); font-size:11.5px; }
 .harness-trace-pill { padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:600; }

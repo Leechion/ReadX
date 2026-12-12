@@ -32,6 +32,7 @@ import { useResearchWorkbench } from './hooks/useResearchWorkbench';
 import { finishFocusSession, focusSeconds, formatFocusClock, isFocusRunning, startFocusSession, toggleFocusSession } from './lib/researchWorkbench';
 import { useLauncherCatalog } from './hooks/useLauncherCatalog';
 import { api } from './api/client';
+import type { GraphIdeaPrefill } from './components/research/ResearchIdeas';
 
 type Screen = ScreenId;
 
@@ -101,6 +102,7 @@ export default function App() {
   const [launcherEnabled, setLauncherEnabled] = useState<boolean>(() => readString(STORAGE_KEYS.launcherWheelEnabled, '1') !== '0');
   const [petSettings, setPetSettings] = useState<PetSettings | null>(null);
   const [libraryView, setLibraryView] = useState<'all' | 'favorite' | 'trash' | 'shelves'>('all');
+  const [graphIdeaPrefill, setGraphIdeaPrefill] = useState<GraphIdeaPrefill | null>(null);
   const [mode, setMode] = useState<WorkspaceMode>(readWorkspaceMode);
   const [curtain, setCurtain] = useState<{ target: WorkspaceMode; phase: 'closing' | 'opening' } | null>(null);
   const changingMode = useRef(false);
@@ -644,8 +646,19 @@ export default function App() {
                 <KnowledgeGraphSection
                   phase={phase}
                   documents={navigationDocuments}
+                  categories={libraryMeta.categories}
+                  metaItems={libraryMeta.items}
                   onBack={() => setScreen('library')}
                   onCite={citeInDocument}
+                  onOpenCompare={(keys) => {
+                    try { localStorage.setItem(STORAGE_KEYS.compareSelection, JSON.stringify(keys.slice(0, 4))); } catch { /* The compare view remains available for manual selection. */ }
+                    setScreen('compare');
+                  }}
+                  onCreateIdea={(draft) => {
+                    setGraphIdeaPrefill(draft);
+                    researchWorkbench.setData((current) => ({ ...current, activeTab: 'ideas' }));
+                    setScreen('research');
+                  }}
                 />
               ) : screen === 'calendar' ? (
                 <ReadingCalendarSection
@@ -664,6 +677,8 @@ export default function App() {
                   onOpenLibrary={() => setScreen('library')}
                   onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
                   launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null}
+                  ideaPrefill={graphIdeaPrefill}
+                  onConsumeIdeaPrefill={() => setGraphIdeaPrefill(null)}
                 />
               ) : screen === 'reproduction' ? (
                 <ReproductionSection

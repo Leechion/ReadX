@@ -43,6 +43,22 @@ func sessionStateKey(id string) string {
 	return "harness.session." + id
 }
 
+func persistedApprovalGrants(grants map[string]bool) map[string]bool {
+	if grants[ApprovalCategoryFileWrite] {
+		return map[string]bool{ApprovalCategoryFileWrite: true}
+	}
+	return nil
+}
+
+func hasTransientApprovalGrant(grants map[string]bool) bool {
+	for category, allowed := range grants {
+		if allowed && category != ApprovalCategoryFileWrite {
+			return true
+		}
+	}
+	return false
+}
+
 // SessionSummary is a lightweight entry in the persisted session index.
 type SessionSummary struct {
 	SessionID      string          `json:"sessionId"`
@@ -56,7 +72,7 @@ type SessionSummary struct {
 	UpdatedAt      string          `json:"updatedAt"`
 }
 
-// SessionRecord persists full multi-turn Harness tool messages & approvals across reloads.
+// SessionRecord persists full multi-turn Harness tool messages and file-write grants across reloads.
 type SessionRecord struct {
 	SessionID      string           `json:"sessionId"`
 	WorkspaceRoot  string           `json:"workspaceRoot"`
@@ -194,15 +210,22 @@ func (s *SessionStore) Load(ctx context.Context, sessionID string) (SessionRecor
 	if s.store == nil {
 		s.mu.Lock()
 		rec, ok := s.mem[id]
+		if ok && hasTransientApprovalGrant(rec.AlwaysAllow) {
+			rec.AlwaysAllow = persistedApprovalGrants(rec.AlwaysAllow)
+			s.mem[id] = cloneSessionRecord(rec)
+		}
 		s.mu.Unlock()
+		rec.AlwaysAllow = persistedApprovalGrants(rec.AlwaysAllow)
 		return cloneSessionRecord(rec), ok, nil
 	}
 	rec, ok, err := appstate.Load[SessionRecord](ctx, s.store, sessionStateKey(id))
 	if err != nil || !ok || rec.SessionID == "" {
 		return SessionRecord{}, false, err
 	}
-	if rec.AlwaysAllow == nil {
-		rec.AlwaysAllow = map[string]bool{}
+	needsMigration := hasTransientApprovalGrant(rec.AlwaysAllow)
+	rec.AlwaysAllow = persistedApprovalGrants(rec.AlwaysAllow)
+	if needsMigration {
+		_ = s.Save(ctx, rec)
 	}
 	return rec, true, nil
 }
@@ -213,6 +236,7 @@ func (s *SessionStore) Save(ctx context.Context, rec SessionRecord) error {
 		return fmt.Errorf("无效的 Harness 会话 ID")
 	}
 	rec.SessionID = id
+	rec.AlwaysAllow = persistedApprovalGrants(rec.AlwaysAllow)
 	rec.Messages = TrimToolMessages(rec.Messages, MaxPersistedMessages)
 	if len(rec.ToolTraces) > 80 {
 		rec.ToolTraces = append([]ToolTraceEvent(nil), rec.ToolTraces[len(rec.ToolTraces)-80:]...)
@@ -266,6 +290,9 @@ func (s *SessionStore) GrantAlwaysAllow(ctx context.Context, sessionID, category
 	if id == "" || strings.TrimSpace(category) == "" {
 		return nil
 	}
+	if category != ApprovalCategoryFileWrite {
+		return nil
+	}
 	if s.store == nil {
 		s.mu.Lock()
 		rec := s.mem[id]
@@ -311,7 +338,7 @@ func (s *SessionStore) List(ctx context.Context) ([]SessionSummary, error) {
 				ProjectID:      rec.ProjectID,
 				PaperKey:       rec.PaperKey,
 				Mode:           rec.Mode,
-				AlwaysAllow:    rec.AlwaysAllow,
+				AlwaysAllow:    persistedApprovalGrants(rec.AlwaysAllow),
 				TurnCount:      rec.TurnCount,
 				UpdatedAt:      rec.UpdatedAt,
 			})
@@ -321,6 +348,9 @@ func (s *SessionStore) List(ctx context.Context) ([]SessionSummary, error) {
 	list, ok, err := appstate.Load[[]SessionSummary](ctx, s.store, harnessSessionsIndexKey)
 	if err != nil || !ok {
 		return []SessionSummary{}, err
+	}
+	for i := range list {
+		list[i].AlwaysAllow = persistedApprovalGrants(list[i].AlwaysAllow)
 	}
 	return list, nil
 }

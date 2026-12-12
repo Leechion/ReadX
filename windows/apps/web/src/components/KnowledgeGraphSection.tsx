@@ -2,13 +2,20 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import type {
   GraphEdge,
   GraphEvidence,
+  GraphBatchJob,
+  GraphOverrides,
   GraphNode,
   GraphPaper,
   KnowledgeGraphResponse,
 } from '../api/client';
 import { api } from '../api/client';
+import type { DocumentSummary } from '@cbct/shared';
+import { downloadBlob } from '../lib/download';
 import type { WorkspacePhase } from '../hooks/useWorkspace';
 import { Graph3DCloud } from './Graph3DCloud';
+import { LibraryChatDialog } from './LibraryChatDialog';
+import type { GraphIdeaPrefill } from './research/ResearchIdeas';
+import { Button } from './ui/Primitives';
 
 /** 三类实体的展示名与配色（配色走既有 token，随主题生效）。 */
 const KIND_META: Record<string, { label: string; tone: string; hex: string }> = {
@@ -18,6 +25,16 @@ const KIND_META: Record<string, { label: string; tone: string; hex: string }> = 
 };
 
 const KIND_ORDER = ['concept', 'method', 'conclusion'] as const;
+const GRAPH_JOB_STORAGE_KEY = 'readx.knowledge-graph.batch-job';
+
+function readGraphJob(): GraphBatchJob | null {
+  try {
+    const raw = localStorage.getItem(GRAPH_JOB_STORAGE_KEY);
+    return raw ? JSON.parse(raw) as GraphBatchJob : null;
+  } catch {
+    return null;
+  }
+}
 
 type ViewId = 'cloud' | 'matrix' | 'network' | 'conclusions' | 'timeline';
 
@@ -39,7 +56,11 @@ interface Props {
   onBack?: () => void;
   /** 点某条关系的原文依据时跳到阅读器对应页（App 里的 cite 通路）。 */
   onCite: (target: { key: string; page: number }) => void;
-  documents: { id: string; key: string; title: string; year?: number | null }[];
+  documents: DocumentSummary[];
+  categories: { name: string }[];
+  metaItems: Record<string, { categories?: string[]; deleted?: boolean }>;
+  onOpenCompare: (keys: string[]) => void;
+  onCreateIdea: (draft: GraphIdeaPrefill) => void;
 }
 
 /**
@@ -58,33 +79,98 @@ interface Props {
  *
  * 硬要求不变：每条关系都有逐字、页锚定的原文依据，点依据回到阅读器对应页。
  */
-export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Props) {
+export function KnowledgeGraphSection({ phase, onBack, onCite, documents, categories, metaItems, onOpenCompare, onCreateIdea }: Props) {
   const [graph, setGraph] = useState<KnowledgeGraphResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [view, setView] = useState<ViewId>('cloud');
   const [kindFilter, setKindFilter] = useState<string>('all');
+  const [shelfCategory, setShelfCategory] = useState('');
+  const [sharedOnly, setSharedOnly] = useState(false);
+  const [selectedRelations, setSelectedRelations] = useState<string[]>([]);
+  const [batchJob, setBatchJob] = useState<GraphBatchJob | null>(readGraphJob);
   const [query, setQuery] = useState('');
   const [selectedEntity, setSelectedEntity] = useState<string | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   const [focusPaper, setFocusPaper] = useState<string | null>(null);
   const [manageOpen, setManageOpen] = useState(false);
+  const [overridesOpen, setOverridesOpen] = useState(false);
+  const [overrides, setOverrides] = useState<GraphOverrides>({ renames: {}, merges: [], hidden: [] });
+  const [overrideSelection, setOverrideSelection] = useState<string[]>([]);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [overrideBusy, setOverrideBusy] = useState(false);
+  const [chatLaunch, setChatLaunch] = useState<{ key: string; keys: string[]; question: string } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    let active = true;
+    void api.graphOverrides().then((value) => { if (active) setOverrides(value); }).catch((cause) => {
+      if (active) setError(cause instanceof Error ? cause.message : String(cause));
+    });
+    return () => { active = false; };
+  }, []);
+
+  const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const result = await api.graph();
+      const result = await api.graph({ category: shelfCategory || undefined }, signal);
       setGraph(result);
       setError(null);
     } catch (cause) {
+      if (signal?.aborted) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     }
-  }, []);
+  }, [shelfCategory]);
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
+
+  useEffect(() => {
+    try {
+      if (batchJob) localStorage.setItem(GRAPH_JOB_STORAGE_KEY, JSON.stringify(batchJob));
+      else localStorage.removeItem(GRAPH_JOB_STORAGE_KEY);
+    } catch {
+      // The task remains usable for this session if browser storage is unavailable.
+    }
+  }, [batchJob]);
+
+  useEffect(() => {
+    const id = batchJob?.id;
+    if (!id || (batchJob.state !== 'queued' && batchJob.state !== 'running')) return;
+    let active = true;
+    let timer = 0;
+    let pollFailures = 0;
+    const poll = async () => {
+      try {
+        const current = await api.graphBatchJob(id);
+        if (!active) return;
+        pollFailures = 0;
+        setBatchJob(current);
+        if (current.state === 'succeeded' || current.state === 'failed' || current.state === 'cancelled') {
+          await load();
+          return;
+        }
+      } catch (cause) {
+        if (active) {
+          setError(cause instanceof Error ? cause.message : String(cause));
+          pollFailures += 1;
+          if (pollFailures >= 5) {
+            setBatchJob((current) => current?.id === id ? { ...current, state: 'failed', error: '连续 5 次无法读取任务状态；可重新创建抽取任务。' } : current);
+            return;
+          }
+        }
+      }
+      if (active) timer = window.setTimeout(() => void poll(), 1200);
+    };
+    timer = window.setTimeout(() => void poll(), 500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [batchJob?.id, batchJob?.state, load]);
 
   // Esc 收起详情面板：找东西的时候不必再去够那个小 ×。
   useEffect(() => {
@@ -101,6 +187,10 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
   const nodes = graph?.nodes ?? [];
   const edges = graph?.edges ?? [];
   const papers = graph?.papers ?? [];
+  const scopedDocuments = useMemo(
+    () => documents.filter((doc) => !metaItems[doc.key]?.deleted && (!shelfCategory || metaItems[doc.key]?.categories?.includes(shelfCategory))),
+    [documents, metaItems, shelfCategory],
+  );
 
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
   const titleByKey = useMemo(
@@ -108,22 +198,27 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
     [documents, papers],
   );
   const extractedKeys = useMemo(() => new Set(papers.map((paper) => paper.key)), [papers]);
-  const pending = documents.filter((doc) => !extractedKeys.has(doc.key));
+  const pendingKeys = new Set(graph?.pendingKeys ?? []);
+  const pending = scopedDocuments.filter((doc) => pendingKeys.has(doc.key) && !extractedKeys.has(doc.key));
 
   const filteredNodes = useMemo(
     () =>
       nodes.filter(
         (node) =>
+          !node.hidden &&
           (kindFilter === 'all' || node.kind === kindFilter) &&
+          (!sharedOnly || node.docs.length > 1) &&
           matchesQuery(node.label, node.aliases, query),
       ),
-    [nodes, kindFilter, query],
+    [nodes, kindFilter, query, sharedOnly],
   );
 
   const filteredIds = useMemo(() => new Set(filteredNodes.map((node) => node.id)), [filteredNodes]);
   const filteredEdges = useMemo(
-    () => edges.filter((edge) => filteredIds.has(edge.from) && filteredIds.has(edge.to)),
-    [edges, filteredIds],
+    () => edges.filter((edge) =>
+      filteredIds.has(edge.from) && filteredIds.has(edge.to) &&
+      (!selectedRelations.length || selectedRelations.includes(edge.label))),
+    [edges, filteredIds, selectedRelations],
   );
 
   // 跨文献＝同一实体出现在多篇；这是整个视图要回答的第一等问题。
@@ -150,12 +245,12 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
 
   const relationsOf = useCallback(
     (entityId: string, paperKey: string | null) =>
-      edges.filter(
+      filteredEdges.filter(
         (edge) =>
           (edge.from === entityId || edge.to === entityId) &&
           (!paperKey || edge.docs.includes(paperKey)),
       ),
-    [edges],
+    [filteredEdges],
   );
 
   const extract = async (key: string, force: boolean) => {
@@ -193,6 +288,177 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
     }
   };
 
+  const startBatch = async (keys: string[], force = false) => {
+    if (batchJob && (batchJob.state === 'queued' || batchJob.state === 'running')) return;
+    setError(null);
+    setNotice('正在创建批量抽取任务…');
+    try {
+      const job = await api.graphExtractBatch({
+        keys: keys.length ? keys : undefined,
+        category: keys.length ? undefined : shelfCategory || undefined,
+        force,
+      });
+      setBatchJob(job);
+      setNotice('批量抽取已进入后台队列，可关闭面板继续使用图谱。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const cancelBatch = async () => {
+    if (!batchJob) return;
+    try {
+      setBatchJob(await api.graphBatchCancel(batchJob.id));
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const saveOverrides = async (next: GraphOverrides) => {
+    setOverrideBusy(true);
+    setError(null);
+    try {
+      const saved = await api.saveGraphOverrides(next);
+      setOverrides(saved);
+      setOverrideSelection([]);
+      setRenameDraft('');
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setOverrideBusy(false);
+    }
+  };
+
+  const renameSelected = () => {
+    const node = nodes.find((item) => item.id === overrideSelection[0]);
+    const target = renameDraft.trim();
+    if (!node || overrideSelection.length !== 1 || !target) return;
+    void saveOverrides({ ...overrides, renames: { ...overrides.renames, [node.label]: target } });
+  };
+
+  const mergeSelected = () => {
+    const selected = nodes.filter((node) => overrideSelection.includes(node.id));
+    if (selected.length < 2 || selected.some((node) => (node.kind === 'conclusion') !== (selected[0]?.kind === 'conclusion'))) return;
+    void saveOverrides({ ...overrides, merges: [...overrides.merges, selected.map((node) => node.label)] });
+  };
+
+  const setSelectedHidden = (hidden: boolean) => {
+    const selected = nodes.filter((node) => overrideSelection.includes(node.id));
+    if (!selected.length) return;
+    const selectedLabels = new Set(selected.flatMap((node) => [node.label, ...(node.aliases ?? [])].map((label) => label.toLowerCase())));
+    const current = overrides.hidden.filter((label) => !selectedLabels.has(label.toLowerCase()));
+    const next = hidden ? [...current, ...selected.map((node) => node.label)] : current;
+    void saveOverrides({ ...overrides, hidden: next });
+  };
+
+  const askAboutEntity = (node: GraphNode) => {
+    const firstHop = new Set([node.id]);
+    const contextEdges = new Map<string, GraphEdge>();
+    for (let depth = 0; depth < 2; depth += 1) {
+      const additions = new Set<string>();
+      for (const edge of edges) {
+        if (firstHop.has(edge.from) || firstHop.has(edge.to)) {
+          contextEdges.set(edge.id, edge);
+          additions.add(edge.from);
+          additions.add(edge.to);
+        }
+      }
+      additions.forEach((id) => firstHop.add(id));
+    }
+    const relevantEdges = [...contextEdges.values()].slice(0, 16);
+    const keys = [...new Set([
+      ...[...firstHop].flatMap((id) => nodeById.get(id)?.docs ?? []),
+      ...relevantEdges.flatMap((edge) => edge.docs),
+    ])].filter((key) => documents.some((doc) => doc.key === key && !metaItems[key]?.deleted)).slice(0, 6);
+    const selectedDocumentIDs = keys.flatMap((key) => {
+      const document = documents.find((item) => item.key === key);
+      return document ? [document.id] : [];
+    });
+    const title = (key: string) => titleByKey.get(key) ?? key;
+    const evidenceLines = relevantEdges.flatMap((edge) => edge.evidence.slice(0, 2).map((item) =>
+      `- ${nodeById.get(edge.from)?.label ?? edge.from} —${edge.label}→ ${nodeById.get(edge.to)?.label ?? edge.to}：${item.excerpt} [${title(item.paperKey)} · p.${item.page}]`,
+    )).slice(0, 12);
+    const question = `请围绕知识图谱实体「${node.label}」梳理其与相邻概念、方法和结论的关系，并指出证据支持到什么程度。以下图谱线索来自逐字核验过的论文摘录，请优先回到所选论文原文核验，不要把线索当成额外事实：\n${evidenceLines.join('\n') || '当前没有可附带的关系证据。'}\n回答中的关键判断请引用论文与页码。`;
+    setChatLaunch({ key: `${node.id}-${Date.now()}`, keys: selectedDocumentIDs, question });
+  };
+
+  const draftIdeaFromEntity = (node: GraphNode) => {
+    const evidence = relationsOf(node.id, null).flatMap((edge) => edge.evidence.map((item) => ({
+      paperKey: item.paperKey,
+      paperTitle: item.paperTitle,
+      origin: '论文原文' as const,
+      page: item.page,
+      excerpt: item.excerpt,
+    }))).slice(0, 8);
+    onCreateIdea({
+      question: `如何进一步研究「${node.label}」？`,
+      observation: `由知识图谱中的「${node.label}」及其相邻关系生成的研究线索；请结合原文补充观察。`,
+      hypothesis: '',
+      method: '',
+      experiment: '',
+      evidence,
+    });
+  };
+
+  const draftIdeaFromGap = (method: GraphNode, concept: GraphNode) => {
+    const evidence = [...relationsOf(method.id, null), ...relationsOf(concept.id, null)].flatMap((edge) => edge.evidence.map((item) => ({
+      paperKey: item.paperKey,
+      paperTitle: item.paperTitle,
+      origin: '论文原文' as const,
+      page: item.page,
+      excerpt: item.excerpt,
+    }))).filter((item, index, all) => all.findIndex((other) => other.paperKey === item.paperKey && other.page === item.page && other.excerpt === item.excerpt) === index).slice(0, 8);
+    onCreateIdea({
+      question: `能否将「${method.label}」用于「${concept.label}」？`,
+      observation: `当前图谱中「${method.label}」与「${concept.label}」没有直接证据连线。这只说明当前抽取范围未找到关联，不代表论文证明二者不可行。`,
+      hypothesis: '',
+      method: '',
+      experiment: '',
+      evidence,
+    });
+  };
+
+  const exportSubgraph = (format: 'markdown' | 'mermaid') => {
+    const nodeLabel = new Map(filteredNodes.map((node) => [node.id, node.label]));
+    let content = '';
+    if (format === 'markdown') {
+      content = `# 知识图谱子图${shelfCategory ? `：${shelfCategory}` : ''}\n\n` +
+        `节点 ${filteredNodes.length} 个，关系 ${filteredEdges.length} 条。\n\n` +
+        `## 实体\n${filteredNodes.map((node) => `- ${node.label}（${KIND_META[node.kind]?.label ?? node.kind}；${node.docs.map((key) => titleByKey.get(key) ?? key).join('、')}）`).join('\n')}\n\n` +
+        `## 有证据的关系\n${filteredEdges.map((edge) => {
+          const citations = edge.evidence.map((item) => `[${titleByKey.get(item.paperKey) ?? item.paperTitle}, p.${item.page}]`).join(' ');
+          return `- ${nodeLabel.get(edge.from) ?? edge.from} —${edge.label}→ ${nodeLabel.get(edge.to) ?? edge.to} ${citations}`;
+        }).join('\n')}\n`;
+    } else {
+      const safe = (value: string) => value.replaceAll('"', '\\"').replaceAll('\n', ' ');
+      const mermaidID = new Map(filteredNodes.map((node, index) => [node.id, `n${index + 1}`]));
+      content = `flowchart LR\n${filteredNodes.map((node) => `  ${mermaidID.get(node.id)}["${safe(node.label)}"]`).join('\n')}\n` +
+        filteredEdges.map((edge) => `  ${mermaidID.get(edge.from)} -->|${safe(edge.label)}| ${mermaidID.get(edge.to)}`).join('\n');
+    }
+    downloadBlob(new Blob([content], { type: 'text/plain;charset=utf-8' }), format === 'markdown' ? 'ReadX-knowledge-graph.md' : 'ReadX-knowledge-graph.mmd');
+  };
+
+  const copySubgraphMarkdown = async () => {
+    const labels = new Map(filteredNodes.map((node) => [node.id, node.label]));
+    const lines = filteredEdges.map((edge) => {
+      const citations = edge.evidence.map((item) => `[${titleByKey.get(item.paperKey) ?? item.paperTitle}, p.${item.page}]`).join(' ');
+      return `- ${labels.get(edge.from) ?? edge.from} —${edge.label}→ ${labels.get(edge.to) ?? edge.to} ${citations}`;
+    });
+    const content = `# 知识图谱综述提纲${shelfCategory ? `：${shelfCategory}` : ''}\n\n` +
+      `当前筛选包含 ${filteredNodes.length} 个实体、${filteredEdges.length} 条有证据的关系。\n\n` +
+      `## 实体\n${filteredNodes.map((node) => `- ${node.label}（${KIND_META[node.kind]?.label ?? node.kind}）`).join('\n')}\n\n` +
+      `## 证据关系\n${lines.join('\n')}\n`;
+    try {
+      await navigator.clipboard.writeText(content);
+      setNotice('已复制带论文与页码依据的 Markdown 提纲，可粘贴到 LaTeX Studio。');
+      setError(null);
+    } catch {
+      setError('复制失败，请使用「导出 Markdown」下载文件。');
+    }
+  };
+
   const pickEntity = (entityId: string, paperKey: string | null) => {
     setSelectedEntity(entityId);
     setSelectedEdge(null);
@@ -208,7 +474,7 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
   const filterMatchedNothing = hasGraph && filteredNodes.length === 0;
 
   return (
-    <div className={`graph-section${view === 'cloud' && hasGraph && !filterMatchedNothing && !manageOpen ? ' cloud-fullbleed' : ''}`}>
+    <div className={`graph-section${view === 'cloud' && hasGraph && !filterMatchedNothing && !manageOpen && !overridesOpen ? ' cloud-fullbleed' : ''}`}>
       <header className="graph-toolbar">
         <div className="graph-toolbar-row">
           {onBack ? (
@@ -219,15 +485,22 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
           <h1 className="text-[15px] font-medium">知识图谱</h1>
           <span className="text-[11px] text-ink-faint" title="跨文献实体＝同一概念/方法被多篇论文提到">
             {graph
-              ? `${papers.length}/${graph.totalDocuments} 篇已抽取 · ${nodes.length} 节点 · 跨文献实体 ${sharedNodes.length}`
+              ? `${papers.length}/${graph.totalDocuments} 篇已抽取${shelfCategory ? ` · ${shelfCategory}` : ''} · ${nodes.length} 节点 · 跨文献实体 ${sharedNodes.length}`
               : '加载中…'}
           </span>
           <button
             type="button"
             className={`graph-chip ml-auto${manageOpen ? ' active' : ''}`}
-            onClick={() => setManageOpen((value) => !value)}
+            onClick={() => { setManageOpen((value) => !value); setOverridesOpen(false); }}
           >
             抽取管理{pending.length ? ` (${pending.length})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`graph-chip${overridesOpen ? ' active' : ''}`}
+            onClick={() => { setOverridesOpen((value) => !value); setManageOpen(false); }}
+          >
+            图谱整理
           </button>
         </div>
 
@@ -275,6 +548,52 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
               </button>
             ))}
           </span>
+          <select
+            className="graph-scope-select"
+            value={shelfCategory}
+            onChange={(event) => {
+              setShelfCategory(event.target.value);
+              setSelectedEntity(null);
+              setSelectedEdge(null);
+              setFocusPaper(null);
+            }}
+            aria-label="按书架筛选图谱"
+          >
+            <option value="">全部书架</option>
+            {categories.map((category) => <option key={category.name} value={category.name}>{category.name}</option>)}
+          </select>
+          <button
+            type="button"
+            className={`graph-chip${sharedOnly ? ' active' : ''}`}
+            aria-pressed={sharedOnly}
+            onClick={() => setSharedOnly((value) => !value)}
+            title="隐藏只在一篇论文中出现的实体"
+          >
+            仅看跨文献共享
+          </button>
+          <details className="graph-relation-filter">
+            <summary>关系动词{selectedRelations.length ? ` · ${selectedRelations.length}` : ''}</summary>
+            <div className="graph-relation-filter-menu">
+              <button type="button" onClick={() => setSelectedRelations([])}>显示全部</button>
+              {[...new Set(edges.map((edge) => edge.label))].sort((a, b) => a.localeCompare(b, 'zh')).map((label) => (
+                <label key={label}>
+                  <input
+                    type="checkbox"
+                    checked={selectedRelations.includes(label)}
+                    onChange={(event) => setSelectedRelations((current) =>
+                      event.target.checked ? [...current, label] : current.filter((item) => item !== label),
+                    )}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          </details>
+          <div className="graph-export-actions">
+            <button type="button" className="graph-chip" onClick={() => void copySubgraphMarkdown()}>复制综述提纲</button>
+            <button type="button" className="graph-chip" onClick={() => exportSubgraph('markdown')}>导出 Markdown</button>
+            <button type="button" className="graph-chip" onClick={() => exportSubgraph('mermaid')}>导出 Mermaid</button>
+          </div>
         </div>
       </header>
 
@@ -286,10 +605,51 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
           pending={pending}
           papers={papers}
           busyKey={busyKey}
+          batchJob={batchJob}
           onExtract={extract}
+          onBatch={() => void startBatch(pending.map((doc) => doc.key))}
+          onCancelBatch={() => void cancelBatch()}
           onRemove={remove}
           onClose={() => setManageOpen(false)}
         />
+      ) : null}
+
+      {overridesOpen ? (
+        <section className="graph-overrides-panel" aria-label="图谱人工整理">
+          <div className="graph-overrides-heading">
+            <div>
+              <strong>图谱人工整理</strong>
+              <span>重命名、合并和隐藏规则独立保存，重新抽取不会覆盖。</span>
+            </div>
+            <button type="button" className="graph-close" onClick={() => setOverridesOpen(false)} aria-label="关闭图谱整理">×</button>
+          </div>
+          <div className="graph-overrides-actions">
+            {overrideSelection.length === 1 ? (
+              <>
+                <input value={renameDraft} onChange={(event) => setRenameDraft(event.target.value)} placeholder="输入规范名称" aria-label="实体规范名称" />
+                <Button size="sm" variant="secondary" disabled={overrideBusy || !renameDraft.trim()} onClick={renameSelected}>重命名</Button>
+              </>
+            ) : null}
+            <Button size="sm" variant="secondary" disabled={overrideBusy || overrideSelection.length < 2 || nodes.filter((node) => overrideSelection.includes(node.id)).some((node) => (node.kind === 'conclusion') !== (nodes.find((item) => item.id === overrideSelection[0])?.kind === 'conclusion'))} onClick={mergeSelected}>合并所选</Button>
+            <Button size="sm" variant="secondary" disabled={overrideBusy || !overrideSelection.length} onClick={() => setSelectedHidden(true)}>隐藏所选</Button>
+            <Button size="sm" variant="secondary" disabled={overrideBusy || !overrideSelection.length} onClick={() => setSelectedHidden(false)}>取消隐藏</Button>
+            {overrideBusy ? <span role="status">正在保存…</span> : null}
+          </div>
+          <div className="graph-overrides-list">
+            {nodes.map((node) => (
+              <label key={node.id} className={node.hidden ? 'is-hidden' : ''}>
+                <input
+                  type="checkbox"
+                  checked={overrideSelection.includes(node.id)}
+                  onChange={(event) => setOverrideSelection((current) => event.target.checked ? [...current, node.id] : current.filter((id) => id !== node.id))}
+                />
+                <span>{node.label}</span>
+                <small>{KIND_META[node.kind]?.label ?? node.kind} · {node.docs.length} 篇{node.hidden ? ' · 已隐藏' : ''}</small>
+              </label>
+            ))}
+            {!nodes.length ? <p>当前书架还没有可整理的实体。</p> : null}
+          </div>
+        </section>
       ) : null}
 
       <div className={`graph-body${selectedEntity || selectedEdge || focusPaper ? '' : ' bare'}`}>
@@ -305,7 +665,9 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
               当前筛选下没有匹配的实体
               {query.trim() ? `（关键词「${query.trim()}」）` : ''}
               {kindFilter !== 'all' ? `（类型：${KIND_META[kindFilter]?.label ?? kindFilter}）` : ''}
-              ：清空搜索或切回「全部」即可看到完整图谱。
+              {sharedOnly ? '（仅看共享）' : ''}
+              {selectedRelations.length ? '（关系动词已筛选）' : ''}
+              ：清空搜索、关系筛选和共享筛选即可看到完整图谱。
             </p>
           ) : view === 'cloud' ? (
             <Graph3DCloud
@@ -357,6 +719,7 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
               nodes={filteredNodes}
               edges={filteredEdges}
               titleByKey={titleByKey}
+              onCreateGapIdea={draftIdeaFromGap}
               onPick={pickEntity}
               onPickEdge={(edgeId) => {
                 setSelectedEdge(edgeId);
@@ -366,7 +729,7 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
           ) : (
             <ConclusionsView
               nodes={filteredNodes.filter((node) => node.kind === 'conclusion')}
-              edges={edges}
+              edges={filteredEdges}
               nodeById={nodeById}
               titleByKey={titleByKey}
               onPick={pickEntity}
@@ -399,6 +762,10 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
                 setSelectedEdge(edgeId);
                 setSelectedEntity(null);
               }}
+              onPickEntity={(entityId) => pickEntity(entityId, focusPaper)}
+              onAsk={(node) => askAboutEntity(node)}
+              onCompare={(node) => onOpenCompare(node.docs.slice(0, 4))}
+              onCreateIdea={(node) => draftIdeaFromEntity(node)}
               onCite={onCite}
               onClose={() => {
                 setSelectedEntity(null);
@@ -418,6 +785,19 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents }: Prop
           </aside>
         ) : null}
       </div>
+      {chatLaunch ? (
+        <LibraryChatDialog
+          key={chatLaunch.key}
+          open
+          documents={documents.filter((doc) => !metaItems[doc.key]?.deleted)}
+          categories={categories.map((category) => category.name)}
+          activeCategory=""
+          initialKeys={chatLaunch.keys}
+          initialQuestion={chatLaunch.question}
+          onClose={() => setChatLaunch(null)}
+          onOpenAtPage={(key, page) => onCite({ key, page })}
+        />
+      ) : null}
     </div>
   );
 }
@@ -606,7 +986,8 @@ function useBandLayout(
     total: 0,
   });
 
-  const signature = bands.map((band) => `${band.key}:${band.nodes.length}`).join('|') + `#${edges.length}`;
+  const signature = bands.map((band) => `${band.key}:${band.nodes.map((node) => node.id).join(',')}`).join('|') +
+    `#${edges.map((edge) => `${edge.from}>${edge.to}`).join(',')}`;
 
   useEffect(() => {
     let raf = 0;
@@ -642,6 +1023,11 @@ function useBandLayout(
       });
     });
 
+    const bandOf = new Map<string, number>();
+    const membersByBand = bands.map(() => [] as number[]);
+    bands.forEach((band, bandIndex) => band.nodes.forEach((node) => bandOf.set(node.id, bandIndex)));
+    local.forEach((item, index) => membersByBand[bandOf.get(item.id) ?? 0]?.push(index));
+
     // 只把带内边当作弹簧；跨带的边用曲线表达，不参与受力，
     // 否则两篇的节点会被互相拖拽、簇就散了。
     const springs: [number, number][] = [];
@@ -649,36 +1035,39 @@ function useBandLayout(
       const a = index.get(edge.from);
       const b = index.get(edge.to);
       if (a == null || b == null || a === b) continue;
-      const bandA = bands.findIndex((band) => band.nodes.some((node) => node.id === edge.from));
-      const bandB = bands.findIndex((band) => band.nodes.some((node) => node.id === edge.to));
+      const bandA = bandOf.get(edge.from);
+      const bandB = bandOf.get(edge.to);
       if (bandA === bandB) springs.push([a, b]);
     }
 
-    const bandOf = new Map<string, number>();
-    bands.forEach((band, bandIndex) => band.nodes.forEach((node) => bandOf.set(node.id, bandIndex)));
-
     let step = 0;
     const iterate = () => {
-      for (let i = 0; i < local.length; i += 1) {
-        const a = local[i];
-        if (!a) continue;
+      for (const members of membersByBand) {
+        for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
+          const i = members[memberIndex];
+          const a = i == null ? undefined : local[i];
+          if (!a || i == null) continue;
+          for (let otherIndex = memberIndex + 1; otherIndex < members.length; otherIndex += 1) {
+            const j = members[otherIndex];
+            const b = j == null ? undefined : local[j];
+            if (!b) continue;
+            const dx = a.x - b.x;
+            const dy = a.y - b.y;
+            const dist = Math.hypot(dx, dy) || 0.01;
+            const repulsion = 3600 / (dist * dist);
+            const fx = (dx / dist) * repulsion;
+            const fy = (dy / dist) * repulsion;
+            a.vx += fx;
+            a.vy += fy;
+            b.vx -= fx;
+            b.vy -= fy;
+          }
+        }
+      }
+      for (const a of local) {
         const bandA = bandOf.get(a.id) ?? 0;
         const height = heights[bandA] ?? BAND_MIN;
         const bandTop = bandTops.get(bands[bandA]?.key ?? '') ?? 0;
-        for (let j = i + 1; j < local.length; j += 1) {
-          const b = local[j];
-          if (!b) continue;
-          const dx = a.x - b.x;
-          const dy = a.y - b.y;
-          const dist = Math.hypot(dx, dy) || 0.01;
-          const repulsion = 3600 / (dist * dist);
-          const fx = (dx / dist) * repulsion;
-          const fy = (dy / dist) * repulsion;
-          a.vx += fx;
-          a.vy += fy;
-          b.vx -= fx;
-          b.vy -= fy;
-        }
         // 带内重力：把节点压在各自条带的水平中线上。
         const midY = bandTop + height / 2;
         a.vy += (midY - a.y) * 0.06;
@@ -759,6 +1148,13 @@ function NetworkView({
     return list;
   }, [sharedNodes, paperGroups]);
 
+  const bandOf = useMemo(() => {
+    const map = new Map<string, number>();
+    bands.forEach((band, index) => band.nodes.forEach((node) => map.set(node.id, index)));
+    return map;
+  }, [bands]);
+  const bandIndexByKey = useMemo(() => new Map(bands.map((band, index) => [band.key, index])), [bands]);
+
   const { placements, bandTops, heights, total } = useBandLayout(
     bands.map((band) => ({ key: band.key, nodes: band.nodes })),
     edges,
@@ -799,7 +1195,7 @@ function NetworkView({
 
         {bands.map((band) => {
           const top = bandTops.get(band.key) ?? 0;
-          const height = heights[bands.findIndex((item) => item.key === band.key)] ?? BAND_MIN;
+          const height = heights[bandIndexByKey.get(band.key) ?? -1] ?? BAND_MIN;
           return (
             <g key={band.key}>
               <rect
@@ -822,8 +1218,8 @@ function NetworkView({
           const a = placements.get(edge.from);
           const b = placements.get(edge.to);
           if (!a || !b) return null;
-          const bandA = bands.findIndex((band) => band.nodes.some((node) => node.id === edge.from));
-          const bandB = bands.findIndex((band) => band.nodes.some((node) => node.id === edge.to));
+          const bandA = bandOf.get(edge.from) ?? -1;
+          const bandB = bandOf.get(edge.to) ?? -1;
           const cross = bandA !== bandB;
           const midY = (a.y + b.y) / 2;
           const d = cross
@@ -956,6 +1352,7 @@ function TimelineAndGapsView({
   nodes,
   edges,
   titleByKey,
+  onCreateGapIdea,
   onPick,
   onPickEdge,
 }: {
@@ -964,6 +1361,7 @@ function TimelineAndGapsView({
   nodes: GraphNode[];
   edges: GraphEdge[];
   titleByKey: Map<string, string>;
+  onCreateGapIdea: (method: GraphNode, concept: GraphNode) => void;
   onPick: (id: string, paperKey: string | null) => void;
   onPickEdge: (edgeId: string) => void;
 }) {
@@ -1092,7 +1490,9 @@ function TimelineAndGapsView({
                       if (!hits.length) {
                         return (
                           <td key={concept.id} className="graph-gap-empty">
-                            未连接
+                            <button type="button" onClick={() => onCreateGapIdea(method, concept)} title="把这一未连接组合转为研究想法">
+                              未连接 · 转为想法
+                            </button>
                           </td>
                         );
                       }
@@ -1130,6 +1530,10 @@ function EntityDetail({
   titleByKey,
   onClearPaper,
   onPickEdge,
+  onPickEntity,
+  onAsk,
+  onCompare,
+  onCreateIdea,
   onCite,
   onClose,
 }: {
@@ -1142,6 +1546,10 @@ function EntityDetail({
   titleByKey: Map<string, string>;
   onClearPaper: () => void;
   onPickEdge: (edgeId: string) => void;
+  onPickEntity: (entityId: string) => void;
+  onAsk: (node: GraphNode) => void;
+  onCompare: (node: GraphNode) => void;
+  onCreateIdea: (node: GraphNode) => void;
   onCite: (target: { key: string; page: number }) => void;
   onClose: () => void;
 }) {
@@ -1173,6 +1581,11 @@ function EntityDetail({
         出现在 {node.docs.length} 篇：
         {node.docs.map((key) => shortLabel(titleByKey.get(key) ?? key, 24)).join('、')}
       </p>
+      <div className="graph-detail-actions">
+        <Button size="sm" variant="secondary" onClick={() => onAsk(node)}>以此子图追问 AI</Button>
+        {node.docs.length >= 2 ? <Button size="sm" variant="secondary" onClick={() => onCompare(node)}>对照这 {Math.min(node.docs.length, 4)} 篇论文</Button> : null}
+        <Button size="sm" variant="secondary" onClick={() => onCreateIdea(node)}>转为研究想法</Button>
+      </div>
 
       {focusPaper ? (
         <p className="graph-focus">
@@ -1194,20 +1607,29 @@ function EntityDetail({
             const outgoing = edge.from === node.id;
             return (
               <li key={edge.id}>
-                <button
-                  type="button"
-                  className="graph-relation-head"
-                  onClick={() => onPickEdge(edge.id)}
-                  title="看这条关系的全部原文依据"
-                >
-                  <span className={`graph-dot ${KIND_META[other?.kind ?? '']?.tone ?? ''}`} />
-                  <span className="graph-relation-text">
-                    {outgoing ? '' : '被 '}
-                    {other?.label ?? otherId}
-                    {outgoing ? ` ${edge.label} →` : ` ${edge.label} → 本实体`}
-                  </span>
-                  <span className="graph-evidence-count">{edge.evidence.length} 条依据</span>
-                </button>
+                <div className="graph-relation-head">
+                  <button
+                    type="button"
+                    className="graph-relation-neighbor"
+                    onClick={() => onPickEntity(otherId)}
+                    title={`聚焦 ${other?.label ?? otherId}`}
+                  >
+                    <span className={`graph-dot ${KIND_META[other?.kind ?? '']?.tone ?? ''}`} />
+                    <span className="graph-relation-text">
+                      {outgoing
+                        ? `${node.label} —${edge.label}→ ${other?.label ?? otherId}`
+                        : `${other?.label ?? otherId} —${edge.label}→ ${node.label}`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="graph-evidence-count graph-relation-evidence"
+                    onClick={() => onPickEdge(edge.id)}
+                    title="看这条关系的全部原文依据"
+                  >
+                    {edge.evidence.length} 条依据
+                  </button>
+                </div>
                 <EvidenceList evidence={edge.evidence} onCite={onCite} compact />
               </li>
             );
@@ -1347,14 +1769,20 @@ function PapersPanel({
   pending,
   papers,
   busyKey,
+  batchJob,
   onExtract,
+  onBatch,
+  onCancelBatch,
   onRemove,
   onClose,
 }: {
   pending: { key: string; title: string }[];
   papers: GraphPaper[];
   busyKey: string | null;
+  batchJob: GraphBatchJob | null;
   onExtract: (key: string, force: boolean) => Promise<void>;
+  onBatch: () => void;
+  onCancelBatch: () => void;
   onRemove: (key: string) => Promise<void>;
   onClose: () => void;
 }) {
@@ -1369,6 +1797,29 @@ function PapersPanel({
       <div className="graph-papers-cols">
         <div>
           <p className="graph-section-label">未抽取 {pending.length}</p>
+          {pending.length ? (
+            <button
+              type="button"
+              className="graph-chip graph-batch-start"
+              disabled={Boolean(batchJob && (batchJob.state === 'queued' || batchJob.state === 'running'))}
+              onClick={onBatch}
+            >
+              批量抽取当前范围未抽取论文（{pending.length}）
+            </button>
+          ) : null}
+          {batchJob ? (
+            <div className="graph-batch-status" role="status">
+              <strong>{batchJob.state === 'queued' ? '排队中' : batchJob.state === 'running' ? '批量抽取中' : batchJob.state === 'succeeded' ? '批量抽取完成' : batchJob.state === 'cancelled' ? '批量任务已取消' : '部分抽取失败'}</strong>
+              <span>{batchJob.progress || batchJob.error || ''}</span>
+              {batchJob.state === 'queued' || batchJob.state === 'running' ? (
+                <>
+                  <div className="graph-batch-progress"><i style={{ width: `${batchJob.percent ?? 0}%` }} /></div>
+                  <button type="button" className="graph-chip" onClick={onCancelBatch}>取消队列</button>
+                </>
+              ) : null}
+              {batchJob.error ? <small>{batchJob.error}</small> : null}
+            </div>
+          ) : null}
           {pending.length ? (
             <ul className="graph-pending-list">
               {pending.map((doc) => (

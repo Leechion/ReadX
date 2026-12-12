@@ -3,7 +3,7 @@ import { Icon } from './ui/Icon';
 
 /**
  * 行内 Diff / 终端命令审批卡（复用 ReadX chat-edit-card 视觉规范）。
- * Ask 模式下在写盘或执行命令前挂起等待批准；附带「撤销上次修改」快捷按钮。
+ * 写盘或执行命令前挂起等待批准；附带「撤销上次修改」快捷按钮。
  */
 export function HarnessApprovalCard({
   approval,
@@ -24,7 +24,7 @@ export function HarnessApprovalCard({
   const statusLabel = {
     pending: '等待审批',
     approved: approval.grantedScope === 'session'
-      ? (isCommand ? '已授权本会话命令' : '已授权本会话写入')
+      ? (isCommand ? '当前运行已授权命令' : '已授权本会话写入')
       : (isCommand ? '已批准执行' : '已批准写入'),
     rejected: '已拒绝',
   }[approval.status];
@@ -57,7 +57,7 @@ export function HarnessApprovalCard({
         <span className="chat-edit-status">{statusLabel}</span>
       </header>
 
-      <p>{approval.summary || (isCommand ? '工作区智能体请求在绑定目录下运行命令。' : '确认后才会以原子方式写入工作区磁盘。')}</p>
+      <p>{isCommand ? '命令以当前用户权限运行；ReadX 不提供工作区外系统隔离。请核对命令内容与工作目录。' : approval.summary || '确认后才会以原子方式写入工作区磁盘。'}</p>
 
       {isCommand && approval.command ? (
         <div className="harness-approval-command">
@@ -102,9 +102,9 @@ export function HarnessApprovalCard({
               type="button"
               disabled={!!approval.resolving}
               onClick={() => onApprove('session')}
-              title={isCommand ? '本会话内执行后续命令不再重复弹窗' : '本会话内修改或写入文件不再重复弹窗'}
+              title={isCommand ? '仅在 ReadX 当前运行期间的本对话内生效；重启后需重新批准' : '本会话内修改或写入文件不再重复弹窗'}
             >
-              本会话免确认
+              {isCommand ? '本对话免确认' : '本会话免确认'}
             </button>
             <button type="button" className="primary" disabled={!!approval.resolving} onClick={() => onApprove('once')}>
               {approval.resolving ? '提交中…' : isCommand ? '批准本次' : '批准写入'}

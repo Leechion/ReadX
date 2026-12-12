@@ -41,7 +41,7 @@ func TestSandboxRejectsTraversalAndSymlinkEscape(t *testing.T) {
 			t.Fatalf("expected symlink escape to be rejected")
 		}
 		grep := execGrepSearch(ws, `{"pattern":"top-secret","path":"."}`)
-		if grep.IsError || strings.Contains(grep.Output, "top-secret") || !strings.Contains(grep.Output, "未检索到") {
+		if grep.IsError || len(grep.Locations) > 0 || strings.Contains(grep.Output, "escape.txt") || !strings.Contains(grep.Output, "未检索到") {
 			t.Fatalf("grep_search leaked a symlink target outside the workspace: %+v", grep)
 		}
 	}

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $windowsRoot = Split-Path -Parent $PSScriptRoot
 $nsisPatchScript = Join-Path $PSScriptRoot 'patch-nsis-uninstaller.ps1'
@@ -103,6 +103,8 @@ try {
 finally {
   if ($null -ne $previousPythonPath) { $env:PYTHONPATH = $previousPythonPath } else { Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue }
 }
+$copiedCharset = Join-Path $packRoot 'fonts/subset-chars.txt'
+if (Test-Path -LiteralPath $copiedCharset) { Remove-Item -LiteralPath $copiedCharset -Force }
 
 Copy-Item -Path (Join-Path $windowsRoot 'resources/realtime-tex') -Destination (Join-Path $resourceRoot 'realtime-tex') -Recurse -Force
 New-Item -ItemType Directory -Path (Join-Path $packRoot 'licenses') -Force | Out-Null

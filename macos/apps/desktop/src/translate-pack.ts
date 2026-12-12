@@ -1,4 +1,4 @@
-import { app, dialog, type BrowserWindow } from 'electron';
+import { app, dialog, net, type BrowserWindow } from 'electron';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -15,19 +15,60 @@ import type { TranslatePackStatus } from '@cbct/shared';
 const PACK_MARKER = path.join('rendering-engine', 'engine', 'bin', 'rpr-retain.js');
 const DOWNLOAD_HOST = 'https://github.com/Leechion/ReadX/releases/download';
 const MANIFEST_FILE = 'manifest.json';
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export type TranslatePackFetcher = (
+  url: string,
+  init?: { signal?: AbortSignal },
+) => Promise<Response>;
 
 export interface TranslatePackContext {
   bundledRoot: string;
   devRoot: string;
   version: string;
+  fetcher?: TranslatePackFetcher;
 }
 
-function packMarkerExists(root: string): boolean {
+function isFile(target: string): boolean {
   try {
-    return fs.statSync(path.join(root, PACK_MARKER)).isFile();
+    return fs.statSync(target).isFile();
   } catch {
     return false;
   }
+}
+
+function isDir(target: string): boolean {
+  try {
+    return fs.statSync(target).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function packMarkerExists(root: string): boolean {
+  return isFile(path.join(root, PACK_MARKER));
+}
+
+/** 验证独立翻译排版引擎包内部的核心二进制、Python/Node 依赖、脚本与字体是否齐备。 */
+export function isCompleteTranslatePack(root: string, platform: NodeJS.Platform = process.platform): boolean {
+  const pythonBin = platform === 'win32'
+    ? path.join('python', 'python.exe')
+    : path.join('python', 'bin', 'python3');
+  const typstBin = platform === 'win32'
+    ? path.join('typst', 'typst.exe')
+    : path.join('typst', 'typst');
+  const requiredFiles = [
+    PACK_MARKER,
+    path.join('scripts', 'render-translated-pdf.cjs'),
+    path.join('fonts', 'SourceHanSerifSC-Regular.otf'),
+    pythonBin,
+    typstBin,
+    path.join('vendor', 'retainpdf', 'backend', 'pipeline', 'retainpdf_pipeline', 'entrypoints', 'console.py'),
+  ];
+  return (
+    requiredFiles.every((rel) => isFile(path.join(root, rel))) &&
+    isDir(path.join(root, 'node_modules'))
+  );
 }
 
 export function translatePackDir(): string {
@@ -43,13 +84,15 @@ export type TranslatePackSource = 'bundled' | 'pack' | 'dev';
 export function resolveTranslatePackRoot(
   ctx: TranslatePackContext,
 ): { root: string; source: TranslatePackSource } | null {
-  const candidates: Array<[string, TranslatePackSource]> = [
-    [ctx.bundledRoot, 'bundled'],
-    [translatePackDir(), 'pack'],
-    [ctx.devRoot, 'dev'],
-  ];
-  for (const [root, source] of candidates) {
-    if (root && packMarkerExists(root)) return { root, source };
+  if (ctx.bundledRoot && packMarkerExists(ctx.bundledRoot)) {
+    return { root: ctx.bundledRoot, source: 'bundled' };
+  }
+  const installed = translatePackDir();
+  if (isCompleteTranslatePack(installed)) {
+    return { root: installed, source: 'pack' };
+  }
+  if (ctx.devRoot && packMarkerExists(ctx.devRoot)) {
+    return { root: ctx.devRoot, source: 'dev' };
   }
   return null;
 }
@@ -71,11 +114,12 @@ export function translatePackStatus(ctx: TranslatePackContext): TranslatePackSta
 }
 
 async function downloadToFile(
+  fetcher: TranslatePackFetcher,
   url: string,
   target: string,
   onProgress: (percent: number) => void,
 ): Promise<void> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(600_000) });
+  const response = await fetcher(url, { signal: AbortSignal.timeout(600_000) });
   if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}（${path.basename(url)}）`);
   const total = Number(response.headers.get('content-length') ?? 0);
   const body = response.body;
@@ -96,14 +140,28 @@ async function downloadToFile(
   }
 }
 
-function sha256File(file: string): string {
-  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+export function sha256File(file: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    const stream = fs.createReadStream(file);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function parseSha256Text(raw: string): string {
+  const token = raw.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  if (!SHA256_HEX.test(token)) {
+    throw new Error('翻译排版引擎包校验失败：SHA-256 校验文件格式无效');
+  }
+  return token;
 }
 
 function extractArchive(archive: string, into: string): Promise<void> {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(into, { recursive: true });
-    const child = spawn('tar', ['-xzf', archive, '-C', into], { stdio: 'ignore' });
+    const child = spawn('tar', ['-xzf', archive, '-C', into], { stdio: 'ignore', windowsHide: true });
     child.on('error', reject);
     child.on('close', (code) => {
       if (code === 0) resolve();
@@ -118,13 +176,17 @@ async function installArchive(
   version: string,
   onProgress: (percent: number) => void,
 ): Promise<void> {
-  const workDir = path.join(path.dirname(translatePackDir()), `translate-pack-install-${process.pid}`);
+  const parentDir = path.dirname(translatePackDir());
+  fs.mkdirSync(parentDir, { recursive: true });
+  const workDir = fs.mkdtempSync(path.join(parentDir, 'translate-pack-install-'));
   const staging = path.join(workDir, 'extract');
   try {
     onProgress(0);
     await extractArchive(archive, staging);
     const extracted = path.join(staging, 'translate-pack');
-    if (!packMarkerExists(extracted)) throw new Error('安装包内容不完整：缺少渲染引擎（rendering-engine）');
+    if (!isCompleteTranslatePack(extracted)) {
+      throw new Error('安装包内容不完整：缺少 Python / Typst / 字体 / 渲染引擎等核心组件');
+    }
     const finalDir = translatePackDir();
     fs.mkdirSync(path.dirname(finalDir), { recursive: true });
     const stale = `${finalDir}.old-${process.pid}`;
@@ -140,9 +202,10 @@ async function installArchive(
       throw error;
     }
     if (hadStale) fs.rmSync(stale, { recursive: true, force: true });
+    const recordedSha256 = expectedSha256 ?? (await sha256File(archive));
     fs.writeFileSync(
       path.join(finalDir, MANIFEST_FILE),
-      JSON.stringify({ version, sha256: expectedSha256 ?? sha256File(archive), installedAt: new Date().toISOString() }, null, 2),
+      JSON.stringify({ version, sha256: recordedSha256, installedAt: new Date().toISOString() }, null, 2),
       'utf8',
     );
     onProgress(100);
@@ -157,25 +220,32 @@ export async function installTranslatePack(
 ): Promise<void> {
   const platform = process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'win32' : process.platform;
   const base = `${DOWNLOAD_HOST}/v${ctx.version}/ReadX-Translate-Pack-${platform}-${process.arch}-${ctx.version}`;
-  const workDir = path.join(path.dirname(translatePackDir()), `translate-pack-download-${process.pid}`);
-  fs.mkdirSync(workDir, { recursive: true });
+  const archiveUrl = `${base}.tar.gz`;
+  const sha256Url = `${archiveUrl}.sha256`;
+  const fetcher: TranslatePackFetcher = ctx.fetcher ?? ((url, init) => net.fetch(url, init));
+  const parentDir = path.dirname(translatePackDir());
+  fs.mkdirSync(parentDir, { recursive: true });
+  const workDir = fs.mkdtempSync(path.join(parentDir, 'translate-pack-download-'));
   try {
-    const archive = path.join(workDir, path.basename(`${base}.tar.gz`));
+    const archive = path.join(workDir, path.basename(archiveUrl));
     onProgress(0);
-    await downloadToFile(`${base}.tar.gz`, archive, onProgress);
-    let expected: string | null = null;
+    // 先取并验证 SHA-256 sidecar（文件名与发版产物一致：*.tar.gz.sha256），缺失或无效时 fail-closed 中止安装。
+    let sidecarResponse: Response;
     try {
-      const sidecarResponse = await fetch(`${base}.sha256`, { signal: AbortSignal.timeout(30_000) });
-      if (sidecarResponse.ok) {
-        expected = (await sidecarResponse.text()).trim().split(/\s+/)[0]?.toLowerCase() ?? null;
-      }
-    } catch {
-      // Sidecar unavailable; fall back to recording what we downloaded.
+      sidecarResponse = await fetcher(sha256Url, { signal: AbortSignal.timeout(30_000) });
+    } catch (error) {
+      throw new Error(`翻译排版引擎包校验失败：无法获取 SHA-256（${error instanceof Error ? error.message : String(error)}）`);
     }
-    if (expected) {
-      onProgress(0);
-      const actual = sha256File(archive);
-      if (actual !== expected) throw new Error('翻译排版引擎包校验失败：SHA-256 不匹配，请重试或改用离线安装包');
+    if (!sidecarResponse.ok) {
+      throw new Error(`翻译排版引擎包校验失败：SHA-256 下载返回 HTTP ${sidecarResponse.status}`);
+    }
+    const expected = parseSha256Text(await sidecarResponse.text());
+
+    await downloadToFile(fetcher, archiveUrl, archive, onProgress);
+    onProgress(0);
+    const actual = await sha256File(archive);
+    if (actual !== expected) {
+      throw new Error('翻译排版引擎包校验失败：SHA-256 不匹配，请重试或改用离线安装包');
     }
     await installArchive(archive, expected, ctx.version, onProgress);
   } finally {

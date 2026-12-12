@@ -19,11 +19,30 @@ if (!fs.existsSync(updateConfig)) {
 }
 const workspace = path.join(root, '.tmp-smoke', `packaged-${process.pid}`);
 fs.mkdirSync(workspace, { recursive: true });
+const userDataDir = path.join(workspace, 'electron');
+const bundledEngine = path.join(appPath, 'Contents', 'Resources', 'rendering-engine', 'engine', 'bin', 'rpr-retain.js');
+if (!fs.existsSync(bundledEngine)) {
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(root, 'apps', 'desktop', 'package.json'), 'utf8'));
+  const packArchive = path.join(root, 'release', `ReadX-Translate-Pack-darwin-${process.arch}-${desktopPkg.version}.tar.gz`);
+  const packShaFile = `${packArchive}.sha256`;
+  assert.ok(fs.existsSync(packArchive), `Expected split translate pack archive: ${packArchive}`);
+  assert.ok(fs.existsSync(packShaFile), `Expected split translate pack SHA-256: ${packShaFile}`);
+  const expectedSha = fs.readFileSync(packShaFile, 'utf8').trim().split(/\s+/)[0]?.toLowerCase();
+  const { createHash } = await import('node:crypto');
+  const actualSha = createHash('sha256').update(fs.readFileSync(packArchive)).digest('hex');
+  assert.equal(actualSha, expectedSha, 'Translate pack SHA-256 mismatch');
+  const stageDir = path.join(workspace, 'pack-stage');
+  fs.mkdirSync(stageDir, { recursive: true });
+  const untar = spawnSync('tar', ['-xzf', packArchive, '-C', stageDir], { encoding: 'utf8' });
+  assert.equal(untar.status, 0, untar.stderr || untar.error?.message);
+  fs.mkdirSync(userDataDir, { recursive: true });
+  fs.renameSync(path.join(stageDir, 'translate-pack'), path.join(userDataDir, 'translate-pack'));
+  fs.writeFileSync(path.join(userDataDir, 'translate-pack', 'manifest.json'), JSON.stringify({ version: desktopPkg.version, sha256: actualSha }));
+}
 const listener = net.createServer();
 await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
 const port = listener.address().port;
 await new Promise(resolve => listener.close(resolve));
-const userDataDir = path.join(workspace, 'electron');
 // Spawn the exact executable under test. Launch Services may route a duplicate
 // bundle ID to a different running installation and hides startup diagnostics.
 const launchEnv = { ...process.env, CBCT_DATA_ROOT: workspace };
@@ -50,7 +69,7 @@ try {
   for (let i = 0; i < 120; i++) {
     try {
       const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1000) })).json();
-      target = pages.find(page => page.type === 'page' && page.url.startsWith('http://127.0.0.1:'));
+      target = pages.find(page => page.type === 'page' && !page.url.includes('readxWindow=') && (page.url.startsWith('readx://app/') || page.url.startsWith('http://127.0.0.1:')));
       if (target) break;
     } catch { /* Chromium is still starting. */ }
     await new Promise(resolve => setTimeout(resolve, 500));
@@ -67,9 +86,11 @@ try {
   };
   const reply = await cdp('Runtime.evaluate', { expression: `(async()=>{
     const b=window.__CBCT_V2__; if(!b)throw new Error('Missing preload credentials');
-    async function get(route){const r=await fetch(b.apiBase+route,{headers:{Authorization:'Bearer '+b.token},signal:AbortSignal.timeout(10000)});if(!r.ok)throw new Error(route+' HTTP '+r.status);return r.json();}
-    const [ocr,render,meta]=await Promise.all([get('/v1/ocr/settings'),get('/v1/render/status'),get('/v1/meta')]);
-    return {ocrConfigured:ocr.configured,ocrModel:ocr.model,renderAvailable:render.available,renderMessage:render.error,dataRoot:meta.dataRoot,pid:meta.pid};
+    const apiBase=b.getApiBase?b.getApiBase():b.apiBase;
+    const token=b.getToken?b.getToken():b.token;
+    async function get(route){const r=await fetch(apiBase+route,{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(10000)});if(!r.ok)throw new Error(route+' HTTP '+r.status);return r.json();}
+    const [ocr,render,leeRuntime,meta]=await Promise.all([get('/v1/ocr/settings'),get('/v1/render/status'),get('/v1/lee/runtime'),get('/v1/meta')]);
+    return {ocrConfigured:ocr.configured,ocrModel:ocr.model,renderAvailable:render.available,renderMessage:render.error,leeRuntimeReady:leeRuntime.ready,dataRoot:meta.dataRoot,pid:meta.pid};
   })()`, awaitPromise: true, returnByValue: true });
   if (reply.result.exceptionDetails) throw new Error(reply.result.exceptionDetails.exception.description);
   const status = reply.result.result.value;
@@ -95,13 +116,14 @@ try {
     console.log(JSON.stringify({ liveUpdateCheck: status.liveUpdateCheck }));
   }
   if (!status.renderAvailable) throw new Error('Packaged rendering dependencies are unavailable.');
+  if (!status.leeRuntimeReady) throw new Error('Packaged Lee translate runtime is not ready.');
   // Verify the packaged main process also survives a backend crash, using the
   // same origin and preload token. Do not retry any application mutation.
   process.kill(status.pid, 'SIGKILL');
   let recovered = false;
   for (let attempt = 0; attempt < 30; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 300));
-    const health = await cdp('Runtime.evaluate', { expression: `(async()=>{try{const b=window.__CBCT_V2__;const r=await fetch(b.apiBase+'/v1/meta',{headers:{Authorization:'Bearer '+b.token},signal:AbortSignal.timeout(1500)});return r.ok?(await r.json()).pid:0;}catch{return 0;}})()`, awaitPromise: true, returnByValue: true });
+    const health = await cdp('Runtime.evaluate', { expression: `(async()=>{try{const b=window.__CBCT_V2__;const apiBase=b.getApiBase?b.getApiBase():b.apiBase;const token=b.getToken?b.getToken():b.token;const r=await fetch(apiBase+'/v1/meta',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(1500)});return r.ok?(await r.json()).pid:0;}catch{return 0;}})()`, awaitPromise: true, returnByValue: true });
     const pid = health.result?.result?.value;
     if (pid && pid !== status.pid) { recovered = true; break; }
   }

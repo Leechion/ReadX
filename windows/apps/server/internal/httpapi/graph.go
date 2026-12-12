@@ -697,6 +697,9 @@ func (s *Server) extractGraphDocument(ctx context.Context, key string, force boo
 	// AI 未配置同样 409：与「先完成前置条件再重试」的语义一致（先配置 AI 设置）。
 	config, err := s.workflowAIConfig(WorkflowReading)
 	if err != nil {
+		if strings.Contains(err.Error(), "还没配置 AI 助教") {
+			return false, graphDocExtraction{}, graphStats{}, http.StatusConflict, err
+		}
 		return false, graphDocExtraction{}, graphStats{}, http.StatusServiceUnavailable, err
 	}
 	if !config.Ready() {

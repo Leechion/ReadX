@@ -39,6 +39,8 @@ jobs:
             macos/release/*.zip
             macos/release/*.blockmap
             macos/release/latest-mac.yml
+            macos/release/ReadX-Translate-Pack-*.tar.gz
+            macos/release/ReadX-Translate-Pack-*.tar.gz.sha256
           retention-days: 7
 
       - name: Upload DMG to the existing GitHub Release
@@ -63,9 +65,16 @@ jobs:
             sleep 5
           done
           shopt -s nullglob
-          release_files=(macos/release/*.dmg macos/release/*.zip macos/release/*.blockmap macos/release/latest-mac.yml)
-          if ((${#release_files[@]} < 4)); then
-            echo "Expected DMG, ZIP, blockmaps, and latest-mac.yml; found ${#release_files[@]} files"
+          release_files=(
+            macos/release/*.dmg
+            macos/release/*.zip
+            macos/release/*.blockmap
+            macos/release/latest-mac.yml
+            macos/release/ReadX-Translate-Pack-*.tar.gz
+            macos/release/ReadX-Translate-Pack-*.tar.gz.sha256
+          )
+          if ((${#release_files[@]} < 6)); then
+            echo "Expected DMG, ZIP, blockmaps, latest-mac.yml, and translate pack archives; found ${#release_files[@]} files"
             exit 1
           fi
           gh release upload "$release_tag" "${release_files[@]}" --repo "$GITHUB_REPOSITORY" --clobber

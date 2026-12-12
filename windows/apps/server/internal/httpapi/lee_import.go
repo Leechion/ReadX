@@ -139,7 +139,7 @@ func (s *Server) runLeePDFImport(ctx context.Context, jobKey, name string, pdf [
 		}
 	}
 	if _, err := os.Stat(filepath.Join(backendRoot, "pipeline", "retainpdf_pipeline", "entrypoints", "console.py")); err != nil {
-		return "", errors.New("没有找到随 ReadX 提供的 LeePDF pipeline")
+		return "", errors.New("READX_TRANSLATE_PACK_MISSING: 没有找到随 ReadX 提供的 LeePDF pipeline，请安装翻译排版引擎包")
 	}
 
 	jobID, err := randomLeeJobID()
@@ -453,6 +453,20 @@ func leeOutputToReadXMetadata(pages []ocr.Page, translated []leePageTranslation,
 	return nil
 }
 
+func resourcesSitePackages(resourcesRoot string) string {
+	if resourcesRoot == "" {
+		return ""
+	}
+	candidate := filepath.Join(resourcesRoot, "python", "Lib", "site-packages")
+	if runtime.GOOS != "windows" {
+		candidate = filepath.Join(resourcesRoot, "python", "lib", "python3.12", "site-packages")
+	}
+	if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+		return candidate
+	}
+	return ""
+}
+
 func leePipelinePython(dataRoot string) (string, []string, string, error) {
 	if configured := strings.TrimSpace(os.Getenv("READX_PYTHON")); configured != "" {
 		path, err := exec.LookPath(configured)
@@ -467,11 +481,8 @@ func leePipelinePython(dataRoot string) (string, []string, string, error) {
 			// create the provider logs under the user's temp directory.
 			path, sitePackages = venvBasePython(path)
 		}
-		if resourcesRoot := strings.TrimSpace(os.Getenv("READX_RESOURCES_DIR")); resourcesRoot != "" {
-			candidate := filepath.Join(resourcesRoot, "python", "Lib", "site-packages")
-			if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
-				sitePackages = candidate
-			}
+		if site := resourcesSitePackages(strings.TrimSpace(os.Getenv("READX_RESOURCES_DIR"))); site != "" {
+			sitePackages = site
 		}
 		return path, nil, sitePackages, nil
 	}
@@ -505,7 +516,7 @@ func leePipelinePython(dataRoot string) (string, []string, string, error) {
 			candidate = filepath.Join(resourcesRoot, "python", "bin", "python3")
 		}
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate, nil, filepath.Join(resourcesRoot, "python", "Lib", "site-packages"), nil
+			return candidate, nil, resourcesSitePackages(resourcesRoot), nil
 		}
 	}
 	if runtime.GOOS == "windows" {
@@ -513,7 +524,10 @@ func leePipelinePython(dataRoot string) (string, []string, string, error) {
 			for _, version := range []string{"3.12", "3.11"} {
 				probe := exec.Command(path, "-"+version, "-c", "import sys; print(sys.executable)")
 				if output, probeErr := probe.Output(); probeErr == nil {
-					return strings.TrimSpace(string(output)), nil, "", nil
+					resolved := strings.TrimSpace(string(output))
+					if ok, _ := probeLeePython(resolved, ""); ok {
+						return resolved, nil, "", nil
+					}
 				}
 			}
 		}
@@ -524,12 +538,14 @@ func leePipelinePython(dataRoot string) (string, []string, string, error) {
 			if output, probeErr := probe.Output(); probeErr == nil {
 				version := strings.TrimSpace(string(output))
 				if version == "3.11" || version == "3.12" {
-					return path, nil, "", nil
+					if ok, _ := probeLeePython(path, ""); ok {
+						return path, nil, "", nil
+					}
 				}
 			}
 		}
 	}
-	return "", nil, "", errors.New("READX_TRANSLATE_PACK_MISSING: 未找到翻译排版引擎（需要 Python 3.11/3.12）。请安装翻译排版引擎包，或设置 READX_PYTHON 指向已装好依赖的解释器")
+	return "", nil, "", errors.New("READX_TRANSLATE_PACK_MISSING: 未找到翻译排版引擎（需要 Python 3.11/3.12 及依赖）。请安装翻译排版引擎包，或设置 READX_PYTHON 指向已装好依赖的解释器")
 }
 
 // venvBasePython 读取 pyvenv.cfg 的 home，返回 venv 背后的基础解释器与 site-packages。

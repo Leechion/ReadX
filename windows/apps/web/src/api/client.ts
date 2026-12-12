@@ -1307,11 +1307,23 @@ function uploadPublications(files: File[], signal?: AbortSignal, metadata?: Impo
       else if (result) resolve(result);
       else reject(new ApiError('导入连接中断，未确认结果，请刷新书库查看。', 502));
     };
+    const notifyResultErrors = (items?: ImportedDocument[]) => {
+      if (!items) return;
+      for (const item of items) {
+        if (item.error) notifyTranslatePackMissing(item.error);
+      }
+    };
     const processLine = (line: string) => {
       if (!line.startsWith('data:')) return;
       const event = JSON.parse(line.slice(5).trim()) as ImportStreamEvent & { results?: ImportedDocument[]; error?: string };
-      if (event.error) throw new ApiError(event.error, 502);
-      if (event.results) result = { results: event.results };
+      if (event.error) {
+        notifyTranslatePackMissing(event.error);
+        throw new ApiError(event.error, 502);
+      }
+      if (event.results) {
+        notifyResultErrors(event.results);
+        result = { results: event.results };
+      }
       onProgress?.(event);
     };
     const read = (last = false) => {
@@ -1345,10 +1357,14 @@ function uploadPublications(files: File[], signal?: AbortSignal, metadata?: Impo
         if (xhr.status < 200 || xhr.status >= 300) {
           let message = `HTTP ${xhr.status}`;
           try { message = (JSON.parse(xhr.responseText) as ApiFailure).error || message; } catch { /* Preserve HTTP status. */ }
+          notifyTranslatePackMissing(message);
           throw new ApiError(message, xhr.status);
         }
         read(true);
-        if (!xhr.getResponseHeader('Content-Type')?.includes('text/event-stream')) result = JSON.parse(xhr.responseText) as typeof result;
+        if (!xhr.getResponseHeader('Content-Type')?.includes('text/event-stream')) {
+          result = JSON.parse(xhr.responseText) as typeof result;
+          notifyResultErrors(result?.results);
+        }
         finish();
       } catch (error) { finish(error); }
     };
@@ -1396,10 +1412,9 @@ export async function authenticatedFetch(
     const payload = (await response
       .json()
       .catch(() => null)) as ApiFailure | null;
-    throw new ApiError(
-      payload?.error ?? `HTTP ${response.status}`,
-      response.status,
-    );
+    const message = payload?.error ?? `HTTP ${response.status}`;
+    notifyTranslatePackMissing(message);
+    throw new ApiError(message, response.status);
   }
   return response;
 }

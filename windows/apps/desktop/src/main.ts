@@ -68,6 +68,7 @@ let allowedOrigin = '';
 let stopping = false;
 let stopRequested = false;
 let recoveringServer = false;
+let reloadingServer = false;
 let fatalServerDialog = false;
 const restartTimes: number[] = [];
 const pendingBrowserCaptures: string[] = process.argv.filter(arg => arg.startsWith('readx-capture:')).slice(0, 10);
@@ -491,10 +492,15 @@ function setupUpdater(): void {
     assertDesktopControl(event);
     return updates.install();
   });
-  const publishTranslatePackStatus = (): void => {
+  const publishTranslatePackStatus = (restarted?: boolean) => {
+    const status = {
+      ...translatePackStatus(translatePackContext()),
+      ...(restarted === undefined ? {} : { restarted }),
+    };
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('readx-translate-pack:status', translatePackStatus(translatePackContext()));
+      mainWindow.webContents.send('readx-translate-pack:status', status);
     }
+    return status;
   };
   const publishTranslatePackProgress = (percent: number): void => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -505,19 +511,32 @@ function setupUpdater(): void {
     assertDesktopControl(event);
     return translatePackStatus(translatePackContext());
   });
+  let translatePackInstalling = false;
   ipcMain.handle('readx-translate-pack:install', async (event) => {
     assertDesktopControl(event);
-    await installTranslatePack(translatePackContext(), publishTranslatePackProgress);
-    publishTranslatePackStatus();
-    return translatePackStatus(translatePackContext());
+    if (translatePackInstalling) throw new Error('翻译排版引擎正在安装中，请稍候');
+    translatePackInstalling = true;
+    try {
+      await installTranslatePack(translatePackContext(), publishTranslatePackProgress);
+      const restarted = await reloadServerAfterTranslatePack();
+      return publishTranslatePackStatus(restarted);
+    } finally {
+      translatePackInstalling = false;
+    }
   });
   ipcMain.handle('readx-translate-pack:install-file', async (event) => {
     assertDesktopControl(event);
-    const archive = await chooseTranslatePackArchive(mainWindow);
-    if (!archive) return translatePackStatus(translatePackContext());
-    await installTranslatePackFromFile(archive, 'local-import', publishTranslatePackProgress);
-    publishTranslatePackStatus();
-    return translatePackStatus(translatePackContext());
+    if (translatePackInstalling) throw new Error('翻译排版引擎正在安装中，请稍候');
+    translatePackInstalling = true;
+    try {
+      const archive = await chooseTranslatePackArchive(mainWindow);
+      if (!archive) return translatePackStatus(translatePackContext());
+      await installTranslatePackFromFile(archive, 'local-import', publishTranslatePackProgress);
+      const restarted = await reloadServerAfterTranslatePack();
+      return publishTranslatePackStatus(restarted);
+    } finally {
+      translatePackInstalling = false;
+    }
   });
   ipcMain.handle('readx-sync:choose-folder', async (event) => {
     assertDesktopControl(event);
@@ -664,7 +683,7 @@ async function spawnServerProcess(binary: string, dataRoot: string, port: number
     throw error;
   }
   child.on('exit', (code, signal) => {
-    if (stopping || stopRequested) return;
+    if (stopping || stopRequested || reloadingServer) return;
     void recoverServer(child, `Go server 意外退出（code=${code ?? 'null'} signal=${signal ?? 'none'}）\n${stderrTail.trim()}`);
   });
   return { info, child };
@@ -826,7 +845,51 @@ async function stopServer(): Promise<void> {
   // 关 stdin 触发 server 的 --exit-on-stdin-eof，走优雅关闭（flush SQLite）。
   child.stdin?.end();
   const exited = await waitForExit(child, SHUTDOWN_GRACE_MS);
-  if (!exited) child.kill('SIGTERM');
+  if (!exited) {
+    child.kill('SIGTERM');
+    await waitForExit(child, SHUTDOWN_GRACE_MS);
+  }
+}
+
+function broadcastServerEndpoint(handle: ServerHandle): void {
+  const nextApiBase = apiBaseOf(handle);
+  const nextToken = handle.info.token;
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('readx-runtime:endpoint-updated', {
+        apiBase: nextApiBase,
+        token: nextToken,
+      });
+    }
+  }
+  launcher?.updateEndpoint(nextApiBase, nextToken);
+  pet?.updateEndpoint(nextApiBase, nextToken);
+}
+
+async function reloadServerAfterTranslatePack(): Promise<boolean> {
+  if (!server?.child || reloadingServer) return false;
+  reloadingServer = true;
+  const previous = server.info;
+  mainWindow?.setTitle('ReadX · 正在加载翻译排版引擎');
+  try {
+    await stopServer();
+    if (stopping || stopRequested) return false;
+    const replacement = await startServer(previous);
+    if (stopping || stopRequested) {
+      replacement.child?.stdin.end();
+      return false;
+    }
+    server = replacement;
+    broadcastServerEndpoint(replacement);
+    logLifecycle('翻译排版引擎已就绪，已热重启本地服务');
+    return true;
+  } catch (error) {
+    logLifecycle(`安装翻译排版引擎后热重启服务失败：${describe(error)}`);
+    return false;
+  } finally {
+    reloadingServer = false;
+    mainWindow?.setTitle('ReadX');
+  }
 }
 
 function waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
@@ -879,18 +942,7 @@ async function recoverServer(child: ChildProcessWithoutNullStreams, reason: stri
           return;
         }
         server = replacement;
-        const nextApiBase = apiBaseOf(replacement);
-        const nextToken = replacement.info.token;
-        for (const win of BrowserWindow.getAllWindows()) {
-          if (!win.isDestroyed()) {
-            win.webContents.send('readx-runtime:endpoint-updated', {
-              apiBase: nextApiBase,
-              token: nextToken,
-            });
-          }
-        }
-        launcher?.updateEndpoint(nextApiBase, nextToken);
-        pet?.updateEndpoint(nextApiBase, nextToken);
+        broadcastServerEndpoint(replacement);
         mainWindow?.setTitle('ReadX');
         logLifecycle('本地服务已自动恢复');
         return;

@@ -35,14 +35,34 @@ const pruneBytecode = dir => {
   }
 };
 pruneBytecode(pythonStage);
-// Subset the bundled fonts to the committed academic charset (subset-chars.txt):
+for (const [from, to] of [
+  ['vendor/retainpdf/backend/pipeline', 'vendor/retainpdf/backend/pipeline'],
+  ['vendor/retainpdf/backend/translation', 'vendor/retainpdf/backend/translation'],
+  ['vendor/retainpdf/backend/base', 'vendor/retainpdf/backend/base'],
+  ['vendor/retainpdf/backend/math', 'vendor/retainpdf/backend/math'],
+  ['resources/rendering-engine', 'rendering-engine'], ['resources/fonts', 'fonts'],
+  ['.retain-runtime/typst', 'typst'], ['scripts/render-translated-pdf.cjs', 'scripts/render-translated-pdf.cjs'],
+  ['vendor/retainpdf/LICENSE', 'licenses/retainpdf-LICENSE'],
+]) {
+  fs.mkdirSync(path.dirname(path.join(pack, to)), { recursive: true });
+  fs.cpSync(path.join(root, from), path.join(pack, to), {
+    recursive: true,
+    filter: file => !['__pycache__', 'node_modules', '.git', 'subset-chars.txt'].includes(path.basename(file)),
+  });
+}
+// Subset the bundled fonts after resources/fonts is copied into pack/fonts:
 // ~50 MB of full Source Han Serif drops to ~10 MB with coverage preserved for
 // the translation overlay. Extend subset-chars.txt if documents need more.
 {
   const charsetFile = path.join(root, 'resources', 'fonts', 'subset-chars.txt');
   const fontToolsTarget = path.join(root, '.retain-pytools');
   const venvPython = path.join(root, '.retain-runtime', 'bin', 'python3');
-  const pip = spawnSync(venvPython, ['-m', 'pip', 'install', '--upgrade', '--disable-pip-version-check', '--target', fontToolsTarget, 'fonttools'], { stdio: 'inherit' });
+  const uv = process.env.READX_UV || 'uv';
+  const pip = spawnSync(
+    uv,
+    ['pip', 'install', '--python', venvPython, '--target', fontToolsTarget, 'fonttools'],
+    { stdio: 'inherit' },
+  );
   if (pip.error || pip.status !== 0) throw new Error('Installing fonttools for font subsetting failed.');
   const subsetEnv = { ...process.env, PYTHONPATH: fontToolsTarget };
   for (const entry of fs.readdirSync(path.join(pack, 'fonts'))) {
@@ -56,20 +76,6 @@ pruneBytecode(pythonStage);
     fs.renameSync(target, source);
     console.log(`Subset font: ${entry}`);
   }
-}
-for (const [from, to] of [
-  ['vendor/retainpdf/backend/pipeline', 'vendor/retainpdf/backend/pipeline'],
-  ['vendor/retainpdf/backend/translation', 'vendor/retainpdf/backend/translation'],
-  ['vendor/retainpdf/backend/base', 'vendor/retainpdf/backend/base'],
-  ['vendor/retainpdf/backend/math', 'vendor/retainpdf/backend/math'],
-  ['resources/rendering-engine', 'rendering-engine'], ['resources/fonts', 'fonts'],
-  ['.retain-runtime/typst', 'typst'], ['scripts/render-translated-pdf.cjs', 'scripts/render-translated-pdf.cjs'],
-  ['vendor/retainpdf/LICENSE', 'licenses/retainpdf-LICENSE'],
-]) {
-  fs.mkdirSync(path.dirname(path.join(pack, to)), { recursive: true });
-  fs.cpSync(path.join(root, from), path.join(pack, to), {
-    recursive: true, filter: file => !['__pycache__', 'node_modules', '.git'].includes(path.basename(file)),
-  });
 }
 fs.cpSync(path.join(root, 'resources/realtime-tex'), path.join(stage, 'realtime-tex'), { recursive: true });
 fs.writeFileSync(path.join(pack, 'package.json'), JSON.stringify({ private: true, dependencies: {

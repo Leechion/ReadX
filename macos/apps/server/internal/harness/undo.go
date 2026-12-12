@@ -57,21 +57,30 @@ func HashBytes(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func canonicalUndoRoot(workspaceRoot string) string {
+	if resolved, err := ResolveWorkspaceRoot(workspaceRoot); err == nil {
+		return resolved
+	}
+	return workspaceRoot
+}
+
 func (m *UndoManager) RecordHash(workspaceRoot, relPath string, data []byte) {
+	root := canonicalUndoRoot(workspaceRoot)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	table, ok := m.knownHashes[workspaceRoot]
+	table, ok := m.knownHashes[root]
 	if !ok {
 		table = map[string]string{}
-		m.knownHashes[workspaceRoot] = table
+		m.knownHashes[root] = table
 	}
 	table[relPath] = HashBytes(data)
 }
 
 func (m *UndoManager) KnownHash(workspaceRoot, relPath string) (string, bool) {
+	root := canonicalUndoRoot(workspaceRoot)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	table, ok := m.knownHashes[workspaceRoot]
+	table, ok := m.knownHashes[root]
 	if !ok {
 		return "", false
 	}
@@ -80,6 +89,7 @@ func (m *UndoManager) KnownHash(workspaceRoot, relPath string) (string, bool) {
 }
 
 func (m *UndoManager) Push(entry UndoEntry) int {
+	entry.WorkspaceRoot = canonicalUndoRoot(entry.WorkspaceRoot)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if entry.ID == "" {
@@ -99,9 +109,10 @@ func (m *UndoManager) Push(entry UndoEntry) int {
 }
 
 func (m *UndoManager) Count(workspaceRoot string) int {
+	root := canonicalUndoRoot(workspaceRoot)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.stacks[workspaceRoot])
+	return len(m.stacks[root])
 }
 
 func (m *UndoManager) UndoLast(workspaceRoot string) (UndoResult, error) {

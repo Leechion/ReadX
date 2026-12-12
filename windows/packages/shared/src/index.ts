@@ -230,6 +230,7 @@ export interface TranslatePackStatus {
   version: string | null;
   root: string | null;
   bundledWithApp: boolean;
+  restarted?: boolean;
 }
 
 export interface DesktopTranslatePackBridge {

@@ -102,13 +102,21 @@ jobs:
             windows/release/*.exe
             windows/release/*.exe.blockmap
             windows/release/latest.yml
+            windows/release/ReadX-Translate-Pack-*.tar.gz
+            windows/release/ReadX-Translate-Pack-*.tar.gz.sha256
 
       - name: Upload Windows release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = $env:RELEASE_TAG.Substring(1)
-          $assets = @("windows/release/ReadX-Setup-$version.exe", "windows/release/ReadX-Setup-$version.exe.blockmap", 'windows/release/latest.yml')
+          $assets = @(
+            "windows/release/ReadX-Setup-$version.exe",
+            "windows/release/ReadX-Setup-$version.exe.blockmap",
+            'windows/release/latest.yml',
+            "windows/release/ReadX-Translate-Pack-win32-x64-$version.tar.gz",
+            "windows/release/ReadX-Translate-Pack-win32-x64-$version.tar.gz.sha256"
+          )
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
           }
@@ -129,7 +137,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Unable to verify uploaded release assets.' }
           $uploadedAssets = $uploadedAssetsJson | ConvertFrom-Json
           $version = $env:RELEASE_TAG.Substring(1)
-          foreach ($name in @("ReadX-Setup-$version.exe", "ReadX-Setup-$version.exe.blockmap", 'latest.yml')) {
+          foreach ($name in @(
+            "ReadX-Setup-$version.exe",
+            "ReadX-Setup-$version.exe.blockmap",
+            'latest.yml',
+            "ReadX-Translate-Pack-win32-x64-$version.tar.gz",
+            "ReadX-Translate-Pack-win32-x64-$version.tar.gz.sha256"
+          )) {
             $local = Get-Item -LiteralPath "windows/release/$name"
             $remote = $uploadedAssets | Where-Object { $_.name -eq $name }
             if (-not $remote -or $remote.state -ne 'uploaded' -or $remote.size -ne $local.Length) {

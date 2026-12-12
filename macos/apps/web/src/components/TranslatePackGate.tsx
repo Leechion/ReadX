@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { TranslatePackStatus } from '@cbct/shared';
 import { AppDialog } from './AppDialog';
 import { Button } from './ui/Primitives';
@@ -6,11 +6,12 @@ import { Button } from './ui/Primitives';
 /**
  * 翻译排版引擎（Python / typst / 字体 / RPR）按需安装的引导对话框：
  * server 报 READX_TRANSLATE_PACK_MISSING 时由 api client 派发全局事件打开这里。
- * 仅在桌面壳（有 __READX_TRANSLATE_PACK__ 桥）时可安装；安装完成后需重启应用生效。
+ * 仅在桌面壳（有 __READX_TRANSLATE_PACK__ 桥）时可安装；安装完成后自动热重连本地服务。
  */
 export function TranslatePackGate() {
   const [open, setOpen] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const installingRef = useRef(false);
   const [percent, setPercent] = useState(0);
   const [error, setError] = useState('');
   const [done, setDone] = useState(false);
@@ -19,7 +20,12 @@ export function TranslatePackGate() {
 
   useEffect(() => {
     const onMissing = () => {
+      if (installingRef.current) {
+        setOpen(true);
+        return;
+      }
       void window.__READX_TRANSLATE_PACK__?.getStatus().then((next) => {
+        if (installingRef.current) return;
         setStatus(next);
         if (next.installed) {
           setDone(true);
@@ -48,7 +54,8 @@ export function TranslatePackGate() {
   }, [installing]);
 
   const runInstall = useCallback((action: () => Promise<TranslatePackStatus>) => {
-    if (installing) return;
+    if (installingRef.current) return;
+    installingRef.current = true;
     setInstalling(true);
     setError('');
     setPercent(0);
@@ -60,8 +67,11 @@ export function TranslatePackGate() {
       .catch((cause: unknown) => {
         setError(cause instanceof Error ? cause.message : String(cause));
       })
-      .finally(() => setInstalling(false));
-  }, [installing]);
+      .finally(() => {
+        installingRef.current = false;
+        setInstalling(false);
+      });
+  }, []);
 
   if (!bridge) return null;
 
@@ -77,7 +87,9 @@ export function TranslatePackGate() {
           </p>
         ) : (
           <p className="m-0 text-xs leading-relaxed text-ink-muted">
-            重启 ReadX 后即可使用译文导入与排版功能。
+            {status?.restarted === false
+              ? '请重启 ReadX 后即可使用译文导入与排版功能。'
+              : '本地服务已自动重连，无需重启即可立即使用译文导入与排版功能。'}
           </p>
         )}
         {installing ? <p className="m-0 text-xs text-accent" role="status">下载安装中… {percent}%</p> : null}

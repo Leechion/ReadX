@@ -374,6 +374,11 @@ func mapSyncTeXInputPath(absSrcDir, rawPath string) string {
 	// TeX 经常产出诸如 `src/./sec/intro.tex` 这样的路径；统一清理后再校验边界。
 	if absSrcDir != "" && isPlatformAbs(cleaned) {
 		native := filepath.Clean(cleaned)
+		if resolved, linkErr := filepath.EvalSymlinks(native); linkErr == nil {
+			native = resolved
+		} else if parentResolved, dirErr := filepath.EvalSymlinks(filepath.Dir(native)); dirErr == nil {
+			native = filepath.Join(parentResolved, filepath.Base(native))
+		}
 		rel, err := filepath.Rel(absSrcDir, native)
 		if err != nil && runtime.GOOS == "windows" {
 			// Windows 上盘符大小写可能不一致，做一次小写前缀回退。

@@ -19,6 +19,14 @@ function initialLeft() {
   return clampLeft(Number.isFinite(saved) && saved > 0 ? saved : window.innerWidth - PENDANT_WIDTH - 26);
 }
 
+function syncPendantSafeRight(left: number) {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const distRight = window.innerWidth - (left + PENDANT_WIDTH);
+  // 挂件靠近右上角时才为顶栏右侧预留空间；被拖到左侧或中部时自动释放右侧安全区
+  const safeRight = distRight < 132 ? Math.max(84, Math.min(120, Math.round(window.innerWidth - left + 10))) : 20;
+  document.documentElement.style.setProperty('--pendant-safe-right', `${safeRight}px`);
+}
+
 /** 点击挂件拉上舞台幕布，在幕布后切换工作区。原生按钮同时支持键盘操作。 */
 export function ModePendant({
   mode,
@@ -36,6 +44,16 @@ export function ModePendant({
   const drag = useRef<{ pointerId: number; startX: number; startLeft: number } | null>(null);
   const leftRef = useRef(left);
   const moved = useRef(false);
+
+  useEffect(() => {
+    syncPendantSafeRight(left);
+  }, [left]);
+
+  useEffect(() => () => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.style.removeProperty('--pendant-safe-right');
+    }
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -59,6 +77,7 @@ export function ModePendant({
       const nextLeft = clampLeft(leftRef.current);
       leftRef.current = nextLeft;
       setLeft(nextLeft);
+      syncPendantSafeRight(nextLeft);
       window.localStorage.setItem(POSITION_KEY, String(nextLeft));
     };
     window.addEventListener('resize', onResize);
@@ -81,6 +100,7 @@ export function ModePendant({
     const nextLeft = clampLeft(activeDrag.startLeft + delta);
     leftRef.current = nextLeft;
     setLeft(nextLeft);
+    syncPendantSafeRight(nextLeft);
   };
 
   const onPointerUp = (event: PointerEvent<HTMLButtonElement>) => {

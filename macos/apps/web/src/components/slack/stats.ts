@@ -1,11 +1,12 @@
 /**
- * 摸鱼统计：按天记录阅读时长与读完的章/页数。
+ * 摸鱼统计：按天记录阅读时长、游戏时长与读完的章/页数。
  * 只存 localStorage（体量极小），只保留最近 90 天；日期一律用本地时区。
  */
 import { STORAGE_KEYS, writeJSON } from '../../lib/storage';
 
 export interface SlackStatsDay {
   seconds: number;
+  gameSeconds: number;
   chapters: number;
   pages: number;
 }
@@ -14,6 +15,7 @@ export type SlackStatsLog = Record<string, SlackStatsDay>;
 
 export interface SlackStatsWeek {
   seconds: number;
+  gameSeconds: number;
   chapters: number;
   pages: number;
   streak: number;
@@ -44,6 +46,7 @@ export function loadStats(): SlackStatsLog {
     if (!date || date.getTime() < cutoff) continue;
     log[key] = {
       seconds: Math.max(0, Math.round(Number(value?.seconds) || 0)),
+      gameSeconds: Math.max(0, Math.round(Number(value?.gameSeconds) || 0)),
       chapters: Math.max(0, Math.round(Number(value?.chapters) || 0)),
       pages: Math.max(0, Math.round(Number(value?.pages) || 0)),
     };
@@ -58,7 +61,7 @@ function saveStats(log: SlackStatsLog): void {
 function mutate(mutator: (day: SlackStatsDay) => void): void {
   const log = loadStats();
   const key = dayKey(new Date());
-  const day = log[key] ?? { seconds: 0, chapters: 0, pages: 0 };
+  const day = log[key] ?? { seconds: 0, gameSeconds: 0, chapters: 0, pages: 0 };
   mutator(day);
   log[key] = day;
   saveStats(log);
@@ -69,6 +72,14 @@ export function recordReading(seconds: number): void {
   if (seconds <= 0) return;
   mutate((day) => {
     day.seconds += seconds;
+  });
+}
+
+/** 游玩小游戏中每隔一段时间上报一次；周报中与阅读时长区分展示。 */
+export function recordGaming(seconds: number): void {
+  if (seconds <= 0) return;
+  mutate((day) => {
+    day.gameSeconds += seconds;
   });
 }
 
@@ -87,17 +98,18 @@ export function recordPages(count: number): void {
 }
 
 function active(day: SlackStatsDay | undefined): boolean {
-  return Boolean(day && (day.seconds > 0 || day.chapters > 0 || day.pages > 0));
+  return Boolean(day && (day.seconds > 0 || day.gameSeconds > 0 || day.chapters > 0 || day.pages > 0));
 }
 
 /** 最近 7 天合计 + 连续摸鱼天数（今天还没摸就从昨天起算，避免早上清零）。 */
 export function weekStats(now = new Date()): SlackStatsWeek {
   const log = loadStats();
-  const week: SlackStatsWeek = { seconds: 0, chapters: 0, pages: 0, streak: 0 };
+  const week: SlackStatsWeek = { seconds: 0, gameSeconds: 0, chapters: 0, pages: 0, streak: 0 };
   for (let offset = 0; offset < 7; offset++) {
     const day = log[dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset))];
     if (!day) continue;
     week.seconds += day.seconds;
+    week.gameSeconds += day.gameSeconds;
     week.chapters += day.chapters;
     week.pages += day.pages;
   }

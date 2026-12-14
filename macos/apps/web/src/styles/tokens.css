@@ -42,6 +42,8 @@
   --color-accent-hover: #235645;
   --color-accent-soft: #E4EFE8;
   --color-on-accent: #FFFFFF;
+  --color-on-dark: #F7F7F5;
+  --pendant-safe-right: 104px;
   --color-focus: color-mix(in oklab, var(--color-accent) 45%, transparent);
 
   --color-good: #2F7A4B;

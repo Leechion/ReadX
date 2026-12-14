@@ -6,9 +6,8 @@ $nsisPatchScript = Join-Path $PSScriptRoot 'patch-nsis-uninstaller.ps1'
 
 $stageRoot = Join-Path $windowsRoot '.release-staging'
 $resourceRoot = Join-Path $stageRoot 'resources'
-# Heavy translate/typography runtime (Python + PyMuPDF/pikepdf, typst, fonts,
-# Node RPR engine) ships as a separate on-demand download, not in the installer.
-$packRoot = Join-Path $stageRoot 'translate-pack'
+# Bundle the full translate/typography runtime (Python + PyMuPDF/pikepdf, typst,
+# subsetted fonts, Node RPR engine, retainpdf backend) directly into the installer.
 $resolvedRoot = [System.IO.Path]::GetFullPath($windowsRoot).TrimEnd('\') + '\'
 $resolvedStage = [System.IO.Path]::GetFullPath($stageRoot)
 if (-not $resolvedStage.StartsWith($resolvedRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -18,7 +17,6 @@ if (Test-Path -LiteralPath $stageRoot) {
   Remove-Item -LiteralPath $stageRoot -Recurse -Force
 }
 New-Item -ItemType Directory -Path $resourceRoot -Force | Out-Null
-New-Item -ItemType Directory -Path $packRoot -Force | Out-Null
 
 $python = $env:READX_RELEASE_PYTHON
 if (-not $python) { $python = (Get-Command python -ErrorAction Stop).Source }
@@ -34,7 +32,7 @@ $env:TEMP = Join-Path $windowsRoot '.retain-tmp'
 $env:TMP = $env:TEMP
 $env:npm_config_cache = Join-Path $windowsRoot '.npm-cache'
 New-Item -ItemType Directory -Path $env:TEMP -Force | Out-Null
-$portablePython = Join-Path $packRoot 'python'
+$portablePython = Join-Path $resourceRoot 'python'
 New-Item -ItemType Directory -Path $portablePython -Force | Out-Null
 $runtimeFiles = @('python.exe', 'python3.dll', 'python312.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'LICENSE.txt')
 foreach ($file in $runtimeFiles) {
@@ -69,7 +67,7 @@ Get-ChildItem -LiteralPath (Join-Path $portablePython 'Lib') -Directory -Recurse
   Remove-Item -Recurse -Force
 
 $backendSource = Join-Path $windowsRoot 'vendor/retainpdf/backend'
-$backendTarget = Join-Path $packRoot 'vendor/retainpdf/backend'
+$backendTarget = Join-Path $resourceRoot 'vendor/retainpdf/backend'
 # ReadX only imports these four Python packages at runtime (see scripts/runtime-check.mjs);
 # the upstream Rust/Node/ai trees and the duplicated rendering-engine stay out of the installer.
 foreach ($backendPackage in @('pipeline', 'translation', 'base', 'math')) {
@@ -77,8 +75,8 @@ foreach ($backendPackage in @('pipeline', 'translation', 'base', 'math')) {
 }
 Get-ChildItem -LiteralPath $backendTarget -Directory -Recurse -Filter 'tests' -ErrorAction SilentlyContinue |
   Remove-Item -Recurse -Force
-Copy-Item -Path (Join-Path $windowsRoot 'resources/rendering-engine') -Destination (Join-Path $packRoot 'rendering-engine') -Recurse -Force
-Copy-Item -Path (Join-Path $windowsRoot 'resources/fonts') -Destination (Join-Path $packRoot 'fonts') -Recurse -Force
+Copy-Item -Path (Join-Path $windowsRoot 'resources/rendering-engine') -Destination (Join-Path $resourceRoot 'rendering-engine') -Recurse -Force
+Copy-Item -Path (Join-Path $windowsRoot 'resources/fonts') -Destination (Join-Path $resourceRoot 'fonts') -Recurse -Force
 
 # Subset the bundled fonts to the committed academic charset (subset-chars.txt):
 # ~50 MB of full Source Han Serif drops to ~10 MB. Coverage for the translation
@@ -92,7 +90,7 @@ $charsetFile = Join-Path $windowsRoot 'resources/fonts/subset-chars.txt'
 $previousPythonPath = $env:PYTHONPATH
 $env:PYTHONPATH = $fontToolsTarget
 try {
-  Get-ChildItem -LiteralPath (Join-Path $packRoot 'fonts') -Filter 'SourceHanSerifSC-*.otf' -File | ForEach-Object {
+  Get-ChildItem -LiteralPath (Join-Path $resourceRoot 'fonts') -Filter 'SourceHanSerifSC-*.otf' -File | ForEach-Object {
     $subsetPath = "$($_.FullName).subset"
     & $python -m fontTools.subset $_.FullName "--text-file=$charsetFile" '--layout-features=*' '--glyph-names' '--notdef-outline' "--output-file=$subsetPath" '--drop-tables+=DSIG'
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $subsetPath)) { throw "Font subsetting failed for $($_.Name)." }
@@ -103,12 +101,12 @@ try {
 finally {
   if ($null -ne $previousPythonPath) { $env:PYTHONPATH = $previousPythonPath } else { Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue }
 }
-$copiedCharset = Join-Path $packRoot 'fonts/subset-chars.txt'
+$copiedCharset = Join-Path $resourceRoot 'fonts/subset-chars.txt'
 if (Test-Path -LiteralPath $copiedCharset) { Remove-Item -LiteralPath $copiedCharset -Force }
 
 Copy-Item -Path (Join-Path $windowsRoot 'resources/realtime-tex') -Destination (Join-Path $resourceRoot 'realtime-tex') -Recurse -Force
-New-Item -ItemType Directory -Path (Join-Path $packRoot 'licenses') -Force | Out-Null
-Copy-Item -Path (Join-Path $windowsRoot 'vendor/retainpdf/LICENSE') -Destination (Join-Path $packRoot 'licenses/retainpdf-LICENSE') -Force
+New-Item -ItemType Directory -Path (Join-Path $resourceRoot 'licenses') -Force | Out-Null
+Copy-Item -Path (Join-Path $windowsRoot 'vendor/retainpdf/LICENSE') -Destination (Join-Path $resourceRoot 'licenses/retainpdf-LICENSE') -Force
 
 $typstVersion = '0.15.1'
 $typstArchiveName = "typst-x86_64-pc-windows-msvc.zip"
@@ -135,22 +133,22 @@ if (Test-Path -LiteralPath $typstExtract) {
 Expand-Archive -LiteralPath $typstArchive -DestinationPath $typstExtract -Force
 $typstExecutable = Get-ChildItem -LiteralPath $typstExtract -Filter typst.exe -File -Recurse | Select-Object -First 1
 if (-not $typstExecutable) { throw "Typst $typstVersion archive did not contain typst.exe." }
-$typstResource = Join-Path $packRoot 'typst'
+$typstResource = Join-Path $resourceRoot 'typst'
 New-Item -ItemType Directory -Path $typstResource -Force | Out-Null
 Copy-Item -LiteralPath $typstExecutable.FullName -Destination (Join-Path $typstResource 'typst.exe') -Force
 $typstLicense = Get-ChildItem -LiteralPath $typstExtract -Filter LICENSE -File -Recurse | Select-Object -First 1
 if ($typstLicense) {
-  Copy-Item -LiteralPath $typstLicense.FullName -Destination (Join-Path $packRoot 'licenses/typst-LICENSE') -Force
+  Copy-Item -LiteralPath $typstLicense.FullName -Destination (Join-Path $resourceRoot 'licenses/typst-LICENSE') -Force
 }
 $typstNotice = Get-ChildItem -LiteralPath $typstExtract -Filter NOTICE -File -Recurse | Select-Object -First 1
 if ($typstNotice) {
-  Copy-Item -LiteralPath $typstNotice.FullName -Destination (Join-Path $packRoot 'licenses/typst-NOTICE') -Force
+  Copy-Item -LiteralPath $typstNotice.FullName -Destination (Join-Path $resourceRoot 'licenses/typst-NOTICE') -Force
 }
 
-New-Item -ItemType Directory -Path (Join-Path $packRoot 'scripts') -Force | Out-Null
-Copy-Item -Path (Join-Path $PSScriptRoot 'render-translated-pdf.cjs') -Destination (Join-Path $packRoot 'scripts/render-translated-pdf.cjs') -Force
+New-Item -ItemType Directory -Path (Join-Path $resourceRoot 'scripts') -Force | Out-Null
+Copy-Item -Path (Join-Path $PSScriptRoot 'render-translated-pdf.cjs') -Destination (Join-Path $resourceRoot 'scripts/render-translated-pdf.cjs') -Force
 
-$nodePackage = Join-Path $packRoot 'package.json'
+$nodePackage = Join-Path $resourceRoot 'package.json'
 @'
 {
   "private": true,
@@ -169,7 +167,7 @@ $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
 $inheritedAllowScripts = $env:npm_config_allow_scripts
 Remove-Item Env:\npm_config_allow_scripts -ErrorAction SilentlyContinue
 try {
-  & $npm install --prefix $packRoot --omit=dev --no-audit --no-fund --ignore-scripts
+  & $npm install --prefix $resourceRoot --omit=dev --no-audit --no-fund --ignore-scripts
   $runtimeInstallExit = $LASTEXITCODE
 }
 finally {
@@ -183,36 +181,14 @@ if ($runtimeInstallExit -ne 0) { throw 'Installing bundled Node.js rendering dep
 # and the RPR engine never loads mathjax's a11y layer (speech-rule-engine) or
 # its context menu (mj-context-menu) — verified against the engine's import
 # closure plus a TeX->SVG compile smoke test.
-$releaseNodeModules = Join-Path $packRoot 'node_modules'
+$releaseNodeModules = Join-Path $resourceRoot 'node_modules'
 foreach ($relative in @(
   'mathjax-full/es5', 'mathjax-full/ts', 'mathjax-full/components', 'mathjax-full/mjs',
   'pdf-lib/dist', 'pdf-lib/es', 'pdf-lib/src', 'pdf-lib/ts3.4',
-  'speech-rule-engine', 'mj-context-menu'
+  'speech-rule-engine', 'mj-context-menu', '.bin'
 )) {
   $target = Join-Path $releaseNodeModules $relative
   if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 }
 
-# Bundle the translate pack: tar.gz + SHA-256 sidecar, uploaded as release
-# assets alongside the installer. The desktop shell verifies the hash before
-# extracting into %LOCALAPPDATA%\CBCTReading\runtime\translate-pack.
-$packVersion = (Get-Content -LiteralPath (Join-Path $windowsRoot 'apps/desktop/package.json') -Raw | ConvertFrom-Json).version
-$releaseDir = Join-Path $windowsRoot 'release'
-New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
-$packArchive = Join-Path $releaseDir "ReadX-Translate-Pack-win32-x64-$packVersion.tar.gz"
-if (Test-Path -LiteralPath $packArchive) { Remove-Item -LiteralPath $packArchive -Force }
-& $python -c "import os, sys, tarfile; src, dst = sys.argv[1], sys.argv[2]; tf = tarfile.open(dst, 'w:gz'); tf.add(os.path.join(src, 'translate-pack'), arcname='translate-pack'); tf.close()" $stageRoot $packArchive
-if ($LASTEXITCODE -ne 0) { throw "Building the translate pack archive failed (exit $LASTEXITCODE)." }
-$packHasher = [System.Security.Cryptography.SHA256]::Create()
-$packStream = [System.IO.File]::OpenRead($packArchive)
-try {
-  $packSha256 = [BitConverter]::ToString($packHasher.ComputeHash($packStream)).Replace('-', '').ToLowerInvariant()
-}
-finally {
-  $packStream.Dispose()
-  $packHasher.Dispose()
-}
-Set-Content -LiteralPath "$packArchive.sha256" -Value $packSha256 -Encoding ascii
-
-Write-Host "Translate pack prepared: $packArchive ($packSha256)"
-Write-Host "Release runtime prepared: $resourceRoot"
+Write-Host "Release runtime prepared (translate runtime bundled): $resourceRoot"

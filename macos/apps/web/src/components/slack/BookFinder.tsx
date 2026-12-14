@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { bookSources, mayDownload, readableFormats, type BookSource, type SourceBook, type BookSearchResult } from '../../api/bookSources';
 import { ApiError } from '../../api/client';
 import { useBookDownload } from '../../hooks/useBookDownload';
+import { readJSON, STORAGE_KEYS, writeJSON } from '../../lib/storage';
 import { Icon } from '../ui/Icon';
 import { Button, Checkbox, SearchInput, Select } from '../ui/Primitives';
 import { SourceBookCover } from './SourceBookCover';
@@ -15,6 +16,8 @@ const failure = (cause: unknown) => cause instanceof Error ? cause.message : Str
 const bytes = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
 const sourceLink = (raw?: string) => { try { const u = new URL(raw ?? ''); return u.protocol === 'https:' ? u.href : undefined; } catch { return undefined; } };
 
+const QUICK_CATEGORIES = ['科幻', '推理', '历史', '哲学', '文学经典', '心理学'];
+
 export function BookFinder({ onImport, onImportWebNovel, onUpload, items, onOpen }: {
   onImport: (file: File, metadata: DownloadedBookMetadata) => Promise<void>;
   onImportWebNovel: (source: WebBookSource, book: WebSearchResult) => Promise<void>;
@@ -24,6 +27,10 @@ export function BookFinder({ onImport, onImportWebNovel, onUpload, items, onOpen
   const [source, setSource] = useState('gutenberg');
   const [query, setQuery] = useState('');
   const [searched, setSearched] = useState('');
+  const [history, setHistory] = useState<string[]>(() => {
+    const saved = readJSON<string[]>(STORAGE_KEYS.slackFinderHistory, []);
+    return Array.isArray(saved) ? saved.filter((v) => typeof v === 'string' && v.trim()).slice(0, 8) : [];
+  });
   const [pageCursor, setPageCursor] = useState('');
   const [pageHistory, setPageHistory] = useState<string[]>([]);
   const [result, setResult] = useState<BookSearchResult | null>(null);
@@ -37,6 +44,21 @@ export function BookFinder({ onImport, onImportWebNovel, onUpload, items, onOpen
   const searchRun = useRef<AbortController | null>(null);
   const detailRun = useRef<AbortController | null>(null);
   const current = sources.find((item) => item.providerId === source);
+
+  const pushHistory = (keyword: string) => {
+    const trimmed = keyword.trim();
+    if (!trimmed) return;
+    setHistory((prev) => {
+      const next = [trimmed, ...prev.filter((item) => item !== trimmed)].slice(0, 8);
+      writeJSON(STORAGE_KEYS.slackFinderHistory, next);
+      return next;
+    });
+  };
+
+  const clearHistory = () => {
+    setHistory([]);
+    writeJSON(STORAGE_KEYS.slackFinderHistory, []);
+  };
 
   const refreshSources = () => {
     setConnectionRevision((value) => value + 1);
@@ -78,21 +100,9 @@ export function BookFinder({ onImport, onImportWebNovel, onUpload, items, onOpen
     return () => window.removeEventListener('keydown', close, true);
   }, [detail, settings, download.busy]);
 
-  const switchSource = (next: string) => {
-    searchRun.current?.abort();
-    detailRun.current?.abort();
-    setSource(next);
-    setError('');
-    setResult(null);
-    setSearched('');
-    setPageCursor('');
-    setPageHistory([]);
-    setLoading(false);
-    setDetail(null);
-  };
-
-  const search = async (cursor = '', useSearched = false) => {
-    const q = cursor || useSearched ? searched : query.trim();
+  const search = async (cursor = '', useSearched = false, overrideSource?: string, overrideQuery?: string) => {
+    const targetSource = overrideSource ?? source;
+    const q = (overrideQuery !== undefined ? overrideQuery : (cursor || useSearched ? searched : query)).trim();
     if (!q) { setError('请输入书名或作者'); return; }
     searchRun.current?.abort();
     const controller = new AbortController();
@@ -100,21 +110,50 @@ export function BookFinder({ onImport, onImportWebNovel, onUpload, items, onOpen
     setLoading(true);
     setError('');
     setSearched(q);
+    if (!cursor) pushHistory(q);
     try {
-      const data = await bookSources.search(source, q, cursor, controller.signal);
+      const data = await bookSources.search(targetSource, q, cursor, controller.signal);
       if (!controller.signal.aborted) {
         setResult(data);
         setPageCursor(cursor);
-        setPageHistory((history) => !cursor ? [] : cursor === pageCursor ? history : history.at(-1) === cursor ? history.slice(0, -1) : [...history, pageCursor]);
+        setPageHistory((historyList) => !cursor ? [] : cursor === pageCursor ? historyList : historyList.at(-1) === cursor ? historyList.slice(0, -1) : [...historyList, pageCursor]);
       }
     } catch (cause) {
       if (!controller.signal.aborted) {
         setError(failure(cause));
         setResult(null);
-        if (source === 'zlibrary' && cause instanceof ApiError && cause.status === 401) refreshSources();
+        if (targetSource === 'zlibrary' && cause instanceof ApiError && cause.status === 401) refreshSources();
       }
     } finally {
       if (!controller.signal.aborted) setLoading(false);
+    }
+  };
+
+  /** 切源时保留当前搜索关键词，若新书源可用则一键自动重搜。 */
+  const switchSource = (next: string) => {
+    searchRun.current?.abort();
+    detailRun.current?.abort();
+    setSource(next);
+    setError('');
+    setResult(null);
+    setPageCursor('');
+    setPageHistory([]);
+    setLoading(false);
+    setDetail(null);
+    const activeKeyword = query.trim() || searched.trim();
+    if (next !== 'web' && activeKeyword) {
+      const target = sources.find((item) => item.providerId === next);
+      if (target?.enabled && target.capabilities.search) {
+        if (!query.trim()) setQuery(activeKeyword);
+        void search('', false, next, activeKeyword);
+      }
+    }
+  };
+
+  const quickSearch = (keyword: string) => {
+    setQuery(keyword);
+    if (source !== 'web' && current?.enabled && current.capabilities.search) {
+      void search('', false, source, keyword);
     }
   };
 
@@ -181,19 +220,54 @@ export function BookFinder({ onImport, onImportWebNovel, onUpload, items, onOpen
         </div>
         {source !== 'web' && <p>{current?.reason ?? '正在读取书源…'}</p>}
         {current?.enabled && current.capabilities.search && (
-          <form className="slack-finder__search" onSubmit={submit}>
-            <SearchInput
-              className="slack-finder__search-input"
-              aria-label="搜索书籍"
-              placeholder="搜索书名或作者"
-              maxLength={120}
-              value={query}
-              onChange={setQuery}
-            />
-            <Button type="submit" variant="primary" disabled={loading || download.busy}>
-              {loading ? '查询中…' : '搜索'}
-            </Button>
-          </form>
+          <>
+            <form className="slack-finder__search" onSubmit={submit}>
+              <SearchInput
+                className="slack-finder__search-input"
+                aria-label="搜索书籍"
+                placeholder="搜索书名或作者（切换书源自动保留关键词重搜）"
+                maxLength={120}
+                value={query}
+                onChange={setQuery}
+              />
+              <Button type="submit" variant="primary" disabled={loading || download.busy}>
+                {loading ? '查询中…' : '搜索'}
+              </Button>
+            </form>
+            <div className="slack-finder__chips" aria-label="快捷分类与最近搜索">
+              <span className="slack-finder__chips-label">分类</span>
+              {QUICK_CATEGORIES.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className="slack-finder__chip"
+                  disabled={loading || download.busy}
+                  onClick={() => quickSearch(tag)}
+                >
+                  {tag}
+                </button>
+              ))}
+              {history.length ? (
+                <>
+                  <span className="slack-finder__chips-label">最近</span>
+                  {history.map((term) => (
+                    <button
+                      key={term}
+                      type="button"
+                      className="slack-finder__chip slack-finder__chip--history"
+                      disabled={loading || download.busy}
+                      onClick={() => quickSearch(term)}
+                    >
+                      {term}
+                    </button>
+                  ))}
+                  <button type="button" className="slack-finder__chip-clear" onClick={clearHistory}>
+                    清空
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </>
         )}
       </section>
 

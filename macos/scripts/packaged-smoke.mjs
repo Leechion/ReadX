@@ -20,24 +20,17 @@ if (!fs.existsSync(updateConfig)) {
 const workspace = path.join(root, '.tmp-smoke', `packaged-${process.pid}`);
 fs.mkdirSync(workspace, { recursive: true });
 const userDataDir = path.join(workspace, 'electron');
-const bundledEngine = path.join(appPath, 'Contents', 'Resources', 'rendering-engine', 'engine', 'bin', 'rpr-retain.js');
-if (!fs.existsSync(bundledEngine)) {
-  const desktopPkg = JSON.parse(fs.readFileSync(path.join(root, 'apps', 'desktop', 'package.json'), 'utf8'));
-  const packArchive = path.join(root, 'release', `ReadX-Translate-Pack-darwin-${process.arch}-${desktopPkg.version}.tar.gz`);
-  const packShaFile = `${packArchive}.sha256`;
-  assert.ok(fs.existsSync(packArchive), `Expected split translate pack archive: ${packArchive}`);
-  assert.ok(fs.existsSync(packShaFile), `Expected split translate pack SHA-256: ${packShaFile}`);
-  const expectedSha = fs.readFileSync(packShaFile, 'utf8').trim().split(/\s+/)[0]?.toLowerCase();
-  const { createHash } = await import('node:crypto');
-  const actualSha = createHash('sha256').update(fs.readFileSync(packArchive)).digest('hex');
-  assert.equal(actualSha, expectedSha, 'Translate pack SHA-256 mismatch');
-  const stageDir = path.join(workspace, 'pack-stage');
-  fs.mkdirSync(stageDir, { recursive: true });
-  const untar = spawnSync('tar', ['-xzf', packArchive, '-C', stageDir], { encoding: 'utf8' });
-  assert.equal(untar.status, 0, untar.stderr || untar.error?.message);
-  fs.mkdirSync(userDataDir, { recursive: true });
-  fs.renameSync(path.join(stageDir, 'translate-pack'), path.join(userDataDir, 'translate-pack'));
-  fs.writeFileSync(path.join(userDataDir, 'translate-pack', 'manifest.json'), JSON.stringify({ version: desktopPkg.version, sha256: actualSha }));
+const bundledResources = path.join(appPath, 'Contents', 'Resources');
+for (const rel of [
+  path.join('rendering-engine', 'engine', 'bin', 'rpr-retain.js'),
+  path.join('scripts', 'render-translated-pdf.cjs'),
+  path.join('fonts', 'SourceHanSerifSC-Regular.otf'),
+  path.join('python', 'bin', 'python3'),
+  path.join('typst', 'typst'),
+  path.join('node_modules', 'pdf-lib', 'package.json'),
+  path.join('node_modules', 'fontkit', 'package.json'),
+]) {
+  assert.ok(fs.existsSync(path.join(bundledResources, rel)), `Packaged app is missing bundled translate runtime asset: ${rel}`);
 }
 const listener = net.createServer();
 await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));

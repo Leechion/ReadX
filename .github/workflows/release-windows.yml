@@ -102,8 +102,6 @@ jobs:
             windows/release/*.exe
             windows/release/*.exe.blockmap
             windows/release/latest.yml
-            windows/release/ReadX-Translate-Pack-*.tar.gz
-            windows/release/ReadX-Translate-Pack-*.tar.gz.sha256
 
       - name: Upload Windows release assets
         env:
@@ -113,9 +111,7 @@ jobs:
           $assets = @(
             "windows/release/ReadX-Setup-$version.exe",
             "windows/release/ReadX-Setup-$version.exe.blockmap",
-            'windows/release/latest.yml',
-            "windows/release/ReadX-Translate-Pack-win32-x64-$version.tar.gz",
-            "windows/release/ReadX-Translate-Pack-win32-x64-$version.tar.gz.sha256"
+            'windows/release/latest.yml'
           )
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
@@ -140,9 +136,7 @@ jobs:
           foreach ($name in @(
             "ReadX-Setup-$version.exe",
             "ReadX-Setup-$version.exe.blockmap",
-            'latest.yml',
-            "ReadX-Translate-Pack-win32-x64-$version.tar.gz",
-            "ReadX-Translate-Pack-win32-x64-$version.tar.gz.sha256"
+            'latest.yml'
           )) {
             $local = Get-Item -LiteralPath "windows/release/$name"
             $remote = $uploadedAssets | Where-Object { $_.name -eq $name }

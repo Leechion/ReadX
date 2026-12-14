@@ -11,6 +11,7 @@ import {
   replaceItemAndChapters,
   touchItem,
   updateChapter,
+  updateItemMeta,
   updateProgress,
 } from '../components/slack/db';
 import { loadWebBook, loadWebChapterText } from '../components/slack/sources/web-engine';
@@ -439,6 +440,15 @@ export function useSlackLibrary() {
     if (item) setItems((current) => current.map((entry) => (entry.id === id ? item : entry)));
   }, []);
 
+  const updateMeta = useCallback(
+    async (id: string, patch: Partial<Pick<SlackItem, 'title' | 'author' | 'pinned' | 'finished'>>) => {
+      const updated = await updateItemMeta(id, patch);
+      if (updated) setItems((current) => current.map((entry) => (entry.id === id ? updated : entry)));
+      return updated;
+    },
+    [],
+  );
+
   const dismissJobs = useCallback(() => setJobs([]), []);
 
   return {
@@ -454,6 +464,7 @@ export function useSlackLibrary() {
     remove,
     saveProgress,
     open,
+    updateMeta,
     refresh,
     dismissJobs,
     setError,

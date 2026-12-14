@@ -37,6 +37,10 @@ export interface SlackItem {
   sourceLicense?: string;
   contentSha256?: string;
   importedAt?: number;
+  /** 书架置顶标记 */
+  pinned?: boolean;
+  /** 标记为已读完 */
+  finished?: boolean;
 }
 
 export interface SlackChapter {

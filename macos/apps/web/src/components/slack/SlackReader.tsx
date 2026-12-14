@@ -7,12 +7,20 @@ import '../../styles/screens/leisure-reader.css';
 
 export function SlackReader({
   active = true,
+  stealth = false,
+  immersive = false,
+  onImmersiveChange,
+  headerSlot = null,
   item,
   onProgress,
   onLoadChapter,
   onRefreshToc,
 }: {
   active?: boolean;
+  stealth?: boolean;
+  immersive?: boolean;
+  onImmersiveChange?: (value: boolean) => void;
+  headerSlot?: HTMLDivElement | null;
   item: SlackItem;
   onProgress: (progress: SlackProgress) => void;
   /** 连载书源：抓取单章正文并写入本地缓存。 */
@@ -62,7 +70,13 @@ export function SlackReader({
   }, [onRefreshToc]);
 
   if (item.kind === 'comic') {
-    return <ComicReader active={active} item={item} onProgress={onProgress} />;
+    return (
+      <ComicReader
+        active={active}
+        item={item}
+        onProgress={onProgress}
+      />
+    );
   }
 
   if (error) {
@@ -85,6 +99,10 @@ export function SlackReader({
   return (
     <NovelReader
       active={active}
+      stealth={stealth}
+      immersive={immersive}
+      onImmersiveChange={onImmersiveChange}
+      headerSlot={headerSlot}
       item={item}
       chapters={chapters}
       assets={assets}

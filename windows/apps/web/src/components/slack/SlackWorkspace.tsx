@@ -5,7 +5,7 @@ import { readString, writeString, STORAGE_KEYS } from '../../lib/storage';
 import { Icon } from '../ui/Icon';
 import { Button, IconButton, Select } from '../ui/Primitives';
 import { BookFinder } from './BookFinder';
-import { CountdownWidget } from './CountdownWidget';
+import { CountdownWidget, type CountdownMode } from './CountdownWidget';
 import { GAME_TABS } from './gameCatalog';
 import { GameHub } from './GameHub';
 import { SlackLibrary, type SlackFilter } from './SlackLibrary';
@@ -45,16 +45,25 @@ export function SlackWorkspace({
     remove,
     saveProgress,
     open,
+    updateMeta,
     dismissJobs,
     setError,
   } = useSlackLibrary();
   const [openId, setOpenId] = useState<string | null>(null);
   const [section, setSection] = useState<'shelf' | 'find' | 'game'>('shelf');
   const [countdownHidden, setCountdownHidden] = useState(() => readString(STORAGE_KEYS.slackCountdownOff, '') === '1');
+  const [countdownMode, setCountdownMode] = useState<CountdownMode>(() =>
+    readString(STORAGE_KEYS.slackCountdownMode, 'inline') === 'floating' ? 'floating' : 'inline',
+  );
+  const [stealth, setStealth] = useState(() => readString(STORAGE_KEYS.slackStealth, '') === '1');
+  const [immersive, setImmersive] = useState(false);
+  const [gameTheater, setGameTheater] = useState(false);
+  const [readerHeaderSlot, setReaderHeaderSlot] = useState<HTMLDivElement | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<SlackFilter>('all');
   const [confirmItem, setConfirmItem] = useState<SlackItem | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [statsVersion, setStatsVersion] = useState(0);
   const uploadInput = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const handledLaunch = useRef<number | null>(null);
@@ -77,15 +86,64 @@ export function SlackWorkspace({
 
   const current = useMemo(() => items.find((item) => item.id === openId) ?? null, [items, openId]);
 
-  // 摸鱼周报：回到书架时重算（current 变化必然触发），阅读中每 30 秒记一次时长；切回科研模式时暂停计时。
-  const stats: SlackStatsWeek = useMemo(() => weekStats(), [current, section, items.length]);
+  // 切出阅读器或游戏页时复位沉浸/影院态
+  useEffect(() => {
+    if (!current) setImmersive(false);
+  }, [current]);
+  useEffect(() => {
+    if (section !== 'game') setGameTheater(false);
+  }, [section]);
+
+  // 同步文档级状态标记给 ModePendant（阅读半透明收窄、低调隐藏「摸鱼中」、沉浸淡化）
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!active) {
+      delete root.dataset.slackReading;
+      delete root.dataset.slackStealth;
+      delete root.dataset.slackImmersive;
+      return;
+    }
+    if (current) root.dataset.slackReading = 'true';
+    else delete root.dataset.slackReading;
+
+    if (stealth) root.dataset.slackStealth = 'true';
+    else delete root.dataset.slackStealth;
+
+    if (immersive || gameTheater) root.dataset.slackImmersive = 'true';
+    else delete root.dataset.slackImmersive;
+
+    return () => {
+      delete root.dataset.slackReading;
+      delete root.dataset.slackStealth;
+      delete root.dataset.slackImmersive;
+    };
+  }, [active, current, stealth, immersive, gameTheater]);
+
+  // 摸鱼周报：回到书架时重算，阅读中每 30 秒记一次时长；切回科研模式时暂停计时。
+  const stats: SlackStatsWeek = useMemo(() => weekStats(), [current, section, items.length, statsVersion]);
   useEffect(() => {
     if (!active || !current) return;
     const timer = window.setInterval(() => {
-      if (!document.hidden) recordReading(30);
+      if (!document.hidden) {
+        recordReading(30);
+        setStatsVersion((v) => v + 1);
+      }
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [active, current]);
+
+  const toggleStealth = () => {
+    setStealth((prev) => {
+      const next = !prev;
+      writeString(STORAGE_KEYS.slackStealth, next ? '1' : '');
+      return next;
+    });
+  };
+
+  const handleCountdownMode = (next: CountdownMode) => {
+    writeString(STORAGE_KEYS.slackCountdownMode, next);
+    setCountdownMode(next);
+  };
 
   const hideCountdown = () => {
     writeString(STORAGE_KEYS.slackCountdownOff, '1');
@@ -106,6 +164,11 @@ export function SlackWorkspace({
         setConfirmItem(null);
         return;
       }
+      if (gameTheater) {
+        event.preventDefault();
+        setGameTheater(false);
+        return;
+      }
       // 统一分层 Esc：先关正在读的书 -> 找书/游戏子页回书架 -> 书架主页才退出摸鱼模式。
       if (current) {
         event.preventDefault();
@@ -122,7 +185,7 @@ export function SlackWorkspace({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, confirmItem, current, onExit, section]);
+  }, [active, confirmItem, current, gameTheater, onExit, section]);
 
   const handleOpen = (id: string) => {
     setOpenId(id);
@@ -134,9 +197,15 @@ export function SlackWorkspace({
     await remove(item.id);
   };
 
+  const shelfLabel = stealth ? '参考资料' : '摸鱼书架';
+  const findLabel = stealth ? '文献检索' : '找书';
+  const gameLabel = stealth ? '工具实验场' : '小游戏';
+  const hideTopbar = (Boolean(current) && immersive) || (section === 'game' && gameTheater);
+
   return (
     <div
-      className="slack-workspace"
+      className={`slack-workspace${hideTopbar ? ' slack-workspace--immersive' : ''}${current ? ' slack-workspace--reading' : ''}`}
+      data-stealth={stealth ? 'true' : undefined}
       onDragEnter={(event) => {
         if (!active || !event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
@@ -182,10 +251,10 @@ export function SlackWorkspace({
             setOpenId(null);
             setSection('shelf');
           }}
-          title="回到摸鱼书架"
+          title={`回到${shelfLabel}`}
         >
           <span className="slack-brand__mark" aria-hidden="true">
-            <Icon name="fish" size={20} />
+            <Icon name={stealth ? 'book' : 'fish'} size={20} />
           </span>
           <span>
             <strong>ReadX</strong>
@@ -196,25 +265,53 @@ export function SlackWorkspace({
           {current ? (
             <>
               <Button size="sm" className="slack-topbar__back" onClick={() => setOpenId(null)}>
-                <Icon name="left" size={14} /> 摸鱼书架
+                <Icon name="left" size={14} /> {shelfLabel}
               </Button>
               <span className="slack-topbar__divider" aria-hidden="true" />
-              <strong>{current.title}</strong>
-              <small>{current.kind === 'comic' ? '漫画' : '小说'}</small>
+              <strong title={current.title}>{current.title}</strong>
+              <small>{current.kind === 'comic' ? (stealth ? '图集' : '漫画') : (stealth ? '文档' : '小说')}</small>
+              {current.kind === 'novel' ? (
+                <div ref={setReaderHeaderSlot} className="slack-topbar__reader-slot" />
+              ) : null}
             </>
           ) : (
             <>
-              <nav className="slack-section-nav" aria-label="摸鱼界面导航">
-                <button type="button" className={section === 'shelf' ? 'active' : ''} aria-current={section === 'shelf' ? 'page' : undefined} onClick={() => setSection('shelf')}>摸鱼书架</button>
-                <button type="button" className={section === 'find' ? 'active' : ''} aria-current={section === 'find' ? 'page' : undefined} onClick={() => setSection('find')}>找书</button>
-                <button type="button" className={section === 'game' ? 'active' : ''} aria-current={section === 'game' ? 'page' : undefined} onClick={() => setSection('game')}>小游戏</button>
+              <nav className="slack-section-nav" aria-label={stealth ? '资料导航' : '摸鱼界面导航'}>
+                <button type="button" className={section === 'shelf' ? 'active' : ''} aria-current={section === 'shelf' ? 'page' : undefined} onClick={() => setSection('shelf')}>{shelfLabel}</button>
+                <button type="button" className={section === 'find' ? 'active' : ''} aria-current={section === 'find' ? 'page' : undefined} onClick={() => setSection('find')}>{findLabel}</button>
+                <button type="button" className={section === 'game' ? 'active' : ''} aria-current={section === 'game' ? 'page' : undefined} onClick={() => setSection('game')}>{gameLabel}</button>
               </nav>
-              <small>{section === 'find' ? '多书源 · 直接导入本地' : section === 'game' ? `${GAME_TABS.length} 款桌面小游戏` : '离线书架'}</small>
+              <small>
+                {section === 'find'
+                  ? '多书源 · 直接导入本地'
+                  : section === 'game'
+                    ? (stealth ? `${GAME_TABS.length} 个交互模块` : `${GAME_TABS.length} 款桌面小游戏`)
+                    : (stealth ? '本地存档' : '离线书架')}
+              </small>
             </>
           )}
         </div>
 
         <div className="slack-topbar__actions">
+          {!countdownHidden && countdownMode === 'inline' ? (
+            <CountdownWidget
+              mode="inline"
+              stealth={stealth}
+              onModeChange={handleCountdownMode}
+              onClose={hideCountdown}
+            />
+          ) : null}
+
+          <Button
+            size="sm"
+            className={`slack-stealth-btn${stealth ? ' active' : ''}`}
+            aria-pressed={stealth}
+            onClick={toggleStealth}
+            title={stealth ? '退出低调伪装模式' : '开启低调伪装模式（中性文案 + 封面降饱和轻模糊）'}
+          >
+            <Icon name={stealth ? 'eyeOff' : 'eye'} size={14} /> {stealth ? '低调中' : '低调'}
+          </Button>
+
           {current ? null : (
             <>
               <Select
@@ -241,7 +338,7 @@ export function SlackWorkspace({
             </>
           )}
           <Button size="sm" className="slack-boss" onClick={onExit} title="立即返回科研工作台（Ctrl+Shift+M / Esc）">
-            <Icon name="left" size={14} /> 返回工作区
+            <Icon name="left" size={14} /> {stealth ? '返回主视图' : '返回工作区'}
           </Button>
         </div>
       </header>
@@ -251,6 +348,10 @@ export function SlackWorkspace({
           <SlackReader
             key={current.id}
             active={active}
+            stealth={stealth}
+            immersive={immersive}
+            onImmersiveChange={setImmersive}
+            headerSlot={current.kind === 'novel' ? readerHeaderSlot : null}
             item={current}
             onProgress={(progress) => void saveProgress(current.id, progress)}
             onLoadChapter={(chapter) => loadWebChapter(current.id, chapter)}
@@ -275,17 +376,28 @@ export function SlackWorkspace({
             }}
           />
         ) : section === 'game' ? (
-          <GameHub active={active} onEscape={() => setSection('shelf')} />
+          <GameHub
+            active={active}
+            stealth={stealth}
+            theater={gameTheater}
+            onTheaterChange={setGameTheater}
+            onStatsChange={() => setStatsVersion((v) => v + 1)}
+            onEscape={() => setSection('shelf')}
+          />
         ) : (
           <SlackLibrary
             items={items}
             ready={ready}
+            stealth={stealth}
             query={query}
             onQuery={setQuery}
             filter={filter}
             onFilter={setFilter}
             onOpen={handleOpen}
             onDelete={setConfirmItem}
+            onUpdateMeta={async (id, patch) => {
+              await updateMeta(id, patch);
+            }}
             onUpload={() => uploadInput.current?.click()}
             onFind={() => setSection('find')}
             stats={stats}
@@ -295,13 +407,20 @@ export function SlackWorkspace({
         )}
       </div>
 
-      {countdownHidden ? null : <CountdownWidget onClose={hideCountdown} />}
+      {!countdownHidden && countdownMode === 'floating' ? (
+        <CountdownWidget
+          mode="floating"
+          stealth={stealth}
+          onModeChange={handleCountdownMode}
+          onClose={hideCountdown}
+        />
+      ) : null}
 
       {dragging ? (
         <div className="slack-drop" aria-hidden="true">
           <div>
             <Icon name="plus" size={34} />
-            <strong>松手就加入摸鱼书架</strong>
+            <strong>松手就加入{shelfLabel}</strong>
             <small>TXT / EPUB / 图片 / ZIP / CBZ</small>
           </div>
         </div>
@@ -349,6 +468,7 @@ export function SlackWorkspace({
               <Button onClick={() => setConfirmItem(null)}>取消</Button>
               <Button
                 variant="danger"
+                className="danger"
                 onClick={() => {
                   const target = confirmItem;
                   setConfirmItem(null);

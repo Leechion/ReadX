@@ -150,6 +150,26 @@ export async function updateProgress(id: string, progress: SlackProgress): Promi
   await done(transaction);
 }
 
+export async function updateItemMeta(
+  id: string,
+  patch: Partial<Pick<SlackItem, 'title' | 'author' | 'pinned' | 'finished'>>,
+): Promise<SlackItem | null> {
+  const db = await openDatabase();
+  const transaction = db.transaction(ITEMS, 'readwrite');
+  const store = transaction.objectStore(ITEMS);
+  let updated: SlackItem | null = null;
+  const request = store.get(id);
+  request.onsuccess = () => {
+    const item = request.result as SlackItem | undefined;
+    if (!item) return;
+    Object.assign(item, patch);
+    updated = item;
+    store.put(item);
+  };
+  await done(transaction);
+  return updated;
+}
+
 export async function getChapters(itemId: string): Promise<SlackChapter[]> {
   const db = await openDatabase();
   const record = await toPromise<ChapterSet | undefined>(

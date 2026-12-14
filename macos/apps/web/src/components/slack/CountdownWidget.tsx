@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { STORAGE_KEYS, writeJSON } from '../../lib/storage';
+import { Icon } from '../ui/Icon';
 import { Button } from '../ui/Primitives';
 
 const EDGE_GAP = 8;
 const WIDGET_WIDTH = 340;
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export type CountdownMode = 'inline' | 'floating';
 
 interface CountdownConfig {
   /** 下班时间，HH:mm。 */
@@ -41,18 +44,31 @@ function formatClock(totalSeconds: number): string {
   const seconds = totalSeconds % 60;
   const mm = String(minutes).padStart(2, '0');
   const ss = String(seconds).padStart(2, '0');
-  return hours > 0 ? `${hours}:${mm}:${ss}` : `${minutes}:${ss}`;
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-function segments(now: Date, offWork: string): { label: string; value: string }[] {
+/** 低调模式极简数字：HH:MM */
+function formatMinimal(totalSeconds: number): string {
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
+function computeCountdown(now: Date, offWork: string) {
   const [hours, minutes] = offWork.split(':').map(Number);
   const off = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours || 0, minutes || 0);
   const deltaSeconds = Math.floor((now.getTime() - off.getTime()) / 1000);
+  const remaining = Math.abs(deltaSeconds);
   const offLabel = deltaSeconds < 0
     ? `距下班 ${formatClock(-deltaSeconds)}`
     : deltaSeconds >= 12 * 60 * 60
       ? '早点休息'
       : `已下班 ${formatClock(deltaSeconds)}`;
+  const minimal = deltaSeconds < 0
+    ? formatMinimal(-deltaSeconds)
+    : deltaSeconds >= 12 * 60 * 60
+      ? '--:--'
+      : `+${formatMinimal(remaining)}`;
 
   const weekday = now.getDay();
   const weekLabel = weekday === 6
@@ -66,20 +82,39 @@ function segments(now: Date, offWork: string): { label: string; value: string }[
     ? '元旦快乐'
     : `距元旦 ${Math.round((new Date(now.getFullYear() + 1, 0, 1).getTime() - today.getTime()) / 86400000)} 天`;
 
-  return [
-    { label: '下班', value: offLabel },
-    { label: '周末', value: weekLabel },
-    { label: '元旦', value: newYear },
-  ];
+  return {
+    minimal,
+    primary: offLabel,
+    segments: [
+      { label: '下班', value: offLabel },
+      { label: '周末', value: weekLabel },
+      { label: '元旦', value: newYear },
+    ],
+  };
 }
 
-/** 摸鱼界面的下班倒计时小牌：沿窗口顶部拖动，点开可改下班时间或收起。 */
-export function CountdownWidget({ onClose }: { onClose: () => void }) {
+/**
+ * 摸鱼界面的下班倒计时：
+ * - inline（默认）：嵌入顶栏左侧胶囊，不遮挡导航与工具栏；
+ * - floating：可脱离为顶部可拖拽悬浮挂件；
+ * - stealth：低调模式下仅展示极简数字（如 02:14），不出现敏感文案。
+ */
+export function CountdownWidget({
+  mode = 'inline',
+  stealth = false,
+  onModeChange,
+  onClose,
+}: {
+  mode?: CountdownMode;
+  stealth?: boolean;
+  onModeChange?: (mode: CountdownMode) => void;
+  onClose: () => void;
+}) {
   const [config, setConfig] = useState<CountdownConfig>(loadConfig);
   const [now, setNow] = useState(() => new Date());
   const [editing, setEditing] = useState(false);
   const [left, setLeft] = useState(() => clampLeft(config.x ?? EDGE_GAP + 16));
-  const rootRef = useRef<HTMLElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const drag = useRef<{ pointerId: number; startX: number; startLeft: number; moved: boolean } | null>(null);
   const leftRef = useRef(left);
   leftRef.current = left;
@@ -125,7 +160,70 @@ export function CountdownWidget({ onClose }: { onClose: () => void }) {
     };
   }, [editing]);
 
-  const current = segments(now, config.offWork);
+  const data = computeCountdown(now, config.offWork);
+
+  const settingsPanel = editing ? (
+    <div
+      className={`slack-countdown__panel${mode === 'inline' ? ' slack-countdown__panel--inline' : ''}`}
+      role="dialog"
+      aria-label="倒计时设置"
+    >
+      <div className="slack-countdown__panel-summary">
+        {data.segments.map((seg) => (
+          <span key={seg.label}>{seg.value}</span>
+        ))}
+      </div>
+      <div className="slack-countdown__panel-controls">
+        <label>
+          {stealth ? '目标时间' : '下班时间'}
+          <input
+            type="time"
+            value={config.offWork}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (!TIME_PATTERN.test(value)) return;
+              const next = { ...config, offWork: value };
+              setConfig(next);
+              saveConfig(next);
+            }}
+          />
+        </label>
+        {onModeChange ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setEditing(false);
+              onModeChange(mode === 'inline' ? 'floating' : 'inline');
+            }}
+          >
+            {mode === 'inline' ? '脱离为悬浮挂件' : '收进顶栏'}
+          </Button>
+        ) : null}
+        <Button size="sm" variant="ghost" onClick={onClose}>收起</Button>
+        <Button size="sm" variant="primary" onClick={() => setEditing(false)}>完成</Button>
+      </div>
+    </div>
+  ) : null;
+
+  if (mode === 'inline') {
+    return (
+      <div ref={rootRef} className="slack-countdown-inline">
+        <button
+          type="button"
+          className={`slack-countdown-pill${editing ? ' active' : ''}`}
+          onClick={() => setEditing((v) => !v)}
+          aria-expanded={editing}
+          aria-haspopup="dialog"
+          title={stealth ? '计时器设置' : '点击设置下班时间或切换悬浮挂件'}
+        >
+          <Icon name="clock" size={13} />
+          <span>{stealth ? data.minimal : data.primary}</span>
+        </button>
+        {settingsPanel}
+      </div>
+    );
+  }
 
   const endDrag = (pointerId: number) => {
     const active = drag.current;
@@ -143,11 +241,12 @@ export function CountdownWidget({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <aside
+    <div
       ref={rootRef}
       className="slack-countdown"
       style={{ left: `${left}px` }}
-      aria-label="下班倒计时"
+      role="region"
+      aria-label={stealth ? '计时器' : '下班倒计时'}
     >
       <div
         className="slack-countdown__handle"
@@ -174,31 +273,16 @@ export function CountdownWidget({ onClose }: { onClose: () => void }) {
       >
         <span className="slack-countdown__string" aria-hidden="true" />
         <div className="slack-countdown__card">
-          {current.map((segment) => (
-            <span key={segment.label} className="slack-countdown__seg">{segment.value}</span>
-          ))}
+          {stealth ? (
+            <span className="slack-countdown__seg">{data.minimal}</span>
+          ) : (
+            data.segments.map((segment) => (
+              <span key={segment.label} className="slack-countdown__seg">{segment.value}</span>
+            ))
+          )}
         </div>
       </div>
-      {editing ? (
-        <div className="slack-countdown__panel" role="dialog" aria-label="倒计时设置">
-          <label>
-            下班时间
-            <input
-              type="time"
-              value={config.offWork}
-              onChange={(event) => {
-                const value = event.target.value;
-                if (!TIME_PATTERN.test(value)) return;
-                const next = { ...config, offWork: value };
-                setConfig(next);
-                saveConfig(next);
-              }}
-            />
-          </label>
-          <Button size="sm" variant="ghost" onClick={onClose}>收起挂件</Button>
-          <Button size="sm" variant="primary" onClick={() => setEditing(false)}>完成</Button>
-        </div>
-      ) : null}
-    </aside>
+      {settingsPanel}
+    </div>
   );
 }

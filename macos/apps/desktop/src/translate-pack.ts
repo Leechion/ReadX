@@ -84,8 +84,15 @@ export type TranslatePackSource = 'bundled' | 'pack' | 'dev';
 export function resolveTranslatePackRoot(
   ctx: TranslatePackContext,
 ): { root: string; source: TranslatePackSource } | null {
-  if (ctx.bundledRoot && packMarkerExists(ctx.bundledRoot)) {
-    return { root: ctx.bundledRoot, source: 'bundled' };
+  // 安装器内置时既可以铺在 resources 根（旧布局），也可以放在
+  // resources/translate-pack（新布局）；优先后者，避免往 resources 根
+  // 合并 node_modules/python 等重目录。
+  if (ctx.bundledRoot) {
+    for (const candidate of [path.join(ctx.bundledRoot, 'translate-pack'), ctx.bundledRoot]) {
+      if (packMarkerExists(candidate)) {
+        return { root: candidate, source: 'bundled' };
+      }
+    }
   }
   const installed = translatePackDir();
   if (isCompleteTranslatePack(installed)) {

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, safeStorage, screen, shell, systemPreferences, Tray, type OpenDialogOptions } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, type OpenDialogOptions } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -121,6 +121,14 @@ async function bootstrap(): Promise<void> {
     if (startupInProgress) return;
     if (process.platform !== 'darwin') app.quit();
   });
+  // 页面资源全部来自本地 server，但 Chromium 的磁盘缓存会跨版本保留：
+  // 升级或换分支后，旧 index.html 仍可能被直接复用，而它引用的 hash 资源
+  // 已不存在（404），窗口就停在白屏。启动时清一次 HTTP 缓存可根除这类残留。
+  try {
+    await session.defaultSession.clearCache();
+  } catch (error) {
+    logLifecycle(`清空页面缓存失败：${describe(error)}`);
+  }
   launcherEnabled = readLauncherEnabled();
   setupUpdater();
   setupBackup();

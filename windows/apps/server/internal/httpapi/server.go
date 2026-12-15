@@ -628,8 +628,9 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.EqualFold(filepath.Ext(candidate), ".html") {
 		w.Header().Set("Content-Security-Policy", staticCSP)
-		// 前端每次构建都会换 hash 的资源名，HTML 本身必须回源，否则新版页面进不来。
-		w.Header().Set("Cache-Control", "no-cache")
+		// 前端每次构建都会换 hash 的资源名，HTML 本身不能留在任何缓存里：
+		// 缓存的旧 index.html 会引用早已不存在的资源，造成启动白屏。
+		w.Header().Set("Cache-Control", "no-store")
 	}
 	http.ServeFile(w, r, candidate)
 }

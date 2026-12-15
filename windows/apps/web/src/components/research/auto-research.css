@@ -1677,3 +1677,354 @@
   background: var(--color-bad-soft);
   border-color: color-mix(in oklab, var(--color-bad) 45%, var(--color-line));
 }
+
+/* ==========================================================================
+   DS-Bot 页面布局复刻（源：Fei-Craft/DS-Bot app/ui/src/app.css + styles.js）
+   --bt-* 别名映射到 ReadX tokens，明暗主题自动跟随，不引入新色板。
+   复刻范围：双列壳 / 54px 圆角侧栏行 + 头像状态徽章 / 浮动头部胶囊 /
+   居中 960px 会话列 / 12px 卡片内嵌描边 / 16px 审批卡入场动画 /
+   22px 输入卡 + 圆形发送键 / 滑动右栏面板。
+   ========================================================================== */
+
+.ar-workspace {
+  --bt-ink: var(--color-ink);
+  --bt-ink-2: var(--color-ink-soft);
+  --bt-ink-3: var(--color-ink-faint);
+  --bt-line: var(--color-line);
+  --bt-line-2: var(--color-line-strong, var(--color-line));
+  --bt-card: var(--color-surface);
+  --bt-main: var(--color-canvas);
+  --bt-sidebar: var(--color-surface);
+  --bt-accent: var(--color-accent);
+  --bt-accent-soft: var(--color-accent-soft);
+  --bt-good: var(--color-good);
+  --bt-warn: var(--color-warn);
+  --bt-hover: color-mix(in oklab, var(--color-ink) 6%, transparent);
+  --bt-active: color-mix(in oklab, var(--color-ink) 11%, transparent);
+  --bt-glass: color-mix(in srgb, var(--color-canvas) 82%, transparent);
+  --ar-side-w: 264px;
+}
+
+/* ---- 壳：侧栏 | 会话 | 抽屉（DS-Bot .dsb-frame 双列网格） ---- */
+
+.ar-shell {
+  grid-template-columns: var(--ar-side-w) minmax(0, 1fr) minmax(380px, 42%);
+}
+
+.ar-workspace.is-drawer-hidden .ar-shell {
+  grid-template-columns: var(--ar-side-w) minmax(0, 1fr);
+}
+
+@media (max-width: 1080px) {
+  .ar-shell,
+  .ar-workspace.is-drawer-hidden .ar-shell {
+    grid-template-columns: var(--ar-side-w) minmax(0, 1fr);
+  }
+  .ar-right-drawer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    width: min(400px, 92vw);
+    box-shadow: -12px 0 32px -12px rgba(0, 0, 0, 0.22);
+    animation: ar-pane-in 0.3s cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+/* ---- 左栏：Bot 名册（DS-Bot .bt-side / .bt-row） ---- */
+
+.ar-left-rail {
+  background: var(--bt-sidebar);
+  border-right: 1px solid var(--bt-line);
+  padding: 0 10px 8px;
+  scrollbar-gutter: stable;
+}
+
+.ar-rail-section {
+  padding: 14px 4px 12px;
+  border-bottom: 1px solid var(--bt-line);
+}
+
+.ar-rail-branches {
+  border-bottom: none;
+}
+
+.ar-rail-title {
+  letter-spacing: -0.01em;
+  margin-bottom: 6px;
+  padding: 0 4px;
+}
+
+.ar-bot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* .bt-row：54px 圆角行，hover/active 用中性叠加色 */
+.ar-bot-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 54px;
+  padding: 8px;
+  border-radius: 12px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.ar-bot-item:hover {
+  background: var(--bt-hover);
+}
+
+.ar-bot-item.is-active {
+  background: var(--bt-active);
+}
+
+/* 头像徽章：绿点=工作中（.bt-badge-working），压在彩色头像右下角 */
+.ar-bot-avatar {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.ar-bot-item .ar-live-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--bt-good);
+  box-shadow: 0 0 0 2px var(--bt-sidebar);
+  animation: ar-live-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes ar-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.ar-bot-name {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.ar-bot-activity {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--bt-ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ar-gpu-bar {
+  height: 3px;
+}
+
+/* 分支行：同样 12px 圆角行语言 */
+.ar-branch-item {
+  border-radius: 12px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  transition: background-color 0.12s ease;
+}
+
+.ar-branch-item:hover {
+  background: var(--bt-hover);
+}
+
+.ar-branch-item.is-selected {
+  background: var(--bt-active);
+  box-shadow: inset 0 0 0 1px var(--bt-line-2);
+}
+
+/* ---- 中栏：浮动头部胶囊 + 居中会话列（.dsb-head / .dsb-column） ---- */
+
+.ar-center-channel {
+  position: relative;
+  background: var(--bt-main);
+  border-right: none;
+}
+
+.ar-channel-header {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  max-width: min(920px, calc(100% - 32px));
+  background: var(--bt-glass);
+  backdrop-filter: blur(20px) saturate(180%);
+  border-radius: 16px;
+  box-shadow:
+    inset 0 0 0 0.5px var(--bt-line-2),
+    0 4px 16px -6px rgba(0, 0, 0, 0.12);
+  padding: 8px 20px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.ar-channel-header strong {
+  font-size: var(--text-sm);
+}
+
+.ar-channel-goal {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 72ch;
+  margin: 3px auto 0;
+}
+
+.ar-message-feed {
+  max-width: min(960px, 100%);
+  margin: 0 auto;
+  width: 100%;
+  padding: 86px 16px 16px;
+  gap: 6px;
+  scrollbar-gutter: stable;
+}
+
+/* ---- 消息卡：12px 圆角 + 1px 内嵌描边（.dsb-tool / .bt-card 语言） ---- */
+
+.ar-msg-card {
+  border-radius: 12px;
+  border: 0;
+  background: var(--bt-card);
+  box-shadow: inset 0 0 0 1px var(--bt-line);
+}
+
+.ar-msg-card.is-human {
+  align-self: flex-end;
+  width: auto;
+  max-width: 88%;
+  background: var(--bt-accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--color-accent) 22%, var(--bt-line));
+}
+
+.ar-msg-card.kind-system {
+  background: transparent;
+  box-shadow: none;
+  padding: 4px 8px;
+  text-align: center;
+  color: var(--bt-ink-2);
+  font-size: var(--text-2xs);
+}
+
+/* ---- 审批卡：16px 圆角 + 上浮入场（.bt-q） ---- */
+
+.ar-approval-card {
+  border-radius: 16px;
+  border: 0;
+  background: var(--bt-card);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.04),
+    inset 0 0 0 1px color-mix(in srgb, var(--color-ink) 10%, transparent),
+    var(--elev-1);
+  animation: ar-card-in 0.2s ease-out backwards;
+}
+
+@keyframes ar-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+}
+
+/* ---- 输入卡：≤992px 居中、22px 圆角、圆形发送键（.dsb-composer） ---- */
+
+.ar-composer {
+  background: transparent;
+  border-top: 0;
+  padding: 0 16px 13px;
+}
+
+.ar-quick-mentions {
+  max-width: min(992px, 100%);
+  margin: 0 auto 6px;
+  justify-content: center;
+}
+
+.ar-composer-input-wrap {
+  position: relative;
+  max-width: min(992px, 100%);
+  margin: 0 auto;
+  background: var(--bt-card);
+  border-radius: 22px;
+  box-shadow:
+    0 2px 12px rgba(15, 17, 21, 0.06),
+    inset 0 0 0 0.5px var(--bt-line-2);
+  padding: 8px 10px;
+  align-items: flex-end;
+}
+
+.ar-composer-textarea {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  padding: 2px 4px;
+  min-height: 24px;
+}
+
+.ar-composer-textarea:focus {
+  border: 0;
+  background: transparent;
+}
+
+.ar-composer-send {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.ar-composer-send:disabled {
+  opacity: 0.45;
+}
+
+.ar-mention-popover {
+  border-radius: 12px;
+  box-shadow:
+    inset 0 0 0 1px var(--bt-line-2),
+    0 12px 32px -8px rgba(0, 0, 0, 0.18);
+}
+
+/* ---- 右栏：滑动面板（.bt-panel） ---- */
+
+.ar-right-drawer {
+  background: var(--bt-main);
+  border-left: 1px solid var(--bt-line);
+}
+
+.ar-drawer-tabs {
+  min-height: 52px;
+}
+
+.ar-drawer-close {
+  border-radius: 50%;
+}

@@ -710,11 +710,11 @@ export function AutoResearchWorkspace({
                     >
                       <span className="ar-bot-avatar" style={{ '--bot-accent': meta.accentVar } as CSSProperties}>
                         {meta.avatarText}
+                        {status?.active && <span className="ar-live-dot" />}
                       </span>
                       <div className="ar-bot-info">
                         <div className="ar-bot-name-row">
                           <span className="ar-bot-name">{meta.displayName}</span>
-                          {status?.active && <span className="ar-live-dot" />}
                         </div>
                         <div className="ar-bot-activity">
                           {status?.activity || (meta.zeroToken ? '零模型消耗待命' : '待命')}
@@ -1115,10 +1115,11 @@ export function AutoResearchWorkspace({
                 />
                 <button
                   type="submit"
-                  className="ar-btn ar-btn-primary"
+                  className="ar-btn ar-btn-primary ar-composer-send"
                   disabled={!composerText.trim() || sendingMention}
+                  aria-label={sendingMention ? '发送中' : '发送'}
                 >
-                  {sendingMention ? '发送中…' : '发送'}
+                  {sendingMention ? '…' : '↑'}
                 </button>
               </div>
             </form>

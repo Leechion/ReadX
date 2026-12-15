@@ -15,3 +15,4 @@
 *.py[cod]
 
 .retain-pytools/
+.claude/launch.json

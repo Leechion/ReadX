@@ -15,7 +15,7 @@ function probe(command, args) {
 }
 probe(env.READX_PYTHON || 'python3', ['-c', 'import PIL, fitz, pikepdf, requests, urllib3; import retainpdf_pipeline.entrypoints.console; print("Lee Python runtime OK")']);
 probe(env.TYPST_BIN || 'typst', ['--version']);
-probe(process.execPath, ['-e', 'for(const name of ["fontkit","mathjax-full","pdf-lib"]) require.resolve(name); console.log("Node rendering dependencies OK")']);
+probe(process.execPath, ['-e', 'for(const name of ["fontkit","mathjax-full/js/mathjax.js","pdf-lib"]) require.resolve(name); console.log("Node rendering dependencies OK")']);
 for (const file of ['resources/fonts/SourceHanSerifSC-Regular.otf', 'resources/rendering-engine/engine/bin/rpr-retain.js']) {
   if (!fs.existsSync(path.join(root, file))) throw new Error(`Missing ${file}`);
 }

@@ -57,6 +57,17 @@
       {
         "from": "../../.release-staging/resources",
         "to": "."
+      },
+      {
+        "from": "../../.release-staging/translate-pack",
+        "to": "translate-pack"
+      },
+      {
+        "from": "../../.release-staging/translate-pack/node_modules",
+        "to": "translate-pack/node_modules",
+        "filter": [
+          "**/*"
+        ]
       }
     ],
     "win": {

@@ -370,6 +370,11 @@ func TestStaticServesAssetsAndFallsBackToIndex(t *testing.T) {
 			t.Fatalf("CSP 应含 %q，实际 %q", want, csp)
 		}
 	}
+	// 缓存的旧 index.html 会引用新版本已删除的 hash 资源（404 白屏），
+	// 因此 HTML 必须完全不落缓存。
+	if got := res.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("HTML Cache-Control 应为 no-store，实际 %q", got)
+	}
 
 	// 带扩展名的缺失资源不能被 index.html 兜底掩盖。
 	res, err = frontend.Client().Get(frontend.URL + "/assets/missing.css")

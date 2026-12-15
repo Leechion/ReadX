@@ -41,6 +41,17 @@ interface AutoResearchWorkspaceProps {
 }
 
 /** 渲染含 [run:<id>] 溯源标签的文本：点击直接跳转到账本并高亮对应实测记录。 */
+// DS-Bot 风格的时间分隔符文案：今天/昨天/日期 + HH:MM
+function formatDaySeparator(ts: Date): string {
+  const now = new Date();
+  const hm = `${String(ts.getHours()).padStart(2, '0')}:${String(ts.getMinutes()).padStart(2, '0')}`;
+  if (ts.toDateString() === now.toDateString()) return `今天 ${hm}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (ts.toDateString() === yesterday.toDateString()) return `昨天 ${hm}`;
+  return `${ts.getMonth() + 1}/${ts.getDate()} ${hm}`;
+}
+
 function renderWithRunPills(text: string, onJumpRun: (runId: string) => void) {
   const parts = text.split(/(\[run:[A-Za-z0-9_-]+\])/g);
   return parts.map((part, idx) => {
@@ -127,6 +138,9 @@ export function AutoResearchWorkspace({
   // 复刻 DS-Bot「每个暂停/失败都可见」原则：加载失败必须有横幅提示，
   // 不允许 .catch(() => {}) 静默吞掉导致界面永远停在加载态。
   const [loadError, setLoadError] = useState('');
+  // DS-Bot 频道模型：all = 群聊主控台；具体角色 = 与该 Bot 的私聊频道
+  const [channelBot, setChannelBot] = useState<BotRole | 'all'>('all');
+  const [quickMentionsOpen, setQuickMentionsOpen] = useState(false);
 
   const [showLauncher, setShowLauncher] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -514,9 +528,15 @@ export function AutoResearchWorkspace({
     if (!detail || !composerText.trim() || sendingMention) return;
     setSendingMention(true);
     try {
-      await api.labMention(detail.project.id, composerText.trim());
+      // 私聊频道自动补 @handle（DS-Bot：频道即目标）；群聊保持原文
+      const text = composerText.trim();
+      const target = channelBot !== 'all' ? BOT_META[channelBot] : null;
+      const outgoing =
+        target && !text.startsWith(target.handle) ? `${target.handle} ${text}` : text;
+      await api.labMention(detail.project.id, outgoing);
       setComposerText('');
       setBotMentionQuery(null);
+      setQuickMentionsOpen(false);
       await refreshDetail(detail.project.id);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '发送指令失败');
@@ -528,6 +548,26 @@ export function AutoResearchWorkspace({
   const hw = formatHardwareSummary(detail?.project.hardware || hardware);
   const currentStageIdx = stageIndexOf(detail?.project.stage);
   const projStatus = formatProjectStatus(detail?.project.status);
+
+  // DS-Bot 频道流：相邻消息间隔 > 30 分钟或跨天时插入时间分隔符
+  const labFeedRows = (() => {
+    const msgs = detail?.messages ?? [];
+    const rows: Array<{ key: string; type: 'sep' | 'msg'; label?: string; msg: BotEnvelope }> = [];
+    let last: Date | null = null;
+    for (const msg of msgs) {
+      const ts = new Date(msg.createdAt);
+      if (
+        !last ||
+        ts.getTime() - last.getTime() > 30 * 60 * 1000 ||
+        ts.toDateString() !== last.toDateString()
+      ) {
+        rows.push({ key: `sep-${msg.id}`, type: 'sep', label: formatDaySeparator(ts), msg });
+      }
+      last = ts;
+      rows.push({ key: msg.id, type: 'msg', msg });
+    }
+    return rows;
+  })();
 
   if (showLauncher || (!detail && projects.length === 0)) {
     return (
@@ -674,62 +714,100 @@ export function AutoResearchWorkspace({
       {/* 三栏主工作区 */}
       {detail ? (
         <div className="ar-shell">
-          {/* 左栏：虚拟课题组 + 分支列表 */}
+          {/* 左栏：DS-Bot 风格品牌行 + Chief 大卡 + 频道列表 + 分支 */}
           <aside className="ar-left-rail">
-            <section className="ar-rail-section">
-              <div className="ar-rail-title">
-                <span>虚拟课题组（6 位助手）</span>
-                {botsConfig && !botsConfig.crossFamilyOk && (
+            <div className="ar-brand-row">
+              <span className="ar-brand-mark">研</span>
+              <span className="ar-brand-name">科研实验室</span>
+              <span className="ar-brand-spacer" />
+              <button
+                type="button"
+                className="ar-round-btn"
+                onClick={() => setShowLauncher(true)}
+                aria-label="新建课题"
+                title="新建课题"
+              >
+                +
+              </button>
+              {botsConfig && !botsConfig.crossFamilyOk && (
+                <button
+                  type="button"
+                  className="ar-round-btn is-warn"
+                  onClick={() => {
+                    setSelectedBotRole('critic');
+                    openDrawer('bots');
+                  }}
+                  aria-label={botsConfig.crossFamilyWarning}
+                  title={botsConfig.crossFamilyWarning}
+                >
+                  !
+                </button>
+              )}
+            </div>
+
+            {/* Chief 大卡（DS-Bot Chief featured card） */}
+            <button
+              type="button"
+              className={`ar-featured-bot ${channelBot === 'chief' ? 'is-selected' : ''}`}
+              onClick={() => setChannelBot('chief')}
+              title={`${BOT_META.chief.displayName} · ${BOT_META.chief.permissionSummary}`}
+            >
+              <span className="ar-featured-avatar" style={{ '--bot-accent': BOT_META.chief.accentVar } as CSSProperties}>
+                {BOT_META.chief.avatarText}
+                <span className="ar-featured-star" aria-hidden="true">
+                  ★
+                </span>
+              </span>
+              <span className="ar-featured-tag">总管</span>
+            </button>
+
+            {/* 频道列表：群聊主控台 + 其余 5 位 Bot */}
+            <div className="ar-channel-list">
+              <button
+                type="button"
+                className={`ar-chan-row ${channelBot === 'all' ? 'is-selected' : ''}`}
+                onClick={() => setChannelBot('all')}
+                title="全体 Bot 的群聊协作频道"
+              >
+                <span className="ar-chan-avatar is-group">
+                  {BOT_ROLES_ORDER.slice(0, 3).map((role) => (
+                    <span key={role} className="ar-chan-mini" style={{ '--bot-accent': BOT_META[role].accentVar } as CSSProperties}>
+                      {BOT_META[role].avatarText}
+                    </span>
+                  ))}
+                </span>
+                <span className="ar-chan-body">
+                  <span className="ar-chan-name">课题主控台</span>
+                  <span className="ar-chan-preview">群聊协作 · @ 助手下达指示</span>
+                </span>
+              </button>
+              {BOT_ROLES_ORDER.filter((role) => role !== 'chief').map((role) => {
+                const meta = BOT_META[role];
+                const status = detail.botStatuses?.find((s) => s.role === role);
+                const activity = status?.activity || (meta.zeroToken ? '零模型消耗待命' : '待命');
+                return (
                   <button
+                    key={role}
                     type="button"
-                    className="ar-pill is-warn"
+                    className={`ar-chan-row ${channelBot === role ? 'is-selected' : ''} ${status?.active ? 'is-working' : ''}`}
                     onClick={() => {
-                      setSelectedBotRole('critic');
-                      openDrawer('bots');
+                      setChannelBot(role);
+                      setSelectedBotRole(role);
                     }}
-                    title={botsConfig.crossFamilyWarning}
+                    title={`${meta.displayName}\n${meta.permissionSummary}`}
                   >
-                    需跨家族
+                    <span className="ar-bot-avatar" style={{ '--bot-accent': meta.accentVar } as CSSProperties}>
+                      {meta.avatarText}
+                      {status?.active && <span className="ar-live-dot" />}
+                    </span>
+                    <span className="ar-chan-body">
+                      <span className="ar-chan-name">{meta.shortName}</span>
+                      <span className="ar-chan-preview">{activity}</span>
+                    </span>
                   </button>
-                )}
-              </div>
-              <div className="ar-bot-list">
-                {BOT_ROLES_ORDER.map((role) => {
-                  const meta = BOT_META[role];
-                  const status = detail.botStatuses?.find((s) => s.role === role);
-                  return (
-                    <button
-                      key={role}
-                      type="button"
-                      className={`ar-bot-item ${status?.active ? 'is-active' : ''}`}
-                      onClick={() => {
-                        setSelectedBotRole(role);
-                        openDrawer('bots');
-                      }}
-                      title={`${meta.displayName}\n${meta.permissionSummary}`}
-                    >
-                      <span className="ar-bot-avatar" style={{ '--bot-accent': meta.accentVar } as CSSProperties}>
-                        {meta.avatarText}
-                        {status?.active && <span className="ar-live-dot" />}
-                      </span>
-                      <div className="ar-bot-info">
-                        <div className="ar-bot-name-row">
-                          <span className="ar-bot-name">{meta.displayName}</span>
-                        </div>
-                        <div className="ar-bot-activity">
-                          {status?.activity || (meta.zeroToken ? '零模型消耗待命' : '待命')}
-                        </div>
-                        {role === 'runner' && typeof status?.gpuUtilPct === 'number' && status.gpuUtilPct > 0 && (
-                          <div className="ar-gpu-bar">
-                            <span style={{ width: `${Math.min(100, status.gpuUtilPct)}%` }} />
-                          </div>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+                );
+              })}
+            </div>
 
             <section className="ar-rail-section ar-rail-branches">
               <div className="ar-rail-title">
@@ -777,11 +855,22 @@ export function AutoResearchWorkspace({
 
           {/* 中栏：# 课题主控台（群聊协作流 + 审批卡 + 底部 @Bot 输入框） */}
           <main className="ar-center-channel">
-            <div className="ar-channel-header">
-              <div>
-                <strong># 课题主控台 · {detail.project.title}</strong>
-                <p className="ar-channel-goal">{detail.project.goal}</p>
-              </div>
+            <div className="ar-channel-header" title={detail.project.goal}>
+              {(() => {
+                const target = channelBot === 'all' ? BOT_META.chief : BOT_META[channelBot];
+                return (
+                  <>
+                    <span className="ar-head-avatar" style={{ '--bot-accent': target.accentVar } as CSSProperties}>
+                      {target.avatarText}
+                    </span>
+                    <strong>{channelBot === 'all' ? '课题主控台' : target.shortName}</strong>
+                  </>
+                );
+              })()}
+              <span className="ar-head-chip">
+                {LAB_STAGES[stageIndexOf(detail.project.stage)]?.shortTitle} ·{' '}
+                {formatProjectStatus(detail.project.status).label}
+              </span>
             </div>
 
             {(detail.project.stage === 'intake' || detail.project.status === 'waiting_config') && (
@@ -794,7 +883,15 @@ export function AutoResearchWorkspace({
             )}
 
             <div className="ar-message-feed">
-              {detail.messages.map((msg) => {
+              {labFeedRows.map((row) => {
+                if (row.type === 'sep') {
+                  return (
+                    <div key={row.key} className="ar-time-sep">
+                      {row.label}
+                    </div>
+                  );
+                }
+                const msg = row.msg;
                 const sender = BOT_META[msg.sender] || BOT_META.chief;
                 const isApproval =
                   msg.kind === 'approval' &&
@@ -806,39 +903,59 @@ export function AutoResearchWorkspace({
                     ? JSON.stringify(msg.payload, null, 2)
                     : '';
 
-                return (
-                  <article
-                    key={msg.id}
-                    className={`ar-msg-card kind-${msg.kind} ${msg.sender === 'human' ? 'is-human' : ''}`}
-                  >
-                    <div className="ar-msg-head">
+                // DS-Bot 频道流：系统通知居中 + 用户黑泡右 + Bot 头像灰泡左
+                if (msg.kind === 'system') {
+                  return (
+                    <div key={msg.id} className="ar-sysnotice">
                       <span
-                        className="ar-bot-avatar ar-bot-avatar-sm"
+                        className="ar-bot-avatar ar-bot-avatar-xs"
                         style={{ '--bot-accent': sender.accentVar } as CSSProperties}
                       >
                         {sender.avatarText}
                       </span>
-                      <strong>{sender.displayName}</strong>
-                      {msg.recipient && msg.recipient !== 'all' && (
-                        <span className="ar-msg-to">
-                          → {BOT_META[msg.recipient as BotRole]?.shortName || msg.recipient}
-                        </span>
-                      )}
-                      {msg.runId && (
-                        <button
-                          type="button"
-                          className="ar-run-pill"
-                          onClick={() => handleJumpRun(msg.runId!)}
-                        >
-                          实测 {msg.runId}
-                        </button>
-                      )}
-                      <span className="ar-msg-time">{formatTimeShort(msg.createdAt)}</span>
-                    </div>
-
-                    <div className="ar-msg-body">
                       {renderWithRunPills(msg.summary, handleJumpRun)}
                     </div>
+                  );
+                }
+                if (msg.sender === 'human') {
+                  return (
+                    <div key={msg.id} className="ar-bubble-row is-user">
+                      <div className="ar-bubble is-user-bubble">
+                        {renderWithRunPills(msg.summary, handleJumpRun)}
+                      </div>
+                    </div>
+                  );
+                }
+                return (
+                  <article key={msg.id} className="ar-bubble-row">
+                    <span
+                      className="ar-bot-avatar ar-bot-avatar-sm"
+                      style={{ '--bot-accent': sender.accentVar } as CSSProperties}
+                      title={sender.displayName}
+                    >
+                      {sender.avatarText}
+                    </span>
+                    <div className="ar-bubble-stack">
+                      <div className="ar-bubble-meta">
+                        <strong>{sender.shortName}</strong>
+                        {msg.recipient && msg.recipient !== 'all' && (
+                          <span className="ar-msg-to">
+                            → {BOT_META[msg.recipient as BotRole]?.shortName || msg.recipient}
+                          </span>
+                        )}
+                        <span className="ar-msg-time">{formatTimeShort(msg.createdAt)}</span>
+                        {msg.runId && (
+                          <button
+                            type="button"
+                            className="ar-run-pill"
+                            onClick={() => handleJumpRun(msg.runId!)}
+                          >
+                            实测 {msg.runId}
+                          </button>
+                        )}
+                      </div>
+                      <div className={`ar-bubble kind-${msg.kind}`}>
+                      {renderWithRunPills(msg.summary, handleJumpRun)}
 
                     {msg.artifactPaths && msg.artifactPaths.length > 0 && (
                       <ArtifactComparisonStrip projectId={detail.project.id} paths={msg.artifactPaths} />
@@ -1056,27 +1173,42 @@ export function AutoResearchWorkspace({
                         <pre className="ar-code-pre ar-mono">{payloadText}</pre>
                       </details>
                     )}
+                      </div>
+                    </div>
                   </article>
                 );
               })}
               <div ref={feedEndRef} />
             </div>
 
-            {/* 底部 @Bot 指挥输入区 */}
+            {/* 底部 @Bot 指挥输入条（DS-Bot 胶囊输入条） */}
             <form className="ar-composer" onSubmit={handleSendMention}>
-              <div className="ar-quick-mentions">
-                {BOT_ROLES_ORDER.map((role) => (
-                  <button
-                    key={role}
-                    type="button"
-                    className="ar-quick-mention-btn"
-                    onClick={() => insertBotHandle(role)}
-                  >
-                    {BOT_META[role].handle}
-                  </button>
-                ))}
-              </div>
               <div className="ar-composer-input-wrap">
+                {quickMentionsOpen && (
+                  <div className="ar-mention-popover is-up" role="listbox" aria-label="选择要呼叫的助手">
+                    {BOT_ROLES_ORDER.map((role) => (
+                      <button
+                        key={role}
+                        type="button"
+                        className="ar-mention-item"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          insertBotHandle(role);
+                          setQuickMentionsOpen(false);
+                        }}
+                      >
+                        <span
+                          className="ar-bot-avatar ar-bot-avatar-sm"
+                          style={{ '--bot-accent': BOT_META[role].accentVar } as CSSProperties}
+                        >
+                          {BOT_META[role].avatarText}
+                        </span>
+                        <span className="ar-mention-title">{BOT_META[role].displayName}</span>
+                        <span className="ar-mention-meta">{BOT_META[role].tagline}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {botMentionQuery !== null && botMentionCandidates.length > 0 && (
                   <div className="ar-mention-popover is-up" role="listbox" aria-label="选择要呼叫的助手">
                     {botMentionCandidates.map((m) => (
@@ -1095,10 +1227,19 @@ export function AutoResearchWorkspace({
                     ))}
                   </div>
                 )}
+                <button
+                  type="button"
+                  className={`ar-plus-btn ${quickMentionsOpen ? 'is-open' : ''}`}
+                  onClick={() => setQuickMentionsOpen((v) => !v)}
+                  aria-label="呼叫助手"
+                  aria-expanded={quickMentionsOpen}
+                >
+                  +
+                </button>
                 <textarea
                   ref={composerRef}
                   className="ar-composer-textarea"
-                  rows={2}
+                  rows={1}
                   value={composerText}
                   onChange={(e) => handleComposerChange(e.target.value)}
                   onKeyDown={(e) => {
@@ -1109,13 +1250,15 @@ export function AutoResearchWorkspace({
                   }}
                   placeholder={
                     detail.project.stage === 'intake'
-                      ? '直接回复立项访谈信息（如「仓库: /path」「训练命令: ...」），或填写上方表单；Enter 发送'
-                      : '输入 @总管 / @侦察 / @架构 / @工程 / @算力 / @审稿 下达指示（Enter 发送，Shift+Enter 换行）'
+                      ? '回复立项访谈（如「仓库: /path」「训练命令: ...」）；Enter 发送'
+                      : channelBot === 'all'
+                        ? '在课题主控台发言，@ 助手下达指示…'
+                        : `给 ${BOT_META[channelBot].shortName} 发消息…`
                   }
                 />
                 <button
                   type="submit"
-                  className="ar-btn ar-btn-primary ar-composer-send"
+                  className="ar-composer-send"
                   disabled={!composerText.trim() || sendingMention}
                   aria-label={sendingMention ? '发送中' : '发送'}
                 >

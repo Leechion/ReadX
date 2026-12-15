@@ -134,6 +134,8 @@ func (b *EnvelopeBus) ListMessages(ctx context.Context, projectID string) ([]Bot
 }
 
 // SetBotStatus 更新某课题中某个 Bot 的实时工作状态并推送 SSE。
+// 状态同时落库（lab_bot_status），复刻 DS-Bot 的重启恢复语义：进程重启后
+// SnapshotBotStatuses 仍能还原最后状态，而不是全部静默回到「待命」。
 func (b *EnvelopeBus) SetBotStatus(projectID string, role BotRole, active bool, activity string, gpuUtil int) {
 	st := BotStatus{
 		Role:       role,
@@ -149,6 +151,16 @@ func (b *EnvelopeBus) SetBotStatus(projectID string, role BotRole, active bool, 
 	b.botStatuses[projectID][role] = st
 	b.mu.Unlock()
 
+	// 持久化失败不影响内存状态与 SSE（诊断信息仍可用）。
+	_, _ = b.db.Exec(
+		`INSERT INTO lab_bot_status (project_id, role, active, activity, gpu_util, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(project_id, role) DO UPDATE SET
+		   active = excluded.active, activity = excluded.activity,
+		   gpu_util = excluded.gpu_util, updated_at = excluded.updated_at`,
+		projectID, string(role), boolToInt(active), activity, gpuUtil, st.UpdatedAt,
+	)
+
 	b.Broadcast(LabEvent{
 		Type:      "bot_status",
 		ProjectID: projectID,
@@ -157,20 +169,48 @@ func (b *EnvelopeBus) SetBotStatus(projectID string, role BotRole, active bool, 
 	})
 }
 
-// SnapshotBotStatuses 返回 6 个 Bot 当前状态快照。
+
+// SnapshotBotStatuses 返回 6 个 Bot 当前状态快照。内存缺失的角色回读
+// lab_bot_status 持久化行（服务重启后的恢复路径），再缺省为「待命」。
 func (b *EnvelopeBus) SnapshotBotStatuses(projectID string) []BotStatus {
 	roles := []BotRole{RoleChief, RoleScout, RoleArchitect, RoleEngineer, RoleRunner, RoleCritic}
 	b.mu.Lock()
 	m := b.botStatuses[projectID]
+	b.mu.Unlock()
+
+	// 内存里没有的角色，从持久化表恢复（重启后首查）。
+	restored := map[BotRole]BotStatus{}
+	rows, err := b.db.Query(
+		`SELECT role, active, activity, gpu_util, updated_at FROM lab_bot_status WHERE project_id = ?`,
+		projectID,
+	)
+	if err == nil {
+		for rows.Next() {
+			var roleStr string
+			var st BotStatus
+			var active int
+			if err := rows.Scan(&roleStr, &active, &st.Activity, &st.GPUUtilPct, &st.UpdatedAt); err == nil {
+				st.Role = BotRole(roleStr)
+				st.Active = active != 0
+				restored[st.Role] = st
+			}
+		}
+		_ = rows.Close()
+	}
+
 	out := make([]BotStatus, 0, len(roles))
 	for _, r := range roles {
-		if st, ok := m[r]; ok {
-			out = append(out, st)
-		} else {
-			out = append(out, BotStatus{Role: r, Active: false, Activity: "待命"})
+		b.mu.Lock()
+		st, ok := m[r]
+		b.mu.Unlock()
+		if !ok {
+			st, ok = restored[r]
 		}
+		if !ok {
+			st = BotStatus{Role: r, Active: false, Activity: "待命"}
+		}
+		out = append(out, st)
 	}
-	b.mu.Unlock()
 	return out
 }
 

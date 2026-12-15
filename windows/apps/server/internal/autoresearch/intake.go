@@ -465,9 +465,15 @@ func (e *LabEngine) requireExperimentPrerequisites(proj LabProject) error {
 }
 
 // llmCallStrict 强制调用真实 LLM/ACP CLI，失败即返回 FailLoudError（禁止任何模板兜底）。
+// 复刻 DS-Bot 的失败分类学：瞬态错误退避重试（对频道可见），永久错误立即
+// fail-loud，凭据/配额类阻断错误升级为可见的 bot 阻断态。
 func (e *LabEngine) llmCallStrict(ctx context.Context, proj LabProject, role BotRole, stage LabStage, system, prompt string, temp float64) (string, int, error) {
-	text, tokens, err := e.callBotLLM(ctx, role, proj.BotRoutes, e.ProjectDir(proj.ID), system, prompt, temp)
+	text, tokens, err := e.callBotLLMResilient(ctx, &proj, role, stage, system, prompt, temp)
 	if err != nil {
+		var failLoud *FailLoudError
+		if errors.As(err, &failLoud) {
+			return "", tokens, err
+		}
 		return "", 0, &FailLoudError{
 			Stage:    stage,
 			Role:     role,

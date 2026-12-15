@@ -39,8 +39,9 @@ type LabEngine struct {
 	runner       *RunnerScheduler
 	allowNetwork bool
 
-	mu         sync.Mutex
-	activeRuns map[string]activeRun
+	mu           sync.Mutex
+	activeRuns   map[string]activeRun
+	redebateUsed map[string]int
 }
 
 // activeRun 记录一次后台流水线运行的取消句柄与唯一令牌，
@@ -51,7 +52,7 @@ type activeRun struct {
 }
 
 func NewLabEngine(db *sql.DB, dataRoot string, hooks Hooks) *LabEngine {
-	return &LabEngine{
+	e := &LabEngine{
 		db:           db,
 		dataRoot:     dataRoot,
 		hooks:        hooks,
@@ -60,6 +61,64 @@ func NewLabEngine(db *sql.DB, dataRoot string, hooks Hooks) *LabEngine {
 		runner:       NewRunnerScheduler(db, dataRoot),
 		allowNetwork: true,
 		activeRuns:   make(map[string]activeRun),
+		redebateUsed: make(map[string]int),
+	}
+	e.RecoverInterruptedProjects()
+	return e
+}
+
+var stageDisplayNames = map[LabStage]string{
+	StageIntake:  "立项访谈",
+	StageKickoff: "调研与派单",
+	StageDebate:  "对抗与审批",
+	StageSanity:  "沙箱落地与自检",
+	StageRun:     "实测与账本锁死",
+	StageReport:  "交叉验收与战报",
+}
+
+func stageDisplayName(stage LabStage) string {
+	if name, ok := stageDisplayNames[stage]; ok {
+		return name
+	}
+	return string(stage)
+}
+
+// RecoverInterruptedProjects 复刻 DS-Bot 的重启恢复语义（resume.js）：流水线
+// goroutine 只存在于进程内存，服务重启后残留 running 的课题永远卡死——这里
+// 把它们转为可见的暂停态并发布中断说明；waiting_approval 的审批卡片持久存
+// 在于 lab_messages，补发一条恢复说明。对齐「每个暂停都可见」原则。
+func (e *LabEngine) RecoverInterruptedProjects() {
+	ctx := context.Background()
+	projects, err := e.ListProjects(ctx)
+	if err != nil {
+		return
+	}
+	for _, proj := range projects {
+		switch proj.Status {
+		case ProjectRunning:
+			proj.Status = ProjectPaused
+			proj.ErrorMessage = "服务重启导致流水线中断：安全停在「" + stageDisplayName(proj.Stage) + "」阶段"
+			proj.UpdatedAt = nowISO()
+			if err := e.updateProject(ctx, proj); err != nil {
+				continue
+			}
+			_, _ = e.bus.Publish(ctx, BotEnvelope{
+				ProjectID: proj.ID,
+				Sender:    RoleChief,
+				Kind:      "system",
+				Summary: TruncateSummary(fmt.Sprintf(
+					"检测到服务重启，流水线已中断并安全暂停在「%s」阶段。已完成的阶段与账本记录不受影响；检查现场后点「继续」即可从断点恢复。",
+					stageDisplayName(proj.Stage))),
+			})
+			e.bus.Broadcast(LabEvent{Type: "project_status", ProjectID: proj.ID, Stage: proj.Stage, Payload: proj})
+		case ProjectWaitingApproval:
+			_, _ = e.bus.Publish(ctx, BotEnvelope{
+				ProjectID: proj.ID,
+				Sender:    RoleChief,
+				Kind:      "system",
+				Summary:   TruncateSummary("服务重启后恢复：待审批的方案卡片仍然有效（持久化于频道记录），请继续处理。"),
+			})
+		}
 	}
 }
 
@@ -261,16 +320,64 @@ func (e *LabEngine) HandleApproval(ctx context.Context, projectID, approvalMsgID
 
 	if decision == "reject" {
 		_ = e.bus.UpdateApprovalStatus(ctx, projectID, approvalMsgID, "rejected")
+		rejectNote := firstNonEmpty(req.Note, "请重新调整假说提案")
 		_, _ = e.bus.Publish(ctx, BotEnvelope{
 			ProjectID: projectID,
 			Sender:    RoleHuman,
 			Recipient: RoleChief,
 			Kind:      "steer",
-			Summary:   "驳回本次立项审批：" + firstNonEmpty(req.Note, "请重新调整假说提案"),
+			Summary:   "驳回本次立项审批：" + rejectNote,
 		})
-		proj.Status = ProjectPaused
+		// 复刻 DS-Bot 的 rework limit（goals.js GOAL_STAGE_REWORK_LIMIT）：
+		// 驳回后自动触发一轮再辩论（Architect 结合驳回意见修订提案），而不是
+		// 死等用户手动重启；次数有上限，超限转为可见暂停。
+		e.mu.Lock()
+		used := e.redebateUsed[projectID]
+		const maxAutoRedebates = 2
+		if used >= maxAutoRedebates {
+			e.mu.Unlock()
+			proj.Status = ProjectPaused
+			proj.ErrorMessage = fmt.Sprintf("自动再辩论次数已用尽（%d/%d）。%s", used, maxAutoRedebates, rejectNote)
+			proj.UpdatedAt = nowISO()
+			_ = e.updateProject(ctx, proj)
+			_, _ = e.bus.Publish(ctx, BotEnvelope{
+				ProjectID: projectID,
+				Sender:    RoleChief,
+				Kind:      "system",
+				Summary:   TruncateSummary(fmt.Sprintf("自动再辩论已用尽（%d/%d 轮）。请调整课题思路后手动点「继续」重新进入辩论。", used, maxAutoRedebates)),
+			})
+			return e.GetProjectDetail(ctx, projectID)
+		}
+		e.redebateUsed[projectID] = used + 1
+		e.mu.Unlock()
+
+		// 重置分支辩论状态：驳回意见写入 CriticNotes，作为下一轮评审的历史输入。
+		branches, _ := e.listBranches(ctx, projectID)
+		for i := range branches {
+			b := branches[i]
+			if b.Name == "main" || b.Status == BranchPruned || b.Status == BranchVetoed {
+				continue
+			}
+			b.DebateRounds = 0
+			b.CriticNotes = "用户驳回意见：" + rejectNote
+			b.Status = BranchDebating
+			b.UpdatedAt = nowISO()
+			_ = e.updateBranch(ctx, b)
+			e.bus.Broadcast(LabEvent{Type: "branch_update", ProjectID: projectID, Payload: b})
+		}
+		proj.Stage = StageDebate
+		proj.Status = ProjectIdle
 		proj.UpdatedAt = nowISO()
 		_ = e.updateProject(ctx, proj)
+		_, _ = e.bus.Publish(ctx, BotEnvelope{
+			ProjectID: projectID,
+			Sender:    RoleChief,
+			Kind:      "system",
+			Summary:   TruncateSummary(fmt.Sprintf("已驳回方案（%s）。自动触发第 %d/%d 轮再辩论：Critic 将结合驳回意见重新质询，Architect 修订提案后再次提交审批。", rejectNote, used+1, maxAutoRedebates)),
+		})
+		if err := e.StartProject(ctx, projectID); err != nil {
+			return ProjectDetail{}, err
+		}
 		return e.GetProjectDetail(ctx, projectID)
 	}
 

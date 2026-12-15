@@ -12,7 +12,7 @@ import type {
   LabProjectDetail,
   IntakeSubmission,
 } from '@cbct/shared';
-import { api } from '../../api/client';
+import { api, isTransportFailure } from '../../api/client';
 import { MissionBriefLauncher } from './autoresearch/MissionBriefLauncher';
 import { HypothesisCanvasView } from './autoresearch/HypothesisCanvasView';
 import { LabLedgerTab } from './autoresearch/LabLedgerTab';
@@ -124,6 +124,9 @@ export function AutoResearchWorkspace({
   const [projects, setProjects] = useState<LabProject[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [detail, setDetail] = useState<LabProjectDetail | null>(null);
+  // 复刻 DS-Bot「每个暂停/失败都可见」原则：加载失败必须有横幅提示，
+  // 不允许 .catch(() => {}) 静默吞掉导致界面永远停在加载态。
+  const [loadError, setLoadError] = useState('');
 
   const [showLauncher, setShowLauncher] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -181,14 +184,30 @@ export function AutoResearchWorkspace({
   // 初始化加载硬件、模型通道、6-Bot 配置与课题列表
   useEffect(() => {
     const ac = new AbortController();
-    void api.labHardware(ac.signal).then((r) => setHardware(r.hardware)).catch(() => {});
-    void api.labBackends(ac.signal).then((r) => setBackends(r.backends || [])).catch(() => {});
-    void api.labBotsConfig(ac.signal).then((r) => setBotsConfig(r)).catch(() => {});
+    const describe = (err: unknown) =>
+      isTransportFailure(err)
+        ? '本地服务未响应：请确认 ReadX 服务已启动，然后重试。'
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    void api
+      .labHardware(ac.signal)
+      .then((r) => setHardware(r.hardware))
+      .catch((err: unknown) => setLoadError((prev) => prev || `硬件探测失败：${describe(err)}`));
+    void api
+      .labBackends(ac.signal)
+      .then((r) => setBackends(r.backends || []))
+      .catch((err: unknown) => setLoadError((prev) => prev || `模型通道探测失败：${describe(err)}`));
+    void api
+      .labBotsConfig(ac.signal)
+      .then((r) => setBotsConfig(r))
+      .catch((err: unknown) => setLoadError((prev) => prev || `6-Bot 配置加载失败：${describe(err)}`));
     void api
       .labProjects(ac.signal)
       .then((r) => {
         const list = r.projects || [];
         setProjects(list);
+        setLoadError('');
         const firstProj = list[0];
         if (firstProj) {
           setActiveProjectId((prev) => prev || firstProj.id);
@@ -197,7 +216,7 @@ export function AutoResearchWorkspace({
           setShowLauncher(true);
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => setLoadError(describe(err)));
     return () => ac.abort();
   }, []);
 
@@ -205,7 +224,17 @@ export function AutoResearchWorkspace({
   useEffect(() => {
     if (!activeProjectId) return;
     const ac = new AbortController();
-    void refreshDetail(activeProjectId, ac.signal).catch(() => {});
+    void refreshDetail(activeProjectId, ac.signal).catch((err: unknown) => {
+      if (!ac.signal.aborted) {
+        setLoadError(
+          isTransportFailure(err)
+            ? '本地服务未响应：课题详情加载失败，请确认 ReadX 服务已启动。'
+            : err instanceof Error
+              ? err.message
+              : String(err),
+        );
+      }
+    });
 
     void api
       .labSubscribe(
@@ -230,7 +259,17 @@ export function AutoResearchWorkspace({
         },
         ac.signal,
       )
-      .catch(() => {});
+      .catch((err: unknown) => {
+        if (!ac.signal.aborted) {
+          setLoadError(
+            isTransportFailure(err)
+              ? '实时事件流（SSE）连接失败：进度将不会实时刷新，请确认服务已启动。'
+              : err instanceof Error
+                ? err.message
+                : String(err),
+          );
+        }
+      });
 
     return () => ac.abort();
   }, [activeProjectId, refreshDetail]);
@@ -508,6 +547,21 @@ export function AutoResearchWorkspace({
 
   return (
     <div className={`ar-workspace${drawerOpen ? '' : ' is-drawer-hidden'}`}>
+      {loadError ? (
+        <div role="alert" className="rx-stale">
+          <span className="min-w-0 flex-1 truncate" title={loadError}>
+            {loadError}
+          </span>
+          <button
+            type="button"
+            className="cursor-pointer border-none bg-transparent text-inherit"
+            onClick={() => setLoadError('')}
+            aria-label="关闭提示"
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
       {/* 顶栏：右侧预留 ModePendant 挂件安全区 */}
       <header className="ar-topbar">
         <div className="ar-topbar-left">

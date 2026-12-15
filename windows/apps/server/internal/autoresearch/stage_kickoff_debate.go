@@ -194,7 +194,9 @@ func (e *LabEngine) stageDebate(ctx context.Context, proj *LabProject) (bool, er
 			}
 			b.Status = BranchDebating
 			propJSON, _ := json.Marshal(b.Proposal)
-			lastCritique := ""
+			// 种子历史评审：再辩论时把上一轮 CriticNotes（含用户驳回意见）作为
+			// Critic 的历史输入，而不是从空白开始重复同样的质询。
+			lastCritique := b.CriticNotes
 			for round := 1; round <= MaxDebateRounds; round++ {
 				if ctx.Err() != nil {
 					return false, ctx.Err()

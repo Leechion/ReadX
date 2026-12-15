@@ -92,6 +92,18 @@ func (e *LabEngine) stageSanity(ctx context.Context, proj *LabProject) error {
 		var sanityRes SanityGateResult
 		lastFailure := ""
 		var branchTokens int
+		// DS-Bot 式无进展检测：连续相同错误签名说明自愈没有实质变化，
+		// 继续烧 LLM 与训练轮次只是空转——提前终止并给出可见说明。
+		prevSignature, noProgressStreak := "", 0
+		recordFailure := func(reason string) bool {
+			sig := failureSignature(reason)
+			if sig != "" && sig == prevSignature {
+				noProgressStreak++
+			} else {
+				noProgressStreak, prevSignature = 1, sig
+			}
+			return noProgressStreak >= noProgressStreakLimit
+		}
 		for attempt := 1; attempt <= MaxHealRounds; attempt++ {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -114,6 +126,9 @@ func (e *LabEngine) stageSanity(ctx context.Context, proj *LabProject) error {
 					BranchID:  b.ID,
 					Summary:   fmt.Sprintf("[%s] 自检第 %d/%d 次：代码修改无法应用 — %s", b.Name, attempt, MaxHealRounds, truncateRunes(genErr.Error(), 180)),
 				})
+				if recordFailure(lastFailure) {
+					break
+				}
 				continue
 			}
 			writeErr := error(nil)
@@ -139,6 +154,9 @@ func (e *LabEngine) stageSanity(ctx context.Context, proj *LabProject) error {
 					BranchID:  b.ID,
 					Summary:   fmt.Sprintf("[%s] 自检第 %d/%d 次：%s", b.Name, attempt, MaxHealRounds, truncateRunes(writeErr.Error(), 200)),
 				})
+				if recordFailure(lastFailure) {
+					break
+				}
 				continue
 			}
 			sanityRes = RunSanityGate(ctx, *proj, b, attempt)
@@ -172,6 +190,19 @@ func (e *LabEngine) stageSanity(ctx context.Context, proj *LabProject) error {
 				break
 			}
 			lastFailure = sanityRes.FailureReason
+			if recordFailure(lastFailure) {
+				_, _ = e.bus.Publish(ctx, BotEnvelope{
+					ProjectID: proj.ID,
+					ThreadID:  threadID,
+					Sender:    RoleChief,
+					Recipient: RoleEngineer,
+					Kind:      "sanity",
+					BranchID:  b.ID,
+					Summary: fmt.Sprintf("无进展保护：[%s] 连续 %d 轮自愈产生完全相同的错误签名，提前终止自检以免空转（剩余轮次不再消耗）。分支将按自检失败处理。",
+						b.Name, noProgressStreak),
+				})
+				break
+			}
 		}
 
 		if sanityRes.Passed {

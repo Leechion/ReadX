@@ -1,0 +1,21 @@
+MIT License — LeiBox Component Attributions for ReadX Lab
+
+The ReadX Lab interface incorporates and adapts open-source motion primitives and
+React packages distributed via the LeiBox Registry (https://leibox.pantoria.cn)
+under the MIT License:
+
+- thinking-orbs (v0.3.2): Live Canvas 2D multi-state thinking orb indicator
+- border-beam (v1.4.1): Animated border beam illumination wrapper
+- bot-avatars (v0.2.2): Tactile Canvas 2D bot character renderer
+- tactile-push-button: Multi-layer tactile push button (community attribution: 少荃)
+- ai-generating: Breathing 20x20 matrix orb dot field
+- thinking-particles: 3x3 animated particle thinking indicator
+- elastic-panel-resize: Quadratic-bezier elastic sidebar resize grip
+- stacked-metadata: Spring-fanned compact metadata pill group
+- upload-tile: Dissolve Upload Tile / UploadTray — MIT License, Copyright (c) 2026 Rayan Selmi (dissolve-ui@0.0.6, design reference https://dissolve.rselmi.com/)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files, to deal in the Software
+without restriction, including without limitation the rights to use, copy,
+modify, merge, publish, distribute, sublicense, and/or sell copies of the
+Software, subject to the MIT License conditions.

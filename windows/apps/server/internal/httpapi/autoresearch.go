@@ -39,9 +39,12 @@ func (s *Server) autoResearchEngine() *autoresearch.LabEngine {
 			BotAIGenerator: func(route autoresearch.BotRouteConfig) (acp.TextGenerator, string) {
 				cfg, err := s.aiConfig()
 				if err != nil {
-					return nil, "尚未配置 AI 接口"
+					if strings.TrimSpace(route.APIKey) == "" {
+						return nil, "尚未配置 AI 接口"
+					}
+					cfg = ai.Config{}
 				}
-				if route.Model != "" || (route.Provider != "" && route.Provider != "default") {
+				if route.Model != "" || (route.Provider != "" && route.Provider != "default") || strings.TrimSpace(route.APIKey) != "" || strings.TrimSpace(route.BaseURL) != "" {
 					provider := cfg.ProviderName()
 					if route.Provider != "" && route.Provider != "default" && route.Provider != "acp-cli" {
 						provider = route.Provider
@@ -54,7 +57,11 @@ func (s *Server) autoResearchEngine() *autoresearch.LabEngine {
 					if strings.TrimSpace(route.Model) != "" {
 						model = strings.TrimSpace(route.Model)
 					}
-					cfg = cfg.WithChannel(provider, baseURL, model, cfg.APIKey, cfg.ReasoningEffort)
+					apiKey := cfg.APIKey
+					if strings.TrimSpace(route.APIKey) != "" {
+						apiKey = strings.TrimSpace(route.APIKey)
+					}
+					cfg = cfg.WithChannel(provider, baseURL, model, apiKey, cfg.ReasoningEffort)
 				}
 				client := ai.NewClient(cfg)
 				detail := fmt.Sprintf("%s / %s", cfg.ProviderName(), cfg.ModelName())
@@ -603,11 +610,57 @@ func (s *Server) handleLabEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "未找到科研课题")
 		return
 	}
+	// 解析 DS-Bot 游标参数 (?after=<seq>&boot=<bootId> 或 Last-Event-ID: <boot>:<seq>)
+	var afterSeq int64 = -1
+	clientBoot := strings.TrimSpace(r.URL.Query().Get("boot"))
+	rawCursor := strings.TrimSpace(r.URL.Query().Get("after"))
+	if rawCursor == "" {
+		rawCursor = strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	}
+	if rawCursor != "" {
+		if idx := strings.LastIndex(rawCursor, ":"); idx > 0 {
+			if clientBoot == "" {
+				clientBoot = rawCursor[:idx]
+			}
+			rawCursor = rawCursor[idx+1:]
+		}
+		if n, err := strconv.ParseInt(rawCursor, 10, 64); err == nil && n >= 0 {
+			afterSeq = n
+		}
+	}
+
 	stream := sseio.Begin(w)
-	events, unsub := eng.Bus().Subscribe(id)
+	bootID, currentSeq, resyncRequired, missed, events, unsub := eng.Bus().SubscribeWithCursor(id, afterSeq, clientBoot)
 	defer unsub()
 
-	stream.Send(map[string]any{"type": "ready", "projectId": id})
+	stream.Send(autoresearch.LabEvent{
+		Type:      "hello",
+		Seq:       currentSeq,
+		BootID:    bootID,
+		ProjectID: id,
+		Payload:   map[string]any{"resyncRequired": resyncRequired, "bootId": bootID, "seq": currentSeq},
+	})
+	stream.Send(autoresearch.LabEvent{
+		Type:      "ready",
+		Seq:       currentSeq,
+		BootID:    bootID,
+		ProjectID: id,
+	})
+	if resyncRequired {
+		stream.Send(autoresearch.LabEvent{
+			Type:      "resync_required",
+			Seq:       currentSeq,
+			BootID:    bootID,
+			ProjectID: id,
+		})
+	} else {
+		for _, m := range missed {
+			stream.Send(m)
+		}
+	}
+	if stream.Broken() {
+		return
+	}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -622,6 +675,20 @@ func (s *Server) handleLabEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func (s *Server) handleLabCoordination(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req autoresearch.CoordinationActionRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	detail, err := s.autoResearchEngine().HandleCoordinationAction(r.Context(), id, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
 }
 
 func (s *Server) handleLabBranches(w http.ResponseWriter, r *http.Request) {

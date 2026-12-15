@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { STORAGE_KEYS } from '../../lib/storage';
 import { SkinMascot } from '../skin/SkinMascot';
+import { DropdownPresence } from '../ui/DropdownMotion';
 import { PENDANT_MASCOTS, usePendantMascot } from './pendantMascots';
 
 export type WorkspaceMode = 'research' | 'slack';
@@ -149,36 +150,39 @@ export function ModePendant({
         </button>
         {mode === 'slack' ? <span className="mode-pendant__tag">摸鱼中</span> : null}
       </div>
-      {menuOpen ? (
-        <div
-          className={`mode-pendant__menu${alignMenuLeft ? ' mode-pendant__menu--left' : ''}`}
-          role="menu"
-          aria-label="挂绳吉祥物造型"
-        >
-          <div className="mode-pendant__menu-title">挂绳造型</div>
-          {PENDANT_MASCOTS.map((option) => {
-            const active = option.id === mascot.id;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                className={`mode-pendant__menu-item${active ? ' is-active' : ''}`}
-                onClick={() => {
-                  setMascot(option.id);
-                  setMenuOpen(false);
-                }}
-              >
-                {option.src ? <img src={option.src} alt="" draggable={false} /> : null}
-                {option.sprite ? <SkinMascot skin={option.sprite} size={30} animate={false} /> : null}
-                <span>{option.label}</span>
-                {active ? <span className="mode-pendant__menu-check" aria-hidden="true">✓</span> : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+      <DropdownPresence open={menuOpen}>
+        {(menuState) => (
+          <div
+            className={`mode-pendant__menu${alignMenuLeft ? ' mode-pendant__menu--left' : ''}`}
+            role="menu"
+            aria-label="挂绳吉祥物造型"
+            data-dropdown-state={menuState}
+          >
+            <div className="mode-pendant__menu-title">挂绳造型</div>
+            {PENDANT_MASCOTS.map((option) => {
+              const active = option.id === mascot.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  className={`mode-pendant__menu-item${active ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setMascot(option.id);
+                    setMenuOpen(false);
+                  }}
+                >
+                  {option.src ? <img src={option.src} alt="" draggable={false} /> : null}
+                  {option.sprite ? <SkinMascot skin={option.sprite} size={30} animate={false} /> : null}
+                  <span>{option.label}</span>
+                  {active ? <span className="mode-pendant__menu-check" aria-hidden="true">✓</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </DropdownPresence>
     </div>
   );
 }

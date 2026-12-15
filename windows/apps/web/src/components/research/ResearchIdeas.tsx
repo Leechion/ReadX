@@ -17,7 +17,7 @@ import {
   IDEA_STATUS_ORDER,
 } from '../../lib/researchIdeas';
 import { Icon } from '../ui/Icon';
-import { Button, SearchInput, Segmented } from '../ui/Primitives';
+import { Button, RxSelect, SearchInput, Segmented } from '../ui/Primitives';
 import { IdeaCanvasBoardList } from './canvas/IdeaCanvasBoardList';
 import {
   CARD_HEIGHT,
@@ -401,7 +401,7 @@ export function ResearchIdeas({
           {activeBoard && canvasState ? (
             <div className="flex items-center gap-1 rounded-lg border border-line bg-canvas px-2 py-1 text-xs">
               <Icon name="map" size={13} className="text-accent" />
-              <select
+              <RxSelect
                 aria-label="切换当前画板"
                 className="border-0 bg-transparent text-xs font-medium text-ink outline-none cursor-pointer"
                 value={activeBoard.id}
@@ -416,7 +416,7 @@ export function ResearchIdeas({
                     {board.name}
                   </option>
                 ))}
-              </select>
+              </RxSelect>
             </div>
           ) : null}
 
@@ -623,7 +623,7 @@ export function ResearchIdeas({
                             {idea.question || idea.hypothesis || '未命名研究想法'}
                           </h3>
                         </div>
-                        <select
+                        <RxSelect
                           aria-label="更新想法状态"
                           className="rx-input text-xs py-1 px-2 w-[112px] shrink-0"
                           value={idea.status}
@@ -636,7 +636,7 @@ export function ResearchIdeas({
                               {IDEA_STATUS_META[status].label}
                             </option>
                           ))}
-                        </select>
+                        </RxSelect>
                       </div>
 
                       <div className="flex flex-col gap-1.5 text-xs text-ink-muted">

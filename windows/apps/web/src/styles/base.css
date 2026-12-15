@@ -14,9 +14,11 @@
     background: var(--color-canvas);
     color: var(--color-ink);
     font-family: var(--font-sans);
-    font-size: var(--text-sm);
-    line-height: 20px;
-    font-synthesis-weight: none;
+    font-size: var(--text-base);
+    line-height: 1.5;
+    font-synthesis: none;
+    text-autospace: normal;
+    text-wrap: pretty;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     transition: background var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out);
@@ -27,27 +29,27 @@
     color: inherit;
   }
 
-  /* 细滚动条 */
+  /* 细滚动条（DS-Bot 5px 极简滚动条） */
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--color-line-strong) transparent;
   }
 
   *::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 6px;
+    height: 6px;
   }
 
   *::-webkit-scrollbar-thumb {
-    background: var(--color-line-strong);
-    border: 3px solid transparent;
+    background: color-mix(in oklab, var(--color-ink) 14%, transparent);
+    border: 1px solid transparent;
     background-clip: content-box;
     border-radius: var(--radius-pill);
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background: var(--color-ink-faint);
-    border: 3px solid transparent;
+    background: color-mix(in oklab, var(--color-ink) 28%, transparent);
+    border: 1px solid transparent;
     background-clip: content-box;
   }
 

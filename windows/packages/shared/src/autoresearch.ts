@@ -91,11 +91,14 @@ export interface BotPermissionSpec {
 
 export interface BotRouteConfig {
   role: BotRole;
-  backend: string;        // 'http-api' | 'claude' | 'codex' | 'gemini' | 'kimi' | 'none'
+  backend: string;        // 'auto' | 'http-api' | 'claude' | 'codex' | 'gemini' | 'kimi' | 'none'
   provider?: string;      // e.g. 'openai' | 'anthropic' | 'deepseek' | 'google'
   model?: string;         // e.g. 'gpt-4.1' | 'claude-sonnet-4-5'
   modelFamily?: string;   // 'openai' | 'anthropic' | 'google' | 'deepseek' | 'qwen' | 'glm' | 'kimi' | 'local'
   baseUrl?: string;
+  apiKey?: string;
+  apiKeyMasked?: string;
+  clearApiKey?: boolean;  // 仅提交：显式清空已保存的独立密钥
 }
 
 export interface BotConfigState {
@@ -230,16 +233,120 @@ export interface LabRun {
   createdAt: string;
 }
 
+export interface LabToolCallTrace {
+  id: string;
+  tool: string;
+  target?: string;
+  status: 'running' | 'done' | 'error' | 'blocked' | string;
+  inputBrief?: string;
+  outputTail?: string;
+  durationMs?: number;
+}
+
+export interface LabWork {
+  workId: string;
+  workRef: string;
+  projectId: string;
+  botRole: BotRole;
+  kind: 'room_work' | 'dm' | 'task' | string;
+  logicalAddress: string;
+  status: 'queued' | 'running' | 'waiting' | 'paused' | 'needs_verification' | 'done' | 'failed' | 'stopped' | string;
+  parentWorkId?: string;
+  rootWorkId?: string;
+  branchId?: string;
+  title: string;
+  revision: number;
+  progressSignature?: string;
+  stagnationCount: number;
+  pauseReason?: string;
+  resultSummary?: string;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+}
+
+export interface LabCall {
+  callId: string;
+  projectId: string;
+  parentWorkId: string;
+  childWorkId: string;
+  callerRole: BotRole;
+  calleeRole: BotRole;
+  returnAddress: string;
+  status: 'open' | 'done' | 'failed' | 'stopped' | string;
+  resultSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+  settledAt?: string;
+}
+
+export interface LabWait {
+  waitId: string;
+  projectId: string;
+  workId: string;
+  kind: 'call' | 'ask' | 'approval' | 'user_question' | string;
+  targetId: string;
+  targetWorkId?: string;
+  status: 'open' | 'resolved' | 'cancelled' | string;
+  resolution?: string;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt?: string;
+}
+
+export interface LabInboxEntry {
+  id: string;
+  projectId: string;
+  workId?: string;
+  seq: number;
+  kind: 'request' | 'revise' | 'ask' | 'answer' | 'result' | 'note' | string;
+  senderRole: BotRole;
+  recipientRole: BotRole;
+  callId?: string;
+  waitId?: string;
+  body: string;
+  readAt?: string;
+  createdAt: string;
+}
+
+export interface LabCoordinationSnapshot {
+  works: LabWork[];
+  calls: LabCall[];
+  waits: LabWait[];
+  unreadInbox: LabInboxEntry[];
+  activeCount: number;
+  waitingCount: number;
+  pausedCount: number;
+  pendingWaits: number;
+  blockedSummary?: string;
+}
+
+export interface LabStreamChunk {
+  streamId: string;
+  scope: string;
+  role: BotRole;
+  workId?: string;
+  phase: 'start' | 'delta' | 'tool' | 'end' | string;
+  delta?: string;
+  toolCall?: LabToolCallTrace;
+  finalText?: string;
+}
+
 export interface BotEnvelope {
   id: string;
   projectId: string;
   threadId?: string;
+  scope?: string;
+  dispatchMode?: 'visible' | 'invite' | 'call' | string;
+  workId?: string;
   sender: BotRole;
   recipient: BotRole | 'all';
   kind: BotEnvelopeKind;
   branchId?: string;
   runId?: string;
   artifactPaths?: string[];
+  toolCalls?: LabToolCallTrace[];
   summary: string;
   payload?: Record<string, unknown>;
   approvalStatus?: '' | 'pending' | 'approved' | 'rejected';
@@ -291,17 +398,39 @@ export interface LabProjectDetail {
   messages: BotEnvelope[];
   botStatuses: LabBotStatus[];
   stageMeta: LabStageMeta[];
+  coordination?: LabCoordinationSnapshot;
   latexTable: string;
   markdownTable: string;
 }
 
 export interface LabEvent {
-  type: 'ready' | 'message' | 'project_status' | 'branch_update' | 'run_recorded' | 'bot_status';
+  type:
+    | 'hello'
+    | 'ready'
+    | 'resync_required'
+    | 'message'
+    | 'stream'
+    | 'tool_call'
+    | 'work_update'
+    | 'project_status'
+    | 'branch_update'
+    | 'run_recorded'
+    | 'bot_status';
+  seq?: number;
+  bootId?: string;
   projectId: string;
   stage?: LabStage;
   message?: string;
   payload?: unknown;
   timestamp?: string;
+}
+
+export interface LabCoordinationActionInput {
+  action: 'resume' | 'cancel' | 'drop_wait' | 'clear_scope';
+  workId?: string;
+  waitId?: string;
+  scope?: string;
+  note?: string;
 }
 
 export interface CreateLabProjectInput {

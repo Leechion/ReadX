@@ -120,6 +120,10 @@ func (e *LabEngine) GetProjectDetail(ctx context.Context, id string) (ProjectDet
 	if err != nil {
 		return ProjectDetail{}, err
 	}
+	var coordSnap *LabCoordinationSnapshot
+	if e.coord != nil {
+		coordSnap = e.coord.Snapshot(ctx, id)
+	}
 	return ProjectDetail{
 		Project:       proj,
 		Branches:      branches,
@@ -127,6 +131,7 @@ func (e *LabEngine) GetProjectDetail(ctx context.Context, id string) (ProjectDet
 		Messages:      msgs,
 		BotStatuses:   e.bus.SnapshotBotStatuses(id),
 		StageMeta:     AllStages,
+		Coordination:  coordSnap,
 		LatexTable:    RenderLatexTable(proj, runs),
 		MarkdownTable: RenderMarkdownTable(runs),
 	}, nil

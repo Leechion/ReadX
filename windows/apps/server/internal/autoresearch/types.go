@@ -128,12 +128,15 @@ type BotPermissionSpec struct {
 
 // BotRouteConfig 为每个 Bot 单独绑定模型/渠道或 ACP CLI。
 type BotRouteConfig struct {
-	Role        BotRole `json:"role"`
-	Backend     string  `json:"backend"`               // "http-api" | "claude" | "codex" | "gemini" | "kimi" | "none"
-	Provider    string  `json:"provider,omitempty"`    // "openai" | "anthropic" | "google" | "deepseek" | ...
-	Model       string  `json:"model,omitempty"`       // 模型名
-	ModelFamily string  `json:"modelFamily,omitempty"` // 模型家族，用于 Critic != Architect 校验
-	BaseURL     string  `json:"baseUrl,omitempty"`
+	Role         BotRole `json:"role"`
+	Backend      string  `json:"backend"`               // "auto" | "http-api" | "claude" | "codex" | "gemini" | "kimi" | "none"
+	Provider     string  `json:"provider,omitempty"`    // "openai" | "anthropic" | "google" | "deepseek" | ...
+	Model        string  `json:"model,omitempty"`       // 模型名
+	ModelFamily  string  `json:"modelFamily,omitempty"` // 模型家族，用于 Critic != Architect 校验
+	BaseURL      string  `json:"baseUrl,omitempty"`
+	APIKey       string  `json:"apiKey,omitempty"`       // 仅输入/服务端保存，下发配置时脱敏清空
+	APIKeyMasked string  `json:"apiKeyMasked,omitempty"` // 前端展示用脱敏凭据
+	ClearAPIKey  bool    `json:"clearApiKey,omitempty"`  // 仅输入：显式清空已保存的独立密钥，不落盘
 }
 
 type BotConfigState struct {
@@ -252,21 +255,132 @@ type LabRun struct {
 	CreatedAt         string             `json:"createdAt"`
 }
 
+const (
+	MessageScopeRoom = "room"
+
+	DispatchVisible = "visible"
+	DispatchInvite  = "invite"
+	DispatchCall    = "call"
+)
+
+func DMScope(role BotRole) string {
+	return "dm:" + string(role)
+}
+
+// LabToolCallTrace 记录单次 Agent 回合内执行的真实工具调用，对应 DS-Bot DeepViewRow。
+type LabToolCallTrace struct {
+	ID         string `json:"id"`
+	Tool       string `json:"tool"`
+	Target     string `json:"target,omitempty"`
+	Status     string `json:"status"` // running|done|error|blocked
+	InputBrief string `json:"inputBrief,omitempty"`
+	OutputTail string `json:"outputTail,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+}
+
+// LabWork 对应 lab_works 持久化协调工作单元（DS-Bot works 表）。
+type LabWork struct {
+	WorkID            string  `json:"workId"`
+	WorkRef           string  `json:"workRef"`
+	ProjectID         string  `json:"projectId"`
+	BotRole           BotRole `json:"botRole"`
+	Kind              string  `json:"kind"` // room_work|dm|task
+	LogicalAddress    string  `json:"logicalAddress"`
+	Status            string  `json:"status"` // queued|running|waiting|paused|needs_verification|done|failed|stopped
+	ParentWorkID      string  `json:"parentWorkId,omitempty"`
+	RootWorkID        string  `json:"rootWorkId,omitempty"`
+	BranchID          string  `json:"branchId,omitempty"`
+	Title             string  `json:"title"`
+	Revision          int     `json:"revision"`
+	ProgressSignature string  `json:"progressSignature,omitempty"`
+	StagnationCount   int     `json:"stagnationCount"`
+	PauseReason       string  `json:"pauseReason,omitempty"`
+	ResultSummary     string  `json:"resultSummary,omitempty"`
+	ErrorMessage      string  `json:"errorMessage,omitempty"`
+	CreatedAt         string  `json:"createdAt"`
+	UpdatedAt         string  `json:"updatedAt"`
+	FinishedAt        string  `json:"finishedAt,omitempty"`
+}
+
+// LabCall 对应 lab_calls Bot 间 Call & Return 委派记录。
+type LabCall struct {
+	CallID        string  `json:"callId"`
+	ProjectID     string  `json:"projectId"`
+	ParentWorkID  string  `json:"parentWorkId"`
+	ChildWorkID   string  `json:"childWorkId"`
+	CallerRole    BotRole `json:"callerRole"`
+	CalleeRole    BotRole `json:"calleeRole"`
+	ReturnAddress string  `json:"returnAddress"`
+	Status        string  `json:"status"` // open|done|failed|stopped
+	ResultSummary string  `json:"resultSummary,omitempty"`
+	CreatedAt     string  `json:"createdAt"`
+	UpdatedAt     string  `json:"updatedAt"`
+	SettledAt     string  `json:"settledAt,omitempty"`
+}
+
+// LabWait 对应 lab_waits 未决等待栅栏。
+type LabWait struct {
+	WaitID       string `json:"waitId"`
+	ProjectID    string `json:"projectId"`
+	WorkID       string `json:"workId"`
+	Kind         string `json:"kind"` // call|ask|approval|user_question
+	TargetID     string `json:"targetId"`
+	TargetWorkID string `json:"targetWorkId,omitempty"`
+	Status       string `json:"status"` // open|resolved|cancelled
+	Resolution   string `json:"resolution,omitempty"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
+	ResolvedAt   string `json:"resolvedAt,omitempty"`
+}
+
+// LabInboxEntry 对应 lab_inbox 静音注记/追问/结果投递队列。
+type LabInboxEntry struct {
+	ID            string  `json:"id"`
+	ProjectID     string  `json:"projectId"`
+	WorkID        string  `json:"workId,omitempty"`
+	Seq           int     `json:"seq"`
+	Kind          string  `json:"kind"` // request|revise|ask|answer|result|note
+	SenderRole    BotRole `json:"senderRole"`
+	RecipientRole BotRole `json:"recipientRole"`
+	CallID        string  `json:"callId,omitempty"`
+	WaitID        string  `json:"waitId,omitempty"`
+	Body          string  `json:"body"`
+	ReadAt        string  `json:"readAt,omitempty"`
+	CreatedAt     string  `json:"createdAt"`
+}
+
+// LabCoordinationSnapshot 聚合课题的协调树、等待图与活跃堵塞摘要（驱动灵动岛与工作卡）。
+type LabCoordinationSnapshot struct {
+	Works          []LabWork       `json:"works"`
+	Calls          []LabCall       `json:"calls"`
+	Waits          []LabWait       `json:"waits"`
+	UnreadInbox    []LabInboxEntry `json:"unreadInbox"`
+	ActiveCount    int             `json:"activeCount"`
+	WaitingCount   int             `json:"waitingCount"`
+	PausedCount    int             `json:"pausedCount"`
+	PendingWaits   int             `json:"pendingWaits"`
+	BlockedSummary string          `json:"blockedSummary,omitempty"`
+}
+
 // BotEnvelope 是 Bot 间通信的唯一合法信封（Summary 强制截断 <= 300 字符）。
 type BotEnvelope struct {
-	ID             string          `json:"id"`
-	ProjectID      string          `json:"projectId"`
-	ThreadID       string          `json:"threadId,omitempty"`
-	Sender         BotRole         `json:"sender"`
-	Recipient      BotRole         `json:"recipient"`
-	Kind           string          `json:"kind"` // intake|brief|proposal|critique|approval|sanity|metric|comparison|veto|report|steer|system
-	BranchID       string          `json:"branchId,omitempty"`
-	RunID          string          `json:"runId,omitempty"`
-	ArtifactPaths  []string        `json:"artifactPaths,omitempty"`
-	Summary        string          `json:"summary"`
-	Payload        json.RawMessage `json:"payload,omitempty"`
-	ApprovalStatus string          `json:"approvalStatus,omitempty"` // ""|pending|approved|rejected
-	CreatedAt      string          `json:"createdAt"`
+	ID             string             `json:"id"`
+	ProjectID      string             `json:"projectId"`
+	ThreadID       string             `json:"threadId,omitempty"`
+	Scope          string             `json:"scope,omitempty"`        // room | dm:<role> | thread:<id>
+	DispatchMode   string             `json:"dispatchMode,omitempty"` // visible | invite | call
+	WorkID         string             `json:"workId,omitempty"`
+	Sender         BotRole            `json:"sender"`
+	Recipient      BotRole            `json:"recipient"`
+	Kind           string             `json:"kind"` // intake|brief|proposal|critique|approval|sanity|metric|comparison|veto|report|steer|system
+	BranchID       string             `json:"branchId,omitempty"`
+	RunID          string             `json:"runId,omitempty"`
+	ArtifactPaths  []string           `json:"artifactPaths,omitempty"`
+	ToolCalls      []LabToolCallTrace `json:"toolCalls,omitempty"`
+	Summary        string             `json:"summary"`
+	Payload        json.RawMessage    `json:"payload,omitempty"`
+	ApprovalStatus string             `json:"approvalStatus,omitempty"` // ""|pending|approved|rejected
+	CreatedAt      string             `json:"createdAt"`
 }
 
 // BotMemoryEntry 对应 lab_bot_memories 表。
@@ -301,7 +415,9 @@ type BotStatus struct {
 }
 
 type LabEvent struct {
-	Type      string   `json:"type"` // ready|message|project_status|branch_update|run_recorded|bot_status
+	Type      string   `json:"type"` // hello|ready|resync_required|message|stream|tool_call|work_update|project_status|branch_update|run_recorded|bot_status
+	Seq       int64    `json:"seq,omitempty"`
+	BootID    string   `json:"bootId,omitempty"`
 	ProjectID string   `json:"projectId"`
 	Stage     LabStage `json:"stage,omitempty"`
 	Message   string   `json:"message,omitempty"`
@@ -309,15 +425,28 @@ type LabEvent struct {
 	Timestamp string   `json:"timestamp,omitempty"`
 }
 
+// LabStreamChunk 是 Bot 流式输出与实时工具轨迹的增量载荷。
+type LabStreamChunk struct {
+	StreamID  string            `json:"streamId"`
+	Scope     string            `json:"scope"`
+	Role      BotRole           `json:"role"`
+	WorkID    string            `json:"workId,omitempty"`
+	Phase     string            `json:"phase"` // start|delta|tool|end
+	Delta     string            `json:"delta,omitempty"`
+	ToolCall  *LabToolCallTrace `json:"toolCall,omitempty"`
+	FinalText string            `json:"finalText,omitempty"`
+}
+
 type ProjectDetail struct {
-	Project       LabProject     `json:"project"`
-	Branches      []LabBranch    `json:"branches"`
-	Runs          []LabRun       `json:"runs"`
-	Messages      []BotEnvelope  `json:"messages"`
-	BotStatuses   []BotStatus    `json:"botStatuses"`
-	StageMeta     []LabStageMeta `json:"stageMeta"`
-	LatexTable    string         `json:"latexTable"`
-	MarkdownTable string         `json:"markdownTable"`
+	Project       LabProject               `json:"project"`
+	Branches      []LabBranch              `json:"branches"`
+	Runs          []LabRun                 `json:"runs"`
+	Messages      []BotEnvelope            `json:"messages"`
+	BotStatuses   []BotStatus              `json:"botStatuses"`
+	StageMeta     []LabStageMeta           `json:"stageMeta"`
+	Coordination  *LabCoordinationSnapshot `json:"coordination,omitempty"`
+	LatexTable    string                   `json:"latexTable"`
+	MarkdownTable string                   `json:"markdownTable"`
 }
 
 type CreateProjectRequest struct {
@@ -341,6 +470,15 @@ type ApprovalRequest struct {
 type MentionRequest struct {
 	Text   string  `json:"text"`
 	Target BotRole `json:"target,omitempty"`
+	Scope  string  `json:"scope,omitempty"` // room | dm:<role>
+}
+
+type CoordinationActionRequest struct {
+	Action string `json:"action"` // resume|cancel|drop_wait|clear_scope
+	WorkID string `json:"workId,omitempty"`
+	WaitID string `json:"waitId,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	Note   string `json:"note,omitempty"`
 }
 
 type BranchCodeDiff struct {

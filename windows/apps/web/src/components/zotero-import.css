@@ -9,7 +9,7 @@
 .zotero-import button:disabled { opacity:.5; cursor:default; }
 .zotero-import-help { margin:12px 0 0; color:var(--color-ink-soft); font-size:12px; line-height:1.8; }
 .zotero-import-filters { display:grid; grid-template-columns:minmax(0,1fr) minmax(120px,.65fr); gap:9px; margin:14px 0; }
-.zotero-import-filters input,.zotero-import-filters select { width:100%; min-width:0; padding:8px 10px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
+.zotero-import-filters input,.zotero-import-filters select,.zotero-import-filters .rx-select-trigger { width:100%; min-width:0; padding:8px 10px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
 .zotero-import-list-heading { margin-bottom:8px; }
 .zotero-import-list-heading label,.zotero-import-attachment { display:flex; align-items:center; gap:8px; cursor:pointer; }
 .zotero-import input[type=checkbox] { flex-shrink:0; width:14px; height:14px; accent-color:var(--color-accent); }
@@ -27,5 +27,5 @@
 .zotero-import-actions { margin-top:13px; }
 .zotero-import-actions .primary-button { padding:8px 12px; font-size:12px; }
 .zotero-import-error { margin:12px 0 0; color:var(--color-bad); font-size:12px; line-height:1.7; }
-.zotero-import button:focus-visible,.zotero-import input:focus-visible,.zotero-import select:focus-visible { outline:2px solid var(--color-accent); outline-offset:2px; }
+.zotero-import button:focus-visible,.zotero-import input:focus-visible,.zotero-import select:focus-visible,.zotero-import .rx-select-trigger:focus-visible { outline:2px solid var(--color-accent); outline-offset:2px; }
 @media (max-width:520px) { .zotero-import-filters { grid-template-columns:1fr; }.zotero-import-body { padding:12px; } }

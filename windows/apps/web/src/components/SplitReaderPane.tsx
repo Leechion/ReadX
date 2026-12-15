@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { isSectionFormat } from '@cbct/shared';
 import { PDFDocumentView, usePDF } from './PDFView';
-import { IconButton } from './ui/Primitives';
+import { IconButton, RxSelect } from './ui/Primitives';
 
 export function SplitReaderPane({
   documents,
@@ -60,7 +60,7 @@ export function SplitReaderPane({
       aria-label="双论文分屏对照"
     >
       <header className="flex items-center gap-2 px-3 py-2 border-b border-line bg-surface-soft text-xs shrink-0">
-        <select
+        <RxSelect
           aria-label="选择对照论文"
           className="rx-input flex-1 min-w-0 text-xs py-1"
           value={targetKey}
@@ -80,7 +80,7 @@ export function SplitReaderPane({
               </option>
             ))
           )}
-        </select>
+        </RxSelect>
 
         <button
           type="button"

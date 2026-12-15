@@ -190,6 +190,15 @@ func (s *cliSession) Prompt(ctx context.Context, req PromptRequest) (PromptRespo
 		fullPrompt = fmt.Sprintf("[SYSTEM]\n%s\n\n[USER]\n%s", strings.TrimSpace(req.System), req.Prompt)
 	}
 	args := s.backend.spec.PromptArgs(fullPrompt)
+	cmdLine := s.backend.binaryPath + " " + strings.Join(args, " ")
+	if s.cfg.Bridge != nil {
+		if ok, reason := s.cfg.Bridge.Evaluate("exec", s.cfg.WorkDir, cmdLine); !ok {
+			return PromptResponse{}, fmt.Errorf("acp(%s) 权限拦截: %s", s.backend.spec.ID, reason)
+		}
+		if s.cfg.WorkDir != "" && !s.cfg.Bridge.IsPathInsideWorkspace(s.cfg.WorkDir) {
+			return PromptResponse{}, fmt.Errorf("acp(%s) 权限拦截: 工作目录越界", s.backend.spec.ID)
+		}
+	}
 	cmd := exec.CommandContext(runCtx, s.backend.binaryPath, args...)
 	if s.cfg.WorkDir != "" {
 		cmd.Dir = s.cfg.WorkDir

@@ -4,10 +4,10 @@
 .zlibrary-connection header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
 .zlibrary-connection header span { border-radius:99px; padding:4px 10px; background:var(--color-canvas); font-size:var(--text-xs); color:var(--color-accent); }
 .zlibrary-connection label { display:grid; gap:6px; min-width:0; font-size:var(--text-xs); color:var(--color-ink-soft); }
-.zlibrary-connection input, .zlibrary-connection textarea, .zlibrary-connection select { box-sizing:border-box; width:100%; min-width:0; padding:10px 12px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); font:inherit; font-size:var(--text-sm); }
+.zlibrary-connection input, .zlibrary-connection textarea, .zlibrary-connection select, .zlibrary-connection .rx-select-trigger { box-sizing:border-box; width:100%; min-width:0; padding:10px 12px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); font:inherit; font-size:var(--text-sm); }
 .zlibrary-connection textarea { min-height:76px; resize:vertical; }
 .zlibrary-connection form { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:14px; align-items:end; margin:16px 0; }
-.zlibrary-connection button { padding:9px 13px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); cursor:pointer; font-size:var(--text-xs); }
+.zlibrary-connection button:not(.rx-select-trigger) { padding:9px 13px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); cursor:pointer; font-size:var(--text-xs); }
 .zlibrary-connection button.slack-primary { background:var(--color-accent); color:var(--color-on-accent); }
 .zlibrary-connection button:disabled { opacity:.5; cursor:wait; }
 .zlibrary-connection__actions { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
@@ -684,7 +684,8 @@
   gap: 8px;
 }
 
-.slack-web__search select {
+.slack-web__search select,
+.slack-web__search .rx-select-trigger {
   max-width: 220px;
   min-height: 36px;
   padding: 0 9px;
@@ -710,12 +711,13 @@
 }
 
 .slack-web__search input:focus,
-.slack-web__search select:focus {
+.slack-web__search select:focus,
+.slack-web__search .rx-select-trigger:focus-visible {
   border-color: var(--color-accent);
   outline: 2px solid color-mix(in srgb, var(--color-accent) 20%, transparent);
 }
 
-.slack-web__search button {
+.slack-web__search button:not(.rx-select-trigger) {
   min-height: 36px;
   padding: 0 16px;
   border: 0;

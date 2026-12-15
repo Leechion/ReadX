@@ -3,6 +3,7 @@ import type { LatexEngine, LatexProject } from '@cbct/shared';
 import { LATEX_ENGINES } from '@cbct/shared';
 import { api } from '../../api/client';
 import { Icon } from '../ui/Icon';
+import { RxSelect } from '../ui/Primitives';
 
 /**
  * 项目列表：新建 / 从 ZIP 新建 / 删除。
@@ -78,13 +79,13 @@ export function LatexProjectList({ onOpen }: { onOpen: (project: LatexProject) =
           placeholder="新项目名称（留空则用 ZIP 文件名）"
           aria-label="新项目名称"
         />
-        <select value={engine} onChange={(event) => setEngine(event.target.value as LatexEngine)} aria-label="编译引擎">
+        <RxSelect value={engine} onChange={(event) => setEngine(event.target.value as LatexEngine)} aria-label="编译引擎">
           {LATEX_ENGINES.map((item) => (
             <option key={item.id} value={item.id} title={item.hint}>
               {item.label}
             </option>
           ))}
-        </select>
+        </RxSelect>
         <button type="button" disabled={busy} onClick={() => void create()}>
           新建空白项目
         </button>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { IntakeSubmission, LabProject } from '@cbct/shared';
+import { RxSelect } from '../../ui/Primitives';
 
 interface LabIntakePanelProps {
   project: LabProject;
@@ -166,7 +167,7 @@ export function LabIntakePanel({ project, busy, onSubmit, onConfirm }: LabIntake
         </div>
         <div className="ar-field">
           <label htmlFor="lab-intake-direction">⑤ 指标方向</label>
-          <select
+          <RxSelect
             id="lab-intake-direction"
             className="ar-select"
             value={higherText}
@@ -175,11 +176,11 @@ export function LabIntakePanel({ project, busy, onSubmit, onConfirm }: LabIntake
             <option value="">请选择…</option>
             <option value="higher">越高越好 ↑</option>
             <option value="lower">越低越好 ↓</option>
-          </select>
+          </RxSelect>
         </div>
         <div className="ar-field">
           <label htmlFor="lab-intake-stop">⑥ 目标止步阶段</label>
-          <select
+          <RxSelect
             id="lab-intake-stop"
             className="ar-select"
             value={targetStopStage}
@@ -190,7 +191,7 @@ export function LabIntakePanel({ project, busy, onSubmit, onConfirm }: LabIntake
                 {opt.label}
               </option>
             ))}
-          </select>
+          </RxSelect>
         </div>
         <div className="ar-field ar-intake-span-2">
           <label htmlFor="lab-intake-papers">④ 基准论文</label>

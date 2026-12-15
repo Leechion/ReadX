@@ -8,7 +8,7 @@ import { AppDialog } from './AppDialog';
 import { ProcessingPolicySettings } from './ProcessingPolicySettings';
 import { SyncSettingsPane } from './SyncSettingsDialog';
 import { Icon } from './ui/Icon';
-import { Button, IconButton, Segmented } from './ui/Primitives';
+import { Button, IconButton, RxSelect, Segmented } from './ui/Primitives';
 import { PENDANT_MASCOTS, usePendantMascot, type PendantMascotId } from './slack/pendantMascots';
 
 /**
@@ -920,7 +920,7 @@ export function AISettingsDialog({
                                 <div className="rx-flow-edit">
                                   <label>
                                     <span>渠道</span>
-                                    <select
+                                    <RxSelect
                                       aria-label={`${label}渠道`}
                                       value={wf.provider || 'openai'}
                                       disabled={busy}
@@ -945,7 +945,7 @@ export function AISettingsDialog({
                                       <option value="codex">Codex</option>
                                       <option value="kimi">Kimi Code</option>
                                       <option value="workbuddy">WorkBuddy</option>
-                                    </select>
+                                    </RxSelect>
                                   </label>
                                   {(wf.provider === 'openai' || wf.provider === 'anthropic' || !wf.provider) ? (
                                     <label>
@@ -964,7 +964,7 @@ export function AISettingsDialog({
                                   ) : (
                                     <label>
                                       <span>推理强度</span>
-                                      <select
+                                      <RxSelect
                                         aria-label={`${label}推理强度`}
                                         value={wf.reasoningEffort ?? ''}
                                         disabled={busy}
@@ -977,7 +977,7 @@ export function AISettingsDialog({
                                         <option value="low">Low</option>
                                         <option value="medium">Medium</option>
                                         <option value="high">High</option>
-                                      </select>
+                                      </RxSelect>
                                     </label>
                                   )}
                                   <label>
@@ -996,7 +996,7 @@ export function AISettingsDialog({
                                   {(wf.provider === 'openai' || wf.provider === 'anthropic' || !wf.provider) ? (
                                     <label>
                                       <span>推理强度</span>
-                                      <select
+                                      <RxSelect
                                         aria-label={`${label}推理强度`}
                                         value={wf.reasoningEffort ?? ''}
                                         disabled={busy}
@@ -1009,7 +1009,7 @@ export function AISettingsDialog({
                                         <option value="low">Low</option>
                                         <option value="medium">Medium</option>
                                         <option value="high">High</option>
-                                      </select>
+                                      </RxSelect>
                                     </label>
                                   ) : null}
                                 </div>
@@ -1021,7 +1021,7 @@ export function AISettingsDialog({
                           {editingWorkflow === kind ? null : (
                             <td>
                               <div className="inline-flex items-center justify-end gap-1 max-w-full">
-                                <select
+                                <RxSelect
                                   aria-label={`${label}模型`}
                                   className="rx-flow-select"
                                   value={currentKey}
@@ -1050,7 +1050,7 @@ export function AISettingsDialog({
                                     </optgroup>
                                   ) : null}
                                   <option value="__custom__">自定义模型与渠道…</option>
-                                </select>
+                                </RxSelect>
                                 {!wf.followGlobal ? (
                                   <IconButton
                                     size="sm"
@@ -1076,7 +1076,7 @@ export function AISettingsDialog({
                     <tr>
                       <td>译前准备模式</td>
                       <td>
-                        <select
+                        <RxSelect
                           aria-label="译前准备模式"
                           className="rx-flow-select"
                           value={translationPreparation}
@@ -1094,7 +1094,7 @@ export function AISettingsDialog({
                           <option value="terms">术语预扫（terms）</option>
                           <option value="terms+style">术语预扫与风格指南（terms+style）</option>
                           <option value="editorial">术语预扫、审定与风格指南（editorial）</option>
-                        </select>
+                        </RxSelect>
                       </td>
                     </tr>
                   </tbody>
@@ -1116,10 +1116,10 @@ export function AISettingsDialog({
                 <div className="rx-field-row">
                   <div className="rx-field">
                     <label htmlFor="rx-ocr-provider">OCR 服务</label>
-                    <select id="rx-ocr-provider" value={ocrProvider} disabled={savingOCR || !ocrSettings} onChange={(event) => selectOCRProvider(event.target.value as 'paddle' | 'mineru')}>
+                    <RxSelect id="rx-ocr-provider" value={ocrProvider} disabled={savingOCR || !ocrSettings} onChange={(event) => selectOCRProvider(event.target.value as 'paddle' | 'mineru')}>
                       <option value="paddle">PaddleOCR</option>
                       <option value="mineru">MinerU</option>
-                    </select>
+                    </RxSelect>
                   </div>
                   <div className="rx-field">
                     <label htmlFor="rx-ocr-token">{ocrLabel} 访问令牌</label>
@@ -1153,10 +1153,10 @@ export function AISettingsDialog({
                   <div className="rx-field">
                     <label htmlFor="rx-ocr-model">识别模型</label>
                     {ocrProvider === 'mineru' ? (
-                      <select id="rx-ocr-model" value={ocrModel} disabled={savingOCR} onChange={(event) => setOCRModel(event.target.value)}>
+                      <RxSelect id="rx-ocr-model" value={ocrModel} disabled={savingOCR} onChange={(event) => setOCRModel(event.target.value)}>
                         <option value="vlm">vlm（视觉语言模型）</option>
                         <option value="pipeline">pipeline（传统解析模型）</option>
-                      </select>
+                      </RxSelect>
                     ) : <input id="rx-ocr-model" value={ocrModel} disabled={savingOCR} onChange={(event) => setOCRModel(event.target.value)} />}
                   </div>
                 </div>

@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import type { AIPreferences } from '../hooks/useAIPreferences';
+import { DropdownPresence } from './ui/DropdownMotion';
 import { Icon } from './ui/Icon';
+import { RxSelect } from './ui/Primitives';
 
 const EFFORT_LABELS: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
 export function effortLabel(value: string) { return EFFORT_LABELS[value] ?? value; }
@@ -124,7 +126,8 @@ function ComposerModelPicker({ preferences: p }: { preferences: AIPreferences })
     <button type="button" ref={trigger} className="composer-model-trigger" aria-haspopup="dialog" aria-expanded={open} aria-controls={id} onClick={() => { if (open) close(); else { setView('effort'); setOpen(true); } }} title="Model and reasoning effort">
       <span className="composer-model-name">{modelName}</span>{visibleEffort && <span className="composer-effort">{EFFORT_LABELS[visibleEffort] || visibleEffort}</span>}<Icon name="down" size={14} />
     </button>
-    {open && <div ref={panel} className={'composer-model-menu ' + (view === 'models' ? 'models' : 'reasoning')} role="dialog" aria-label={view === 'models' ? 'Choose model' : 'Reasoning effort'} id={id}>
+    <DropdownPresence open={open}>
+      {(menuState) => <div ref={open ? panel : undefined} className={'composer-model-menu ' + (view === 'models' ? 'models' : 'reasoning')} data-align="end" data-dropdown-state={menuState} role="dialog" aria-label={view === 'models' ? 'Choose model' : 'Reasoning effort'} id={id}>
       {view === 'models' ? <>
         <div className="composer-menu-heading"><span>Choose model</span><button type="button" className="composer-menu-back" onClick={() => setView('effort')} aria-label="Back to reasoning effort"><Icon name="down" size={16} /></button></div>
         <div role="menu" aria-label="Model" className="composer-model-list" onKeyDown={moveModelFocus}>
@@ -148,6 +151,7 @@ function ComposerModelPicker({ preferences: p }: { preferences: AIPreferences })
       <span className="sr-only" role="status">{p.saving ? 'Saving…' : ''}</span>
       {p.error && <p className="composer-menu-error" role="alert">{p.error}</p>}
     </div>}
+    </DropdownPresence>
     {!open && p.error && <span className="composer-model-error" title={p.error} aria-label={p.error} role="status">!</span>}
   </div>;
 }
@@ -159,18 +163,18 @@ export function AIModelControls({ preferences: p, compact = false, variant = 'st
   const blocked = p.loading || p.saving || !s;
   const effortOptions = reasoningOptionsForSelection(p.catalog, s?.model ?? '', p.model);
   return <div className={`ai-model-controls${compact ? ' compact' : ''}`} aria-busy={blocked}>
-    <label><span>Model</span><select aria-label="Model" value={s?.model ?? ''} disabled={blocked || !p.catalog.length}
+    <label><span>Model</span><RxSelect aria-label="Model" value={s?.model ?? ''} disabled={blocked || !p.catalog.length}
       onChange={(event) => void p.select(event.target.value, '')}>
       <option value="">Codex default{s?.model ? '' : p.model ? ` · ${p.model.displayName}` : ''}</option>
       {s?.model && !p.catalog.some((m) => m.model === s.model) && <option value={s.model}>{s.model} · Unavailable in catalog</option>}
       {p.catalog.map((m) => <option key={m.id} value={m.model}>{m.displayName || m.model}</option>)}
-    </select></label>
-    <label><span>Reasoning effort</span><select aria-label="Reasoning effort" value={s?.reasoningEffort ?? ''} disabled={blocked || !p.model}
+    </RxSelect></label>
+    <label><span>Reasoning effort</span><RxSelect aria-label="Reasoning effort" value={s?.reasoningEffort ?? ''} disabled={blocked || !p.model}
       onChange={(event) => void p.select(s?.model ?? '', event.target.value)}>
       <option value="">Default{p.model ? ` · ${effortLabel(p.model.defaultReasoningEffort)}` : ''}</option>
       {s?.reasoningEffort && !effortOptions.some((e) => e.reasoningEffort === s.reasoningEffort) && <option value={s.reasoningEffort}>{s.reasoningEffort} · Unavailable in catalog</option>}
       {effortOptions.map((e) => <option key={e.reasoningEffort} value={e.reasoningEffort}>{effortLabel(e.reasoningEffort)}</option>)}
-    </select></label>
+    </RxSelect></label>
     {!compact && <small>{p.saving ? 'Saving…' : p.loading ? 'Loading models…' : ''} <button type="button" disabled={blocked} onClick={() => void p.reload(true)}>Refresh</button></small>}
     {p.error && <small role="alert" className="text-bad">{p.error} <button disabled={blocked} onClick={() => void p.reload(true)}>Retry</button></small>}
   </div>;

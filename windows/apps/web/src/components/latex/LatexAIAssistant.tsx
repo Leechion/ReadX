@@ -5,6 +5,7 @@ import { useAIPreferences } from '../../hooks/useAIPreferences';
 import { useConfirm } from '../ConfirmDialog';
 import { ChatWorkspace } from '../ChatWorkspace';
 import { computeLineDiff } from '../../lib/latex/lineDiff';
+import { RxSelect } from '../ui/Primitives';
 
 export function LatexAIAssistant({
   projectId,
@@ -412,14 +413,14 @@ export function LatexAIAssistant({
           ) : (
             <>
               <div className="latex-ai-model-row">
-                <select
+                <RxSelect
                   value={draft.provider}
                   onChange={(event) => setDraft((current) => ({ ...current, provider: event.target.value }))}
                   aria-label="接入方式"
                 >
                   <option value="openai">OpenAI 兼容</option>
                   <option value="anthropic">Anthropic</option>
-                </select>
+                </RxSelect>
                 <input
                   value={draft.baseURL}
                   onChange={(event) => setDraft((current) => ({ ...current, baseURL: event.target.value }))}
@@ -501,7 +502,7 @@ export function LatexAIAssistant({
                   placeholder={modelSettings?.keyConfigured ? '这条地址已保存 Key（留空则沿用）' : '填这条地址的 API Key'}
                   aria-label="API Key"
                 />
-                <select
+                <RxSelect
                   value={draft.reasoningEffort}
                   onChange={(event) => setDraft((current) => ({ ...current, reasoningEffort: event.target.value }))}
                   aria-label="推理强度"
@@ -510,7 +511,7 @@ export function LatexAIAssistant({
                   <option value="low">低</option>
                   <option value="medium">中</option>
                   <option value="high">高</option>
-                </select>
+                </RxSelect>
               </div>
               <p className="latex-ai-models-hint">
                 只支持 HTTP 渠道：CLI 渠道（Codex/Claude Code/Kimi Code）靠拉起本机命令行进程，

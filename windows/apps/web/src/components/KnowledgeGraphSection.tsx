@@ -15,7 +15,7 @@ import type { WorkspacePhase } from '../hooks/useWorkspace';
 import { Graph3DCloud } from './Graph3DCloud';
 import { LibraryChatDialog } from './LibraryChatDialog';
 import type { GraphIdeaPrefill } from './research/ResearchIdeas';
-import { Button } from './ui/Primitives';
+import { Button, RxSelect } from './ui/Primitives';
 
 /** 三类实体的展示名与配色（配色走既有 token，随主题生效）。 */
 const KIND_META: Record<string, { label: string; tone: string; hex: string }> = {
@@ -548,7 +548,7 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents, catego
               </button>
             ))}
           </span>
-          <select
+          <RxSelect
             className="graph-scope-select"
             value={shelfCategory}
             onChange={(event) => {
@@ -561,7 +561,7 @@ export function KnowledgeGraphSection({ phase, onBack, onCite, documents, catego
           >
             <option value="">全部书架</option>
             {categories.map((category) => <option key={category.name} value={category.name}>{category.name}</option>)}
-          </select>
+          </RxSelect>
           <button
             type="button"
             className={`graph-chip${sharedOnly ? ' active' : ''}`}

@@ -9,6 +9,7 @@ import { applyFindMarks, mergePDFMarkRects, pdfSelectionRects, textFromPDF, visu
 import { MarginNote } from '../MarginNote';
 import { PDFLinkLayer } from './PDFLinkLayer';
 import type { PendingSelection } from '../PDFView';
+import { RxSelect } from '../ui/Primitives';
 
 export function PDFPageCanvas({
   document,
@@ -293,7 +294,7 @@ export function PDFPageCanvas({
           <button onClick={() => setZoom((value) => Math.min(3, value + 0.2))}>＋</button>
           <button onClick={() => setZoom(1)}>适合宽度</button>
           {paragraphMode && paragraphLayout && (
-            <select
+            <RxSelect
               aria-label="选择段落"
               className="paragraph-picker"
               value=""
@@ -314,7 +315,7 @@ export function PDFPageCanvas({
               {paragraphLayout.blocks.map((block, index) => (
                 <option key={index} value={index + 1}>第 {index + 1} 段：{block.text.slice(0, 60)}</option>
               ))}
-            </select>
+            </RxSelect>
           )}
         </div>
       )}

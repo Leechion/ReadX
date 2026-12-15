@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import type * as Monaco from 'monaco-editor';
 import type { BranchCodeDiff, LabBranch, LabProject } from '@cbct/shared';
 import { api } from '../../../api/client';
+import { RxSelect } from '../../ui/Primitives';
 import { shortSha } from './types';
 
 interface LabCodeTabProps {
   project: LabProject;
   branches: LabBranch[];
   selectedBranchId: string | null;
+  refreshTrigger?: number;
   onSelectBranch: (branchId: string) => void;
 }
 
@@ -32,6 +34,7 @@ export function LabCodeTab({
   project,
   branches,
   selectedBranchId,
+  refreshTrigger = 0,
   onSelectBranch,
 }: LabCodeTabProps) {
   const activeBranchId = selectedBranchId || branches[0]?.id || '';
@@ -74,7 +77,7 @@ export function LabCodeTab({
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [project.id, activeBranchId, selectedFile]);
+  }, [project.id, activeBranchId, selectedFile, refreshTrigger]);
 
   const openFileSource = (file: string) => {
     setSelectedFile(file);
@@ -155,7 +158,7 @@ export function LabCodeTab({
     <div className="ar-drawer-panel ar-code-panel">
       <div className="ar-panel-toolbar">
         <div className="ar-panel-toolbar-left">
-          <select
+          <RxSelect
             className="ar-select ar-select-sm"
             value={activeBranchId}
             onChange={(e) => onSelectBranch(e.target.value)}
@@ -171,7 +174,7 @@ export function LabCodeTab({
                 </option>
               ))
             )}
-          </select>
+          </RxSelect>
           {diffData && (
             <span
               className={`ar-pill ${diffData.frozenIntact ? 'is-good' : 'is-bad'}`}

@@ -253,6 +253,18 @@ func (e *LabEngine) generateBranchFiles(ctx context.Context, proj LabProject, br
 		treeText = strings.Join(repoFiles, "\n")
 	}
 	propJSON, _ := json.Marshal(br.Proposal)
+	// 预先读入 TargetModules 与可变区核心源码片段，同时支持 Engineer 通过多轮工具主动读/查代码
+	var existingSnippets strings.Builder
+	readCount := 0
+	for _, tm := range br.Proposal.TargetModules {
+		if readCount >= 3 {
+			break
+		}
+		if content, err := ReadWorktreeFile(br.WorktreePath, tm); err == nil {
+			existingSnippets.WriteString(fmt.Sprintf("\n--- %s（当前内容）---\n%s\n", tm, truncateRunes(content, 2400)))
+			readCount++
+		}
+	}
 	sys := `你是代码工程（Engineer）。请根据提案修改真实仓库的可变区文件，严格输出 JSON 对象（不要输出其他文字）：
 {"files": {"相对路径": "该文件完整内容"}}
 只能修改可变区白名单内的相对路径，严禁修改冻结区文件；不要编造不存在的文件或结果。
@@ -265,13 +277,36 @@ func (e *LabEngine) generateBranchFiles(ctx context.Context, proj LabProject, br
 训练命令：%s
 评测命令：%s
 当前隔离工作区文件树：
-%s
+%s%s
 第 %d/%d 次尝试。`, proj.Goal, primaryMetricForProject(proj), directionLabel(higherIsBetterForProject(proj)), string(propJSON),
-		proj.MutablePaths, proj.FrozenPaths, proj.Intake.TrainCommand, proj.Intake.EvalCommand, treeText, attempt, MaxHealRounds)
+		proj.MutablePaths, proj.FrozenPaths, proj.Intake.TrainCommand, proj.Intake.EvalCommand, treeText, existingSnippets.String(), attempt, MaxHealRounds)
 	if strings.TrimSpace(lastFailure) != "" {
 		user += "\n上一次真实执行失败原因：\n" + truncateRunes(lastFailure, 1200) + "\n请据此修复代码。"
 	}
-	raw, tokens, err := e.llmCallStrict(ctx, proj, RoleEngineer, StageSanity, sys, user, 0.2)
+	var engWorkID string
+	if e.coord != nil {
+		if w, wErr := e.coord.CreateWork(ctx, LabWork{
+			ProjectID:      proj.ID,
+			BotRole:        RoleEngineer,
+			Kind:           "room_work",
+			LogicalAddress: fmt.Sprintf("room:%s:%s", proj.ID, RoleEngineer),
+			BranchID:       br.ID,
+			Status:         "running",
+			Title:          fmt.Sprintf("[%s] 改码与自检 (%d/%d)", br.Name, attempt, MaxHealRounds),
+		}); wErr == nil {
+			engWorkID = w.WorkID
+		}
+	}
+	raw, tokens, traces, err := e.RunBotToolLoop(ctx, proj, RoleEngineer, StageSanity, MessageScopeRoom, engWorkID, br.WorktreePath, sys, user, 0.2, true)
+	if e.coord != nil && engWorkID != "" {
+		status := "done"
+		errStr := ""
+		if err != nil {
+			status = "failed"
+			errStr = err.Error()
+		}
+		e.coord.FinishWork(ctx, proj.ID, engWorkID, status, fmt.Sprintf("tools=%d", len(traces)), errStr)
+	}
 	if err != nil {
 		return nil, 0, err
 	}

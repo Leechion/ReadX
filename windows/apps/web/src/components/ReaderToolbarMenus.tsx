@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { DropdownPresence } from './ui/DropdownMotion';
 import { Icon } from './ui/Icon';
 
 interface ReaderTool {
@@ -107,35 +108,37 @@ export function ReaderToolbarMenus({ groups }: { groups: ReaderToolGroup[] }) {
           {group.summary && <small aria-hidden="true">{group.summary}</small>}
           <Icon name="down" size={15} />
         </button>
-        {open && <div id={menuId} className="reader-tool-menu" role="menu" aria-labelledby={triggerId} ref={menu} onKeyDown={event => {
-          if (event.key === 'Tab') {
-            focusTrigger();
-            setActive(null);
-          } else moveFocus(event);
-        }}>
-          {group.sections.map((section, index) => <div className="reader-tool-section" role="group" aria-label={section.label} key={section.label ?? index}>
-            {section.label && <div className="reader-tool-section-label" aria-hidden="true">{section.label}</div>}
-            {section.tools.map(tool => <button
-              type="button"
-              role={tool.radio ? 'menuitemradio' : tool.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
-              aria-checked={tool.checked}
-              title={tool.title}
-              disabled={tool.disabled}
-              tabIndex={-1}
-              className="reader-tool-item"
-              key={tool.id}
-              onClick={() => {
-                focusTrigger();
-                setActive(null);
-                tool.onSelect();
-              }}
-            >
-              <span>{tool.label}</span>
-              {tool.shortcut && <kbd>{tool.shortcut}</kbd>}
-              {tool.checked && <Icon name="check" size={15} />}
-            </button>)}
-          </div>)}
-        </div>}
+        <DropdownPresence open={open}>
+          {(menuState) => <div id={menuId} className="reader-tool-menu" role="menu" aria-labelledby={triggerId} data-dropdown-state={menuState} ref={open ? menu : undefined} onKeyDown={event => {
+            if (event.key === 'Tab') {
+              focusTrigger();
+              setActive(null);
+            } else moveFocus(event);
+          }}>
+            {group.sections.map((section, index) => <div className="reader-tool-section" role="group" aria-label={section.label} key={section.label ?? index}>
+              {section.label && <div className="reader-tool-section-label" aria-hidden="true">{section.label}</div>}
+              {section.tools.map(tool => <button
+                type="button"
+                role={tool.radio ? 'menuitemradio' : tool.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
+                aria-checked={tool.checked}
+                title={tool.title}
+                disabled={tool.disabled}
+                tabIndex={-1}
+                className="reader-tool-item"
+                key={tool.id}
+                onClick={() => {
+                  focusTrigger();
+                  setActive(null);
+                  tool.onSelect();
+                }}
+              >
+                <span>{tool.label}</span>
+                {tool.shortcut && <kbd>{tool.shortcut}</kbd>}
+                {tool.checked && <Icon name="check" size={15} />}
+              </button>)}
+            </div>)}
+          </div>}
+        </DropdownPresence>
       </div>;
     })}
   </nav>;

@@ -3,7 +3,7 @@ import { api } from '../api/client';
 import type { ReadingField } from '../hooks/useReadings';
 import { buildSotaRows, formatSotaBooktabsLatex } from '../lib/sotaBenchmark';
 import { STORAGE_KEYS } from '../lib/storage';
-import { Button } from './ui/Primitives';
+import { Button, RxSelect } from './ui/Primitives';
 
 /**
  * 跨文献对照：把 2–4 篇论文的「实验配置」精读抽取并排成一张表。
@@ -323,7 +323,7 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
       {workspaceMode === 'sota' ? (
         <div className="p-6 flex flex-col gap-4 max-w-7xl mx-auto w-full">
           <div className="flex flex-wrap items-center gap-2.5">
-            <select
+            <RxSelect
               aria-label="按书架筛选 SOTA 文献"
               className="rx-input w-[180px]"
               value={sotaShelf}
@@ -333,7 +333,7 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
               {categories.map((cat) => (
                 <option key={cat.name} value={cat.name}>{cat.name}</option>
               ))}
-            </select>
+            </RxSelect>
             <input
               type="search"
               className="rx-input flex-1 min-w-[220px]"
@@ -341,7 +341,7 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
               value={sotaQuery}
               onChange={(e) => setSotaQuery(e.target.value)}
             />
-            <select
+            <RxSelect
               aria-label="SOTA 排序"
               className="rx-input w-[150px]"
               value={sotaSort}
@@ -350,7 +350,7 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
               <option value="year">按发表年份降序</option>
               <option value="results">按结果字段丰富度</option>
               <option value="title">按标题 A–Z</option>
-            </select>
+            </RxSelect>
             <Button
               variant="secondary"
               size="sm"

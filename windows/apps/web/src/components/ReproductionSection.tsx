@@ -5,7 +5,7 @@ import { api } from '../api/client';
 import { downloadBlob } from '../lib/download';
 import { AppDialog } from './AppDialog';
 import { Icon, type IconName } from './ui/Icon';
-import { Button, CiteBadge, EmptyState, IconButton, Tabs } from './ui/Primitives';
+import { Button, CiteBadge, DropdownPresence, EmptyState, IconButton, Tabs } from './ui/Primitives';
 
 const GROUPS: { id: keyof ReproductionAnalysis; short: string; label: string; hint: string; icon: IconName }[] = [
   { id: 'resources', short: '资源', label: '资源', hint: '数据 / 代码 / 权重', icon: 'folder' },
@@ -74,30 +74,34 @@ function StatusSelector({
         <span>{current.label}</span>
         <Icon name="down" size={12} />
       </button>
-      {open ? (
-        <div
-          className="rx-menu absolute left-0 top-[calc(100%+4px)] z-30 min-w-[126px]"
-          role="menu"
-        >
-          {TASK_STATUSES.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={s.id === current.id}
-              className="rx-menu-item"
-              onClick={() => {
-                setOpen(false);
-                if (s.id !== current.id) onChange(s.id);
-              }}
-            >
-              <Icon name={s.icon} size={14} />
-              <span className="flex-1 text-left">{s.label}</span>
-              {s.id === current.id ? <Icon name="check" size={13} /> : null}
-            </button>
-          ))}
-        </div>
-      ) : null}
+      <DropdownPresence open={open}>
+        {(menuState) => (
+          <div
+            className="rx-menu absolute left-0 top-[calc(100%+4px)] z-30 min-w-[126px]"
+            role="menu"
+            data-align="start"
+            data-dropdown-state={menuState}
+          >
+            {TASK_STATUSES.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={s.id === current.id}
+                className="rx-menu-item"
+                onClick={() => {
+                  setOpen(false);
+                  if (s.id !== current.id) onChange(s.id);
+                }}
+              >
+                <Icon name={s.icon} size={14} />
+                <span className="flex-1 text-left">{s.label}</span>
+                {s.id === current.id ? <Icon name="check" size={13} /> : null}
+              </button>
+            ))}
+          </div>
+        )}
+      </DropdownPresence>
     </div>
   );
 }

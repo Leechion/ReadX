@@ -397,11 +397,49 @@ func (e *LabEngine) botConfigFilePath() string {
 	return filepath.Join(e.dataRoot, "app", "autoresearch", "bot_routes.json")
 }
 
-func (e *LabEngine) LoadBotRoutes() map[string]BotRouteConfig {
+// loadBotRoutesRaw 读取持久化的 6-Bot 模型路由（保留敏感 APIKey 供服务端调用）。
+// 按文件 mtime+size 做进程内缓存：模型调用不再每次同步读盘，手工编辑文件后自动失效。
+func (e *LabEngine) loadBotRoutesRaw() map[string]BotRouteConfig {
+	p := e.botConfigFilePath()
+	info, statErr := os.Stat(p)
+	e.routesMu.Lock()
+	defer e.routesMu.Unlock()
+	if statErr != nil {
+		e.routesCache = nil
+		return DefaultBotRoutes()
+	}
+	if e.routesCache != nil && e.routesModNano == info.ModTime().UnixNano() && e.routesSize == info.Size() {
+		return cloneBotRoutes(e.routesCache)
+	}
+	routes, ok := parseBotRoutesFile(p)
+	if ok {
+		e.routesCache = routes
+		e.routesModNano = info.ModTime().UnixNano()
+		e.routesSize = info.Size()
+	}
+	return cloneBotRoutes(routes)
+}
+
+func (e *LabEngine) invalidateBotRoutesCache() {
+	e.routesMu.Lock()
+	e.routesCache = nil
+	e.routesMu.Unlock()
+}
+
+func cloneBotRoutes(in map[string]BotRouteConfig) map[string]BotRouteConfig {
+	out := make(map[string]BotRouteConfig, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// parseBotRoutesFile 解析路由文件；ok=false 表示读取或解析失败（不写入缓存）。
+func parseBotRoutesFile(p string) (map[string]BotRouteConfig, bool) {
 	routes := DefaultBotRoutes()
-	raw, err := os.ReadFile(e.botConfigFilePath())
+	raw, err := os.ReadFile(p)
 	if err != nil {
-		return routes
+		return routes, false
 	}
 	var saved map[string]BotRouteConfig
 	if json.Unmarshal(raw, &saved) == nil {
@@ -413,13 +451,48 @@ func (e *LabEngine) LoadBotRoutes() map[string]BotRouteConfig {
 				v.ModelFamily = "none"
 			}
 			v.Role = BotRole(k)
+			if v.ModelFamily == "" {
+				v.ModelFamily = InferModelFamily(v)
+			}
 			routes[k] = v
 		}
+		return routes, true
 	}
-	return routes
+	return routes, false
 }
 
-func (e *LabEngine) SaveBotRoutes(routes map[string]BotRouteConfig) (BotConfigState, error) {
+func maskSecretKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 8 {
+		return "••••••••"
+	}
+	return s[:3] + "••••" + s[len(s)-4:]
+}
+
+func redactBotRoutes(routes map[string]BotRouteConfig) map[string]BotRouteConfig {
+	out := make(map[string]BotRouteConfig, len(routes))
+	for k, v := range routes {
+		if strings.TrimSpace(v.APIKey) != "" {
+			v.APIKeyMasked = maskSecretKey(v.APIKey)
+			v.APIKey = ""
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func (e *LabEngine) LoadBotRoutes() map[string]BotRouteConfig {
+	return redactBotRoutes(e.loadBotRoutesRaw())
+}
+
+// legacyClearAPIKeySentinel 兼容旧调用方用魔法值清空密钥；新调用方请使用 clearApiKey 字段。
+const legacyClearAPIKeySentinel = "__clear__"
+
+// mergeBotRouteInputs 合并提交的路由：空 APIKey 沿用已保存密钥，clearApiKey（或旧魔法值）显式清空。
+func mergeBotRouteInputs(existing, routes map[string]BotRouteConfig) map[string]BotRouteConfig {
 	merged := DefaultBotRoutes()
 	for k, v := range routes {
 		if k == string(RoleRunner) {
@@ -427,22 +500,44 @@ func (e *LabEngine) SaveBotRoutes(routes map[string]BotRouteConfig) (BotConfigSt
 			continue
 		}
 		v.Role = BotRole(k)
+		v.APIKeyMasked = ""
+		key := strings.TrimSpace(v.APIKey)
+		switch {
+		case v.ClearAPIKey || key == legacyClearAPIKeySentinel:
+			v.APIKey = ""
+		case key == "":
+			v.APIKey = ""
+			if prev, ok := existing[k]; ok {
+				v.APIKey = prev.APIKey
+			}
+		default:
+			v.APIKey = key
+		}
+		v.ClearAPIKey = false
 		if v.ModelFamily == "" {
 			v.ModelFamily = InferModelFamily(v)
 		}
 		merged[k] = v
 	}
+	return merged
+}
+
+func (e *LabEngine) SaveBotRoutes(routes map[string]BotRouteConfig) (BotConfigState, error) {
+	merged := mergeBotRouteInputs(e.loadBotRoutesRaw(), routes)
 	p := e.botConfigFilePath()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return BotConfigState{}, err
 	}
 	b, _ := json.MarshalIndent(merged, "", "  ")
-	if err := os.WriteFile(p, b, 0o644); err != nil {
-		return BotConfigState{}, err
+	writeErr := os.WriteFile(p, b, 0o600)
+	e.invalidateBotRoutesCache()
+	if writeErr != nil {
+		return BotConfigState{}, writeErr
 	}
-	ok, warn := CheckCrossFamily(merged)
+	safe := redactBotRoutes(merged)
+	ok, warn := CheckCrossFamily(safe)
 	return BotConfigState{
-		Routes:             merged,
+		Routes:             safe,
 		Permissions:        AllBotPermissions(),
 		CrossFamilyOK:      ok,
 		CrossFamilyWarning: warn,
@@ -466,18 +561,8 @@ func (e *LabEngine) UpdateProjectBotRoutes(ctx context.Context, projectID string
 	if err != nil {
 		return err
 	}
-	merged := DefaultBotRoutes()
-	for k, v := range routes {
-		if k == string(RoleRunner) {
-			continue
-		}
-		v.Role = BotRole(k)
-		if v.ModelFamily == "" {
-			v.ModelFamily = InferModelFamily(v)
-		}
-		merged[k] = v
-	}
-	proj.BotRoutes = merged
+	merged := mergeBotRouteInputs(e.loadBotRoutesRaw(), routes)
+	proj.BotRoutes = redactBotRoutes(merged)
 	proj.UpdatedAt = nowISO()
 	if err := e.updateProject(ctx, proj); err != nil {
 		return err
@@ -486,7 +571,7 @@ func (e *LabEngine) UpdateProjectBotRoutes(ctx context.Context, projectID string
 	return nil
 }
 
-// callBotLLM 按 Bot 路由配置调用 LLM 或 ACP CLI，并先做物理权限拦截。
+// callBotLLM 按 Bot 路由配置调用 LLM 或 ACP CLI，并先做物理权限拦截与 ACP PermissionBridge 接入。
 func (e *LabEngine) callBotLLM(ctx context.Context, role BotRole, routes map[string]BotRouteConfig, workDir, system, prompt string, temp float64) (string, int, error) {
 	if err := AssertBotCan(role, ActionCallLLM); err != nil {
 		return "", 0, err
@@ -495,26 +580,64 @@ func (e *LabEngine) callBotLLM(ctx context.Context, role BotRole, routes map[str
 		return "", 0, errors.New("offline fallback mode")
 	}
 
+	rawRoutes := e.loadBotRoutesRaw()
 	route := routes[string(role)]
-	// 1. 优先使用按角色指定的模型渠道（支持 Critic 与 Architect 跨模型家族）
-	if e.hooks.BotAIGenerator != nil && (route.Backend == "" || route.Backend == "http-api" || route.Backend == "auto") {
-		if gen, _ := e.hooks.BotAIGenerator(route); gen != nil {
-			text, err := gen(ctx, system, prompt, temp)
-			if err == nil && strings.TrimSpace(text) != "" {
-				return strings.TrimSpace(text), acp.EstimateTokens(system+prompt) + acp.EstimateTokens(text), nil
-			}
+	if strings.TrimSpace(route.APIKey) == "" {
+		if diskRoute, ok := rawRoutes[string(role)]; ok && strings.TrimSpace(diskRoute.APIKey) != "" {
+			route.APIKey = diskRoute.APIKey
 		}
 	}
 
-	// 2. 通过 ACP Registry（支持 Engineer 调用本机 Codex/Claude/Gemini/Kimi CLI 或回落 http-api）
 	var baseGen acp.TextGenerator
 	var detail string
 	if e.hooks.AIGenerator != nil {
 		baseGen, detail = e.hooks.AIGenerator()
 	}
 	reg := acp.Discover(baseGen, detail)
-	preferCLI := role == RoleEngineer && route.Backend != "http-api"
-	backend := reg.Resolve(route.Backend, preferCLI)
+	bridge := &acp.PermissionBridge{
+		WorkspaceRoot: workDir,
+		AllowNetwork:  e.allowNetwork,
+	}
+
+	// 修复 auto 路由优先级：在允许联网的真实运行时，当 Engineer 或明确偏好 acp-cli 时优先探测本机可用 CLI（受 PermissionBridge 保护）；
+	// 离线/单测模式（!e.allowNetwork）跳过外部 CLI 子进程，确保走确定性注入生成器。
+	preferCLI := e.allowNetwork && ((role == RoleEngineer && route.Backend != "http-api") || strings.EqualFold(route.Provider, "acp-cli"))
+	if route.Backend == "auto" && preferCLI {
+		if cli := reg.Resolve("auto", true); cli != nil && cli.ID() != "http-api" && cli.Info().Available {
+			sess, err := cli.StartSession(ctx, acp.SessionConfig{
+				WorkDir:     workDir,
+				System:      system,
+				Temperature: temp,
+				Bridge:      bridge,
+			})
+			if err == nil {
+				resp, pErr := sess.Prompt(ctx, acp.PromptRequest{System: system, Prompt: prompt, Temperature: temp})
+				// 立即关闭：失败会回退到 http-api 等后续渠道，不能让 CLI 会话挂到函数返回
+				_ = sess.Close()
+				if pErr == nil && strings.TrimSpace(resp.Text) != "" {
+					return strings.TrimSpace(resp.Text), resp.TokensEst, nil
+				}
+			}
+		}
+	}
+
+	if e.hooks.BotAIGenerator != nil && (route.Backend == "" || route.Backend == "http-api" || route.Backend == "auto") {
+		if gen, _ := e.hooks.BotAIGenerator(route); gen != nil {
+			text, err := gen(ctx, system, prompt, temp)
+			if err == nil && strings.TrimSpace(text) != "" {
+				return strings.TrimSpace(text), acp.EstimateTokens(system+prompt) + acp.EstimateTokens(text), nil
+			}
+			if err != nil && route.Backend == "http-api" {
+				return "", 0, err
+			}
+		}
+	}
+
+	resolvePrefer := route.Backend
+	if !e.allowNetwork && resolvePrefer == "auto" {
+		resolvePrefer = "http-api"
+	}
+	backend := reg.Resolve(resolvePrefer, preferCLI)
 	if backend == nil || !backend.Info().Available {
 		return "", 0, errors.New("no available backend for bot " + string(role))
 	}
@@ -522,6 +645,7 @@ func (e *LabEngine) callBotLLM(ctx context.Context, role BotRole, routes map[str
 		WorkDir:     workDir,
 		System:      system,
 		Temperature: temp,
+		Bridge:      bridge,
 	})
 	if err != nil {
 		return "", 0, err

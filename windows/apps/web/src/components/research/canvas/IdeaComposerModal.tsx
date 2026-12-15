@@ -13,7 +13,7 @@ import {
 } from '../../../lib/researchIdeas';
 import { AppDialog } from '../../AppDialog';
 import { Icon } from '../../ui/Icon';
-import { Button, IconButton } from '../../ui/Primitives';
+import { Button, IconButton, RxSelect } from '../../ui/Primitives';
 
 export interface IdeaFormState {
   question: string;
@@ -145,7 +145,7 @@ export function IdeaComposerModal({
             value={form.question}
             onChange={(e) => setForm((c) => ({ ...c, question: e.target.value }))}
           />
-          <select
+          <RxSelect
             aria-label="想法状态"
             className="rx-input"
             value={form.status}
@@ -156,7 +156,7 @@ export function IdeaComposerModal({
                 {IDEA_STATUS_META[status].label} ({status})
               </option>
             ))}
-          </select>
+          </RxSelect>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -195,7 +195,7 @@ export function IdeaComposerModal({
             挂接证据（论文原文 / AI 解释 / 研究建议 / 个人笔记）
           </span>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
-            <select
+            <RxSelect
               aria-label="关联文献"
               className="rx-input"
               value={evDraft.paperKey}
@@ -207,8 +207,8 @@ export function IdeaComposerModal({
                   {doc.title || doc.key}
                 </option>
               ))}
-            </select>
-            <select
+            </RxSelect>
+            <RxSelect
               aria-label="证据来源"
               className="rx-input"
               value={evDraft.origin}
@@ -219,7 +219,7 @@ export function IdeaComposerModal({
                   {origin}
                 </option>
               ))}
-            </select>
+            </RxSelect>
             <input
               type="number"
               min={1}

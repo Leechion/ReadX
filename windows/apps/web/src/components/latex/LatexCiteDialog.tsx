@@ -3,6 +3,7 @@ import type { DocumentSummary, LatexCiteLibraryResult, LatexNode } from '@cbct/s
 import { statusLabel } from '@cbct/shared';
 import { api } from '../../api/client';
 import { AppDialog } from '../AppDialog';
+import { RxSelect } from '../ui/Primitives';
 
 export function LatexCiteDialog({
   open,
@@ -114,13 +115,13 @@ export function LatexCiteDialog({
           />
           <label className="latex-field">
             目标 .bib
-            <select value={bibFile} onChange={(event) => setBibFile(event.target.value)} disabled={busy}>
+            <RxSelect value={bibFile} onChange={(event) => setBibFile(event.target.value)} disabled={busy}>
               {bibOptions.map((item) => (
                 <option key={item} value={item}>
                   {item}
                 </option>
               ))}
-            </select>
+            </RxSelect>
           </label>
         </div>
 

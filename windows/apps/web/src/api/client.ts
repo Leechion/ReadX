@@ -11,8 +11,24 @@ import type {
   BranchCodeDiff,
   BranchPatchInput,
   CreateLabProjectInput,
+  DSBot,
+  DSChatKind,
+  DSGroup,
+  DSMemoryEntry,
+  DSMemorySnapshot,
+  DSMessage,
+  DSMessageAttachment,
+  DSProvider,
+  DSProviderModel,
+  DSRosterSnapshot,
+  DSSchedule,
+  DSSection,
+  DSSSEEvent,
+  DSTeamPrefs,
+  DSUsageSummary,
   IntakeSubmission,
   LabBranch,
+  LabCoordinationActionInput,
   LabEvent,
   LabProject,
   LabProjectDetail,
@@ -2512,8 +2528,10 @@ export const api = {
     request<{ latexProjectId: string; latexTable: string }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/ledger/export-latex`, { method: 'POST', body: {} }),
   labMessages: (id: string, signal?: AbortSignal) =>
     request<{ messages: BotEnvelope[] }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/messages`, { signal }),
-  labMention: (id: string, text: string, target?: BotRole) =>
-    request<{ message: BotEnvelope; reply: BotEnvelope }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/mention`, { method: 'POST', body: { text, target } }),
+  labMention: (id: string, text: string, target?: BotRole, scope?: string) =>
+    request<{ message: BotEnvelope; reply: BotEnvelope }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/mention`, { method: 'POST', body: { text, target, scope } }),
+  labCoordination: (id: string, body: LabCoordinationActionInput) =>
+    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/coordination`, { method: 'POST', body }),
   labApprove: (
     id: string,
     approvalId: string,
@@ -2534,13 +2552,26 @@ export const api = {
     const response = await authenticatedFetch(`/v1/autoresearch/projects/${encodeURIComponent(id)}/artifact?path=${encodeURIComponent(path)}`, { signal });
     return response.blob();
   },
-  labSubscribe: async (id: string, onEvent: (ev: LabEvent) => void, signal: AbortSignal): Promise<void> => {
+  labSubscribe: async (
+    id: string,
+    onEvent: (ev: LabEvent) => void,
+    signal: AbortSignal,
+    cursor?: { after?: number; boot?: string },
+  ): Promise<void> => {
     const { apiBase, token } = bootstrap();
     const headers = new Headers({ Accept: 'text/event-stream' });
     if (token) headers.set('Authorization', `Bearer ${token}`);
+    const params = new URLSearchParams();
+    if (cursor && typeof cursor.after === 'number' && cursor.after >= 0) {
+      params.set('after', String(cursor.after));
+    }
+    if (cursor?.boot) {
+      params.set('boot', cursor.boot);
+    }
+    const qs = params.toString();
     let response: Response;
     try {
-      response = await processingFetch(`${apiBase}/v1/autoresearch/projects/${encodeURIComponent(id)}/events`, {
+      response = await processingFetch(`${apiBase}/v1/autoresearch/projects/${encodeURIComponent(id)}/events${qs ? `?${qs}` : ''}`, {
         method: 'GET', headers, signal, credentials: 'omit',
       });
     } catch (error) {
@@ -2589,6 +2620,182 @@ export const api = {
             processLine(raw);
           }
         }
+      }
+    } finally {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      reader.releaseLock();
+    }
+  },
+  // ---- DS-Bot 完整团队工作台接口 ----
+  dsbotState: (signal?: AbortSignal) =>
+    request<DSRosterSnapshot>('/v1/dsbot/state', { signal }),
+  dsbotCreateBot: (body: Partial<DSBot> & { name: string }) =>
+    request<{ bot: DSBot }>('/v1/dsbot/bots', { method: 'POST', body }),
+  dsbotUpdateBot: (id: string, patch: Partial<DSBot>) =>
+    request<{ bot: DSBot }>(`/v1/dsbot/bots/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
+  dsbotDeleteBot: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/bots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dsbotStopBot: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/bots/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
+  dsbotCreateGroup: (body: { name?: string; notice?: string; mode?: 'admin' | 'everyone'; adminBotId?: string; members: string[]; workDir?: string; sectionId?: string }) =>
+    request<{ group: DSGroup }>('/v1/dsbot/groups', { method: 'POST', body }),
+  dsbotUpdateGroup: (id: string, patch: Partial<DSGroup>) =>
+    request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
+  dsbotDeleteGroup: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dsbotGroupTodo: (id: string, body: { action: 'add' | 'toggle' | 'remove'; text?: string; todoId?: string }) =>
+    request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}/todos`, { method: 'POST', body }),
+  dsbotGroupGoal: (id: string, body: { action: 'start' | 'pause' | 'resume' | 'complete' | 'cancel'; title?: string; objective?: string; acceptance?: string }) =>
+    request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}/goal`, { method: 'POST', body }),
+  dsbotSaveSection: (sec: Partial<DSSection> & { name: string }) =>
+    request<{ sections: DSSection[] }>('/v1/dsbot/sections', { method: 'POST', body: sec }),
+  dsbotDeleteSection: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/sections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dsbotMessages: (chatKind: DSChatKind, chatId: string, partId = '', signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ chatKind, chatId });
+    if (partId) qs.set('partId', partId);
+    return request<{ messages: DSMessage[] }>(`/v1/dsbot/messages?${qs.toString()}`, { signal });
+  },
+  dsbotSendMessage: (body: { chatKind: DSChatKind; chatId: string; text: string; replyToMsgId?: string; attachments?: DSMessageAttachment[]; model?: string; effort?: string; permissionPreset?: string }) =>
+    request<{ message: DSMessage }>('/v1/dsbot/messages', { method: 'POST', body }),
+  dsbotSearchMessages: (q: string, chatKind?: DSChatKind, chatId?: string, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ q });
+    if (chatKind) qs.set('chatKind', chatKind);
+    if (chatId) qs.set('chatId', chatId);
+    return request<{ messages: DSMessage[] }>(`/v1/dsbot/messages/search?${qs.toString()}`, { signal });
+  },
+  dsbotReaction: (msgId: string, emoji: string) =>
+    request<{ message: DSMessage }>(`/v1/dsbot/messages/${encodeURIComponent(msgId)}/reaction`, { method: 'POST', body: { emoji } }),
+  dsbotAnswerWidget: (msgId: string, widgetId: string, answer: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/messages/${encodeURIComponent(msgId)}/widgets/${encodeURIComponent(widgetId)}`, { method: 'POST', body: { answer } }),
+  dsbotNewPart: (chatKind: DSChatKind, chatId: string, title = '') =>
+    request<{ message: DSMessage }>('/v1/dsbot/parts/new', { method: 'POST', body: { chatKind, chatId, title } }),
+  dsbotWorkAction: (workId: string, action: 'resume' | 'cancel' | 'drop_wait', waitId = '') =>
+    request<DSRosterSnapshot>(`/v1/dsbot/works/${encodeURIComponent(workId)}/action`, { method: 'POST', body: { action, waitId } }),
+  dsbotSaveProvider: (body: { id?: string; name: string; kind: string; baseUrl: string; apiKey?: string; models: DSProviderModel[]; enabled?: boolean }) =>
+    request<{ provider: DSProvider }>('/v1/dsbot/providers', { method: 'POST', body }),
+  dsbotDeleteProvider: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dsbotTestProvider: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; model: string }) =>
+    request<{ ok: boolean; reply?: string; error?: string }>('/v1/dsbot/providers/test', { method: 'POST', body }),
+  dsbotFetchProviderModels: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; refresh?: boolean; saveModels?: boolean }) =>
+    request<{ models: string[]; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/models', { method: 'POST', body }),
+  dsbotSyncReadXProviders: () =>
+    request<{ syncedCount: number; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/sync-global', { method: 'POST', body: {} }),
+  dsbotMemories: (scope: 'team' | 'group' | 'bot', ownerId = '', signal?: AbortSignal) =>
+    request<{ entries: DSMemoryEntry[]; markdown: string; snapshots: DSMemorySnapshot[] }>(
+      `/v1/dsbot/memories?scope=${encodeURIComponent(scope)}&ownerId=${encodeURIComponent(ownerId)}`,
+      { signal },
+    ),
+  dsbotSaveMemories: (scope: 'team' | 'group' | 'bot', ownerId: string, markdown: string) =>
+    request<{ ok: boolean }>('/v1/dsbot/memories', { method: 'PUT', body: { scope, ownerId, markdown } }),
+  dsbotToggleMemory: (id: string, body: { enabled?: boolean; delete?: boolean }) =>
+    request<{ ok: boolean }>(`/v1/dsbot/memories/${encodeURIComponent(id)}`, { method: 'PATCH', body }),
+  dsbotRestoreMemorySnapshot: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/memories/snapshots/${encodeURIComponent(id)}/restore`, { method: 'POST', body: {} }),
+  dsbotSaveSchedule: (sc: Partial<DSSchedule> & { targetKind: 'bot' | 'group'; targetId: string; title: string; prompt: string }) =>
+    request<{ schedule: DSSchedule }>('/v1/dsbot/schedules', { method: 'POST', body: sc }),
+  dsbotDeleteSchedule: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dsbotSaveSecret: (name: string, value: string, delivery: 'env' | 'file' = 'env') =>
+    request<{ ok: boolean }>('/v1/dsbot/secrets', { method: 'POST', body: { name, value, delivery } }),
+  dsbotDeleteSecret: (name: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/secrets/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  dsbotUsage: (days = 7, signal?: AbortSignal) =>
+    request<DSUsageSummary>(`/v1/dsbot/usage?days=${days}`, { signal }),
+  dsbotSavePrefs: (prefs: DSTeamPrefs) =>
+    request<{ prefs: DSTeamPrefs }>('/v1/dsbot/prefs', { method: 'PUT', body: prefs }),
+  dsbotListFiles: (ownerId: string, path = '.', signal?: AbortSignal) =>
+    request<{ root: string; path: string; files: Array<{ name: string; relPath?: string; isDir: boolean; size: number }> }>(
+      `/v1/dsbot/files?ownerId=${encodeURIComponent(ownerId)}&path=${encodeURIComponent(path)}`,
+      { signal },
+    ),
+  dsbotReadFile: (ownerId: string, path: string, signal?: AbortSignal) =>
+    request<{ path: string; content: string }>(
+      `/v1/dsbot/files/read?ownerId=${encodeURIComponent(ownerId)}&path=${encodeURIComponent(path)}`,
+      { signal },
+    ),
+  dsbotWriteFile: (ownerId: string, path: string, content: string) =>
+    request<{ ok: boolean; path: string }>('/v1/dsbot/files/write', { method: 'POST', body: { ownerId, path, content } }),
+  dsbotMkdir: (ownerId: string, path: string) =>
+    request<{ ok: boolean; path: string }>('/v1/dsbot/files/mkdir', { method: 'POST', body: { ownerId, path } }),
+  dsbotRenameFile: (ownerId: string, from: string, to: string) =>
+    request<{ ok: boolean }>('/v1/dsbot/files/rename', { method: 'POST', body: { ownerId, from, to } }),
+  dsbotDeleteFile: (ownerId: string, path: string) =>
+    request<{ ok: boolean }>('/v1/dsbot/files/delete', { method: 'POST', body: { ownerId, path } }),
+  dsbotSeedResearchTeam: () =>
+    request<{ group: DSGroup; snapshot: DSRosterSnapshot }>('/v1/dsbot/presets/research-team', { method: 'POST', body: {} }),
+  dsbotSkills: (signal?: AbortSignal) =>
+    request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>('/v1/dsbot/skills', { signal }),
+  dsbotReadSkill: (id: string, file = 'SKILL.md', signal?: AbortSignal) =>
+    request<{ skill: import('@cbct/shared').DSInstalledSkill; file: string; content: string }>(
+      `/v1/dsbot/skills/read?id=${encodeURIComponent(id)}&file=${encodeURIComponent(file)}`,
+      { signal },
+    ),
+  dsbotInstallSkillRepo: (repo: string) =>
+    request<{ pack: string; installedCount: number; skills: import('@cbct/shared').DSInstalledSkill[] }>(
+      '/v1/dsbot/skills/install',
+      { method: 'POST', body: { repo } },
+    ),
+  dsbotToggleSkill: (id: string, patch: { enabled?: boolean; pinned?: boolean }) =>
+    request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>(
+      '/v1/dsbot/skills/toggle',
+      { method: 'POST', body: { id, ...patch } },
+    ),
+  dsbotUninstallSkillPack: (pack: string) =>
+    request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>(
+      '/v1/dsbot/skills/uninstall',
+      { method: 'POST', body: { pack } },
+    ),
+  dsbotAssignBotSkills: (botId: string, skillIds: string[]) =>
+    request<{ bot: DSBot; snapshot: DSRosterSnapshot }>(
+      '/v1/dsbot/skills/assign',
+      { method: 'POST', body: { botId, skillIds } },
+    ),
+  dsbotToggleBotSkill: (botId: string, skillId: string, assigned: boolean) =>
+    request<{ bot: DSBot; snapshot: DSRosterSnapshot }>(
+      '/v1/dsbot/skills/assign',
+      { method: 'POST', body: { botId, skillId, assigned } },
+    ),
+  dsbotAutoAssignSkills: () =>
+    request<{ assignments: Record<string, string[]>; snapshot: DSRosterSnapshot }>(
+      '/v1/dsbot/skills/auto-assign',
+      { method: 'POST', body: {} },
+    ),
+  dsbotSubscribe: async (
+    onEvent: (event: DSSSEEvent) => void,
+    signal: AbortSignal,
+    cursor?: { after?: number; boot?: string },
+  ): Promise<void> => {
+    const { apiBase, token } = bootstrap();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const params = new URLSearchParams();
+    if (cursor && typeof cursor.after === 'number' && cursor.after >= 0) params.set('after', String(cursor.after));
+    if (cursor?.boot) params.set('boot', cursor.boot);
+    const qs = params.toString();
+    const response = await processingFetch(`${apiBase}/v1/dsbot/events${qs ? `?${qs}` : ''}`, {
+      method: 'GET', headers, signal, credentials: 'omit',
+    });
+    if (!response.ok || !response.body) throw new ApiError(`SSE HTTP ${response.status}`, response.status);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const processLine = (raw: string) => {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload) return;
+      try { onEvent(JSON.parse(payload) as DSSSEEvent); } catch { /* ignore */ }
+    };
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const raw of lines) processLine(raw);
       }
     } finally {
       try { await reader.cancel(); } catch { /* ignore */ }

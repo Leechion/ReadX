@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { readString, STORAGE_KEYS, writeString } from '../../lib/storage';
 import { Icon } from '../ui/Icon';
-import { Button, IconButton, SearchInput, Segmented, Select } from '../ui/Primitives';
+import { Button, DropdownPresence, IconButton, SearchInput, Segmented, Select } from '../ui/Primitives';
 import { SkinMascot } from '../skin/SkinMascot';
 import { getAsset } from './db';
 import { usePendantMascot } from './pendantMascots';
@@ -229,48 +229,50 @@ export function SlackLibrary({
         title={`从${stealth ? '参考资料' : '摸鱼书架'}删除`}
         label={`删除《${item.title}》`}
       />
-      {menuId === item.id ? (
-        <div className="slack-card__menu" role="menu" aria-label="书籍操作">
-          {onUpdateMeta ? (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuId(null);
-                  void onUpdateMeta(item.id, { pinned: !item.pinned });
-                }}
-              >
-                <Icon name="star" size={13} /> {item.pinned ? '取消置顶' : '置顶书架'}
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuId(null);
-                  void onUpdateMeta(item.id, { finished: !item.finished });
-                }}
-              >
-                <Icon name="check" size={13} /> {item.finished ? '取消已读完' : '标为已读完'}
-              </button>
-              <button type="button" role="menuitem" onClick={() => startEdit(item)}>
-                <Icon name="pen" size={13} /> 修改书名 / 作者
-              </button>
-            </>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            className="danger"
-            onClick={() => {
-              setMenuId(null);
-              onDelete(item);
-            }}
-          >
-            <Icon name="trash" size={13} /> 删除
-          </button>
-        </div>
-      ) : null}
+      <DropdownPresence open={menuId === item.id}>
+        {(menuState) => (
+          <div className="slack-card__menu" role="menu" aria-label="书籍操作" data-dropdown-state={menuState}>
+            {onUpdateMeta ? (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuId(null);
+                    void onUpdateMeta(item.id, { pinned: !item.pinned });
+                  }}
+                >
+                  <Icon name="star" size={13} /> {item.pinned ? '取消置顶' : '置顶书架'}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuId(null);
+                    void onUpdateMeta(item.id, { finished: !item.finished });
+                  }}
+                >
+                  <Icon name="check" size={13} /> {item.finished ? '取消已读完' : '标为已读完'}
+                </button>
+                <button type="button" role="menuitem" onClick={() => startEdit(item)}>
+                  <Icon name="pen" size={13} /> 修改书名 / 作者
+                </button>
+              </>
+            ) : null}
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                setMenuId(null);
+                onDelete(item);
+              }}
+            >
+              <Icon name="trash" size={13} /> 删除
+            </button>
+          </div>
+        )}
+      </DropdownPresence>
     </div>
   );
 

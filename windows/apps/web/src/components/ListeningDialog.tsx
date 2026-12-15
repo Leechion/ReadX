@@ -4,6 +4,7 @@ import { playStudioAudio, readingParts, speakWithSystem, splitSpeech, type Liste
 import { readString, STORAGE_KEYS, writeString } from '../lib/storage';
 import { AppDialog } from './AppDialog';
 import { OwnVoiceRecording } from './OwnVoiceRecording';
+import { RxSelect } from './ui/Primitives';
 import './listening.css';
 
 const AUTO = 'system:default';
@@ -226,19 +227,19 @@ export function ListeningDialog({ sourceLabel, selection, hasTranslation, initia
     <header><h2 id={titleId}>语音速听</h2><button type="button" onClick={onClose}>关闭</button></header>
     {recording ? <OwnVoiceRecording onSaved={onVoiceSaved} onBack={() => setRecording(false)} /> : <>
       <div className="listening-selection">
-        <label>朗读范围<select value={source} disabled={busy} onChange={event => { setSource(event.target.value as ListeningSource); setError(''); }}>
+        <label>朗读范围<RxSelect value={source} disabled={busy} onChange={event => { setSource(event.target.value as ListeningSource); setError(''); }}>
           <option value="original">{sourceLabel}原文</option>
           {hasTranslation && <option value="translation">{sourceLabel}译文</option>}
           {selection.text && <option value="selection">选中文字</option>}
-        </select></label>
-        <label>语速<select value={rate} disabled={busy} onChange={event => setRate(Number(event.target.value))}>
+        </RxSelect></label>
+        <label>语速<RxSelect value={rate} disabled={busy} onChange={event => setRate(Number(event.target.value))}>
           {[0.75, 1, 1.25, 1.5, 1.75, 2].map(value => <option key={value} value={value}>{value}×</option>)}
-        </select></label>
+        </RxSelect></label>
       </div>
       {studioVoices.some(voice => voice.kind === 'design') && <label>搜索 VoiceStudio 设计音色
         <input type="search" placeholder="按名称、语言搜索全部设计音色" value={filter} disabled={busy} onChange={event => setFilter(event.target.value)} />
       </label>}
-      <label>音色<select value={currentVoice} disabled={busy} onChange={event => choose(event.target.value)}>
+      <label>音色<RxSelect value={currentVoice} disabled={busy} onChange={event => choose(event.target.value)}>
         <optgroup label="系统音色">
           <option value={AUTO} disabled={!systemSupported}>系统自动选择</option>
           {systemVoices.map(voice => <option key={voice.voiceURI} value={'system:' + voice.voiceURI}>{voice.name} · {voice.lang}</option>)}
@@ -246,7 +247,7 @@ export function ListeningDialog({ sourceLabel, selection, hasTranslation, initia
         {groups.map(([label, items]) => items.length > 0 && <optgroup key={label} label={label}>
           {items.map(voice => <option key={voiceKey(voice)} value={voiceKey(voice)} disabled={!voice.model}>{voiceLabel(voice)}{!voice.model ? '（需要兼容模型）' : ''}</option>)}
         </optgroup>)}
-      </select></label>
+      </RxSelect></label>
       {query && !groups[2][1].some(voice => voiceLabel(voice).toLocaleLowerCase().includes(query)) && <small>没有匹配的设计音色</small>}
       {studioVoice && !studioVoice.model && <small>请在 VoiceStudio 里准备兼容的声音模型，然后刷新音色。</small>}
       <div className="listening-actions">

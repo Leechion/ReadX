@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import '../styles/components/ai-settings.css';
 import { request, type ImportCandidate } from '../api/client';
+import { RxSelect } from './ui/Primitives';
 interface Hit extends ImportCandidate { source: string; sourceId: string; sources: string[]; existingKey?: string }
 interface Search { id: string; sessionId?: string; parentId?: string; at: string; page: number; runs: { source: string; query: string; total: number; retrieved: number; error?: string }[]; results: Hit[]; disclosure: string }
 interface Session { id: string; parentId?: string; pages: Search[]; results: Hit[]; disclosure: string }
@@ -63,11 +64,11 @@ export function ScholarDiscoveryPanel({ busy, onDownload }: { busy: boolean; onD
     <button type="button" disabled={working || busy || !sources.some(source => enabled[source])} onClick={() => void run(1)}>执行逐源检索</button>
     <label>引文扩展锚点 DOI／OpenAlex 标识<input value={doi} onChange={event => { setDOI(event.target.value); setParentId(''); }} placeholder="10.… 或 W123…" disabled={working || busy} /></label>
     {parentId && <p>下一次扩展将保留与当前结果的来源关系。</p>}
-    <select value={direction} disabled={working || busy} onChange={event => setDirection(event.target.value)}><option value="references">它引用了谁（前作）</option><option value="citations">谁引用了它（后续工作）</option></select>
+    <RxSelect value={direction} disabled={working || busy} onChange={event => setDirection(event.target.value)}><option value="references">它引用了谁（前作）</option><option value="citations">谁引用了它（后续工作）</option></RxSelect>
     <button type="button" disabled={working || busy || !doi.trim()} onClick={() => void run(1, true)}>扩展一层</button>
     {working && <button type="button" onClick={() => controller.current?.abort()}>停止查询</button>}
-    {history.length > 0 && <label>已保存的检索记录<select value={result?.id ?? ''} onChange={event => { setResult(history.find(item => item.id === event.target.value) ?? null); setSelected(new Set()); }}><option value="">选择记录</option>{history.map(item => <option key={item.id} value={item.id}>{new Date(item.at).toLocaleString()} · {item.runs.map(run => run.query).join(' / ')}</option>)}</select></label>}
-    {sessions.length > 0 && <label>跨页检索会话<select value={session?.id ?? ''} disabled={working} onChange={event => { const id = event.target.value; if (!id) return; void request<Session>(`/v1/scholar/sessions/${encodeURIComponent(id)}`).then(value => { setResult(value.pages[value.pages.length - 1] ?? null); setSelected(new Set()); }).catch(error => setNotice(String(error))); }}><option value="">选择会话</option>{sessions.map(item => <option key={item.id} value={item.id}>{item.query} · {item.pages} 页 · {item.count} 条</option>)}</select></label>}
+    {history.length > 0 && <label>已保存的检索记录<RxSelect value={result?.id ?? ''} onChange={event => { setResult(history.find(item => item.id === event.target.value) ?? null); setSelected(new Set()); }}><option value="">选择记录</option>{history.map(item => <option key={item.id} value={item.id}>{new Date(item.at).toLocaleString()} · {item.runs.map(run => run.query).join(' / ')}</option>)}</RxSelect></label>}
+    {sessions.length > 0 && <label>跨页检索会话<RxSelect value={session?.id ?? ''} disabled={working} onChange={event => { const id = event.target.value; if (!id) return; void request<Session>(`/v1/scholar/sessions/${encodeURIComponent(id)}`).then(value => { setResult(value.pages[value.pages.length - 1] ?? null); setSelected(new Set()); }).catch(error => setNotice(String(error))); }}><option value="">选择会话</option>{sessions.map(item => <option key={item.id} value={item.id}>{item.query} · {item.pages} 页 · {item.count} 条</option>)}</RxSelect></label>}
     {result && <section><p>{result.disclosure}</p><ul>{result.runs.map(run => <li key={run.source}>{run.source}：{run.query} · 来源报告 {run.total} 条，本页 {run.retrieved} 条 {run.error && `· 失败：${run.error}`}</li>)}</ul>
       <p>当前页去重后 {result.results.length} 条；不代表全量唯一命中数。</p>
       {session && <><p>{session.disclosure}</p><label><input type="checkbox" checked={allPages} onChange={event => { setAllPages(event.target.checked); setSelected(new Set()); }} />查看本会话所有已抓取页</label></>}

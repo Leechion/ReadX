@@ -81,7 +81,8 @@
   margin-bottom: 22px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-lg);
-  background: var(--color-surface);
+  background: var(--color-surface-raised);
+  box-shadow: var(--elev-1);
   overflow: hidden;
 }
 .rx-kpis > div {
@@ -124,10 +125,10 @@
   flex: 1 1 220px;
   min-width: 0;
   height: 36px;
-  padding: 0 11px;
+  padding: 0 13px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-sunk);
   color: var(--color-ink-faint);
 }
 .rx-quick-input:focus-within {
@@ -149,10 +150,10 @@
 .rx-quick-select,
 .rx-quick-date {
   height: 36px;
-  padding: 0 9px;
+  padding: 0 11px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-sunk);
   color: var(--color-ink-soft);
   font-size: 12px;
 }
@@ -735,6 +736,7 @@
 }
 .rw-dialog input,
 .rw-dialog select,
+.rw-dialog .rx-select-trigger,
 .rw-dialog textarea {
   width: 100%;
   padding: 8px 10px;
@@ -1258,6 +1260,7 @@
 
 .rx-dl-field input,
 .rx-dl-field select,
+.rx-dl-field .rx-select-trigger,
 .rx-dl-field textarea {
   padding: 7px 9px;
   border: 1px solid var(--color-line);

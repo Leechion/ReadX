@@ -20,8 +20,8 @@
 .presentation-studio-header h1 { margin:0; color:var(--color-ink); font-size:19px; font-weight:650; letter-spacing:-.02em; }
 .presentation-header-actions { display:flex; min-width:0; flex-wrap:wrap; align-items:center; gap:9px; }
 .presentation-template-picker { display:flex; align-items:center; gap:7px; min-height:36px; padding:0 10px; border:1px solid var(--color-line); border-radius:10px; background:var(--color-surface); color:var(--color-ink-faint); font-size:11px; white-space:nowrap; }
-.presentation-template-picker select { max-width:185px; padding:0; border:0; outline:0; background:transparent; color:var(--color-ink); font:inherit; font-size:12px; }
-.presentation-template-picker select:disabled { color:var(--color-ink-faint); }
+.presentation-template-picker select,.presentation-template-picker .rx-select-trigger { max-width:185px; padding:0; border:0; outline:0; background:transparent; color:var(--color-ink); font:inherit; font-size:12px; }
+.presentation-template-picker select:disabled,.presentation-template-picker .rx-select-trigger:disabled { color:var(--color-ink-faint); }
 .presentation-template-button,.presentation-back-button { display:flex; align-items:center; gap:7px; min-height:36px; padding:0 13px; border:1px solid var(--color-line); border-radius:10px; background:var(--color-surface); color:var(--color-ink-soft); font:inherit; font-size:12px; font-weight:500; transition:background .16s,border-color .16s,transform .16s; }
 .presentation-template-button:hover,.presentation-back-button:hover { transform:translateY(-1px); border-color:var(--color-line-strong); background:var(--color-surface-hover); }
 .presentation-template-button span { color:var(--color-accent); font-size:17px; }
@@ -928,7 +928,7 @@
 .latex-list-head p { margin:0; max-width:760px; color:var(--color-ink-soft); font-size:12px; line-height:1.85; }
 .latex-create-bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:12px 14px; border:1px solid var(--color-line); border-radius:13px; background:var(--color-surface); }
 .latex-create-bar input[type="text"], .latex-create-bar input:not([type]) { flex:1; min-width:200px; padding:8px 10px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
-.latex-create-bar select, .latex-field select { padding:8px 9px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
+.latex-create-bar select, .latex-create-bar .rx-select-trigger, .latex-field select, .latex-field .rx-select-trigger { padding:8px 9px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
 .latex-create-bar > button, .latex-upload { display:inline-flex; align-items:center; gap:6px; padding:8px 12px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-surface); color:var(--color-ink-soft); font-size:12px; cursor:pointer; }
 .latex-create-bar > button:hover, .latex-upload:hover { border-color:var(--color-accent); color:var(--color-accent); }
 .latex-create-bar > button:disabled, .latex-upload.busy { opacity:.55; cursor:progress; }
@@ -994,10 +994,10 @@
 .latex-more-wrap { position:relative; }
 .latex-more-btn { display:inline-flex; align-items:center; gap:5px; height:var(--ctl-height); padding:0 10px; border:1px solid var(--color-line); border-radius:var(--radius-sm,7px); background:var(--color-surface); color:var(--color-ink-soft); font-size:12.5px; font-weight:500; cursor:pointer; white-space:nowrap; }
 .latex-more-btn:hover, .latex-more-btn[aria-expanded="true"] { border-color:var(--color-line-strong); color:var(--color-ink); background:var(--color-surface-sunk); }
-.latex-dropdown { position:absolute; right:0; top:calc(100% + 6px); z-index:45; width:276px; padding:10px; border:1px solid var(--color-line); border-radius:var(--radius-lg,12px); background:var(--color-surface); box-shadow:var(--shadow-lg,0 12px 32px rgba(0,0,0,.14)); display:flex; flex-direction:column; gap:8px; }
+.latex-dropdown { position:absolute; right:0; top:calc(100% + 6px); z-index:45; width:276px; padding:10px; border:1px solid var(--color-line-strong); border-radius:var(--radius-lg,12px); background:var(--color-surface-raised); box-shadow:var(--elev-2); display:flex; flex-direction:column; gap:8px; }
 .latex-dropdown-sec { display:flex; flex-direction:column; gap:8px; }
 .latex-dropdown-field { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12.5px; color:var(--color-ink-soft); }
-.latex-dropdown-field > select { flex:1; min-width:0; max-width:168px; padding:4px 8px; border:1px solid var(--color-line); border-radius:6px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
+.latex-dropdown-field > select, .latex-dropdown-field > .rx-select-trigger { flex:1; min-width:0; max-width:168px; padding:4px 8px; border:1px solid var(--color-line); border-radius:6px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
 .latex-dropdown-check { display:flex; align-items:center; gap:8px; padding:2px 0; font-size:12.5px; color:var(--color-ink-soft); cursor:pointer; }
 .latex-dropdown-check input { accent-color:var(--color-accent); }
 .latex-dropdown-check.danger { color:var(--color-warn); }
@@ -1248,8 +1248,8 @@
 .latex-ai-model-toggle { display:flex; align-items:center; gap:6px; color:var(--color-ink-soft); font-size:11px; }
 .latex-ai-model-row { display:flex; gap:6px; align-items:center; }
 .latex-ai-model-picker { position:relative; }
-.latex-ai-model-row > input, .latex-ai-model-row > select { flex:1; min-width:0; padding:5px 8px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-canvas); color:var(--color-ink); font-size:11px; }
-.latex-ai-model-row > button { padding:5px 9px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface-sunk); color:var(--color-ink-soft); font-size:11px; }
+.latex-ai-model-row > input, .latex-ai-model-row > select, .latex-ai-model-row > .rx-select-trigger { flex:1; min-width:0; padding:5px 8px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-canvas); color:var(--color-ink); font-size:11px; }
+.latex-ai-model-row > button:not(.rx-select-trigger) { padding:5px 9px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface-sunk); color:var(--color-ink-soft); font-size:11px; }
 .latex-ai-model-row > button:disabled { opacity:.5; }
 .latex-ai-model-actions { display:flex; gap:6px; }
 .latex-ai-model-actions button { padding:5px 10px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface-sunk); color:var(--color-ink-soft); font-size:11px; }
@@ -1257,8 +1257,8 @@
 .latex-ai-models-hint { margin:0; color:var(--color-ink-faint); font-size:12px; line-height:1.7; }
 @container latex-ai-panel (max-width:420px) {
   .latex-ai-model-row { flex-direction:column; align-items:stretch; }
-  .latex-ai-model-row > input, .latex-ai-model-row > select { box-sizing:border-box; width:100%; }
-  .latex-ai-model-row > button { align-self:stretch; white-space:nowrap; }
+  .latex-ai-model-row > input, .latex-ai-model-row > select, .latex-ai-model-row > .rx-select-trigger { box-sizing:border-box; width:100%; }
+  .latex-ai-model-row > button:not(.rx-select-trigger) { align-self:stretch; white-space:nowrap; }
   .latex-ai-model-actions { flex-wrap:wrap; }
   .latex-ai-model-actions button { flex:1 1 120px; }
 }

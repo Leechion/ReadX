@@ -1,0 +1,679 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  DSBot,
+  DSChatKind,
+  DSGroup,
+  DSMessage,
+  DSMessageAttachment,
+  DSRosterSnapshot,
+  DocumentSummary,
+} from '@cbct/shared';
+import { BotMark } from './CharacterMark';
+import { DeepViewCard, ToolActivityRow } from './DeepViewRenderer';
+import { MathText } from '../../FormulaContent';
+import { inkCssText } from './tokens';
+import type { ActiveChatRef } from './useDSBotStore';
+import {
+  LabBorderBeam,
+  LabMatrixPulse,
+  LabThinkingBadge,
+  LabThinkingOrb,
+} from './leibox/LabLeiBoxKit';
+import { DEFAULT_MODELS, DeepAgentComposer } from './deep-agent/DeepAgentComposer';
+import type {
+  ComposerExtraAction,
+  ComposerModel,
+  ComposerSubmitPayload,
+} from './deep-agent/DeepAgentComposer';
+
+function formatClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+}
+
+function dayDividerLabel(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const today = d.toDateString() === now.toDateString();
+  const time = d.toLocaleTimeString('zh-CN', { hour: 'numeric', minute: '2-digit' });
+  if (today) return `今天 ${time}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${time}`;
+}
+
+function MentionBadge({ bot }: { bot: DSBot }) {
+  return (
+    <span className="dsb-inline-mention" style={{ color: inkCssText(bot.color) }}>
+      <BotMark bot={bot} size={15} badge={false} />
+      <span>{bot.name}</span>
+    </span>
+  );
+}
+
+function RichMarkdownBody({
+  content,
+  botsByName,
+}: {
+  content: string;
+  botsByName: Record<string, DSBot>;
+}) {
+  // Split fenced code blocks first so inline formatting & mentions don't touch code
+  const segments = useMemo(() => {
+    const out: Array<{ type: 'text' | 'code'; lang?: string; body: string }> = [];
+    const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = fenceRe.exec(content)) !== null) {
+      if (m.index > last) out.push({ type: 'text', body: content.slice(last, m.index) });
+      out.push({ type: 'code', lang: m[1] || '', body: m[2] ?? '' });
+      last = m.index + m[0].length;
+    }
+    if (last < content.length) out.push({ type: 'text', body: content.slice(last) });
+    return out;
+  }, [content]);
+
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+
+  const renderInline = (text: string) => {
+    // Support **bold**, `code`, and @BotName badges
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|@[A-Za-z0-9_\-\u4e00-\u9fa5]+)/g;
+    const parts: React.ReactNode[] = [];
+    let last = 0;
+    let match: RegExpExecArray | null;
+    let k = 0;
+    while ((match = tokenRe.exec(text)) !== null) {
+      if (match.index > last) {
+        parts.push(<MathText key={k++} text={text.slice(last, match.index)} />);
+      }
+      const tok = match[0];
+      if (tok.startsWith('**') && tok.endsWith('**')) {
+        parts.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+      } else if (tok.startsWith('`') && tok.endsWith('`')) {
+        parts.push(<code key={k++} className="dsb-inline-code">{tok.slice(1, -1)}</code>);
+      } else if (tok.startsWith('@')) {
+        const name = tok.slice(1).toLowerCase();
+        const bot = botsByName[name];
+        if (bot) {
+          parts.push(<MentionBadge key={k++} bot={bot} />);
+        } else {
+          parts.push(<span key={k++} className="dsb-mention-plain">{tok}</span>);
+        }
+      }
+      last = match.index + tok.length;
+    }
+    if (last < text.length) parts.push(<MathText key={k++} text={text.slice(last)} />);
+    return parts;
+  };
+
+  return (
+    <div className="bt-md">
+      {segments.map((seg, idx) => {
+        if (seg.type === 'code') {
+          return (
+            <div key={idx} className="dsb-code-block">
+              <div className="dsb-code-head">
+                <span>{seg.lang || 'code'}</span>
+                <button
+                  type="button"
+                  className="dsb-copy-btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(seg.body);
+                    setCopiedIdx(idx);
+                    window.setTimeout(() => setCopiedIdx(null), 1500);
+                  }}
+                >
+                  {copiedIdx === idx ? '已复制' : '复制'}
+                </button>
+              </div>
+              <pre>
+                <code>{seg.body}</code>
+              </pre>
+            </div>
+          );
+        }
+        const blocks = seg.body.split(/\n{2,}/).filter((b) => b.trim() !== '');
+        return blocks.map((blk, bi) => {
+          const lines = blk.split('\n');
+          if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
+            return (
+              <ul key={`${idx}-${bi}`}>
+                {lines.map((l, li) => (
+                  <li key={li}>{renderInline(l.replace(/^\s*[-*]\s+/, ''))}</li>
+                ))}
+              </ul>
+            );
+          }
+          if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
+            return (
+              <ol key={`${idx}-${bi}`}>
+                {lines.map((l, li) => (
+                  <li key={li}>{renderInline(l.replace(/^\s*\d+\.\s+/, ''))}</li>
+                ))}
+              </ol>
+            );
+          }
+          return (
+            <p key={`${idx}-${bi}`}>
+              {lines.map((l, li) => (
+                <span key={li}>
+                  {li > 0 && <br />}
+                  {renderInline(l)}
+                </span>
+              ))}
+            </p>
+          );
+        });
+      })}
+    </div>
+  );
+}
+
+
+const QUICK_EMOJIS = ['👍', '❤️', '🎉', '🔥', '👀'];
+
+export function ConversationStage({
+  snapshot,
+  botsById,
+  activeChat,
+  activeBot,
+  activeGroup,
+  messages,
+  documents,
+  flatLayout,
+  showThinking,
+  enterToSend,
+  onSendMessage,
+  onStopBot,
+  onAnswerWidget,
+  onReaction,
+  onNewPart,
+  onSeedResearchTeam,
+  onOpenSideChat,
+  onSelectChat,
+}: {
+  snapshot: DSRosterSnapshot;
+  botsById: Record<string, DSBot>;
+  activeChat: ActiveChatRef;
+  activeBot: DSBot | null;
+  activeGroup: DSGroup | null;
+  messages: DSMessage[];
+  documents: DocumentSummary[];
+  flatLayout: boolean;
+  showThinking: boolean;
+  enterToSend: boolean;
+  onSendMessage: (
+    text: string,
+    opts?: {
+      replyToMsgId?: string;
+      attachments?: DSMessageAttachment[];
+      model?: string;
+      effort?: string;
+      permissionPreset?: string;
+    },
+  ) => Promise<void>;
+  onStopBot: (botId: string) => void | Promise<void>;
+  onAnswerWidget: (msgId: string, widgetId: string, answer: string) => Promise<void>;
+  onReaction: (msgId: string, emoji: string) => void;
+  onNewPart: () => void;
+  onSeedResearchTeam: () => void;
+  onOpenSideChat: () => void;
+  onSelectChat: (kind: DSChatKind, id: string) => void;
+}) {
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<DSMessage | null>(null);
+  const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<{ id: string; ok: boolean } | null>(null);
+
+  const feedRef = useRef<HTMLDivElement>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const botsByName = useMemo(() => {
+    const map: Record<string, DSBot> = {};
+    for (const b of snapshot.bots) map[b.name.toLowerCase()] = b;
+    return map;
+  }, [snapshot.bots]);
+
+  const isAnyWorking = useMemo(() => {
+    const acts = snapshot.activities ?? [];
+    if (activeBot) return acts.some((a) => a.botId === activeBot.id && a.state === 'work');
+    if (activeGroup) {
+      return acts.some(
+        (a) => a.roomId === activeGroup.id && a.state === 'work',
+      );
+    }
+    return false;
+  }, [snapshot.activities, activeBot, activeGroup]);
+
+  useEffect(() => {
+    if (!showScrollBottom) {
+      endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages.length, showScrollBottom]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleScroll = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(dist > 140);
+  };
+
+  const copyMessage = async (msg: DSMessage) => {
+    let ok = false;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(msg.content);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+    setCopyFeedback({ id: msg.id, ok });
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopyFeedback(null);
+    }, 1800);
+  };
+
+  const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
+    if (sending) return;
+    setSending(true);
+    try {
+      const mapped: DSMessageAttachment[] = payload.attachments.map((att) => {
+        if (att.kind === 'paper') {
+          return {
+            name: att.name,
+            kind: 'paper',
+            refId: att.refId,
+            excerpt: `论文 key=${att.refId ?? ''}（可使用 readx_read_paper 读取全文）`,
+          };
+        }
+        return {
+          name: att.name,
+          kind: att.kind,
+          mime: att.mime,
+          size: att.size,
+          dataUrl: att.kind === 'image' ? att.dataUrl : undefined,
+          excerpt: att.mime
+            ? `${att.mime}${att.size ? ` · ${att.size} B` : ''}`
+            : att.size
+              ? `${att.size} B`
+              : undefined,
+        };
+      });
+      const effortMap: Record<string, string> = {
+        simple: 'low',
+        medium: 'medium',
+        deep: 'high',
+      };
+      const permissionMap: Record<string, string> = {
+        ask: 'workspace',
+        auto: 'standard',
+        full: 'full',
+      };
+      await onSendMessage(payload.text, {
+        replyToMsgId: replyTarget?.id,
+        attachments: mapped.length > 0 ? mapped : undefined,
+        model: payload.model,
+        effort: effortMap[payload.thinking] ?? payload.thinking,
+        permissionPreset: permissionMap[payload.permission] ?? payload.permission,
+      });
+      setReplyTarget(null);
+      setShowScrollBottom(false);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const mentionTargets = useMemo(
+    () =>
+      (activeGroup
+        ? activeGroup.members
+            .map((id) => botsById[id])
+            .filter((b): b is DSBot => Boolean(b))
+        : snapshot.bots
+      ).map((b) => ({ id: b.id, name: b.name, description: b.role })),
+    [activeGroup, botsById, snapshot.bots],
+  );
+
+  const stopTargetId = activeBot?.id ?? activeGroup?.adminBotId;
+
+  const handleStop = async () => {
+    if (!stopTargetId || stopping) return;
+    setStopping(true);
+    try {
+      await onStopBot(stopTargetId);
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const composerModels = useMemo<ComposerModel[]>(() => {
+    const list: ComposerModel[] = [];
+    for (const provider of snapshot.providers ?? []) {
+      if (!provider.enabled) continue;
+      for (const model of provider.models ?? []) {
+        list.push({
+          id: `${provider.id}/${model.id}`,
+          label: model.name || model.id,
+          icon: /reason|think|r1|o1|o3|qwq|deep/i.test(model.id) ? 'lightbulb' : 'feather',
+        });
+      }
+    }
+    return list.length > 0 ? list.slice(0, 60) : DEFAULT_MODELS;
+  }, [snapshot.providers]);
+
+  const composerDocuments = useMemo(
+    () => documents.map((doc) => ({ id: doc.key, title: doc.title || doc.key })),
+    [documents],
+  );
+
+  const composerActions = useMemo<ComposerExtraAction[]>(
+    () => [
+      { id: 'new-part', label: '开启新段落 (/new-part)', onSelect: () => onNewPart() },
+      { id: 'side-chat', label: '打开侧边快问 (/side)', onSelect: () => onOpenSideChat() },
+      { id: 'seed-team', label: '一键创建科研实验团队', onSelect: () => onSeedResearchTeam() },
+    ],
+    [onNewPart, onOpenSideChat, onSeedResearchTeam],
+  );
+
+  const targetName = activeGroup ? activeGroup.name : activeBot?.name ?? 'Chief';
+
+  return (
+    <main className="dsb-main">
+      <div className="dsb-feed" ref={feedRef} onScroll={handleScroll}>
+        <div className="dsb-feed-inner">
+          {messages.map((msg, idx) => {
+            const prev = idx > 0 ? messages[idx - 1] : null;
+            const gapMs = prev
+              ? new Date(msg.createdAt).getTime() - new Date(prev.createdAt).getTime()
+              : Infinity;
+            const showSep = !prev || gapMs > 10 * 60 * 1000;
+            const showPartSep = prev && prev.partId !== msg.partId;
+
+            if (msg.senderKind === 'system') {
+              const createdBot = botsById[msg.senderId ?? ''];
+              return (
+                <div key={msg.id}>
+                  {showPartSep && <div className="dsb-part-sep"><span>新段落</span></div>}
+                  <div className="dsb-sys-row">
+                    {createdBot && <BotMark bot={createdBot} size={18} badge={false} />}
+                    <span>{msg.content}</span>
+                  </div>
+                </div>
+              );
+            }
+
+            if (msg.senderKind === 'user') {
+              return (
+                <div key={msg.id}>
+                  {showPartSep && <div className="dsb-part-sep"><span>新段落</span></div>}
+                  {showSep && <span className="bt-time">{dayDividerLabel(msg.createdAt)}</span>}
+                  <div className="dsb-user-row">
+                    {msg.attachments?.length ? (
+                      <div className="dsb-att-chips">
+                        {msg.attachments.map((att, ai) => (
+                          <span key={ai} className="dsb-att-chip">
+                            {att.kind === 'image' ? '🖼 ' : ''}
+                            {att.name}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="dsb-user-bubble">
+                      {renderUserText(msg.content, botsByName)}
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            const sender = botsById[msg.senderId ?? ''] ?? activeBot;
+            const isAdmin = Boolean(activeGroup && sender && activeGroup.adminBotId === sender.id);
+            const isThinkingOpen = Boolean(openThinkingIds[msg.id]);
+
+            return (
+              <div key={msg.id} className="dsb-bot-turn">
+                {showPartSep && <div className="dsb-part-sep"><span>新段落</span></div>}
+                {showSep && <span className="bt-time">{dayDividerLabel(msg.createdAt)}</span>}
+
+                {/* Collapsible Thinking Row (思考过程) */}
+                {showThinking && msg.thinking ? (
+                  <div className="dsb-thinking-wrap">
+                    <button
+                      type="button"
+                      className="dsb-thinking-toggle"
+                      onClick={() =>
+                        setOpenThinkingIds((p) => ({ ...p, [msg.id]: !p[msg.id] }))
+                      }
+                    >
+                      <LabThinkingBadge active={msg.status === 'streaming'} />
+                      <span>思考过程</span>
+                      {msg.durationMs ? (
+                        <span className="dsb-think-ms">
+                          {Math.max(1, Math.round(msg.durationMs / 1000))}s
+                        </span>
+                      ) : null}
+                      <span className={`dsb-think-chev ${isThinkingOpen ? 'is-open' : ''}`}>›</span>
+                    </button>
+                    {isThinkingOpen && <div className="dsb-thinking-body">{msg.thinking}</div>}
+                  </div>
+                ) : null}
+
+                {/* Compact Tool Activity Rows */}
+                {msg.toolCalls?.length ? (
+                  <div className="dsb-tools-stack">
+                    {msg.toolCalls.map((tc) => (
+                      <ToolActivityRow key={tc.id} trace={tc} />
+                    ))}
+                  </div>
+                ) : null}
+
+                {/* Group speaker header */}
+                {activeChat.kind === 'group' && sender ? (
+                  <div className="bt-group-name">
+                    <button
+                      type="button"
+                      className="bt-lead"
+                      onClick={() => onSelectChat('bot', sender.id)}
+                      title={`打开 ${sender.name} 的私聊`}
+                    >
+                      <BotMark bot={sender} size={22} badge={false} />
+                    </button>
+                    <span style={{ color: inkCssText(sender.color) }}>{sender.name}</span>
+                    {isAdmin && <span className="bt-tag">管理员</span>}
+                    <span className="bt-group-time">{formatClock(msg.createdAt)}</span>
+                  </div>
+                ) : null}
+
+                {/* Assistant Bubble */}
+                <div className="dsb-bot-msg-row">
+                  {activeChat.kind === 'group' && <div className="dsb-bot-lead-spacer" />}
+                  <div className="dsb-bot-col">
+                    <LabBorderBeam
+                      active={msg.status === 'streaming'}
+                      size="sm"
+                      colorVariant="forest"
+                      borderRadius={16}
+                      className="dsb-bubble-beam"
+                    >
+                      <div
+                        className={`bt-bubble ${flatLayout ? 'is-flat' : ''} ${msg.status === 'error' ? 'is-error' : ''}`}
+                      >
+                        {msg.status === 'streaming' && !msg.content ? (
+                          <div className="dsb-stream-orb-row">
+                            <LabThinkingOrb state="composing" size={20} />
+                            <span className="dsb-stream-orb-text">正在组织思路…</span>
+                          </div>
+                        ) : (
+                          <RichMarkdownBody content={msg.content} botsByName={botsByName} />
+                        )}
+
+                        {msg.widgets?.length ? (
+                          <div className="dsb-widgets-stack">
+                            {msg.widgets.map((w) => (
+                              <DeepViewCard
+                                key={w.id}
+                                messageId={msg.id}
+                                widget={w}
+                                onAnswer={onAnswerWidget}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </LabBorderBeam>
+
+                    {/* Reactions + Hover Tools */}
+                    <div className="dsb-msg-foot">
+                      {msg.reactions?.length ? (
+                        <div className="dsb-reacts">
+                          {msg.reactions.map((r) => (
+                            <button
+                              key={r.emoji}
+                              type="button"
+                              className="dsb-react-pill"
+                              onClick={() => onReaction(msg.id, r.emoji)}
+                            >
+                              {r.emoji} {r.users.length}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className="dsb-msg-tools">
+                        <button
+                          type="button"
+                          onClick={() => void copyMessage(msg)}
+                          title="复制全文"
+                        >
+                          {copyFeedback?.id === msg.id ? (copyFeedback.ok ? '已复制' : '复制失败') : '复制'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReplyTarget(msg)}
+                          title="引用回复"
+                        >
+                          引用
+                        </button>
+                        {QUICK_EMOJIS.map((em) => (
+                          <button
+                            key={em}
+                            type="button"
+                            onClick={() => onReaction(msg.id, em)}
+                            title={em}
+                          >
+                            {em}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+
+          {messages.length === 0 && (
+            <div className="dsb-empty-chat">
+              <LabMatrixPulse size={96} active />
+              {activeGroup ? (
+                <p>在群聊 {activeGroup.name} 中发消息，@ 成员或直接告诉管理员你的需求。</p>
+              ) : (
+                <p>与 {targetName} 开始对话，直接输入任务即可。</p>
+              )}
+            </div>
+          )}
+          <div ref={endRef} />
+        </div>
+      </div>
+
+      {showScrollBottom && (
+        <button
+          type="button"
+          className="dsb-scroll-pill"
+          onClick={() => {
+            setShowScrollBottom(false);
+            endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          }}
+        >
+          ↓ 回到底部
+        </button>
+      )}
+
+      {/* Bottom Composer Capsule */}
+      {/* Bottom Composer Capsule */}
+      <div className="dsb-composer-outer">
+        {replyTarget && (
+          <div className="dsb-reply-bar">
+            <span>
+              引用 {replyTarget.senderName || '消息'}: {replyTarget.content.slice(0, 60)}
+            </span>
+            <button type="button" onClick={() => setReplyTarget(null)}>
+              ×
+            </button>
+          </div>
+        )}
+        <LabBorderBeam
+          active={isAnyWorking || sending}
+          size="sm"
+          colorVariant="forest"
+          borderRadius={24}
+          className="dsb-composer-beam"
+        >
+          <DeepAgentComposer
+            onSubmit={handleComposerSubmit}
+            busy={isAnyWorking || sending}
+            stopping={stopping}
+            onStop={handleStop}
+            enterToSend={enterToSend}
+            mentions={mentionTargets}
+            models={composerModels}
+            documents={composerDocuments}
+            extraActions={composerActions}
+            contextUsed={Math.round(
+              messages.reduce((sum, m) => sum + (m.content?.length ?? 0), 0) / 4,
+            )}
+            contextLimit={128000}
+            placeholder={
+              activeBot?.presenceStatus === 'dnd'
+                ? `${targetName} 处于勿扰模式（消息将存入静默收件箱，切回 Online 后自动处理）`
+                : activeBot?.presenceStatus === 'focus'
+                  ? `给 ${targetName} 发消息（专注模式 · 启用高深度推理）`
+                  : '尽管问...'
+            }
+          />
+        </LabBorderBeam>
+      </div>
+    </main>
+  );
+}
+
+function renderUserText(text: string, botsByName: Record<string, DSBot>) {
+  const tokenRe = /(@[A-Za-z0-9_\-\u4e00-\u9fa5]+)/g;
+  const parts: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    const tok = m[1] ?? m[0];
+    const bot = botsByName[tok.slice(1).toLowerCase()];
+    if (bot) {
+      parts.push(<MentionBadge key={k++} bot={bot} />);
+    } else {
+      parts.push(tok);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
+}

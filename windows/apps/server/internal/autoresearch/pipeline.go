@@ -29,19 +29,25 @@ type Hooks struct {
 	LookupLibraryDocs  func(ctx context.Context, keys []string) []PaperCard
 }
 
-// LabEngine 是 6-Bot 5 阶段受控科研引擎。
+// LabEngine 是 6-Bot 受控科研引擎（含 DS-Bot SQLite 协调总账）。
 type LabEngine struct {
 	db           *sql.DB
 	dataRoot     string
 	hooks        Hooks
 	bus          *EnvelopeBus
+	coord        *CoordinationStore
 	memories     *BotMemoryStore
 	runner       *RunnerScheduler
 	allowNetwork bool
 
-	mu           sync.Mutex
-	activeRuns   map[string]activeRun
-	redebateUsed map[string]int
+	mu         sync.Mutex
+	activeRuns map[string]activeRun
+
+	// bot_routes.json 进程内缓存（按 mtime+size 失效）
+	routesMu      sync.Mutex
+	routesCache   map[string]BotRouteConfig
+	routesModNano int64
+	routesSize    int64
 }
 
 // activeRun 记录一次后台流水线运行的取消句柄与唯一令牌，
@@ -52,16 +58,17 @@ type activeRun struct {
 }
 
 func NewLabEngine(db *sql.DB, dataRoot string, hooks Hooks) *LabEngine {
+	bus := NewEnvelopeBus(db)
 	e := &LabEngine{
 		db:           db,
 		dataRoot:     dataRoot,
 		hooks:        hooks,
-		bus:          NewEnvelopeBus(db),
+		bus:          bus,
+		coord:        NewCoordinationStore(db, bus),
 		memories:     NewBotMemoryStore(db, dataRoot),
 		runner:       NewRunnerScheduler(db, dataRoot),
 		allowNetwork: true,
 		activeRuns:   make(map[string]activeRun),
-		redebateUsed: make(map[string]int),
 	}
 	e.RecoverInterruptedProjects()
 	return e
@@ -89,6 +96,9 @@ func stageDisplayName(stage LabStage) string {
 // 在于 lab_messages，补发一条恢复说明。对齐「每个暂停都可见」原则。
 func (e *LabEngine) RecoverInterruptedProjects() {
 	ctx := context.Background()
+	if e.coord != nil {
+		e.coord.RecoverStaleWorks(ctx)
+	}
 	projects, err := e.ListProjects(ctx)
 	if err != nil {
 		return
@@ -124,6 +134,7 @@ func (e *LabEngine) RecoverInterruptedProjects() {
 
 func (e *LabEngine) SetAllowNetwork(allow bool) { e.allowNetwork = allow }
 func (e *LabEngine) Bus() *EnvelopeBus          { return e.bus }
+func (e *LabEngine) Coord() *CoordinationStore  { return e.coord }
 func (e *LabEngine) Memories() *BotMemoryStore  { return e.memories }
 
 func (e *LabEngine) ProjectDir(projectID string) string {
@@ -328,14 +339,14 @@ func (e *LabEngine) HandleApproval(ctx context.Context, projectID, approvalMsgID
 			Kind:      "steer",
 			Summary:   "驳回本次立项审批：" + rejectNote,
 		})
-		// 复刻 DS-Bot 的 rework limit（goals.js GOAL_STAGE_REWORK_LIMIT）：
-		// 驳回后自动触发一轮再辩论（Architect 结合驳回意见修订提案），而不是
-		// 死等用户手动重启；次数有上限，超限转为可见暂停。
-		e.mu.Lock()
-		used := e.redebateUsed[projectID]
+		// 复刻 DS-Bot 的持久化 rework limit（coordination.sqlite）：
+		// 驳回后自动触发一轮再辩论（Architect 结合驳回意见修订提案）；次数持久化防重启清零。
+		used := 0
+		if e.coord != nil {
+			used = e.coord.GetRedebateUsed(ctx, projectID)
+		}
 		const maxAutoRedebates = 2
 		if used >= maxAutoRedebates {
-			e.mu.Unlock()
 			proj.Status = ProjectPaused
 			proj.ErrorMessage = fmt.Sprintf("自动再辩论次数已用尽（%d/%d）。%s", used, maxAutoRedebates, rejectNote)
 			proj.UpdatedAt = nowISO()
@@ -348,8 +359,9 @@ func (e *LabEngine) HandleApproval(ctx context.Context, projectID, approvalMsgID
 			})
 			return e.GetProjectDetail(ctx, projectID)
 		}
-		e.redebateUsed[projectID] = used + 1
-		e.mu.Unlock()
+		if e.coord != nil {
+			e.coord.IncrementRedebateUsed(ctx, projectID)
+		}
 
 		// 重置分支辩论状态：驳回意见写入 CriticNotes，作为下一轮评审的历史输入。
 		branches, _ := e.listBranches(ctx, projectID)
@@ -434,7 +446,7 @@ func (e *LabEngine) HandleApproval(ctx context.Context, projectID, approvalMsgID
 	return e.GetProjectDetail(ctx, projectID)
 }
 
-// HandleMention 处理人类在主频道随时发送的 @Bot 插话指令。
+// HandleMention 处理主控台（room）或各 Bot 独立私聊频道（dm:<role>）的人类消息与斜杠命令。
 func (e *LabEngine) HandleMention(ctx context.Context, projectID string, req MentionRequest) (BotEnvelope, BotEnvelope, error) {
 	text := strings.TrimSpace(req.Text)
 	if text == "" {
@@ -444,15 +456,80 @@ func (e *LabEngine) HandleMention(ctx context.Context, projectID string, req Men
 	if err != nil {
 		return BotEnvelope{}, BotEnvelope{}, err
 	}
+	scope := strings.TrimSpace(req.Scope)
+	if scope == "" {
+		scope = MessageScopeRoom
+	}
 	target := ParseMentionTarget(text, req.Target)
+	if strings.HasPrefix(scope, "dm:") {
+		dmRole := BotRole(strings.TrimPrefix(scope, "dm:"))
+		if dmRole != "" && dmRole != RoleAll && dmRole != RoleHuman {
+			target = dmRole
+		}
+	}
 
-	if proj.Stage == StageIntake || proj.Status == ProjectWaitingConfig {
+	// /new-part：复刻 DS-Bot，在 Bot 独立私聊频道中开启全新对话段落，保留 MEMORY.md 与课题账本
+	if strings.EqualFold(text, "/new-part") || strings.EqualFold(text, "/new") {
+		if !strings.HasPrefix(scope, "dm:") {
+			return BotEnvelope{}, BotEnvelope{}, errors.New("/new-part 仅在单个 Bot 的私聊频道中使用")
+		}
+		if err := e.bus.ClearScopeMessages(ctx, projectID, scope); err != nil {
+			return BotEnvelope{}, BotEnvelope{}, err
+		}
+		sysEnv, err := e.bus.Publish(ctx, BotEnvelope{
+			ProjectID:    projectID,
+			Scope:        scope,
+			DispatchMode: DispatchVisible,
+			Sender:       target,
+			Recipient:    RoleHuman,
+			Kind:         "system",
+			Summary:      "已开启新的对话段落（保留本 Bot 私域记忆 MEMORY.md 与科研账本）。",
+		})
+		return sysEnv, sysEnv, err
+	}
+
+	// /note：复刻 DS-Bot note_bot —— 零唤醒静默投递入箱，绝不触发模型调用
+	if strings.HasPrefix(strings.ToLower(text), "/note ") {
+		noteBody := strings.TrimSpace(text[len("/note "):])
+		if noteBody == "" {
+			return BotEnvelope{}, BotEnvelope{}, errors.New("注记内容不能为空")
+		}
 		humanEnv, err := e.bus.Publish(ctx, BotEnvelope{
-			ProjectID: projectID,
-			Sender:    RoleHuman,
-			Recipient: RoleChief,
-			Kind:      "steer",
-			Summary:   text,
+			ProjectID:    projectID,
+			Scope:        scope,
+			DispatchMode: DispatchVisible,
+			Sender:       RoleHuman,
+			Recipient:    target,
+			Kind:         "steer",
+			Summary:      text,
+		})
+		if err != nil {
+			return BotEnvelope{}, BotEnvelope{}, err
+		}
+		if e.coord != nil {
+			_, _ = e.coord.EnqueueNote(ctx, projectID, RoleHuman, target, noteBody, "")
+		}
+		reply, err := e.bus.Publish(ctx, BotEnvelope{
+			ProjectID:    projectID,
+			Scope:        scope,
+			DispatchMode: DispatchVisible,
+			Sender:       target,
+			Recipient:    RoleHuman,
+			Kind:         "system",
+			Summary:      fmt.Sprintf("已静默存入 @%s 待处理注记箱（0 模型唤醒），将在下次任务执行时自动带入上下文。", target),
+		})
+		return humanEnv, reply, err
+	}
+
+	if scope == MessageScopeRoom && (proj.Stage == StageIntake || proj.Status == ProjectWaitingConfig) {
+		humanEnv, err := e.bus.Publish(ctx, BotEnvelope{
+			ProjectID:    projectID,
+			Scope:        MessageScopeRoom,
+			DispatchMode: DispatchInvite,
+			Sender:       RoleHuman,
+			Recipient:    RoleChief,
+			Kind:         "steer",
+			Summary:      text,
 		})
 		if err != nil {
 			return BotEnvelope{}, BotEnvelope{}, err
@@ -461,21 +538,37 @@ func (e *LabEngine) HandleMention(ctx context.Context, projectID string, req Men
 			return humanEnv, BotEnvelope{}, err
 		}
 		reply, err := e.bus.Publish(ctx, BotEnvelope{
-			ProjectID: projectID,
-			Sender:    RoleChief,
-			Recipient: RoleHuman,
-			Kind:      "brief",
-			Summary:   "已记录你的补充并更新《立项确认简报》，请在立项访谈面板核对；确认无误后点击「确认立项并启动调研」。",
+			ProjectID:    projectID,
+			Scope:        MessageScopeRoom,
+			DispatchMode: DispatchVisible,
+			Sender:       RoleChief,
+			Recipient:    RoleHuman,
+			Kind:         "brief",
+			Summary:      "已记录你的补充并更新《立项确认简报》，请在立项访谈面板核对；确认无误后点击「确认立项并启动调研」。",
 		})
 		return humanEnv, reply, err
 	}
 
+	// 读取私聊/群聊历史片段，保证单 Bot 私聊真正多轮独立上下文
+	historyLines := []string{}
+	if hist, err := e.bus.ListMessagesByScope(ctx, projectID, scope); err == nil {
+		start := len(hist) - 8
+		if start < 0 {
+			start = 0
+		}
+		for _, m := range hist[start:] {
+			historyLines = append(historyLines, fmt.Sprintf("[%s -> %s] %s", m.Sender, m.Recipient, m.Summary))
+		}
+	}
+
 	humanEnv, err := e.bus.Publish(ctx, BotEnvelope{
-		ProjectID: projectID,
-		Sender:    RoleHuman,
-		Recipient: target,
-		Kind:      "steer",
-		Summary:   text,
+		ProjectID:    projectID,
+		Scope:        scope,
+		DispatchMode: DispatchInvite,
+		Sender:       RoleHuman,
+		Recipient:    target,
+		Kind:         "steer",
+		Summary:      text,
 	})
 	if err != nil {
 		return BotEnvelope{}, BotEnvelope{}, err
@@ -505,15 +598,46 @@ func (e *LabEngine) HandleMention(ctx context.Context, projectID string, req Men
 		}
 	}
 
-	// 生成目标 Bot 的简短结构化回执（Runner 为零 Token 固定回执）
+	branches, _ := e.listBranches(ctx, projectID)
+	workDir := resolveProjectWorkDir(proj, branches)
+	var workID string
+	if e.coord != nil {
+		kind := "room_work"
+		addr := fmt.Sprintf("room:%s:%s", projectID, target)
+		if strings.HasPrefix(scope, "dm:") {
+			kind = "dm"
+			addr = fmt.Sprintf("dm:%s:%s", projectID, target)
+		}
+		if w, wErr := e.coord.CreateWork(ctx, LabWork{
+			ProjectID:      projectID,
+			BotRole:        target,
+			Kind:           kind,
+			LogicalAddress: addr,
+			Status:         "running",
+			Title:          TruncateSummary(text),
+		}); wErr == nil {
+			workID = w.WorkID
+		}
+	}
+
+	e.bus.SetBotStatus(projectID, target, true, "处理研究者指示", 0)
+	defer e.bus.SetBotStatus(projectID, target, false, "待命", 0)
+
 	replyText := ""
+	var toolTraces []LabToolCallTrace
 	if target == RoleRunner {
 		replyText = "算力管家已收到指令（零 Token 模式）：已同步到本地实验队列，将按真实执行顺序调度。"
 	} else {
 		spec := BotPermission(target)
-		sys := fmt.Sprintf("你是 ReadX 虚拟课题组的 %s。请用不超过 120 字的简洁中文直接回复研究者的实时插话，说明你会如何执行（严守权限：%s）。", spec.DisplayName, spec.ForbiddenZone)
-		llmResp, _, llmErr := e.llmCallStrict(ctx, proj, target, proj.Stage, sys, text, 0.3)
+		sys := fmt.Sprintf("你是 ReadX 虚拟课题组的 %s。请用不超过 220 字的简洁中文直接回复研究者的对话（严守权限：%s；当前阶段：%s）。", spec.DisplayName, spec.ForbiddenZone, stageDisplayName(proj.Stage))
+		prompt := fmt.Sprintf("课题：%s（目标：%s）\n近期对话上下文：\n%s\n\n研究者最新消息：%s",
+			proj.Title, proj.Goal, firstNonEmpty(strings.Join(historyLines, "\n"), "（新对话）"), text)
+		llmResp, _, traces, llmErr := e.RunBotToolLoop(ctx, proj, target, proj.Stage, scope, workID, workDir, sys, prompt, 0.3, workDir != "")
+		toolTraces = traces
 		if llmErr != nil {
+			if e.coord != nil && workID != "" {
+				e.coord.FinishWork(ctx, projectID, workID, "failed", "", llmErr.Error())
+			}
 			var fl *FailLoudError
 			if errors.As(llmErr, &fl) {
 				e.failProjectWithCard(ctx, &proj, ProjectPaused, fl.Title, fl.Reason, fl.Guidance, nil)
@@ -523,14 +647,52 @@ func (e *LabEngine) HandleMention(ctx context.Context, projectID string, req Men
 		replyText = llmResp
 	}
 
+	if e.coord != nil && workID != "" {
+		e.coord.FinishWork(ctx, projectID, workID, "done", replyText, "")
+	}
+
 	botReply, err := e.bus.Publish(ctx, BotEnvelope{
-		ProjectID: projectID,
-		Sender:    target,
-		Recipient: RoleHuman,
-		Kind:      "brief",
-		Summary:   replyText,
+		ProjectID:    projectID,
+		Scope:        scope,
+		DispatchMode: DispatchVisible,
+		WorkID:       workID,
+		Sender:       target,
+		Recipient:    RoleHuman,
+		Kind:         "brief",
+		ToolCalls:    toolTraces,
+		Summary:      replyText,
 	})
 	return humanEnv, botReply, err
+}
+
+// HandleCoordinationAction 处理 DS-Bot 风格的协调控制指令（恢复停滞工作 / 放弃等待 / 取消工作）。
+func (e *LabEngine) HandleCoordinationAction(ctx context.Context, projectID string, req CoordinationActionRequest) (ProjectDetail, error) {
+	if e.coord == nil {
+		return e.GetProjectDetail(ctx, projectID)
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	case "resume":
+		if err := e.coord.ResumePausedWork(ctx, projectID, req.WorkID); err != nil {
+			return ProjectDetail{}, err
+		}
+		proj, err := e.GetProject(ctx, projectID)
+		if err == nil && (proj.Status == ProjectPaused || proj.Status == ProjectFailed) {
+			_ = e.StartProject(ctx, projectID)
+		}
+	case "cancel":
+		e.coord.FinishWork(ctx, projectID, req.WorkID, "stopped", firstNonEmpty(req.Note, "研究者主动停止"), "")
+	case "drop_wait":
+		if err := e.coord.DropWait(ctx, projectID, req.WaitID, req.Note); err != nil {
+			return ProjectDetail{}, err
+		}
+	case "clear_scope":
+		if err := e.bus.ClearScopeMessages(ctx, projectID, req.Scope); err != nil {
+			return ProjectDetail{}, err
+		}
+	default:
+		return ProjectDetail{}, errors.New("不支持的协调动作: " + req.Action)
+	}
+	return e.GetProjectDetail(ctx, projectID)
 }
 
 // HandleBranchAction 允许人类手动剪枝或恢复挂起的分支。

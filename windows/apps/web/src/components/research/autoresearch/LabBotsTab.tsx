@@ -7,6 +7,7 @@ import type {
   BotRouteConfig,
 } from '@cbct/shared';
 import { api } from '../../../api/client';
+import { RxSelect } from '../../ui/Primitives';
 import { BOT_META, BOT_ROLES_ORDER } from './types';
 
 interface LabBotsTabProps {
@@ -230,11 +231,12 @@ export function LabBotsTab({
             <div className="ar-route-form">
               <div className="ar-field">
                 <label>执行通道</label>
-                <select
+                <RxSelect
                   className="ar-select"
                   value={currentRoute.backend || 'http-api'}
                   onChange={(e) => updateRouteField({ backend: e.target.value })}
                 >
+                  <option value="auto">自动路由（优先可用本地编程助手或模型 API）</option>
                   <option value="http-api">模型 API（复用 ReadX 已配置渠道）</option>
                   {backends
                     .filter((b) => b.kind === 'acp-cli')
@@ -243,7 +245,7 @@ export function LabBotsTab({
                         本机编程助手 · {b.name} {b.available ? '' : '（未检测到）'}
                       </option>
                     ))}
-                </select>
+                </RxSelect>
               </div>
               <div className="ar-grid-2">
                 <div className="ar-field">
@@ -257,7 +259,7 @@ export function LabBotsTab({
                 </div>
                 <div className="ar-field">
                   <label>模型家族（跨家族核验）</label>
-                  <select
+                  <RxSelect
                     className="ar-select"
                     value={currentRoute.modelFamily || ''}
                     onChange={(e) => updateRouteField({ modelFamily: e.target.value })}
@@ -267,7 +269,53 @@ export function LabBotsTab({
                         {opt.label}
                       </option>
                     ))}
-                  </select>
+                  </RxSelect>
+                </div>
+              </div>
+              <div className="ar-grid-2">
+                <div className="ar-field">
+                  <label>独立接口地址（Base URL，可选）</label>
+                  <input
+                    className="ar-input ar-mono"
+                    value={currentRoute.baseUrl || ''}
+                    onChange={(e) => updateRouteField({ baseUrl: e.target.value })}
+                    placeholder="留空则跟随全局设置"
+                  />
+                </div>
+                <div className="ar-field">
+                  <label>
+                    独立 API Key（可选
+                    {currentRoute.clearApiKey
+                      ? ' · 保存后清空'
+                      : currentRoute.apiKeyMasked
+                        ? ` · 已配置 ${currentRoute.apiKeyMasked}`
+                        : ''}
+                    ）
+                  </label>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      type="password"
+                      className="ar-input ar-mono"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={currentRoute.apiKey || ''}
+                      disabled={!!currentRoute.clearApiKey}
+                      onChange={(e) => updateRouteField({ apiKey: e.target.value, clearApiKey: false })}
+                      placeholder={currentRoute.apiKeyMasked ? '留空保持不变' : '留空则复用全局密钥'}
+                    />
+                    {(currentRoute.apiKeyMasked || currentRoute.clearApiKey) && (
+                      <button
+                        type="button"
+                        className="ar-btn ar-btn-ghost ar-btn-sm"
+                        onClick={() =>
+                          updateRouteField(
+                            currentRoute.clearApiKey ? { clearApiKey: false } : { apiKey: '', clearApiKey: true },
+                          )
+                        }
+                      >
+                        {currentRoute.clearApiKey ? '撤销' : '清空'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>

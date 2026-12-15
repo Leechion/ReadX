@@ -15,6 +15,7 @@ import {
   type PDFSourceLink,
 } from '../../lib/pdfReferences';
 import { Icon } from '../ui/Icon';
+import { RxSelect } from '../ui/Primitives';
 
 GlobalWorkerOptions.workerSrc = workerURL;
 
@@ -569,7 +570,7 @@ export function LatexPdfPreview({ buildId, load, syncTarget = null, onReverseSyn
             <Icon name="minus" size={12} />
           </button>
 
-          <select
+          <RxSelect
             className="latex-pdf-zoom-select"
             aria-label="缩放比例"
             value={fitMode === 'width' ? 'fit-width' : fitMode === 'page' ? 'fit-page' : String(customZoom)}
@@ -594,7 +595,7 @@ export function LatexPdfPreview({ buildId, load, syncTarget = null, onReverseSyn
             {ZOOM_PRESETS.map((z) => (
               <option key={z} value={String(z)}>{Math.round(z * 100)}%</option>
             ))}
-          </select>
+          </RxSelect>
 
           <button
             type="button"

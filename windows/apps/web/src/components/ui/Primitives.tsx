@@ -8,6 +8,15 @@ import type {
 } from 'react';
 import { Icon, type IconName } from './Icon';
 
+import { RxSelect } from './RxSelect';
+export {
+  DropdownPresence,
+  useAnimatedDisclosure,
+  DROPDOWN_CLOSE_MS,
+  type DropdownPresenceState,
+} from './DropdownMotion';
+export { RxSelect };
+
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
 export type ButtonSize = 'sm' | 'md' | 'lg';
 
@@ -322,9 +331,9 @@ export function Field({
 export function Select({
   className = '',
   ...rest
-}: SelectHTMLAttributes<HTMLSelectElement> & { ref?: Ref<HTMLSelectElement> }) {
+}: SelectHTMLAttributes<HTMLSelectElement>) {
   return (
-    <select
+    <RxSelect
       className={`rx-field-control${className ? ` ${className}` : ''}`}
       {...rest}
     />

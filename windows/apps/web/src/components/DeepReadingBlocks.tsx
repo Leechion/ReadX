@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import type { ReadingEntry } from '../api/client';
 import type { ReadingField } from '../hooks/useReadings';
 import { LatexFormula, MathText } from './FormulaContent';
+import { RxSelect } from './ui/Primitives';
 
 const STRUCTURED_LABELS: Record<string, string> = {
   sections: '内容', fields: '要点', k: '字段', v: '内容', page: '页码', excerpt: '原文依据', formulas: '公式',
@@ -105,7 +106,7 @@ function ResultComparison({ table }: { table: ResultTable }) {
     const delta = Number((a - b).toPrecision(6));
     return [{ label: column.label, unit: column.unit, a, b, delta }];
   }) : [];
-  return <details className="result-comparison"><summary>对照两行 · 计算同列差值</summary><div className="result-comparison-selects"><label>目标行<select aria-label="差值目标行" value={target} onChange={(e) => { setTarget(Number(e.target.value)); setConfirmed(false); }}>{rows.map((row, i) => <option value={i} key={i}>{row.method}</option>)}</select></label><label>参照行<select aria-label="差值参照行" value={baseline} onChange={(e) => { setBaseline(Number(e.target.value)); setConfirmed(false); }}>{rows.map((row, i) => <option value={i} key={i}>{row.method}</option>)}</select></label></div><label className="result-comparison-confirm"><input type="checkbox" checked={confirmed} disabled={!comparable} onChange={(e) => setConfirmed(e.target.checked)} />相同数据、采集与评测协议</label>{confirmed && comparable && <>{differences.length ? <ul>{differences.map((d, i) => <li key={i}><strong>{d.label}</strong><span>{d.a} − {d.b} = <b>{d.delta > 0 ? '+' : ''}{d.delta}</b>{d.unit && d.unit !== '论文未说明' ? ` ${d.unit}` : '（单位未说明）'}</span></li>)}</ul> : <p>暂无可计算数值</p>}</>}{!comparable && <small>请选择两条不同的结果行。</small>}</details>;
+  return <details className="result-comparison"><summary>对照两行 · 计算同列差值</summary><div className="result-comparison-selects"><label>目标行<RxSelect aria-label="差值目标行" value={target} onChange={(e) => { setTarget(Number(e.target.value)); setConfirmed(false); }}>{rows.map((row, i) => <option value={i} key={i}>{row.method}</option>)}</RxSelect></label><label>参照行<RxSelect aria-label="差值参照行" value={baseline} onChange={(e) => { setBaseline(Number(e.target.value)); setConfirmed(false); }}>{rows.map((row, i) => <option value={i} key={i}>{row.method}</option>)}</RxSelect></label></div><label className="result-comparison-confirm"><input type="checkbox" checked={confirmed} disabled={!comparable} onChange={(e) => setConfirmed(e.target.checked)} />相同数据、采集与评测协议</label>{confirmed && comparable && <>{differences.length ? <ul>{differences.map((d, i) => <li key={i}><strong>{d.label}</strong><span>{d.a} − {d.b} = <b>{d.delta > 0 ? '+' : ''}{d.delta}</b>{d.unit && d.unit !== '论文未说明' ? ` ${d.unit}` : '（单位未说明）'}</span></li>)}</ul> : <p>暂无可计算数值</p>}</>}{!comparable && <small>请选择两条不同的结果行。</small>}</details>;
 }
 export function DetailedResultsBlock({ entry, onCite, renderVisuals }: { entry: ReadingEntry; onCite: (page: number) => void; renderVisuals?: (section: string) => ReactNode }) {
   const payload = parseJSONPayload(entry.value);

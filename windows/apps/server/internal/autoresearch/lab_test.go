@@ -734,3 +734,151 @@ print("real-script-ran", os.environ.get("READX_STAGE", ""))
 		t.Fatalf("expected FROZEN_ZONE_TAMPERED after runtime tamper, got %v", err)
 	}
 }
+
+func TestCoordinationLedgerCycleStagnationAndNote(t *testing.T) {
+	eng, _ := newLabEngine(t, mockLabHooks())
+	ctx := context.Background()
+	proj, err := eng.CreateProject(ctx, CreateProjectRequest{Title: "Coord Test", Goal: "验证 SQLite 协调总账"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	root, err := eng.coord.CreateWork(ctx, LabWork{
+		ProjectID: proj.ID,
+		BotRole:   RoleChief,
+		Kind:      "room_work",
+		Title:     "主协调任务",
+	})
+	if err != nil {
+		t.Fatalf("CreateWork: %v", err)
+	}
+
+	child, call, _, err := eng.coord.CreateDelegatedWork(ctx, proj.ID, root.WorkID, RoleChief, RoleArchitect, "", "设计方案", "产出实验分支")
+	if err != nil {
+		t.Fatalf("CreateDelegatedWork: %v", err)
+	}
+	// 成环检查：Architect -> Chief 必须被拒绝
+	if _, _, _, cycErr := eng.coord.CreateDelegatedWork(ctx, proj.ID, child.WorkID, RoleArchitect, RoleChief, "", "反向成环", "禁止循环"); cycErr == nil {
+		t.Fatal("expected wait cycle detection error")
+	}
+
+	// 单次原子结算
+	if err := eng.coord.SettleDelegatedWork(ctx, call.CallID, child.WorkID, "done", "设计完成", ""); err != nil {
+		t.Fatalf("SettleDelegatedWork: %v", err)
+	}
+	// note_bot 零唤醒静默注记 + 消费
+	if _, err := eng.coord.EnqueueNote(ctx, proj.ID, RoleChief, RoleEngineer, "仅改可变区 train.py", "note-dedup-1"); err != nil {
+		t.Fatalf("EnqueueNote: %v", err)
+	}
+	if unread := eng.coord.ConsumeUnreadInbox(ctx, proj.ID, RoleEngineer); len(unread) != 1 || unread[0].Body != "仅改可变区 train.py" {
+		t.Fatalf("expected 1 unread note, got %+v", unread)
+	}
+	if unreadAgain := eng.coord.ConsumeUnreadInbox(ctx, proj.ID, RoleEngineer); len(unreadAgain) != 0 {
+		t.Fatalf("expected consumed notes cleared, got %d", len(unreadAgain))
+	}
+
+	// 硬信号连续 3 次无进展自动暂停并支持恢复
+	for i := 0; i < stagnationPauseLimit; i++ {
+		_, _ = eng.coord.RecordProgressAndCheckStagnation(ctx, root.WorkID, 1, "ws1", "out1", "same-err")
+	}
+	paused, _ := eng.coord.RecordProgressAndCheckStagnation(ctx, root.WorkID, 1, "ws1", "out1", "same-err")
+	if !paused {
+		t.Fatal("expected stagnation auto-pause after 3 unchanged signatures")
+	}
+	if err := eng.coord.ResumePausedWork(ctx, proj.ID, root.WorkID); err != nil {
+		t.Fatalf("ResumePausedWork: %v", err)
+	}
+	snap := eng.coord.Snapshot(ctx, proj.ID)
+	if snap.PausedCount != 0 {
+		t.Fatalf("expected pausedCount=0 after resume, got %d", snap.PausedCount)
+	}
+}
+
+func TestSSEReplayCursorAndScopedDMToolLoop(t *testing.T) {
+	repo := makeTestRepo(t)
+	var muCalls int
+	customHooks := Hooks{
+		AIGenerator: func() (acp.TextGenerator, string) {
+			gen := func(_ context.Context, system, user string, _ float64) (string, error) {
+				muCalls++
+				if muCalls == 1 && strings.Contains(user, "查看 train.py") {
+					return `{"tool":"read_file","path":"train.py","startLine":1,"endLine":10}`, nil
+				}
+				return "已读取 train.py 第一行：import json, os。", nil
+			}
+			return gen, "mock-tool"
+		},
+		BotAIGenerator: func(BotRouteConfig) (acp.TextGenerator, string) {
+			gen := func(_ context.Context, system, user string, _ float64) (string, error) {
+				muCalls++
+				if muCalls == 1 && strings.Contains(user, "查看 train.py") {
+					return `{"tool":"read_file","path":"train.py","startLine":1,"endLine":10}`, nil
+				}
+				return "已读取 train.py 第一行：import json, os。", nil
+			}
+			return gen, "mock-tool"
+		},
+	}
+
+	eng, _ := newLabEngine(t, customHooks)
+	ctx := context.Background()
+	proj, err := eng.CreateProject(ctx, CreateProjectRequest{
+		Title:    "Tool & Scope Test",
+		Goal:     "测试私聊隔离与工具循环",
+		RepoPath: repo,
+	})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// 1) SSE 游标续传校验
+	bootID, seq0, resync, _, _, unsub0 := eng.Bus().SubscribeWithCursor(proj.ID, -1, "")
+	unsub0()
+	_, _ = eng.Bus().Publish(ctx, BotEnvelope{
+		ProjectID: proj.ID,
+		Scope:     MessageScopeRoom,
+		Sender:    RoleChief,
+		Kind:      "brief",
+		Summary:   "断线期间事件 1",
+	})
+	_, _, resync2, missed, _, unsub1 := eng.Bus().SubscribeWithCursor(proj.ID, seq0, bootID)
+	unsub1()
+	if resync || resync2 || len(missed) == 0 {
+		t.Fatalf("expected missed event replay without resync, got resync=%v,%v missed=%d", resync, resync2, len(missed))
+	}
+
+	// 2) 私聊频道多轮工具读取 + 作用域严格隔离
+	_, reply, err := eng.HandleMention(ctx, proj.ID, MentionRequest{
+		Text:   "请查看 train.py 内容",
+		Target: RoleEngineer,
+		Scope:  DMScope(RoleEngineer),
+	})
+	if err != nil {
+		t.Fatalf("HandleMention DM tool loop: %v", err)
+	}
+	if len(reply.ToolCalls) != 1 || reply.ToolCalls[0].Tool != "read_file" || reply.ToolCalls[0].Status != "done" {
+		t.Fatalf("expected 1 completed read_file trace, got %+v", reply.ToolCalls)
+	}
+	dmMsgs, _ := eng.Bus().ListMessagesByScope(ctx, proj.ID, DMScope(RoleEngineer))
+	roomMsgs, _ := eng.Bus().ListMessagesByScope(ctx, proj.ID, MessageScopeRoom)
+	if len(dmMsgs) != 2 {
+		t.Fatalf("expected 2 DM messages in dm:engineer, got %d", len(dmMsgs))
+	}
+	for _, m := range roomMsgs {
+		if m.Scope == DMScope(RoleEngineer) {
+			t.Fatal("DM message leaked into room scope")
+		}
+	}
+
+	// 3) /new-part 只清 DM，不污染主频道
+	if _, _, err := eng.HandleMention(ctx, proj.ID, MentionRequest{
+		Text:  "/new-part",
+		Scope: DMScope(RoleEngineer),
+	}); err != nil {
+		t.Fatalf("/new-part: %v", err)
+	}
+	dmAfter, _ := eng.Bus().ListMessagesByScope(ctx, proj.ID, DMScope(RoleEngineer))
+	if len(dmAfter) != 1 || dmAfter[0].Kind != "system" {
+		t.Fatalf("expected /new-part to reset DM to 1 system notice, got %+v", dmAfter)
+	}
+}

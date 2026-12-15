@@ -21,7 +21,7 @@ import {
 import { newId, type Todo, type WorkbenchData } from '../../lib/researchWorkbench';
 import { AppDialog } from '../AppDialog';
 import { Icon } from '../ui/Icon';
-import { Button, EmptyState, IconButton, SearchInput } from '../ui/Primitives';
+import { Button, EmptyState, IconButton, RxSelect, SearchInput } from '../ui/Primitives';
 import { ConferenceLogo } from './ConferenceLogo';
 
 const EXTERNAL_TRACKERS = [
@@ -839,14 +839,14 @@ export function ResearchDeadlines({
             </label>
             <label className="rx-dl-field">
               <span>研究方向</span>
-              <select
+              <RxSelect
                 value={form.track}
                 onChange={e => setForm(prev => ({ ...prev, track: e.target.value as ConferenceTrack }))}
               >
                 {(Object.keys(TRACK_LABELS) as ConferenceTrack[]).map(key => (
                   <option key={key} value={key}>{TRACK_LABELS[key]}</option>
                 ))}
-              </select>
+              </RxSelect>
             </label>
             <label className="rx-dl-field span-2">
               <span>会议全称</span>
@@ -875,7 +875,7 @@ export function ResearchDeadlines({
             </label>
             <label className="rx-dl-field">
               <span>截止时区</span>
-              <select
+              <RxSelect
                 value={form.timezone}
                 onChange={e => setForm(prev => ({ ...prev, timezone: e.target.value as DeadlineTimezone }))}
               >
@@ -883,11 +883,11 @@ export function ResearchDeadlines({
                 <option value="PST">PST (UTC-8)</option>
                 <option value="UTC+8">北京时间 (UTC+8)</option>
                 <option value="UTC">UTC</option>
-              </select>
+              </RxSelect>
             </label>
             <label className="rx-dl-field">
               <span>级别 / CCF</span>
-              <select
+              <RxSelect
                 value={form.ccfRank}
                 onChange={e => setForm(prev => ({ ...prev, ccfRank: e.target.value as CcfRank }))}
               >
@@ -895,7 +895,7 @@ export function ResearchDeadlines({
                 <option value="B">CCF-B</option>
                 <option value="C">CCF-C</option>
                 <option value="Top">Top 顶会 / 专会</option>
-              </select>
+              </RxSelect>
             </label>
             <label className="rx-dl-field">
               <span>阶段名称</span>

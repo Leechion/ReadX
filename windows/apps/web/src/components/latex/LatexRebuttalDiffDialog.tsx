@@ -10,7 +10,7 @@ import {
 } from '../../lib/latex/rebuttalDiff';
 import { AppDialog } from '../AppDialog';
 import { Icon } from '../ui/Icon';
-import { Button } from '../ui/Primitives';
+import { Button, RxSelect } from '../ui/Primitives';
 
 export function LatexRebuttalDiffDialog({
   open,
@@ -206,7 +206,7 @@ export function LatexRebuttalDiffDialog({
         {tab === 'diff' ? (
           <div className="flex flex-col gap-3 min-h-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <RxSelect
                 aria-label="对比基准来源"
                 className="rx-field-control text-xs w-[210px] shrink-0"
                 value={diffSourceMode}
@@ -214,11 +214,11 @@ export function LatexRebuttalDiffDialog({
               >
                 <option value="paste">粘贴初稿对比当前 {filePath}</option>
                 <option value="snapshot">对比已保存历史快照 ({snapshots.length})</option>
-              </select>
+              </RxSelect>
 
               {diffSourceMode === 'snapshot' ? (
                 <>
-                  <select
+                  <RxSelect
                     aria-label="选择快照"
                     className="rx-field-control text-xs flex-1 min-w-[220px]"
                     value={selectedSnapshotId}
@@ -233,12 +233,12 @@ export function LatexRebuttalDiffDialog({
                         {snap.createdAt} · {snap.note || snap.id}
                       </option>
                     ))}
-                  </select>
+                  </RxSelect>
                   <Button variant="secondary" disabled={loadingDiff || !selectedSnapshotId} onClick={() => void loadSnapshotDiff(selectedSnapshotId)}>
                     {loadingDiff ? '加载中…' : '加载快照差异'}
                   </Button>
                   {snapshotDiff?.files?.length ? (
-                    <select
+                    <RxSelect
                       aria-label="选择变更文件"
                       className="rx-field-control text-xs w-[180px] shrink-0"
                       value={snapshotFileIndex}
@@ -247,7 +247,7 @@ export function LatexRebuttalDiffDialog({
                       {snapshotDiff.files.map((f, idx) => (
                         <option key={f.path} value={idx}>{f.path} ({f.status})</option>
                       ))}
-                    </select>
+                    </RxSelect>
                   ) : null}
                 </>
               ) : null}

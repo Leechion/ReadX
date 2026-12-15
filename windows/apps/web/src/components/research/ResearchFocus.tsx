@@ -1,7 +1,7 @@
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import { finishFocusSession, focusSeconds, formatFocusClock, isFocusRunning, newId, startFocusSession, toggleFocusSession, type WorkbenchData } from '../../lib/researchWorkbench';
 import { Icon } from '../ui/Icon';
-import { Button, IconButton } from '../ui/Primitives';
+import { Button, IconButton, RxSelect } from '../ui/Primitives';
 
 export function ResearchFocus({ data, setData, now, selectedTodo, onSelectTodo }: {
   data: WorkbenchData; setData: Dispatch<SetStateAction<WorkbenchData>>; now: number;
@@ -56,7 +56,7 @@ export function ResearchFocus({ data, setData, now, selectedTodo, onSelectTodo }
               </button>
             ))}
           </div>
-          <select
+          <RxSelect
             className="rx-focus-select"
             aria-label="关联专注任务"
             value={todoId}
@@ -66,7 +66,7 @@ export function ResearchFocus({ data, setData, now, selectedTodo, onSelectTodo }
             {active.map(todo => (
               <option key={todo.id} value={todo.id}>{todo.title}</option>
             ))}
-          </select>
+          </RxSelect>
           {mode === 'countdown' ? (
             <div className="rx-focus-presets" aria-label="专注时长">
               {[15, 25, 45, 60].map(value => (

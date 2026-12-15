@@ -411,7 +411,7 @@ export function SlackLibrary({
                 const size = formatSize(item.sizeBytes);
                 return (
                   <article
-                    className={`slack-list__row${item.pinned ? ' is-pinned' : ''}`}
+                    className={`slack-list__row${item.pinned ? ' is-pinned' : ''}${menuId === item.id ? ' is-menu-open' : ''}`}
                     key={item.id}
                     onContextMenu={(event) => {
                       event.preventDefault();
@@ -456,7 +456,7 @@ export function SlackLibrary({
                 const size = formatSize(item.sizeBytes);
                 return (
                   <article
-                    className={`slack-card${item.pinned ? ' is-pinned' : ''}`}
+                    className={`slack-card${item.pinned ? ' is-pinned' : ''}${menuId === item.id ? ' is-menu-open' : ''}`}
                     key={item.id}
                     onContextMenu={(event) => {
                       event.preventDefault();

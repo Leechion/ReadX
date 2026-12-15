@@ -391,3 +391,5 @@ export * from './latex.js';
 export * from './game2048.js';
 
 export * from './petKeymap.js';
+
+export * from './autoresearch.js';

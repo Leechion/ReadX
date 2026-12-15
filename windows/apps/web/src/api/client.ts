@@ -1,6 +1,23 @@
 import type {
   ApiFailure,
+  AutoResearchBackendInfo,
+  AutoResearchHardwareProfile,
   BootstrapInfo,
+  BotConfigState,
+  BotEnvelope,
+  BotMemoryBundle,
+  BotRole,
+  BotRouteConfig,
+  BranchCodeDiff,
+  BranchPatchInput,
+  CreateLabProjectInput,
+  IntakeSubmission,
+  LabBranch,
+  LabEvent,
+  LabProject,
+  LabProjectDetail,
+  LabRun,
+  LabStageMeta,
   DocumentDetail,
   DocumentsResponse,
   LatexEngine,
@@ -2445,4 +2462,137 @@ export const api = {
     request<{ sessions: HarnessSessionSummary[] }>('/v1/ai/harness/sessions', { signal }),
   deleteHarnessSession: (sessionId: string) =>
     request<{ deleted: boolean; sessionId: string }>(`/v1/ai/harness/session?sessionId=${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+
+  /** ReadX 6-Bot 科研协同工作台（AutoResearch Lab OS）API */
+  labHardware: (signal?: AbortSignal) =>
+    request<{ hardware: AutoResearchHardwareProfile; stageMeta: LabStageMeta[] }>('/v1/autoresearch/hardware', { signal }),
+  labBackends: (signal?: AbortSignal) =>
+    request<{ backends: AutoResearchBackendInfo[] }>('/v1/autoresearch/backends', { signal }),
+  labBotsConfig: (signal?: AbortSignal) =>
+    request<BotConfigState>('/v1/autoresearch/bots/config', { signal }),
+  labSaveBotsConfig: (routes: Record<string, BotRouteConfig>, projectId?: string) =>
+    request<BotConfigState>('/v1/autoresearch/bots/config', { method: 'PUT', body: { routes, projectId } }),
+  labBotMemory: (role: BotRole, signal?: AbortSignal) =>
+    request<BotMemoryBundle>(`/v1/autoresearch/bots/${encodeURIComponent(role)}/memory`, { signal }),
+  labSaveBotMemory: (role: BotRole, markdown: string) =>
+    request<BotMemoryBundle>(`/v1/autoresearch/bots/${encodeURIComponent(role)}/memory`, { method: 'PUT', body: { markdown } }),
+  labUpdateBotMemoryEntry: (entryId: string, body: { enabled?: boolean; delete?: boolean }) =>
+    request<{ ok: boolean; deleted?: boolean; enabled?: boolean; entryId?: string }>(
+      `/v1/autoresearch/bots/memories/${encodeURIComponent(entryId)}`,
+      { method: 'PATCH', body },
+    ),
+  labControl: (id: string, action: 'start' | 'pause' | 'resume' | 'cancel') =>
+    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/control`, {
+      method: 'POST',
+      body: { action },
+    }),
+  labSubmitIntake: (id: string, body: IntakeSubmission) =>
+    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/intake`, { method: 'POST', body }),
+  labConfirmIntake: (id: string) =>
+    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/intake/confirm`, { method: 'POST', body: {} }),
+  labUpdateBranch: (id: string, branchId: string, patch: BranchPatchInput) =>
+    request<{ branch: LabBranch }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}`, { method: 'PATCH', body: patch }),
+  labDeleteBranch: (id: string, branchId: string) =>
+    request<{ ok: boolean }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}`, { method: 'DELETE' }),
+  labProjects: (signal?: AbortSignal) =>
+    request<{ projects: LabProject[]; stageMeta: LabStageMeta[] }>('/v1/autoresearch/projects', { signal }),
+  labCreateProject: (body: CreateLabProjectInput) =>
+    request<{ project: LabProject }>('/v1/autoresearch/projects', { method: 'POST', body }),
+  labProjectDetail: (id: string, signal?: AbortSignal) =>
+    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}`, { signal }),
+  labDeleteProject: (id: string) =>
+    request<{ ok: boolean }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  labBranches: (id: string, signal?: AbortSignal) =>
+    request<{ branches: LabBranch[] }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches`, { signal }),
+  labBranchAction: (id: string, branchId: string, action: 'prune' | 'stop' | 'resume') =>
+    request<{ branch: LabBranch }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}/action`, { method: 'POST', body: { action } }),
+  labLedger: (id: string, signal?: AbortSignal) =>
+    request<{ runs: LabRun[]; latexTable: string; markdownTable: string }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/ledger`, { signal }),
+  labExportLatex: (id: string) =>
+    request<{ latexProjectId: string; latexTable: string }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/ledger/export-latex`, { method: 'POST', body: {} }),
+  labMessages: (id: string, signal?: AbortSignal) =>
+    request<{ messages: BotEnvelope[] }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/messages`, { signal }),
+  labMention: (id: string, text: string, target?: BotRole) =>
+    request<{ message: BotEnvelope; reply: BotEnvelope }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/mention`, { method: 'POST', body: { text, target } }),
+  labApprove: (
+    id: string,
+    approvalId: string,
+    body: { decision: 'approve' | 'reject'; approvedBranchIds?: string[]; note?: string },
+  ) =>
+    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`, { method: 'POST', body }),
+  labDiff: (id: string, branchId?: string, file?: string, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (branchId) params.set('branchId', branchId);
+    if (file) params.set('file', file);
+    const query = params.toString();
+    return request<BranchCodeDiff>(
+      `/v1/autoresearch/projects/${encodeURIComponent(id)}/diff${query ? `?${query}` : ''}`,
+      { signal },
+    );
+  },
+  labArtifactBlob: async (id: string, path: string, signal?: AbortSignal): Promise<Blob> => {
+    const response = await authenticatedFetch(`/v1/autoresearch/projects/${encodeURIComponent(id)}/artifact?path=${encodeURIComponent(path)}`, { signal });
+    return response.blob();
+  },
+  labSubscribe: async (id: string, onEvent: (ev: LabEvent) => void, signal: AbortSignal): Promise<void> => {
+    const { apiBase, token } = bootstrap();
+    const headers = new Headers({ Accept: 'text/event-stream' });
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    let response: Response;
+    try {
+      response = await processingFetch(`${apiBase}/v1/autoresearch/projects/${encodeURIComponent(id)}/events`, {
+        method: 'GET', headers, signal, credentials: 'omit',
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      throw new ApiError('本地服务未响应，请确认 server 已启动', 0);
+    }
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      let message = `HTTP ${response.status}`;
+      if (text) {
+        try {
+          const payload = JSON.parse(text) as unknown;
+          if (isApiFailure(payload)) message = (payload as ApiFailure).error;
+        } catch { /* keep HTTP status */ }
+      }
+      throw new ApiError(message, response.status);
+    }
+    if (!response.body) throw new ApiError('事件流响应为空', response.status);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const processLine = (raw: string) => {
+      const line = raw.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload) return;
+      try {
+        onEvent(JSON.parse(payload) as LabEvent);
+      } catch { /* ignore malformed frame */ }
+    };
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const raw of lines) {
+          processLine(raw);
+        }
+      }
+      if (!signal.aborted) {
+        const tail = buffer + decoder.decode();
+        if (tail) {
+          for (const raw of tail.split('\n')) {
+            processLine(raw);
+          }
+        }
+      }
+    } finally {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      reader.releaseLock();
+    }
+  },
 };

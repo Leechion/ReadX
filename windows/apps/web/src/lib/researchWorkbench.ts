@@ -27,7 +27,7 @@ export type FocusSession = {
   id: string; minutes: number; remaining: number; endsAt: number | null; todoId: string;
   mode?: FocusMode; elapsedMs?: number; startedAt?: number | null;
 };
-export type WorkbenchTab = 'daily' | 'ideas' | 'academics' | 'deadlines' | 'news';
+export type WorkbenchTab = 'auto' | 'daily' | 'ideas' | 'academics' | 'deadlines' | 'news';
 export type TodoFilter = 'active' | 'today' | 'week' | 'done';
 export type WorkbenchData = {
   todos: Todo[]; logs: LogEntry[]; enrollment: string; programYears: number;

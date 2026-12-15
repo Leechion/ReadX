@@ -7,6 +7,7 @@ import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchAcademics } from './research/ResearchAcademics';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { ResearchNews } from './research/ResearchNews';
+import { AutoResearchWorkspace } from './research/AutoResearchWorkspace';
 import type { GraphIdeaPrefill } from './research/ResearchIdeas';
 import { Icon } from './ui/Icon';
 import { Button, Segmented } from './ui/Primitives';
@@ -46,6 +47,7 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
           value={tab}
           onChange={selectTab}
           options={[
+            { value: 'auto', label: '自动科研' },
             { value: 'daily', label: activeCount > 0 ? `科研日常 (${activeCount})` : '科研日常' },
             { value: 'ideas', label: '研究想法' },
             { value: 'academics', label: '学业看板' },
@@ -72,8 +74,16 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
           </Button>
         )}
       </header>
-      <main className="rw-desk-scroll" ref={pageRef}>
-        {tab === 'daily' ? (
+      <main className={tab === 'auto' ? 'rw-desk-scroll rw-desk-scroll--auto' : 'rw-desk-scroll'} ref={pageRef}>
+        {tab === 'auto' ? (
+          <AutoResearchWorkspace
+            documents={documents}
+            onOpenDocument={onOpenDocument}
+            onReload={onReload}
+            onOpenLatexProject={onOpenLatexProject}
+            onOpenIdeaCanvas={() => selectTab('ideas')}
+          />
+        ) : tab === 'daily' ? (
           <ResearchDaily
             data={data}
             setData={setData}

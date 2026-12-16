@@ -394,4 +394,4 @@ export * from './petKeymap.js';
 
 export * from './autoresearch.js';
 
-export * from './dsbot.js';
+export * from './researchbot.js';

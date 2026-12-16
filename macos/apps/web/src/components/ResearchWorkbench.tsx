@@ -7,7 +7,7 @@ import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchAcademics } from './research/ResearchAcademics';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { ResearchNews } from './research/ResearchNews';
-import { ReadXLabWorkspace } from './research/dsbot/ReadXLabWorkspace';
+import { ReadXLabWorkspace } from './research/researchbot/ReadXLabWorkspace';
 import type { GraphIdeaPrefill } from './research/ResearchIdeas';
 import { Icon } from './ui/Icon';
 import { Button, Segmented } from './ui/Primitives';

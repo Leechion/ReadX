@@ -1,0 +1,832 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  isDSResearchGroup,
+  type ResearchBot,
+  type ResearchBotActivity,
+  type DSChatKind,
+  type DSGroup,
+  type DSRosterSnapshot,
+  type DSSection,
+} from '@cbct/shared';
+import { BotMark, RoomCluster, renderBotAvatarSvg } from './CharacterMark';
+import { StatusPicker, type StatusValue } from './status-picker/StatusPicker';
+import { DropdownPresence } from '../../ui/DropdownMotion';
+import { type ActiveChatRef, parseScopedBotChatId, scopedBotChatId } from './useResearchBotStore';
+import { LabBorderBeam, LabElasticResizer, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+
+const BOT_STATUS_META: Record<StatusValue, { label: string; desc: string; color: string }> = {
+  online: { label: 'Online', desc: '在线协同（正常响应私聊 / 群广播 / 定时）', color: '#22d44a' },
+  focus: { label: 'Focus', desc: '专注模式（高深度推理 · 屏蔽群泛广播与定时）', color: '#f7c508' },
+  dnd: { label: 'Do Not Disturb', desc: '勿扰模式（入静默收件箱 · 切回 Online 自动处理）', color: '#f26f14' },
+};
+
+function resolveBotStatus(b?: Partial<ResearchBot> | null): StatusValue {
+  const s = b?.presenceStatus;
+  if (s === 'focus' || s === 'dnd') return s;
+  return 'online';
+}
+
+export type SettingsPageId =
+  | 'overview'
+  | 'general'
+  | 'appearance'
+  | 'skills'
+  | 'models'
+  | 'compute'
+  | 'bots'
+  | 'groups'
+  | 'schedules'
+  | 'secrets'
+  | 'usage'
+  | 'about';
+
+export function ReadXBrandIcon({ size = 18 }: { size?: number }) {
+  return (
+    <img
+      src="/icon.svg"
+      alt=""
+      width={size}
+      height={size}
+      className="dsb-brand-icon"
+      draggable={false}
+    />
+  );
+}
+
+function BotStatusPopoverContent({
+  bot,
+  status,
+  onStatusChange,
+}: {
+  bot: ResearchBot;
+  status: StatusValue;
+  onStatusChange: (next: StatusValue) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+    const id = requestAnimationFrame(() => setExpanded(true));
+    return () => cancelAnimationFrame(id);
+  }, [bot.id]);
+
+  return (
+    <StatusPicker
+      key={bot.id}
+      status={status}
+      open={expanded}
+      avatarSvg={renderBotAvatarSvg(bot)}
+      height={360}
+      onStatusChange={onStatusChange}
+    />
+  );
+}
+
+export function ResearchBotSidebar({
+  snapshot,
+  botsById,
+  activeChat,
+  previewsByKey,
+  unreadByKey,
+  railMode,
+  width,
+  onChangeBotStatus,
+  onToggleRail,
+  onResizeWidth,
+  onSelectChat,
+  onOpenSearch,
+  onOpenCreateBot,
+  onOpenCreateGroup,
+  onOpenSettings,
+  onTogglePinBot,
+  onTogglePinGroup,
+  onNewPart,
+  onDeleteBot,
+  onDeleteGroup,
+  onSeedResearchTeam,
+}: {
+  snapshot: DSRosterSnapshot;
+  botsById: Record<string, ResearchBot>;
+  activeChat: ActiveChatRef;
+  previewsByKey: Record<string, string>;
+  unreadByKey: Record<string, boolean>;
+  railMode: boolean;
+  width: number;
+  onChangeBotStatus: (botId: string, next: StatusValue) => void;
+  onToggleRail: () => void;
+  onResizeWidth: (w: number) => void;
+  onSelectChat: (kind: DSChatKind, id: string) => void;
+  onOpenSearch: () => void;
+  onOpenCreateBot: () => void;
+  onOpenCreateGroup: () => void;
+  onOpenSettings: (page?: SettingsPageId, targetId?: string) => void;
+  onTogglePinBot: (bot: ResearchBot) => void;
+  onTogglePinGroup: (group: DSGroup) => void;
+  onNewPart: (kind: DSChatKind, id: string) => void;
+  onDeleteBot: (bot: ResearchBot) => void;
+  onDeleteGroup: (group: DSGroup) => void;
+  onToggleSection: (sec: DSSection) => void;
+  onSeedResearchTeam: () => void;
+}) {
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [topicMenuOpen, setTopicMenuOpen] = useState(false);
+  const [selectedTopicId, setSelectedTopicId] = useState<string>('');
+  const [pickerPopover, setPickerPopover] = useState<{ botId: string; top: number; left: number } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{
+    kind: 'bot' | 'group';
+    id: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const lastCtxMenuRef = useRef(ctxMenu);
+  if (ctxMenu) lastCtxMenuRef.current = ctxMenu;
+  const plusRef = useRef<HTMLDivElement>(null);
+  const topicMenuRef = useRef<HTMLDivElement>(null);
+  const statusPopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const close = (e: MouseEvent) => {
+      if (plusMenuOpen && plusRef.current && !plusRef.current.contains(e.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+      if (topicMenuOpen && topicMenuRef.current && !topicMenuRef.current.contains(e.target as Node)) {
+        setTopicMenuOpen(false);
+      }
+      if (ctxMenu) setCtxMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setTopicMenuOpen(false);
+        setPlusMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [plusMenuOpen, topicMenuOpen, ctxMenu]);
+
+  useEffect(() => {
+    if (!pickerPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (statusPopoverRef.current?.contains(target) || target?.closest?.('.dsb-bot-status-btn')) {
+        return;
+      }
+      setPickerPopover(null);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [pickerPopover]);
+
+  const openBotStatusPicker = (botId: string, anchorEl: HTMLButtonElement) => {
+    if (pickerPopover?.botId === botId) {
+      setPickerPopover(null);
+      return;
+    }
+    const rect = anchorEl.getBoundingClientRect();
+    const top = Math.min(Math.max(12, window.innerHeight - 380), Math.max(12, rect.top - 52));
+    const left = Math.min(Math.max(12, window.innerWidth - 472), rect.right + 14);
+    setPickerPopover({ botId, top, left });
+  };
+
+  const activitiesByBot = useMemo<Record<string, ResearchBotActivity[]>>(() => {
+    const m: Record<string, ResearchBotActivity[]> = {};
+    for (const a of snapshot.activities ?? []) {
+      (m[a.botId] ??= []).push(a);
+    }
+    return m;
+  }, [snapshot.activities]);
+
+  const mainBot = snapshot.bots.find((b) => b.id === (snapshot.mainBotIds?.[0] ?? 'chief')) ?? snapshot.bots.find((b) => b.isMain) ?? snapshot.bots[0];
+  const groups = useMemo(() => snapshot.groups.filter((g) => !g.hidden), [snapshot.groups]);
+
+  useEffect(() => {
+    if (activeChat.kind === 'group' && groups.some((g) => g.id === activeChat.id)) {
+      setSelectedTopicId(activeChat.id);
+      return;
+    }
+    if (activeChat.kind === 'bot') {
+      const { groupId } = parseScopedBotChatId(activeChat.id);
+      if (groupId && groups.some((g) => g.id === groupId)) {
+        setSelectedTopicId(groupId);
+        return;
+      }
+    }
+    if (!selectedTopicId || !groups.some((g) => g.id === selectedTopicId)) {
+      const preferred = groups.find((g) => isDSResearchGroup(g, botsById)) ?? groups[0];
+      if (preferred) setSelectedTopicId(preferred.id);
+    }
+  }, [activeChat.kind, activeChat.id, groups, selectedTopicId, botsById]);
+
+  const currentTopic = useMemo<DSGroup | null>(() => {
+    if (groups.length === 0) return null;
+    return groups.find((g) => g.id === selectedTopicId) ?? groups[0] ?? null;
+  }, [groups, selectedTopicId]);
+
+  const topicMembers = useMemo<ResearchBot[]>(() => {
+    if (!currentTopic) {
+      return snapshot.bots.filter((b) => !b.hidden);
+    }
+    const orderedIds = Array.from(
+      new Set([
+        ...(currentTopic.adminBotId ? [currentTopic.adminBotId] : []),
+        ...(currentTopic.members ?? []),
+      ]),
+    );
+    return orderedIds
+      .map((id) => botsById[id])
+      .filter((b): b is ResearchBot => Boolean(b && !b.hidden));
+  }, [currentTopic, botsById, snapshot.bots]);
+
+  const stageLabelForGroup = (g: DSGroup): string => {
+    if (!isDSResearchGroup(g, botsById)) return `${g.members.length} 成员`;
+    switch (g.pipelineStage) {
+      case 'topic_scoping':
+        return '1/5 立项';
+      case 'literature_survey':
+        return '2/5 文献';
+      case 'experiment_plan':
+      case 'experiment_exec':
+        return '3/5 实验';
+      case 'result_synthesis':
+        return '4/5 汇总';
+      case 'manuscript_draft':
+        return '5/5 初稿';
+      case 'completed':
+        return '已完成';
+      default:
+        return '1/5 立项';
+    }
+  };
+
+  const activeSkillCount = (snapshot.installedSkills ?? []).filter((sk) => sk.enabled).length;
+
+  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || railMode) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = width;
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(210, Math.min(360, startW + (ev.clientX - startX)));
+      onResizeWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const renderGroupRow = (g: DSGroup) => {
+    const selected = activeChat.kind === 'group' && activeChat.id === g.id;
+    const unread = Boolean(unreadByKey[`group:${g.id}`]);
+    const workingMember = (snapshot.activities ?? []).find(
+      (a) => a.roomId === g.id && a.state === 'work',
+    );
+    const preview =
+      workingMember && botsById[workingMember.botId]
+        ? `${botsById[workingMember.botId]!.name}: ${workingMember.doing || '工作中…'}`
+        : previewsByKey[`group:${g.id}`] || g.notice || `${g.members.length} 位成员`;
+    const isRes = isDSResearchGroup(g, botsById);
+    const stageBadge = (() => {
+      if (!isRes) return '';
+      switch (g.pipelineStage) {
+        case 'topic_scoping':
+          return '1/5';
+        case 'literature_survey':
+          return '2/5';
+        case 'experiment_plan':
+        case 'experiment_exec':
+          return '3/5';
+        case 'result_synthesis':
+          return '4/5';
+        case 'manuscript_draft':
+          return '5/5';
+        case 'completed':
+          return '✓';
+        default:
+          return '1/5';
+      }
+    })();
+
+    return (
+      <button
+        key={g.id}
+        type="button"
+        className="bt-row dsb-topic-group-row"
+        aria-current={selected ? 'page' : undefined}
+        title={railMode ? g.name : undefined}
+        onClick={() => onSelectChat('group', g.id)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setCtxMenu({ kind: 'group', id: g.id, x: e.clientX, y: e.clientY });
+        }}
+      >
+        <RoomCluster group={g} botsById={botsById} size={railMode ? 42 : 36} />
+        {!railMode && (
+          <span className="bt-row-body">
+            <span className="bt-row-name">
+              <span className="bt-row-title">{g.name}</span>
+              <span className="dsb-group-pill-tag">群聊</span>
+              {stageBadge && <span className="dsb-stage-mini-badge">{stageBadge}</span>}
+              {workingMember && <LabThinkingOrb state="working" size={20} />}
+              {g.pinned && <span className="bt-pin-dot" title="已置顶" />}
+            </span>
+            <span className="bt-row-preview">{preview}</span>
+          </span>
+        )}
+        {unread && !selected ? <span className={railMode ? 'bt-dot' : 'bt-unread'} /> : null}
+      </button>
+    );
+  };
+
+  const renderBotRow = (b: ResearchBot) => {
+    const memberChatId = scopedBotChatId(currentTopic?.id, b.id);
+    const selected = activeChat.kind === 'bot' && activeChat.id === memberChatId;
+    const unread = Boolean(unreadByKey[`bot:${memberChatId}`]);
+    const botActs = activitiesByBot[b.id] ?? [];
+    const scopedActs = currentTopic
+      ? botActs.filter((a) => a.roomId === currentTopic.id || a.chatId === memberChatId)
+      : botActs;
+    const anyWorking = scopedActs.find((a) => a.state === 'work');
+    const anyAsk = scopedActs.find((a) => a.state === 'ask');
+    const botWorks = (snapshot.works ?? []).filter(
+      (w) => w.botId === b.id && (currentTopic ? w.roomId === currentTopic.id : !w.roomId),
+    );
+    const activeWork = botWorks.find((w) => w.status === 'working' || w.status === 'queued' || w.status === 'paused');
+    const latestWork = activeWork ?? botWorks[0];
+    const markState = anyWorking || activeWork?.status === 'working' ? 'work' : anyAsk || activeWork?.status === 'paused' ? 'alert' : 'idle';
+
+    const progressState: 'working' | 'paused' | 'done' | 'idle' =
+      markState === 'work'
+        ? 'working'
+        : markState === 'alert'
+          ? 'paused'
+          : latestWork?.status === 'done'
+            ? 'done'
+            : 'idle';
+
+    const progressLabel =
+      progressState === 'working'
+        ? '工作中'
+        : progressState === 'paused'
+          ? '待确认'
+          : progressState === 'done'
+            ? '已完成'
+            : '待命';
+
+    const preview =
+      anyWorking
+        ? anyWorking.doing || activeWork?.goal || '工作中…'
+        : activeWork?.status === 'paused'
+          ? activeWork.goal || '等待确认…'
+          : previewsByKey[`bot:${memberChatId}`] || latestWork?.goal || b.instructions || b.role || '点击单独对话修正方向';
+
+    const statusVal: StatusValue = resolveBotStatus(b);
+    const statusMeta = BOT_STATUS_META[statusVal];
+    const isStatusOpen = pickerPopover?.botId === b.id;
+    const effectiveUnread = unread && !selected && statusVal !== 'dnd';
+
+    return (
+      <div key={b.id} className={`dsb-bot-row-wrap ${railMode ? 'is-rail' : ''}`}>
+        <button
+          type="button"
+          className={`bt-row dsb-member-row is-${progressState}`}
+          aria-current={selected ? 'page' : undefined}
+          title={railMode ? `${b.name} (${progressLabel})` : undefined}
+          onClick={() => onSelectChat('bot', memberChatId)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setCtxMenu({ kind: 'bot', id: b.id, x: e.clientX, y: e.clientY });
+          }}
+        >
+          <BotMark bot={b} size={railMode ? 42 : 36} state={markState} main={b.isMain} />
+          {!railMode && (
+            <span className="bt-row-body">
+              <span className="bt-row-name">
+                <span className="bt-row-title">{b.name}</span>
+                {b.id === 'runner' ? (
+                  <span className="dsb-zero-tok-badge" title="强制零 Token 本地命令执行器">0-TOK</span>
+                ) : b.role ? (
+                  <span className="bt-tag">{b.role}</span>
+                ) : null}
+                <span className={`dsb-member-state-pill is-${progressState}`}>
+                  {progressState === 'working' && <LabThinkingOrb state="working" size={20} />}
+                  <span>{progressLabel}</span>
+                </span>
+              </span>
+              <span className="bt-row-preview">{preview}</span>
+              {progressState === 'working' && (
+                <span className="dsb-member-progress-track" aria-hidden="true">
+                  <span className="dsb-member-progress-bar" />
+                </span>
+              )}
+            </span>
+          )}
+          {effectiveUnread ? <span className={railMode ? 'bt-dot' : 'bt-unread'} /> : null}
+        </button>
+        <button
+          type="button"
+          className={`dsb-bot-status-btn ${railMode ? 'is-rail-pos' : 'is-row-pos'} ${isStatusOpen ? 'is-open' : ''}`}
+          aria-label={`${b.name} 状态：${statusMeta.label}`}
+          aria-expanded={isStatusOpen}
+          aria-haspopup="dialog"
+          title={`${b.name} · ${statusMeta.desc}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            openBotStatusPicker(b.id, e.currentTarget);
+          }}
+        >
+          <span className="dsb-bot-status-dot" style={{ background: statusMeta.color }} />
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <aside
+      className={`dsb-leftcol ${railMode ? 'is-rail' : ''}`}
+      style={{ width: railMode ? '72px' : `${width}px` }}
+    >
+      <div className="bt-side">
+        {/* Top Brand + Controls */}
+        {railMode ? (
+          <div className="bt-rail-top">
+            <button type="button" className="bt-round" onClick={onToggleRail} title="展开侧栏" aria-label="展开侧栏">
+              ◧
+            </button>
+            {currentTopic ? (
+              <button
+                type="button"
+                className="bt-row"
+                aria-current={activeChat.kind === 'group' && activeChat.id === currentTopic.id ? 'page' : undefined}
+                onClick={() => onSelectChat('group', currentTopic.id)}
+                title={currentTopic.name}
+              >
+                <RoomCluster group={currentTopic} botsById={botsById} size={40} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="bt-round"
+                onClick={onOpenCreateGroup}
+                title="新建课题群"
+                aria-label="新建课题群"
+              >
+                +
+              </button>
+            )}
+            <span className="bt-rail-sep" />
+          </div>
+        ) : (
+          <div className="bt-side-top">
+            <span
+              className="bt-brand"
+              onClick={() => (currentTopic ? onSelectChat('group', currentTopic.id) : mainBot && onSelectChat('bot', mainBot.id))}
+            >
+              <span className="bt-brand-whale">
+                <ReadXBrandIcon size={20} />
+              </span>
+              <span>ReadX Lab</span>
+            </span>
+            <button
+              type="button"
+              className="bt-round"
+              onClick={onOpenSearch}
+              title="搜索对话与设置 (Ctrl+K)"
+              aria-label="搜索"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="m10.5 10.5 3 3" strokeLinecap="round" />
+              </svg>
+            </button>
+            <div ref={plusRef} className="dsb-plus-anchor">
+              <button
+                type="button"
+                className="bt-round"
+                onClick={() => setPlusMenuOpen((v) => !v)}
+                title="新建 Bot 或群聊"
+                aria-label="新建"
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                  <path d="M8 3v10M3 8h10" strokeLinecap="round" />
+                </svg>
+              </button>
+              <DropdownPresence open={plusMenuOpen}>
+                {(menuState) => (
+                  <div className="bt-menu dsb-plus-menu" role="menu" data-dropdown-state={menuState}>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenCreateBot();
+                      }}
+                    >
+                      <span>创建新 Bot</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onOpenCreateGroup();
+                      }}
+                    >
+                      <span>新建课题群（锁定课题·算力·路径）</span>
+                    </button>
+                    <div className="bt-menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        onSeedResearchTeam();
+                      }}
+                    >
+                      <span>一键生成科研实验团队</span>
+                    </button>
+                  </div>
+                )}
+              </DropdownPresence>
+            </div>
+            <button
+              type="button"
+              className="bt-round"
+              onClick={onToggleRail}
+              title="收起为图标栏"
+              aria-label="收起侧栏"
+            >
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                <path d="M6 2.5v11" />
+              </svg>
+            </button>
+          </div>
+        )}
+
+        {/* LeiBox Bouncy Topic Switcher (Non-Glass Solid White) */}
+        {!railMode && (() => {
+          const isTopicWorking = Boolean(
+            currentTopic && (snapshot.activities ?? []).some((a) => a.roomId === currentTopic.id && a.state === 'work'),
+          );
+          const stackedAvatars = topicMembers.slice(0, 3);
+          return (
+            <div ref={topicMenuRef} className={`dsb-topic-switcher ${topicMenuOpen ? 'is-open' : ''}`}>
+              <LabBorderBeam active={isTopicWorking} size="sm" borderRadius={16}>
+                <button
+                  type="button"
+                  className="dsb-topic-trigger"
+                  aria-expanded={topicMenuOpen}
+                  aria-haspopup="listbox"
+                  onClick={() => {
+                    if (groups.length === 0) {
+                      onOpenCreateGroup();
+                    } else {
+                      setTopicMenuOpen((v) => !v);
+                    }
+                  }}
+                >
+                  <span className="dsb-topic-stack" aria-hidden="true">
+                    {stackedAvatars.length > 0 ? (
+                      stackedAvatars.map((m, idx) => (
+                        <span
+                          key={m.id}
+                          className="dsb-topic-av"
+                          style={{ zIndex: stackedAvatars.length - idx }}
+                        >
+                          <BotMark
+                            bot={m}
+                            size={24}
+                            badge={false}
+                            state={(activitiesByBot[m.id] ?? []).some((a) => a.state === 'work') ? 'work' : 'idle'}
+                          />
+                        </span>
+                      ))
+                    ) : (
+                      <span className="dsb-topic-av-empty">+</span>
+                    )}
+                  </span>
+
+                  <span className="dsb-topic-meta">
+                    <span className="dsb-topic-title">
+                      {currentTopic ? currentTopic.name : '新建研究课题'}
+                    </span>
+                    <span className="dsb-topic-badges">
+                      {currentTopic ? (
+                        <>
+                          <span className="dsb-topic-stage-chip">{stageLabelForGroup(currentTopic)}</span>
+                          <span className="dsb-topic-count-chip">{topicMembers.length} 成员</span>
+                        </>
+                      ) : (
+                        <span className="dsb-topic-stage-chip">点击立项</span>
+                      )}
+                    </span>
+                  </span>
+
+                  <span className={`dsb-topic-chev ${topicMenuOpen ? 'is-open' : ''}`} aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7">
+                      <path d="M4.5 6.5 8 10l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </span>
+                </button>
+              </LabBorderBeam>
+
+              {topicMenuOpen && (
+                <div className="dsb-topic-menu" role="listbox" aria-label="切换课题">
+                  <div className="dsb-topic-menu-list">
+                    {groups.map((g, idx) => {
+                      const isCur = currentTopic?.id === g.id;
+                      const gWorking = (snapshot.activities ?? []).some(
+                        (a) => a.roomId === g.id && a.state === 'work',
+                      );
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isCur}
+                          className={`dsb-topic-opt ${isCur ? 'is-current' : ''}`}
+                          style={{ animationDelay: `${Math.min(idx, 6) * 28}ms` }}
+                          onClick={() => {
+                            setSelectedTopicId(g.id);
+                            setTopicMenuOpen(false);
+                            onSelectChat('group', g.id);
+                          }}
+                        >
+                          <RoomCluster group={g} botsById={botsById} size={26} />
+                          <span className="dsb-topic-opt-body">
+                            <span className="dsb-topic-opt-name">{g.name}</span>
+                            <span className="dsb-topic-opt-meta">
+                              <span>{stageLabelForGroup(g)}</span>
+                              <span>·</span>
+                              <span>{g.members.length} 成员</span>
+                            </span>
+                          </span>
+                          {gWorking ? (
+                            <LabThinkingOrb state="working" size={20} />
+                          ) : isCur ? (
+                            <span className="dsb-topic-opt-check" aria-hidden="true">✓</span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="dsb-topic-menu-foot">
+                    <button
+                      type="button"
+                      className="dsb-topic-create-btn"
+                      onClick={() => {
+                        setTopicMenuOpen(false);
+                        onOpenCreateGroup();
+                      }}
+                    >
+                      <span>+ 新建课题群</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Scrollable Roster: Row 1 = Current Topic Group Chat, Rows 2..N = Group Members */}
+        <div className="bt-list" role="region" aria-label="课题群聊与成员列表">
+          {currentTopic && renderGroupRow(currentTopic)}
+          {!railMode && currentTopic && topicMembers.length > 0 && (
+            <div className="dsb-roster-divider">
+              <span>课题成员</span>
+              <span>{topicMembers.length}</span>
+            </div>
+          )}
+          {topicMembers.map(renderBotRow)}
+
+          {!railMode && !currentTopic && topicMembers.length === 0 && (
+            <div className="dsb-side-empty">
+              <button type="button" className="bt-soft bt-soft-sm" onClick={onSeedResearchTeam}>
+                + 一键配置科研团队
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Footer: ReadX Settings & Research Skills */}
+        <div className={`bt-leftcol-foot ${railMode ? 'bt-leftcol-foot-rail' : ''}`}>
+          <button
+            type="button"
+            className="bt-account"
+            onClick={() => onOpenSettings('overview')}
+            title="ReadX Lab 设置总控台"
+            aria-label="ReadX Lab 设置"
+          >
+            <ReadXBrandIcon size={22} />
+          </button>
+          {!railMode && (
+            <button
+              type="button"
+              className="bt-plugins-btn"
+              onClick={() => onOpenSettings('skills')}
+              title="管理科研 Skill"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" aria-hidden="true">
+                <path d="M6 2.5h4M7 2.5v3.1l-3.4 6a1.3 1.3 0 0 0 1.14 1.9h6.52a1.3 1.3 0 0 0 1.14-1.9L9 5.6V2.5" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M5.2 9.5h5.6" strokeLinecap="round" />
+              </svg>
+              <span>科研 Skill</span>
+              <span className="dsb-skill-badge">{activeSkillCount}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!railMode && (
+        <LabElasticResizer
+          onPointerDown={startResize}
+          onDoubleClick={() => onResizeWidth(264)}
+        />
+      )}
+
+      {pickerPopover && botsById[pickerPopover.botId] && (
+        <div
+          ref={statusPopoverRef}
+          className="dsb-sidebar-status-popover"
+          style={{ top: `${pickerPopover.top}px`, left: `${pickerPopover.left}px` }}
+          role="dialog"
+          aria-label={`${botsById[pickerPopover.botId]!.name} 头像状态选择器`}
+        >
+          <BotStatusPopoverContent
+            bot={botsById[pickerPopover.botId]!}
+            status={resolveBotStatus(botsById[pickerPopover.botId])}
+            onStatusChange={(next) => onChangeBotStatus(pickerPopover.botId, next)}
+          />
+        </div>
+      )}
+
+      {/* Context Menu */}
+      <DropdownPresence open={Boolean(ctxMenu)}>
+        {(menuState) => {
+          const activeCtx = ctxMenu ?? lastCtxMenuRef.current;
+          if (!activeCtx) return null;
+          return (
+            <div
+              className="bt-menu dsb-ctx-menu"
+              data-dropdown-state={menuState}
+              style={{ left: `${activeCtx.x}px`, top: `${activeCtx.y}px`, position: 'fixed', zIndex: 90 }}
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              {activeCtx.kind === 'bot' && botsById[activeCtx.id] && (() => {
+                const b = botsById[activeCtx.id]!;
+                return (
+                  <>
+                    <button type="button" onClick={() => { onTogglePinBot(b); setCtxMenu(null); }}>
+                      {b.pinned ? '取消置顶' : '置顶'}
+                    </button>
+                    <button type="button" onClick={() => { onNewPart('bot', b.id); setCtxMenu(null); }}>
+                      开启新段 (/new-part)
+                    </button>
+                    <button type="button" onClick={() => { onOpenSettings('bots', b.id); setCtxMenu(null); }}>
+                      编辑设置
+                    </button>
+                    {!b.isMain && (
+                      <>
+                        <div className="bt-menu-sep" />
+                        <button type="button" className="is-danger" onClick={() => { onDeleteBot(b); setCtxMenu(null); }}>
+                          删除 Bot
+                        </button>
+                      </>
+                    )}
+                  </>
+                );
+              })()}
+              {activeCtx.kind === 'group' && snapshot.groups.find((g) => g.id === activeCtx.id) && (() => {
+                const g = snapshot.groups.find((x) => x.id === activeCtx.id)!;
+                return (
+                  <>
+                    <button type="button" onClick={() => { onTogglePinGroup(g); setCtxMenu(null); }}>
+                      {g.pinned ? '取消置顶' : '置顶'}
+                    </button>
+                    <button type="button" onClick={() => { onNewPart('group', g.id); setCtxMenu(null); }}>
+                      开启新段 (/new-part)
+                    </button>
+                    <button type="button" onClick={() => { onOpenSettings('groups', g.id); setCtxMenu(null); }}>
+                      群聊设置
+                    </button>
+                    <div className="bt-menu-sep" />
+                    <button type="button" className="is-danger" onClick={() => { onDeleteGroup(g); setCtxMenu(null); }}>
+                      删除群聊
+                    </button>
+                  </>
+                );
+              })()}
+            </div>
+          );
+        }}
+      </DropdownPresence>
+    </aside>
+  );
+}

@@ -72,6 +72,11 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 		_ = handle.Close()
 		return nil, err
 	}
+	// dsbot → researchbot：老库表仍是 dsbot_*，这里幂等重命名保住历史数据。
+	if err := RenameLegacyResearchBotTables(ctx, handle); err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
 	return handle, nil
 }
 

@@ -20,7 +20,7 @@ import (
 	"cbctv2/server/internal/booksources"
 	"cbctv2/server/internal/config"
 	"cbctv2/server/internal/db"
-	"cbctv2/server/internal/dsbot"
+	"cbctv2/server/internal/researchbot"
 	"cbctv2/server/internal/harness"
 	"cbctv2/server/internal/legacy"
 	"cbctv2/server/internal/tasks"
@@ -41,8 +41,8 @@ type Server struct {
 	bookSources         *booksources.Registry
 	harnessOnce         sync.Once
 	harnessEngine       *harness.Engine
-	dsbotOnce           sync.Once
-	dsbot               *dsbot.Engine
+	researchbotOnce           sync.Once
+	researchbot               *researchbot.Engine
 	zLibrary            *booksources.ZLibrary
 	downloadPublication func(context.Context, string, int64, func(int64, int64)) ([]byte, string, error)
 	settingsMu          sync.Mutex
@@ -66,8 +66,8 @@ type Server struct {
 	companion           *lanCompanionState
 	workBuddyLoginMu    sync.Mutex
 	workBuddyLogin      workBuddyLoginStatus
-	dsbotModelsMu       sync.Mutex
-	dsbotModelsCache    map[string][]string
+	researchbotModelsMu       sync.Mutex
+	researchbotModelsCache    map[string][]string
 	// Paper memory and visual preparation are shared across five concurrent
 	// section requests. Keyed locks prevent duplicate preparation per document.
 	paperMemoryLocks keyedLockTable
@@ -324,72 +324,72 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /v1/idea-canvas", withAuth(s.handleIdeaCanvasPut))
 	// 本机算力探测（供 ReadX Lab 科研课题群使用）
 	mux.Handle("GET /v1/autoresearch/hardware", withAuth(s.handleAutoResearchHardware))
-	// ReadX Lab（dsbot）统一科研与多 Bot 协作工作台
-	mux.Handle("GET /v1/dsbot/state", withAuth(s.handleDSBotState))
-	mux.Handle("GET /v1/dsbot/events", withAuth(s.handleDSBotEvents))
-	mux.Handle("GET /v1/dsbot/bots", withAuth(s.handleDSBotBots))
-	mux.Handle("POST /v1/dsbot/bots", withAuth(s.handleDSBotBots))
-	mux.Handle("PATCH /v1/dsbot/bots/{id}", withAuth(s.handleDSBotBotItem))
-	mux.Handle("DELETE /v1/dsbot/bots/{id}", withAuth(s.handleDSBotBotItem))
-	mux.Handle("POST /v1/dsbot/bots/{id}/stop", withAuth(s.handleDSBotStopBot))
-	mux.Handle("POST /v1/dsbot/groups", withAuth(s.handleDSBotGroups))
-	mux.Handle("POST /v1/dsbot/groups/preflight", withAuth(s.handleDSBotGroupPreflight))
-	mux.Handle("GET /v1/dsbot/compute-nodes", withAuth(s.handleDSBotComputeNodes))
-	mux.Handle("POST /v1/dsbot/compute-nodes", withAuth(s.handleDSBotComputeNodes))
-	mux.Handle("DELETE /v1/dsbot/compute-nodes/{id}", withAuth(s.handleDSBotComputeNodeDelete))
-	mux.Handle("POST /v1/dsbot/compute-nodes/{id}/probe", withAuth(s.handleDSBotComputeNodeProbe))
-	mux.Handle("PATCH /v1/dsbot/groups/{id}", withAuth(s.handleDSBotGroupItem))
-	mux.Handle("DELETE /v1/dsbot/groups/{id}", withAuth(s.handleDSBotGroupItem))
-	mux.Handle("POST /v1/dsbot/groups/{id}/todos", withAuth(s.handleDSBotGroupTodos))
-	mux.Handle("POST /v1/dsbot/groups/{id}/goal", withAuth(s.handleDSBotGroupGoal))
-	mux.Handle("GET /v1/dsbot/groups/{id}/worktrees", withAuth(s.handleDSBotGroupWorktrees))
-	mux.Handle("GET /v1/dsbot/groups/{id}/diff", withAuth(s.handleDSBotGroupDiff))
-	mux.Handle("GET /v1/dsbot/groups/{id}/artifact", withAuth(s.handleDSBotGroupArtifact))
-	mux.Handle("GET /v1/dsbot/groups/{id}/runs", withAuth(s.handleDSBotGroupRuns))
-	mux.Handle("GET /v1/dsbot/groups/{id}/manuscript", withAuth(s.handleDSBotGroupManuscript))
-	mux.Handle("POST /v1/dsbot/groups/{id}/pipeline", withAuth(s.handleDSBotGroupPipeline))
-	mux.Handle("POST /v1/dsbot/groups/{id}/manuscript/import-latex", withAuth(s.handleDSBotGroupManuscriptImportLatex))
-	mux.Handle("POST /v1/dsbot/sections", withAuth(s.handleDSBotSections))
-	mux.Handle("PATCH /v1/dsbot/sections/{id}", withAuth(s.handleDSBotSections))
-	mux.Handle("DELETE /v1/dsbot/sections/{id}", withAuth(s.handleDSBotSectionDelete))
-	mux.Handle("GET /v1/dsbot/messages", withAuth(s.handleDSBotMessages))
-	mux.Handle("POST /v1/dsbot/messages", withAuth(s.handleDSBotMessages))
-	mux.Handle("GET /v1/dsbot/messages/search", withAuth(s.handleDSBotSearchMessages))
-	mux.Handle("POST /v1/dsbot/messages/{id}/reaction", withAuth(s.handleDSBotReaction))
-	mux.Handle("POST /v1/dsbot/messages/{id}/widgets/{widgetId}", withAuth(s.handleDSBotAnswerWidget))
-	mux.Handle("POST /v1/dsbot/parts/new", withAuth(s.handleDSBotNewPart))
-	mux.Handle("POST /v1/dsbot/works", withAuth(s.handleDSBotCreateWork))
-	mux.Handle("POST /v1/dsbot/works/{workId}/action", withAuth(s.handleDSBotWorkAction))
-	mux.Handle("GET /v1/dsbot/providers", withAuth(s.handleDSBotProviders))
-	mux.Handle("POST /v1/dsbot/providers", withAuth(s.handleDSBotProviders))
-	mux.Handle("POST /v1/dsbot/providers/models", withAuth(s.handleDSBotProvidersModels))
-	mux.Handle("POST /v1/dsbot/providers/sync-global", withAuth(s.handleDSBotProvidersSyncGlobal))
-	mux.Handle("DELETE /v1/dsbot/providers/{id}", withAuth(s.handleDSBotProviderDelete))
-	mux.Handle("POST /v1/dsbot/providers/test", withAuth(s.handleDSBotProviderTest))
-	mux.Handle("GET /v1/dsbot/memories", withAuth(s.handleDSBotMemories))
-	mux.Handle("PUT /v1/dsbot/memories", withAuth(s.handleDSBotMemories))
-	mux.Handle("PATCH /v1/dsbot/memories/{id}", withAuth(s.handleDSBotMemoryEntry))
-	mux.Handle("POST /v1/dsbot/memories/snapshots/{id}/restore", withAuth(s.handleDSBotMemoryRestore))
-	mux.Handle("POST /v1/dsbot/schedules", withAuth(s.handleDSBotSchedules))
-	mux.Handle("DELETE /v1/dsbot/schedules/{id}", withAuth(s.handleDSBotScheduleDelete))
-	mux.Handle("POST /v1/dsbot/secrets", withAuth(s.handleDSBotSecrets))
-	mux.Handle("DELETE /v1/dsbot/secrets/{name}", withAuth(s.handleDSBotSecretDelete))
-	mux.Handle("GET /v1/dsbot/usage", withAuth(s.handleDSBotUsage))
-	mux.Handle("PUT /v1/dsbot/prefs", withAuth(s.handleDSBotPrefs))
-	mux.Handle("GET /v1/dsbot/files", withAuth(s.handleDSBotFiles))
-	mux.Handle("GET /v1/dsbot/files/read", withAuth(s.handleDSBotFiles))
-	mux.Handle("POST /v1/dsbot/files/write", withAuth(s.handleDSBotFilesWrite))
-	mux.Handle("POST /v1/dsbot/files/mkdir", withAuth(s.handleDSBotFilesMkdir))
-	mux.Handle("POST /v1/dsbot/files/rename", withAuth(s.handleDSBotFilesRename))
-	mux.Handle("POST /v1/dsbot/files/delete", withAuth(s.handleDSBotFilesDelete))
-	mux.Handle("GET /v1/dsbot/skills", withAuth(s.handleDSBotSkillsList))
-	mux.Handle("GET /v1/dsbot/skills/read", withAuth(s.handleDSBotSkillsRead))
-	mux.Handle("POST /v1/dsbot/skills/install", withAuth(s.handleDSBotSkillsInstall))
-	mux.Handle("POST /v1/dsbot/skills/toggle", withAuth(s.handleDSBotSkillsToggle))
-	mux.Handle("POST /v1/dsbot/skills/assign", withAuth(s.handleDSBotSkillsAssign))
-	mux.Handle("POST /v1/dsbot/skills/auto-assign", withAuth(s.handleDSBotSkillsAutoAssign))
-	mux.Handle("POST /v1/dsbot/skills/uninstall", withAuth(s.handleDSBotSkillsUninstall))
-	mux.Handle("POST /v1/dsbot/presets/research-team", withAuth(s.handleDSBotSeedResearchTeam))
+	// ReadX Lab（researchbot）统一科研与多 Bot 协作工作台
+	mux.Handle("GET /v1/researchbot/state", withAuth(s.handleResearchBotState))
+	mux.Handle("GET /v1/researchbot/events", withAuth(s.handleResearchBotEvents))
+	mux.Handle("GET /v1/researchbot/bots", withAuth(s.handleResearchBotBots))
+	mux.Handle("POST /v1/researchbot/bots", withAuth(s.handleResearchBotBots))
+	mux.Handle("PATCH /v1/researchbot/bots/{id}", withAuth(s.handleResearchBotBotItem))
+	mux.Handle("DELETE /v1/researchbot/bots/{id}", withAuth(s.handleResearchBotBotItem))
+	mux.Handle("POST /v1/researchbot/bots/{id}/stop", withAuth(s.handleResearchBotStopBot))
+	mux.Handle("POST /v1/researchbot/groups", withAuth(s.handleResearchBotGroups))
+	mux.Handle("POST /v1/researchbot/groups/preflight", withAuth(s.handleResearchBotGroupPreflight))
+	mux.Handle("GET /v1/researchbot/compute-nodes", withAuth(s.handleResearchBotComputeNodes))
+	mux.Handle("POST /v1/researchbot/compute-nodes", withAuth(s.handleResearchBotComputeNodes))
+	mux.Handle("DELETE /v1/researchbot/compute-nodes/{id}", withAuth(s.handleResearchBotComputeNodeDelete))
+	mux.Handle("POST /v1/researchbot/compute-nodes/{id}/probe", withAuth(s.handleResearchBotComputeNodeProbe))
+	mux.Handle("PATCH /v1/researchbot/groups/{id}", withAuth(s.handleResearchBotGroupItem))
+	mux.Handle("DELETE /v1/researchbot/groups/{id}", withAuth(s.handleResearchBotGroupItem))
+	mux.Handle("POST /v1/researchbot/groups/{id}/todos", withAuth(s.handleResearchBotGroupTodos))
+	mux.Handle("POST /v1/researchbot/groups/{id}/goal", withAuth(s.handleResearchBotGroupGoal))
+	mux.Handle("GET /v1/researchbot/groups/{id}/worktrees", withAuth(s.handleResearchBotGroupWorktrees))
+	mux.Handle("GET /v1/researchbot/groups/{id}/diff", withAuth(s.handleResearchBotGroupDiff))
+	mux.Handle("GET /v1/researchbot/groups/{id}/artifact", withAuth(s.handleResearchBotGroupArtifact))
+	mux.Handle("GET /v1/researchbot/groups/{id}/runs", withAuth(s.handleResearchBotGroupRuns))
+	mux.Handle("GET /v1/researchbot/groups/{id}/manuscript", withAuth(s.handleResearchBotGroupManuscript))
+	mux.Handle("POST /v1/researchbot/groups/{id}/pipeline", withAuth(s.handleResearchBotGroupPipeline))
+	mux.Handle("POST /v1/researchbot/groups/{id}/manuscript/import-latex", withAuth(s.handleResearchBotGroupManuscriptImportLatex))
+	mux.Handle("POST /v1/researchbot/sections", withAuth(s.handleResearchBotSections))
+	mux.Handle("PATCH /v1/researchbot/sections/{id}", withAuth(s.handleResearchBotSections))
+	mux.Handle("DELETE /v1/researchbot/sections/{id}", withAuth(s.handleResearchBotSectionDelete))
+	mux.Handle("GET /v1/researchbot/messages", withAuth(s.handleResearchBotMessages))
+	mux.Handle("POST /v1/researchbot/messages", withAuth(s.handleResearchBotMessages))
+	mux.Handle("GET /v1/researchbot/messages/search", withAuth(s.handleResearchBotSearchMessages))
+	mux.Handle("POST /v1/researchbot/messages/{id}/reaction", withAuth(s.handleResearchBotReaction))
+	mux.Handle("POST /v1/researchbot/messages/{id}/widgets/{widgetId}", withAuth(s.handleResearchBotAnswerWidget))
+	mux.Handle("POST /v1/researchbot/parts/new", withAuth(s.handleResearchBotNewPart))
+	mux.Handle("POST /v1/researchbot/works", withAuth(s.handleResearchBotCreateWork))
+	mux.Handle("POST /v1/researchbot/works/{workId}/action", withAuth(s.handleResearchBotWorkAction))
+	mux.Handle("GET /v1/researchbot/providers", withAuth(s.handleResearchBotProviders))
+	mux.Handle("POST /v1/researchbot/providers", withAuth(s.handleResearchBotProviders))
+	mux.Handle("POST /v1/researchbot/providers/models", withAuth(s.handleResearchBotProvidersModels))
+	mux.Handle("POST /v1/researchbot/providers/sync-global", withAuth(s.handleResearchBotProvidersSyncGlobal))
+	mux.Handle("DELETE /v1/researchbot/providers/{id}", withAuth(s.handleResearchBotProviderDelete))
+	mux.Handle("POST /v1/researchbot/providers/test", withAuth(s.handleResearchBotProviderTest))
+	mux.Handle("GET /v1/researchbot/memories", withAuth(s.handleResearchBotMemories))
+	mux.Handle("PUT /v1/researchbot/memories", withAuth(s.handleResearchBotMemories))
+	mux.Handle("PATCH /v1/researchbot/memories/{id}", withAuth(s.handleResearchBotMemoryEntry))
+	mux.Handle("POST /v1/researchbot/memories/snapshots/{id}/restore", withAuth(s.handleResearchBotMemoryRestore))
+	mux.Handle("POST /v1/researchbot/schedules", withAuth(s.handleResearchBotSchedules))
+	mux.Handle("DELETE /v1/researchbot/schedules/{id}", withAuth(s.handleResearchBotScheduleDelete))
+	mux.Handle("POST /v1/researchbot/secrets", withAuth(s.handleResearchBotSecrets))
+	mux.Handle("DELETE /v1/researchbot/secrets/{name}", withAuth(s.handleResearchBotSecretDelete))
+	mux.Handle("GET /v1/researchbot/usage", withAuth(s.handleResearchBotUsage))
+	mux.Handle("PUT /v1/researchbot/prefs", withAuth(s.handleResearchBotPrefs))
+	mux.Handle("GET /v1/researchbot/files", withAuth(s.handleResearchBotFiles))
+	mux.Handle("GET /v1/researchbot/files/read", withAuth(s.handleResearchBotFiles))
+	mux.Handle("POST /v1/researchbot/files/write", withAuth(s.handleResearchBotFilesWrite))
+	mux.Handle("POST /v1/researchbot/files/mkdir", withAuth(s.handleResearchBotFilesMkdir))
+	mux.Handle("POST /v1/researchbot/files/rename", withAuth(s.handleResearchBotFilesRename))
+	mux.Handle("POST /v1/researchbot/files/delete", withAuth(s.handleResearchBotFilesDelete))
+	mux.Handle("GET /v1/researchbot/skills", withAuth(s.handleResearchBotSkillsList))
+	mux.Handle("GET /v1/researchbot/skills/read", withAuth(s.handleResearchBotSkillsRead))
+	mux.Handle("POST /v1/researchbot/skills/install", withAuth(s.handleResearchBotSkillsInstall))
+	mux.Handle("POST /v1/researchbot/skills/toggle", withAuth(s.handleResearchBotSkillsToggle))
+	mux.Handle("POST /v1/researchbot/skills/assign", withAuth(s.handleResearchBotSkillsAssign))
+	mux.Handle("POST /v1/researchbot/skills/auto-assign", withAuth(s.handleResearchBotSkillsAutoAssign))
+	mux.Handle("POST /v1/researchbot/skills/uninstall", withAuth(s.handleResearchBotSkillsUninstall))
+	mux.Handle("POST /v1/researchbot/presets/research-team", withAuth(s.handleResearchBotSeedResearchTeam))
 	mux.Handle("GET /v1/duplicates", withAuth(s.handleDuplicates))
 	mux.Handle("GET /v1/citations", withAuth(s.handleCitations))
 	mux.Handle("GET /v1/citations/preview", withAuth(s.handleCitationPreview))

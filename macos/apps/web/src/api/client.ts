@@ -2,7 +2,7 @@ import type {
   ApiFailure,
   AutoResearchHardwareProfile,
   BootstrapInfo,
-  DSBot,
+  ResearchBot,
   DSBranchCodeDiff,
   DSChatKind,
   DSComputeNode,
@@ -2477,33 +2477,33 @@ export const api = {
   labHardware: (signal?: AbortSignal) =>
     request<{ hardware: AutoResearchHardwareProfile }>('/v1/autoresearch/hardware', { signal }),
   // ---- ReadX Lab（DS-Bot 科研团队统一工作台）接口 ----
-  dsbotState: (signal?: AbortSignal) =>
-    request<DSRosterSnapshot>('/v1/dsbot/state', { signal }),
-  dsbotCreateBot: (body: Partial<DSBot> & { name: string }) =>
-    request<{ bot: DSBot }>('/v1/dsbot/bots', { method: 'POST', body }),
-  dsbotUpdateBot: (id: string, patch: Partial<DSBot>) =>
-    request<{ bot: DSBot }>(`/v1/dsbot/bots/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
-  dsbotDeleteBot: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/bots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotStopBot: (
+  researchbotState: (signal?: AbortSignal) =>
+    request<DSRosterSnapshot>('/v1/researchbot/state', { signal }),
+  researchbotCreateBot: (body: Partial<ResearchBot> & { name: string }) =>
+    request<{ bot: ResearchBot }>('/v1/researchbot/bots', { method: 'POST', body }),
+  researchbotUpdateBot: (id: string, patch: Partial<ResearchBot>) =>
+    request<{ bot: ResearchBot }>(`/v1/researchbot/bots/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
+  researchbotDeleteBot: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/bots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  researchbotStopBot: (
     id: string,
     scope?: { chatKind?: DSChatKind; chatId?: string; partId?: string; runId?: string },
   ) =>
-    request<{ ok: boolean; stopped?: number }>(`/v1/dsbot/bots/${encodeURIComponent(id)}/stop`, {
+    request<{ ok: boolean; stopped?: number }>(`/v1/researchbot/bots/${encodeURIComponent(id)}/stop`, {
       method: 'POST',
       body: scope ?? {},
     }),
-  dsbotComputeNodes: (signal?: AbortSignal) =>
-    request<{ nodes: DSComputeNode[] }>('/v1/dsbot/compute-nodes', { signal }),
-  dsbotSaveComputeNode: (body: DSComputeNodeSaveInput) =>
-    request<{ node: DSComputeNode }>('/v1/dsbot/compute-nodes', { method: 'POST', body }),
-  dsbotDeleteComputeNode: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/compute-nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotProbeComputeNode: (id: string) =>
-    request<{ node: DSComputeNode }>(`/v1/dsbot/compute-nodes/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),
-  dsbotGroupPreflight: (body: DSGroupPreflightRequest) =>
-    request<DSGroupPreflightResult>('/v1/dsbot/groups/preflight', { method: 'POST', body }),
-  dsbotCreateGroup: (body: {
+  researchbotComputeNodes: (signal?: AbortSignal) =>
+    request<{ nodes: DSComputeNode[] }>('/v1/researchbot/compute-nodes', { signal }),
+  researchbotSaveComputeNode: (body: DSComputeNodeSaveInput) =>
+    request<{ node: DSComputeNode }>('/v1/researchbot/compute-nodes', { method: 'POST', body }),
+  researchbotDeleteComputeNode: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/compute-nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  researchbotProbeComputeNode: (id: string) =>
+    request<{ node: DSComputeNode }>(`/v1/researchbot/compute-nodes/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),
+  researchbotGroupPreflight: (body: DSGroupPreflightRequest) =>
+    request<DSGroupPreflightResult>('/v1/researchbot/groups/preflight', { method: 'POST', body }),
+  researchbotCreateGroup: (body: {
     name?: string;
     notice?: string;
     mode?: 'admin' | 'everyone';
@@ -2528,42 +2528,42 @@ export const api = {
     autoPilot?: string;
     ensureResearchTeam?: boolean;
     autoStart?: boolean;
-  }) => request<{ group: DSGroup }>('/v1/dsbot/groups', { method: 'POST', body }),
-  dsbotGroupWorktrees: (id: string, signal?: AbortSignal) =>
+  }) => request<{ group: DSGroup }>('/v1/researchbot/groups', { method: 'POST', body }),
+  researchbotGroupWorktrees: (id: string, signal?: AbortSignal) =>
     request<{ groupId: string; repoPath: string; branches: DSWorktreeBranch[] }>(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/worktrees`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/worktrees`,
       { signal },
     ),
-  dsbotGroupDiff: (id: string, branch?: string, file?: string, signal?: AbortSignal) => {
+  researchbotGroupDiff: (id: string, branch?: string, file?: string, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (branch) params.set('branch', branch);
     if (file) params.set('file', file);
     const qs = params.toString();
     return request<DSBranchCodeDiff>(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/diff${qs ? `?${qs}` : ''}`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/diff${qs ? `?${qs}` : ''}`,
       { signal },
     );
   },
-  dsbotGroupArtifactBlob: async (id: string, path: string, signal?: AbortSignal): Promise<Blob> => {
+  researchbotGroupArtifactBlob: async (id: string, path: string, signal?: AbortSignal): Promise<Blob> => {
     const response = await authenticatedFetch(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/artifact?path=${encodeURIComponent(path)}`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/artifact?path=${encodeURIComponent(path)}`,
       { signal },
     );
     return response.blob();
   },
-  dsbotGroupRuns: (id: string, signal?: AbortSignal) =>
+  researchbotGroupRuns: (id: string, signal?: AbortSignal) =>
     request<{ groupId: string; runs: DSExperimentRun[]; aggregation: DSExperimentAggregation }>(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/runs`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/runs`,
       { signal },
     ),
-  dsbotGroupManuscript: (id: string, file?: string, signal?: AbortSignal) => {
+  researchbotGroupManuscript: (id: string, file?: string, signal?: AbortSignal) => {
     const qs = file ? `?file=${encodeURIComponent(file)}` : '';
     return request<DSManuscriptBundle>(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/manuscript${qs}`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/manuscript${qs}`,
       { signal },
     );
   },
-  dsbotGroupPipeline: (
+  researchbotGroupPipeline: (
     id: string,
     body: {
       action: 'set_autopilot' | 'advance_stage' | 'confirm_milestone' | 'configure' | 'post_intake_form' | 'verify_grounding' | 'aggregate';
@@ -2574,140 +2574,140 @@ export const api = {
     },
   ) =>
     request<{ message?: string; group?: DSGroup; snapshot?: DSRosterSnapshot; passed?: boolean; issues?: string[]; aggregation?: DSExperimentAggregation }>(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/pipeline`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/pipeline`,
       { method: 'POST', body },
     ),
-  dsbotGroupImportLatex: (id: string) =>
+  researchbotGroupImportLatex: (id: string) =>
     request<{ project: LatexProject; copiedFiles: number; snapshot?: DSRosterSnapshot }>(
-      `/v1/dsbot/groups/${encodeURIComponent(id)}/manuscript/import-latex`,
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/manuscript/import-latex`,
       { method: 'POST', body: {} },
     ),
-  dsbotUpdateGroup: (id: string, patch: Partial<DSGroup>) =>
-    request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
-  dsbotDeleteGroup: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotGroupTodo: (id: string, body: { action: 'add' | 'toggle' | 'remove'; text?: string; todoId?: string }) =>
-    request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}/todos`, { method: 'POST', body }),
-  dsbotGroupGoal: (id: string, body: { action: 'start' | 'pause' | 'resume' | 'complete' | 'cancel'; title?: string; objective?: string; acceptance?: string }) =>
-    request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}/goal`, { method: 'POST', body }),
-  dsbotSaveSection: (sec: Partial<DSSection> & { name: string }) =>
-    request<{ sections: DSSection[] }>('/v1/dsbot/sections', { method: 'POST', body: sec }),
-  dsbotDeleteSection: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/sections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotMessages: (chatKind: DSChatKind, chatId: string, partId = '', signal?: AbortSignal) => {
+  researchbotUpdateGroup: (id: string, patch: Partial<DSGroup>) =>
+    request<{ group: DSGroup }>(`/v1/researchbot/groups/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
+  researchbotDeleteGroup: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  researchbotGroupTodo: (id: string, body: { action: 'add' | 'toggle' | 'remove'; text?: string; todoId?: string }) =>
+    request<{ group: DSGroup }>(`/v1/researchbot/groups/${encodeURIComponent(id)}/todos`, { method: 'POST', body }),
+  researchbotGroupGoal: (id: string, body: { action: 'start' | 'pause' | 'resume' | 'complete' | 'cancel'; title?: string; objective?: string; acceptance?: string }) =>
+    request<{ group: DSGroup }>(`/v1/researchbot/groups/${encodeURIComponent(id)}/goal`, { method: 'POST', body }),
+  researchbotSaveSection: (sec: Partial<DSSection> & { name: string }) =>
+    request<{ sections: DSSection[] }>('/v1/researchbot/sections', { method: 'POST', body: sec }),
+  researchbotDeleteSection: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/sections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  researchbotMessages: (chatKind: DSChatKind, chatId: string, partId = '', signal?: AbortSignal) => {
     const qs = new URLSearchParams({ chatKind, chatId });
     if (partId) qs.set('partId', partId);
-    return request<{ messages: DSMessage[] }>(`/v1/dsbot/messages?${qs.toString()}`, { signal });
+    return request<{ messages: DSMessage[] }>(`/v1/researchbot/messages?${qs.toString()}`, { signal });
   },
-  dsbotSendMessage: (body: { chatKind: DSChatKind; chatId: string; text: string; replyToMsgId?: string; attachments?: DSMessageAttachment[]; model?: string; effort?: string; permissionPreset?: string }) =>
-    request<{ message: DSMessage }>('/v1/dsbot/messages', { method: 'POST', body }),
-  dsbotSearchMessages: (q: string, chatKind?: DSChatKind, chatId?: string, signal?: AbortSignal) => {
+  researchbotSendMessage: (body: { chatKind: DSChatKind; chatId: string; text: string; replyToMsgId?: string; attachments?: DSMessageAttachment[]; model?: string; effort?: string; permissionPreset?: string }) =>
+    request<{ message: DSMessage }>('/v1/researchbot/messages', { method: 'POST', body }),
+  researchbotSearchMessages: (q: string, chatKind?: DSChatKind, chatId?: string, signal?: AbortSignal) => {
     const qs = new URLSearchParams({ q });
     if (chatKind) qs.set('chatKind', chatKind);
     if (chatId) qs.set('chatId', chatId);
-    return request<{ messages: DSMessage[] }>(`/v1/dsbot/messages/search?${qs.toString()}`, { signal });
+    return request<{ messages: DSMessage[] }>(`/v1/researchbot/messages/search?${qs.toString()}`, { signal });
   },
-  dsbotReaction: (msgId: string, emoji: string) =>
-    request<{ message: DSMessage }>(`/v1/dsbot/messages/${encodeURIComponent(msgId)}/reaction`, { method: 'POST', body: { emoji } }),
-  dsbotAnswerWidget: (msgId: string, widgetId: string, answer: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/messages/${encodeURIComponent(msgId)}/widgets/${encodeURIComponent(widgetId)}`, { method: 'POST', body: { answer } }),
-  dsbotNewPart: (chatKind: DSChatKind, chatId: string, title = '') =>
-    request<{ message: DSMessage }>('/v1/dsbot/parts/new', { method: 'POST', body: { chatKind, chatId, title } }),
-  dsbotDispatchWork: (body: { botId: string; roomId?: string; goal: string; deliverTo?: 'user' | 'silent' }) =>
-    request<{ work: DSRosterSnapshot['works'][number]; snapshot: DSRosterSnapshot }>('/v1/dsbot/works', { method: 'POST', body }),
-  dsbotWorkAction: (workId: string, action: 'resume' | 'cancel' | 'drop_wait', waitId = '') =>
-    request<DSRosterSnapshot>(`/v1/dsbot/works/${encodeURIComponent(workId)}/action`, { method: 'POST', body: { action, waitId } }),
-  dsbotSaveProvider: (body: { id?: string; name: string; kind: string; baseUrl: string; apiKey?: string; models: DSProviderModel[]; enabled?: boolean }) =>
-    request<{ provider: DSProvider }>('/v1/dsbot/providers', { method: 'POST', body }),
-  dsbotDeleteProvider: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotTestProvider: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; model: string }) =>
-    request<{ ok: boolean; reply?: string; error?: string }>('/v1/dsbot/providers/test', { method: 'POST', body }),
-  dsbotFetchProviderModels: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; refresh?: boolean; saveModels?: boolean }) =>
-    request<{ models: string[]; modelCatalog?: import('../modelCatalog').ModelCatalogEntry[]; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/models', { method: 'POST', body }),
-  dsbotSyncReadXProviders: () =>
-    request<{ syncedCount: number; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/sync-global', { method: 'POST', body: {} }),
-  dsbotMemories: (scope: 'team' | 'group' | 'bot', ownerId = '', signal?: AbortSignal) =>
+  researchbotReaction: (msgId: string, emoji: string) =>
+    request<{ message: DSMessage }>(`/v1/researchbot/messages/${encodeURIComponent(msgId)}/reaction`, { method: 'POST', body: { emoji } }),
+  researchbotAnswerWidget: (msgId: string, widgetId: string, answer: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/messages/${encodeURIComponent(msgId)}/widgets/${encodeURIComponent(widgetId)}`, { method: 'POST', body: { answer } }),
+  researchbotNewPart: (chatKind: DSChatKind, chatId: string, title = '') =>
+    request<{ message: DSMessage }>('/v1/researchbot/parts/new', { method: 'POST', body: { chatKind, chatId, title } }),
+  researchbotDispatchWork: (body: { botId: string; roomId?: string; goal: string; deliverTo?: 'user' | 'silent' }) =>
+    request<{ work: DSRosterSnapshot['works'][number]; snapshot: DSRosterSnapshot }>('/v1/researchbot/works', { method: 'POST', body }),
+  researchbotWorkAction: (workId: string, action: 'resume' | 'cancel' | 'drop_wait', waitId = '') =>
+    request<DSRosterSnapshot>(`/v1/researchbot/works/${encodeURIComponent(workId)}/action`, { method: 'POST', body: { action, waitId } }),
+  researchbotSaveProvider: (body: { id?: string; name: string; kind: string; baseUrl: string; apiKey?: string; models: DSProviderModel[]; enabled?: boolean }) =>
+    request<{ provider: DSProvider }>('/v1/researchbot/providers', { method: 'POST', body }),
+  researchbotDeleteProvider: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  researchbotTestProvider: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; model: string }) =>
+    request<{ ok: boolean; reply?: string; error?: string }>('/v1/researchbot/providers/test', { method: 'POST', body }),
+  researchbotFetchProviderModels: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; refresh?: boolean; saveModels?: boolean }) =>
+    request<{ models: string[]; modelCatalog?: import('../modelCatalog').ModelCatalogEntry[]; snapshot: DSRosterSnapshot }>('/v1/researchbot/providers/models', { method: 'POST', body }),
+  researchbotSyncReadXProviders: () =>
+    request<{ syncedCount: number; snapshot: DSRosterSnapshot }>('/v1/researchbot/providers/sync-global', { method: 'POST', body: {} }),
+  researchbotMemories: (scope: 'team' | 'group' | 'bot', ownerId = '', signal?: AbortSignal) =>
     request<{ entries: DSMemoryEntry[]; markdown: string; snapshots: DSMemorySnapshot[] }>(
-      `/v1/dsbot/memories?scope=${encodeURIComponent(scope)}&ownerId=${encodeURIComponent(ownerId)}`,
+      `/v1/researchbot/memories?scope=${encodeURIComponent(scope)}&ownerId=${encodeURIComponent(ownerId)}`,
       { signal },
     ),
-  dsbotSaveMemories: (scope: 'team' | 'group' | 'bot', ownerId: string, markdown: string) =>
-    request<{ ok: boolean }>('/v1/dsbot/memories', { method: 'PUT', body: { scope, ownerId, markdown } }),
-  dsbotToggleMemory: (id: string, body: { enabled?: boolean; delete?: boolean }) =>
-    request<{ ok: boolean }>(`/v1/dsbot/memories/${encodeURIComponent(id)}`, { method: 'PATCH', body }),
-  dsbotRestoreMemorySnapshot: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/memories/snapshots/${encodeURIComponent(id)}/restore`, { method: 'POST', body: {} }),
-  dsbotSaveSchedule: (sc: Partial<DSSchedule> & { targetKind: 'bot' | 'group'; targetId: string; title: string; prompt: string }) =>
-    request<{ schedule: DSSchedule }>('/v1/dsbot/schedules', { method: 'POST', body: sc }),
-  dsbotDeleteSchedule: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotSaveSecret: (name: string, value: string, delivery: 'env' | 'file' = 'env') =>
-    request<{ ok: boolean }>('/v1/dsbot/secrets', { method: 'POST', body: { name, value, delivery } }),
-  dsbotDeleteSecret: (name: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/secrets/${encodeURIComponent(name)}`, { method: 'DELETE' }),
-  dsbotUsage: (days = 7, signal?: AbortSignal) =>
-    request<DSUsageSummary>(`/v1/dsbot/usage?days=${days}`, { signal }),
-  dsbotSavePrefs: (prefs: DSTeamPrefs) =>
-    request<{ prefs: DSTeamPrefs }>('/v1/dsbot/prefs', { method: 'PUT', body: prefs }),
-  dsbotListFiles: (ownerId: string, path = '.', signal?: AbortSignal) =>
+  researchbotSaveMemories: (scope: 'team' | 'group' | 'bot', ownerId: string, markdown: string) =>
+    request<{ ok: boolean }>('/v1/researchbot/memories', { method: 'PUT', body: { scope, ownerId, markdown } }),
+  researchbotToggleMemory: (id: string, body: { enabled?: boolean; delete?: boolean }) =>
+    request<{ ok: boolean }>(`/v1/researchbot/memories/${encodeURIComponent(id)}`, { method: 'PATCH', body }),
+  researchbotRestoreMemorySnapshot: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/memories/snapshots/${encodeURIComponent(id)}/restore`, { method: 'POST', body: {} }),
+  researchbotSaveSchedule: (sc: Partial<DSSchedule> & { targetKind: 'bot' | 'group'; targetId: string; title: string; prompt: string }) =>
+    request<{ schedule: DSSchedule }>('/v1/researchbot/schedules', { method: 'POST', body: sc }),
+  researchbotDeleteSchedule: (id: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  researchbotSaveSecret: (name: string, value: string, delivery: 'env' | 'file' = 'env') =>
+    request<{ ok: boolean }>('/v1/researchbot/secrets', { method: 'POST', body: { name, value, delivery } }),
+  researchbotDeleteSecret: (name: string) =>
+    request<{ ok: boolean }>(`/v1/researchbot/secrets/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  researchbotUsage: (days = 7, signal?: AbortSignal) =>
+    request<DSUsageSummary>(`/v1/researchbot/usage?days=${days}`, { signal }),
+  researchbotSavePrefs: (prefs: DSTeamPrefs) =>
+    request<{ prefs: DSTeamPrefs }>('/v1/researchbot/prefs', { method: 'PUT', body: prefs }),
+  researchbotListFiles: (ownerId: string, path = '.', signal?: AbortSignal) =>
     request<{ root: string; path: string; files: Array<{ name: string; relPath?: string; isDir: boolean; size: number }> }>(
-      `/v1/dsbot/files?ownerId=${encodeURIComponent(ownerId)}&path=${encodeURIComponent(path)}`,
+      `/v1/researchbot/files?ownerId=${encodeURIComponent(ownerId)}&path=${encodeURIComponent(path)}`,
       { signal },
     ),
-  dsbotReadFile: (ownerId: string, path: string, signal?: AbortSignal) =>
+  researchbotReadFile: (ownerId: string, path: string, signal?: AbortSignal) =>
     request<{ path: string; content: string }>(
-      `/v1/dsbot/files/read?ownerId=${encodeURIComponent(ownerId)}&path=${encodeURIComponent(path)}`,
+      `/v1/researchbot/files/read?ownerId=${encodeURIComponent(ownerId)}&path=${encodeURIComponent(path)}`,
       { signal },
     ),
-  dsbotWriteFile: (ownerId: string, path: string, content: string) =>
-    request<{ ok: boolean; path: string }>('/v1/dsbot/files/write', { method: 'POST', body: { ownerId, path, content } }),
-  dsbotMkdir: (ownerId: string, path: string) =>
-    request<{ ok: boolean; path: string }>('/v1/dsbot/files/mkdir', { method: 'POST', body: { ownerId, path } }),
-  dsbotRenameFile: (ownerId: string, from: string, to: string) =>
-    request<{ ok: boolean }>('/v1/dsbot/files/rename', { method: 'POST', body: { ownerId, from, to } }),
-  dsbotDeleteFile: (ownerId: string, path: string) =>
-    request<{ ok: boolean }>('/v1/dsbot/files/delete', { method: 'POST', body: { ownerId, path } }),
-  dsbotSeedResearchTeam: () =>
-    request<{ group: DSGroup; snapshot: DSRosterSnapshot }>('/v1/dsbot/presets/research-team', { method: 'POST', body: {} }),
-  dsbotSkills: (signal?: AbortSignal) =>
-    request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>('/v1/dsbot/skills', { signal }),
-  dsbotReadSkill: (id: string, file = 'SKILL.md', signal?: AbortSignal) =>
+  researchbotWriteFile: (ownerId: string, path: string, content: string) =>
+    request<{ ok: boolean; path: string }>('/v1/researchbot/files/write', { method: 'POST', body: { ownerId, path, content } }),
+  researchbotMkdir: (ownerId: string, path: string) =>
+    request<{ ok: boolean; path: string }>('/v1/researchbot/files/mkdir', { method: 'POST', body: { ownerId, path } }),
+  researchbotRenameFile: (ownerId: string, from: string, to: string) =>
+    request<{ ok: boolean }>('/v1/researchbot/files/rename', { method: 'POST', body: { ownerId, from, to } }),
+  researchbotDeleteFile: (ownerId: string, path: string) =>
+    request<{ ok: boolean }>('/v1/researchbot/files/delete', { method: 'POST', body: { ownerId, path } }),
+  researchbotSeedResearchTeam: () =>
+    request<{ group: DSGroup; snapshot: DSRosterSnapshot }>('/v1/researchbot/presets/research-team', { method: 'POST', body: {} }),
+  researchbotSkills: (signal?: AbortSignal) =>
+    request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>('/v1/researchbot/skills', { signal }),
+  researchbotReadSkill: (id: string, file = 'SKILL.md', signal?: AbortSignal) =>
     request<{ skill: import('@cbct/shared').DSInstalledSkill; file: string; content: string }>(
-      `/v1/dsbot/skills/read?id=${encodeURIComponent(id)}&file=${encodeURIComponent(file)}`,
+      `/v1/researchbot/skills/read?id=${encodeURIComponent(id)}&file=${encodeURIComponent(file)}`,
       { signal },
     ),
-  dsbotInstallSkillRepo: (repo: string) =>
+  researchbotInstallSkillRepo: (repo: string) =>
     request<{ pack: string; installedCount: number; skills: import('@cbct/shared').DSInstalledSkill[] }>(
-      '/v1/dsbot/skills/install',
+      '/v1/researchbot/skills/install',
       { method: 'POST', body: { repo } },
     ),
-  dsbotToggleSkill: (id: string, patch: { enabled?: boolean; pinned?: boolean }) =>
+  researchbotToggleSkill: (id: string, patch: { enabled?: boolean; pinned?: boolean }) =>
     request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>(
-      '/v1/dsbot/skills/toggle',
+      '/v1/researchbot/skills/toggle',
       { method: 'POST', body: { id, ...patch } },
     ),
-  dsbotUninstallSkillPack: (pack: string) =>
+  researchbotUninstallSkillPack: (pack: string) =>
     request<{ skills: import('@cbct/shared').DSInstalledSkill[] }>(
-      '/v1/dsbot/skills/uninstall',
+      '/v1/researchbot/skills/uninstall',
       { method: 'POST', body: { pack } },
     ),
-  dsbotAssignBotSkills: (botId: string, skillIds: string[]) =>
-    request<{ bot: DSBot; snapshot: DSRosterSnapshot }>(
-      '/v1/dsbot/skills/assign',
+  researchbotAssignBotSkills: (botId: string, skillIds: string[]) =>
+    request<{ bot: ResearchBot; snapshot: DSRosterSnapshot }>(
+      '/v1/researchbot/skills/assign',
       { method: 'POST', body: { botId, skillIds } },
     ),
-  dsbotToggleBotSkill: (botId: string, skillId: string, assigned: boolean) =>
-    request<{ bot: DSBot; snapshot: DSRosterSnapshot }>(
-      '/v1/dsbot/skills/assign',
+  researchbotToggleBotSkill: (botId: string, skillId: string, assigned: boolean) =>
+    request<{ bot: ResearchBot; snapshot: DSRosterSnapshot }>(
+      '/v1/researchbot/skills/assign',
       { method: 'POST', body: { botId, skillId, assigned } },
     ),
-  dsbotAutoAssignSkills: () =>
+  researchbotAutoAssignSkills: () =>
     request<{ assignments: Record<string, string[]>; snapshot: DSRosterSnapshot }>(
-      '/v1/dsbot/skills/auto-assign',
+      '/v1/researchbot/skills/auto-assign',
       { method: 'POST', body: {} },
     ),
-  dsbotSubscribe: async (
+  researchbotSubscribe: async (
     onEvent: (event: DSSSEEvent) => void,
     signal: AbortSignal,
     cursor?: { after?: number; boot?: string },
@@ -2719,7 +2719,7 @@ export const api = {
     if (cursor && typeof cursor.after === 'number' && cursor.after >= 0) params.set('after', String(cursor.after));
     if (cursor?.boot) params.set('boot', cursor.boot);
     const qs = params.toString();
-    const response = await processingFetch(`${apiBase}/v1/dsbot/events${qs ? `?${qs}` : ''}`, {
+    const response = await processingFetch(`${apiBase}/v1/researchbot/events${qs ? `?${qs}` : ''}`, {
       method: 'GET', headers, signal, credentials: 'omit',
     });
     if (!response.ok || !response.body) throw new ApiError(`SSE HTTP ${response.status}`, response.status);

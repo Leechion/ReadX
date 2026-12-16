@@ -74,7 +74,7 @@ func (s *Server) searchArxiv(ctx context.Context, q string, limit int) ([]schola
 	return hits, nil
 }
 
-// searchLabPapers 供 ReadX Lab（dsbot）检索 OpenAlex / Crossref / arXiv 真实文献。
+// searchLabPapers 供 ReadX Lab（researchbot）检索 OpenAlex / Crossref / arXiv 真实文献。
 func (s *Server) searchLabPapers(ctx context.Context, topic, domain string, limit int) []autoresearch.PaperCard {
 	q := strings.TrimSpace(topic)
 	if q == "" {

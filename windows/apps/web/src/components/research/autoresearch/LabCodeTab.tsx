@@ -67,7 +67,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
     setLoadingBranches(true);
     setError(null);
     api
-      .dsbotGroupWorktrees(group.id, ac.signal)
+      .researchbotGroupWorktrees(group.id, ac.signal)
       .then((res) => {
         const list = res.branches ?? [];
         setBranches(list);
@@ -98,7 +98,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
     setLoadingDiff(true);
     setError(null);
     api
-      .dsbotGroupDiff(group.id, selectedBranch || undefined, selectedFile || undefined, ac.signal)
+      .researchbotGroupDiff(group.id, selectedBranch || undefined, selectedFile || undefined, ac.signal)
       .then((res) => {
         setDiffData(res);
         if (selectedFile && res.activeFileName && res.activeFileName !== selectedFile) {

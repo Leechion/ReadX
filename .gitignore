@@ -11,9 +11,9 @@
 !/scripts/
 !/app/
 /app/*
-!/app/dsbot/
-/app/dsbot/*
-!/app/dsbot/skills/
+!/app/researchbot/
+/app/researchbot/*
+!/app/researchbot/skills/
 .tools/
 .DS_Store
 **/__pycache__/

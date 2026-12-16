@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { api, type DailyRecommendation, type DailyRecommendationRules } from '../api/client';
 import { STORAGE_KEYS } from '../lib/storage';
+import { RxSelect } from './ui/Primitives';
 
 const CACHE_KEY = STORAGE_KEYS.dailyRecommendations;
 const RULES_KEY = STORAGE_KEYS.dailyRecommendationRules;
@@ -221,9 +222,9 @@ export function DailyRecommendations({ documents, onReload, embedded = false, on
             <textarea value={draft.venues} onChange={(event) => setDraft((value) => ({ ...value, venues: event.target.value }))} rows={2} placeholder={'例如：\nCVPR\nIEEE TMI'} className="resize-y rounded-md border border-line bg-surface px-2.5 py-2 text-xs text-ink" />
           </label>
           <label className="flex items-center justify-between gap-2 text-xs text-ink-soft">检索时间范围
-            <select value={draft.years} onChange={(event) => setDraft((value) => ({ ...value, years: Number(event.target.value) }))} className="rx-field-control h-8 text-xs">
+            <RxSelect value={draft.years} onChange={(event) => setDraft((value) => ({ ...value, years: Number(event.target.value) }))} className="rx-field-control h-8 text-xs">
               {[1, 2, 3, 5].map((year) => <option key={year} value={year}>近 {year} 年</option>)}
-            </select>
+            </RxSelect>
           </label>
           <button type="button" onClick={saveRules} disabled={loading} className="rx-btn primary justify-center">保存规则并检索</button>
         </div>

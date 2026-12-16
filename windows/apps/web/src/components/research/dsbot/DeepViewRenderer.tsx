@@ -1,6 +1,10 @@
 import { useState } from 'react';
-import type { DSToolCallTrace, DSWidgetCard } from '@cbct/shared';
+import type { DSBot, DSToolCallTrace, DSWidgetCard } from '@cbct/shared';
 import { LabBorderBeam, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import { ChatConfigReceiptCard } from './autoresearch-ui/ChatConfigReceiptCard';
+import { MilestoneGateCard } from './autoresearch-ui/MilestoneGateCard';
+import { ManuscriptDeliveryCard } from './autoresearch-ui/ManuscriptDeliveryCard';
+import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 
 export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
   const [open, setOpen] = useState(false);
@@ -36,11 +40,23 @@ export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
 export function DeepViewCard({
   messageId,
   widget,
+  groupId,
+  botsById,
   onAnswer,
+  onOpenDrawerTab,
+  onOpenLatexProject,
+  onPrefillDraft,
+  onRefresh,
 }: {
   messageId: string;
   widget: DSWidgetCard;
+  groupId?: string;
+  botsById?: Record<string, DSBot>;
   onAnswer: (messageId: string, widgetId: string, answer: string) => Promise<void>;
+  onOpenDrawerTab?: (tab: DrawerTargetTab, filePath?: string) => void;
+  onOpenLatexProject?: (projectId: string) => void;
+  onPrefillDraft?: (text: string) => void;
+  onRefresh?: () => void;
 }) {
   const [customVal, setCustomVal] = useState('');
   const [busy, setBusy] = useState(false);
@@ -55,6 +71,163 @@ export function DeepViewCard({
       setBusy(false);
     }
   };
+
+  const [intakeForm, setIntakeForm] = useState(() => {
+    let init: Record<string, unknown> = {};
+    if (widget.rawJson) {
+      try {
+        init = JSON.parse(widget.rawJson) as Record<string, unknown>;
+      } catch {
+        /* ignore */
+      }
+    }
+    return {
+      goal: '',
+      papers: '',
+      repoPath: typeof init.repoPath === 'string' ? init.repoPath : '',
+      trainCmd: typeof init.trainCmd === 'string' ? init.trainCmd : '',
+      evalCmd: typeof init.evalCmd === 'string' ? init.evalCmd : '',
+      goalStage: typeof init.goalStage === 'string' && init.goalStage ? init.goalStage : 'survey_and_plan',
+    };
+  });
+
+  if (widget.kind === 'config_receipt') {
+    return (
+      <ChatConfigReceiptCard
+        widget={widget}
+        onOpenConfigDrawer={onOpenDrawerTab ? () => onOpenDrawerTab('details') : undefined}
+      />
+    );
+  }
+
+  if (widget.kind === 'milestone_gate') {
+    return (
+      <MilestoneGateCard
+        messageId={messageId}
+        widget={widget}
+        botsById={botsById ?? {}}
+        onAnswer={onAnswer}
+        onRequestRevise={onPrefillDraft}
+      />
+    );
+  }
+
+  if (widget.kind === 'manuscript_delivery' && groupId) {
+    return (
+      <ManuscriptDeliveryCard
+        groupId={groupId}
+        widget={widget}
+        onOpenManuscriptTab={onOpenDrawerTab ? (fp) => onOpenDrawerTab('manuscript', fp) : undefined}
+        onOpenLatexProject={onOpenLatexProject}
+        onRefresh={onRefresh}
+      />
+    );
+  }
+
+  if (widget.kind === 'ask_user' && widget.viewType === 'form') {
+    const settled = widget.status !== 'pending';
+    const submitIntake = async () => {
+      if (!intakeForm.goal.trim() || busy) return;
+      await submit(JSON.stringify(intakeForm));
+    };
+    return (
+      <LabBorderBeam active={!settled} size="sm" colorVariant="forest" borderRadius={14}>
+        <div className={`bt-q ${settled ? 'is-settled' : 'is-pending'}`}>
+          <div className="bt-q-head">
+            {settled ? (
+              <span className="bt-q-dot is-done" />
+            ) : (
+              <LabThinkingOrb state="listening" size={20} color="#10b981" />
+            )}
+            <span className="bt-q-title">{widget.title || '立项访谈'}</span>
+            <span className="bt-tag">{settled ? '已确认' : '待确认'}</span>
+          </div>
+          {widget.prompt && <p className="bt-q-prompt">{widget.prompt}</p>}
+          {settled ? (
+            <pre className="bt-q-settled-ans" style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit', margin: 0 }}>{widget.answer}</pre>
+          ) : (
+            <div className="bt-q-controls" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                <span>课题目标（必填）</span>
+                <textarea
+                  className="bt-input"
+                  rows={2}
+                  value={intakeForm.goal}
+                  onChange={(e) => setIntakeForm((prev) => ({ ...prev, goal: e.target.value }))}
+                  placeholder="例如：在 CBCT 稀疏视角重建任务上对比 3D-GS 与 NeRF 的 PSNR/SSIM，降低伪影"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                <span>参考论文（可选，可填书库论文标题/关键方法）</span>
+                <input
+                  type="text"
+                  className="bt-input"
+                  value={intakeForm.papers}
+                  onChange={(e) => setIntakeForm((prev) => ({ ...prev, papers: e.target.value }))}
+                  placeholder="例如：R2-Gaussian, SAX-NeRF"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                <span>本地代码仓路径（可选；不填则止步于调研与方案阶段，绝不伪造实验）</span>
+                <input
+                  type="text"
+                  className="bt-input"
+                  value={intakeForm.repoPath}
+                  onChange={(e) => setIntakeForm((prev) => ({ ...prev, repoPath: e.target.value }))}
+                  placeholder="/path/to/your/git-repo"
+                />
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  <span>训练命令（可选）</span>
+                  <input
+                    type="text"
+                    className="bt-input"
+                    value={intakeForm.trainCmd}
+                    onChange={(e) => setIntakeForm((prev) => ({ ...prev, trainCmd: e.target.value }))}
+                    placeholder="python train.py --batch_size 16"
+                  />
+                </label>
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  <span>评测命令（可选）</span>
+                  <input
+                    type="text"
+                    className="bt-input"
+                    value={intakeForm.evalCmd}
+                    onChange={(e) => setIntakeForm((prev) => ({ ...prev, evalCmd: e.target.value }))}
+                    placeholder="python eval.py"
+                  />
+                </label>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 4 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                  <span>目标阶段</span>
+                  <select
+                    className="bt-input"
+                    style={{ width: 'auto', padding: '4px 8px' }}
+                    value={intakeForm.goalStage}
+                    onChange={(e) => setIntakeForm((prev) => ({ ...prev, goalStage: e.target.value }))}
+                  >
+                    <option value="survey_and_plan">文献调研与方案设计</option>
+                    <option value="code_and_sanity">代码改造与理智自检</option>
+                    <option value="full_experiment">完整实验与对比战报</option>
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="bt-send bt-soft-sm"
+                  disabled={!intakeForm.goal.trim() || busy}
+                  onClick={() => void submitIntake()}
+                >
+                  {busy ? '提交中…' : '确认并开始派单'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </LabBorderBeam>
+    );
+  }
 
   if (widget.kind === 'ask_user' || widget.kind === 'secret') {
     const settled = widget.status !== 'pending';

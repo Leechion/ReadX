@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -29,7 +30,30 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, temper
 			turns = append(turns, m)
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"model": c.cfg.ModelName(), "system": strings.Join(system, "\n\n"), "messages": turns, "max_tokens": 8192, "temperature": temperature, "stream": true})
+	anthropicTurns := make([]any, 0, len(turns))
+	for _, m := range turns {
+		if len(m.Images) == 0 {
+			anthropicTurns = append(anthropicTurns, map[string]any{"role": m.Role, "content": m.Content})
+			continue
+		}
+		parts := []any{map[string]any{"type": "text", "text": m.Content}}
+		for _, img := range m.Images {
+			mime := NormalizeImageMIME(img.MIME)
+			if mime == "" {
+				mime = "image/png"
+			}
+			parts = append(parts, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": mime,
+					"data":       base64.StdEncoding.EncodeToString(img.Data),
+				},
+			})
+		}
+		anthropicTurns = append(anthropicTurns, map[string]any{"role": m.Role, "content": parts})
+	}
+	payload, _ := json.Marshal(map[string]any{"model": c.cfg.ModelName(), "system": strings.Join(system, "\n\n"), "messages": anthropicTurns, "max_tokens": 8192, "temperature": temperature, "stream": true})
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return "", err

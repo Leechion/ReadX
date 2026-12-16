@@ -17,6 +17,8 @@ import { NarrativeReading } from './NarrativeReading';
 import { ReadingVisuals } from './ReadingVisuals';
 import type { ReactNode } from 'react';
 import { downloadBlob } from '../lib/download';
+import { resolveModel } from '../modelCatalog';
+import { ModelBrandIcon } from './ModelBrandIcon';
 
 const LABELS: Record<string, string> = { sections: '章节', fields: '证据条目', title: '标题', k: '要点', v: '事实', page: 'Page', excerpt: '逐字依据', formulas: '公式', latex: 'LaTeX', explanation: '解释与条件', dataset: '研究对象与数据', acquisition: '研究设计与条件', training: '实施流程', loss: '分析方法', metrics: '评价标准', baselines: '对照或基线', tables: '结果表', caption: '表题', header: '表头', protocol: '协议', columns: '指标列', rows: '结果行', method: '方法', cells: '数值', valueText: '原始数值', uncertaintyText: '误差', stability: '稳健性', ablation: '组件或分组分析', generalization: '外部验证与泛化', efficiency: '效率与成本', statistics: '统计报告', missing: '缺失信息', resources: '代码、数据与材料', environment: '环境', cost: '资源成本', risks: '风险', finding: '论文依据', assessment: '分析与推断', action: '核对行动', interpretation: '有条件的解读', evidence: '证据' };
 
@@ -33,7 +35,7 @@ function entryMarkdown(label: string, entry: ReadingEntry, visuals = entry.visua
   if (!entry.narrative) try { body = markdownValue(JSON.parse(body)); } catch { /* Preserve legacy prose without truncation. */ }
   body = body.replace(/\[\[visual:([^\]\n]+)\]\]/g, (_, id: string) => { const visual = visuals.find((v) => v.id === id); return visual ? `**${visual.caption}** (Page ${visual.page})` : ''; });
   const visualText = visuals.filter((v) => v.step === READING_STEPS.find((s) => s.label === label)?.kind).map((v: ReadingVisualAnalysis) => '\n\n### ' + v.section + ' (Page ' + v.page + ')\n\n**' + v.caption + '**\n\n图内观察：' + v.observation + '\n\nAI 解读：' + v.analysis + (v.limitations ? '\n\n证据边界：' + v.limitations : '') + (v.evidence ? '\n\n> ' + v.evidence.excerpt : '')).join('');
-  return `## ${label}\n\n生成：${entry.updatedAt || '旧版记录'} · ${entry.model || entry.provider || '未记录模型'} · ${entry.reasoningEffort || '默认推理强度'}\n\n${body}${visualText}`;
+  return `## ${label}\n\n生成：${entry.updatedAt || '旧版记录'} · ${entry.model ? resolveModel(entry.model, null).name : (entry.provider || '未记录模型')} · ${entry.reasoningEffort || '默认推理强度'}\n\n${body}${visualText}`;
 }
 
 function ExperimentBlock({ entry, onCite, renderVisuals }: { entry: ReadingEntry; onCite: (page: number) => void; renderVisuals?: (section: string) => ReactNode }) {
@@ -252,7 +254,14 @@ export function PrecisionReading({ apiKey, onCite, onAsk, disabled, document, pd
             )}
             {entry && (
               <p className="precision-provenance">
-                {entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '旧版记录'} · {entry.model || entry.provider || '模型未记录'} · {entry.reasoningEffort || '默认推理强度'}
+                {entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '旧版记录'} ·{' '}
+                {entry.model ? (
+                  <span className="ai-model-resolved" title={entry.model}>
+                    <ModelBrandIcon modelId={entry.model} displayName={resolveModel(entry.model, null).name} size={13} />
+                    {resolveModel(entry.model, null).name}
+                  </span>
+                ) : (entry.provider || '模型未记录')}{' '}
+                · {entry.reasoningEffort || '默认推理强度'}
               </p>
             )}
             {reading.loading && <p className="precision-muted">读取已保存的精读记录…</p>}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type GlossaryLevel, type GlossaryMatchMode, type GlossaryTerm } from '../api/client';
 import { AppDialog } from './AppDialog';
-import { Button, IconButton } from './ui/Primitives';
+import { Button, IconButton, RxSelect } from './ui/Primitives';
 
 const LEVEL_LABELS: Record<GlossaryLevel, string> = {
   canonical: '强制统一',
@@ -207,7 +207,7 @@ export function GlossaryDialog({
             />
           </div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
-            <select
+            <RxSelect
               aria-label="保护级别"
               className="rx-input"
               value={draft.level}
@@ -216,8 +216,8 @@ export function GlossaryDialog({
               <option value="canonical">强制统一 (canonical)</option>
               <option value="preserve">保留原文 (preserve)</option>
               <option value="preferred">建议译法 (preferred)</option>
-            </select>
-            <select
+            </RxSelect>
+            <RxSelect
               aria-label="匹配模式"
               className="rx-input"
               value={draft.matchMode}
@@ -226,7 +226,7 @@ export function GlossaryDialog({
               <option value="exact">精确词边界 (exact)</option>
               <option value="case_insensitive">忽略大小写</option>
               <option value="regex">正则表达式 (regex)</option>
-            </select>
+            </RxSelect>
             <input
               type="text"
               className="rx-input"
@@ -283,7 +283,7 @@ export function GlossaryDialog({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <select
+          <RxSelect
             aria-label="按级别筛选术语"
             className="rx-input w-[160px]"
             value={levelFilter}
@@ -293,7 +293,7 @@ export function GlossaryDialog({
             <option value="canonical">强制统一</option>
             <option value="preserve">保留原文</option>
             <option value="preferred">建议译法</option>
-          </select>
+          </RxSelect>
         </div>
 
         <div className="flex-1 min-h-0 overflow-auto border border-line rounded-xl">

@@ -42,7 +42,7 @@ func (s *Server) handleAISettings(w http.ResponseWriter, r *http.Request) {
 		if decodeJSON(w, r, &body) != nil {
 			return
 		}
-		if body.Provider != "openai" && body.Provider != "anthropic" && body.Provider != "codex" && body.Provider != "claude" && body.Provider != "kimi" && body.Provider != "workbuddy" {
+		if body.Provider != "openai" && body.Provider != "anthropic" && body.Provider != "codex" && body.Provider != "claude" && body.Provider != "kimi" && body.Provider != "workbuddy" && body.Provider != ai.MagpieProvider {
 			writeError(w, 400, "不支持的 AI 接入方式")
 			return
 		}
@@ -179,6 +179,7 @@ func (s *Server) handleAISettings(w http.ResponseWriter, r *http.Request) {
 		"cli":                    map[string]bool{"codex": ai.CLIAvailable("codex"), "claude": ai.CLIAvailable("claude"), "kimi": ai.CLIAvailable("kimi")},
 		"codex":                  ai.CodexStatus(r.Context()),
 		"workbuddy":              s.workBuddyStatus(),
+		"magpie":                 s.magpieStatus(r.Context(), cfg),
 	})
 }
 
@@ -197,6 +198,29 @@ func (s *Server) handleAIModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := strings.TrimSpace(body.Provider)
+	if provider == ai.MagpieProvider {
+		base := strings.TrimSpace(body.BaseURL)
+		if base == "" {
+			base = ai.MagpieDefaultBaseURL
+		}
+		key := strings.TrimSpace(body.APIKey)
+		if key == "" {
+			key = s.savedConnectionKey(ai.MagpieProvider, base)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		items, err := ai.MagpieModels(ctx, base, key)
+		if err != nil {
+			writeError(w, 502, "读取本机 Magpie 模型列表失败："+redactKey(err.Error(), key))
+			return
+		}
+		names := make([]string, 0, len(items))
+		for _, item := range items {
+			names = append(names, item.ID)
+		}
+		writeJSON(w, 200, map[string]any{"models": names, "modelCatalog": ai.MagpieModelInfos(items), "source": "magpie", "notice": "模型目录来自本机 Magpie 网关（/v1/models）"})
+		return
+	}
 	if provider == "workbuddy" {
 		models, err := ai.WorkBuddyModels(r.Context(), s.workBuddyAuthPath())
 		if err != nil {
@@ -383,6 +407,16 @@ func redactKey(text, key string) string {
 		return text
 	}
 	return strings.ReplaceAll(text, key, "[redacted]")
+}
+
+func (s *Server) magpieStatus(ctx context.Context, cfg ai.Config) ai.MagpieStatus {
+	probeCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer cancel()
+	base := ""
+	if cfg.ProviderName() == ai.MagpieProvider {
+		base = cfg.PublicBaseURL()
+	}
+	return ai.ProbeMagpie(probeCtx, base)
 }
 
 func (s *Server) handleAIProbe(w http.ResponseWriter, r *http.Request) {

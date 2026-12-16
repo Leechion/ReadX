@@ -6,11 +6,14 @@ import type { AIPreferences } from '../hooks/useAIPreferences';
 import type { ParagraphQuestion } from './ParagraphActions';
 import { MathText } from './FormulaContent';
 import { AIModelControls, effortLabel } from './AIModelControls';
+import { DropdownPresence, RxSelect } from './ui/Primitives';
 import { Icon } from './ui/Icon';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ChatEditCard } from './ChatEditCard';
 import { HarnessToolTraceBar } from './HarnessToolTraceBar';
 import { HarnessApprovalCard } from './HarnessApprovalCard';
+import { ModelBrandIcon } from './ModelBrandIcon';
+import { resolveModel } from '../modelCatalog';
 
 interface HarnessBindingState {
   kind: 'none' | 'local' | 'latex';
@@ -513,7 +516,12 @@ export function ChatWorkspace({
               <header>
                 ◈ {turn.agentRole || 'AI 助教'}{' '}
                 <span>
-                  {turn.model || turn.provider || '默认模型'}
+                  {turn.model ? (
+                    <>
+                      <ModelBrandIcon modelId={turn.model} displayName={resolveModel(turn.model, preferences.providerCatalog).name} size={12} />
+                      {' '}<span title={turn.model}>{resolveModel(turn.model, preferences.providerCatalog).name}</span>
+                    </>
+                  ) : (turn.provider || '默认模型')}
                   {turn.reasoningEffort ? ` / ${effortLabel(turn.reasoningEffort)}` : ' / 默认强度'}
                   {turn.agentMode ? ` · ${turn.agentMode === 'agent' || turn.agentMode === 'auto' ? '直改模式' : turn.agentMode === 'readonly' ? '只读规划' : '审批模式'}` : ''}
                 </span>
@@ -554,7 +562,7 @@ export function ChatWorkspace({
           <div className="harness-binding-bar" aria-label="工作区 Harness 绑定与策略">
             <div className="harness-binding-group">
               <span className="harness-binding-label">工作区</span>
-              <select
+              <RxSelect
                 aria-label="选择 Harness 绑定方式"
                 disabled={chat.busy}
                 value={harness.kind === 'none' ? 'none' : harness.kind === 'local' ? 'local' : `latex:${harness.projectId}`}
@@ -581,7 +589,7 @@ export function ChatWorkspace({
                     ))}
                   </optgroup>
                 ) : null}
-              </select>
+              </RxSelect>
               {harness.kind === 'local' && (
                 <>
                   <button type="button" className="harness-mini-btn" disabled={chat.busy} onClick={() => void handleChooseHarnessFolder()}>
@@ -690,8 +698,9 @@ export function ChatWorkspace({
                 <span>{onApplyEdit ? modeMeta.label : '论文上下文'}</span>
                 {onApplyEdit && onAgentModeChange ? <Icon name="down" size={13} /> : null}
               </button>
-              {addOpen && (addView === 'refs' && libraryReferences ? (
-                <div className="composer-tools-menu is-refs" role="dialog" aria-label="关联书库文献">
+              <DropdownPresence open={addOpen}>
+                {(menuState) => (addView === 'refs' && libraryReferences ? (
+                <div className="composer-tools-menu is-refs" data-align="start" data-dropdown-state={menuState} role="dialog" aria-label="关联书库文献">
                   <div className="composer-refs-head">
                     <button type="button" className="composer-refs-back" onClick={() => setAddView('menu')}>‹ 返回</button>
                     <strong>关联文献 ({libraryReferences.selectedKeys.length}/6)</strong>
@@ -731,7 +740,7 @@ export function ChatWorkspace({
                   </ul>
                 </div>
               ) : (
-                <div className="composer-tools-menu" role="dialog" aria-label="添加上下文">
+                <div className="composer-tools-menu" data-align="start" data-dropdown-state={menuState} role="dialog" aria-label="添加上下文">
                   <button type="button" onClick={() => { fileInput.current?.click(); setAddOpen(false); }}><Icon name="file" size={17} />附加文本文件</button>
                   {supportsImages && <button type="button" onClick={() => { imageInput.current?.click(); setAddOpen(false); }}><Icon name="file" size={17} />附加图片</button>}
                   {libraryReferences && libraryReferences.documents.length > 0 && (
@@ -746,8 +755,10 @@ export function ChatWorkspace({
                   {onReading && <button type="button" onClick={() => { setAddOpen(false); onReading(); }}><Icon name="sparkles" size={17} />打开精读五重奏</button>}
                 </div>
               ))}
-              {contextOpen && (onApplyEdit
-                ? <div className="composer-tools-menu composer-agent-mode-menu" role="dialog" aria-label="选择智能体执行模式">
+              </DropdownPresence>
+              <DropdownPresence open={contextOpen}>
+                {(menuState) => (onApplyEdit
+                ? <div className="composer-tools-menu composer-agent-mode-menu" data-align="start" data-dropdown-state={menuState} role="dialog" aria-label="选择智能体执行模式">
                     <strong>智能体执行模式</strong>
                     {(['agent', 'review', 'readonly'] as const).map((m) => {
                       const info = m === 'agent'
@@ -777,7 +788,8 @@ export function ChatWorkspace({
                       );
                     })}
                   </div>
-                : <div className="composer-tools-menu composer-paper-context" role="dialog" aria-label="论文上下文"><strong>当前论文</strong><p>{title || '当前文献'}</p>{paragraph && <button type="button" onClick={() => { setContextOpen(false); onCite(paragraph.position); }}>查看 {paragraph.kind === 'pdf' ? 'Page' : 'Chapter'} {paragraph.position} ↗</button>}</div>)}
+                : <div className="composer-tools-menu composer-paper-context" data-align="start" data-dropdown-state={menuState} role="dialog" aria-label="论文上下文"><strong>当前论文</strong><p>{title || '当前文献'}</p>{paragraph && <button type="button" onClick={() => { setContextOpen(false); onCite(paragraph.position); }}>查看 {paragraph.kind === 'pdf' ? 'Page' : 'Chapter'} {paragraph.position} ↗</button>}</div>)}
+              </DropdownPresence>
             </div>
             <div className="composer-trailing-tools"><AIModelControls preferences={preferences} variant="composer" />
               <button type="button" className={`composer-icon-button composer-microphone${voice.listening ? ' active' : ''}`} aria-label={voice.listening ? '停止语音输入' : '语音听写'} aria-pressed={voice.listening} title={voice.supported ? '语音听写' : '当前浏览器不支持语音输入'} disabled={voiceBlocked} onClick={() => voice.toggle(draft)}><Icon name="microphone" size={20} /></button>

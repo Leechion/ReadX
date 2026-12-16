@@ -7,7 +7,7 @@ import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchAcademics } from './research/ResearchAcademics';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { ResearchNews } from './research/ResearchNews';
-import { AutoResearchWorkspace } from './research/AutoResearchWorkspace';
+import { ReadXLabWorkspace } from './research/dsbot/ReadXLabWorkspace';
 import type { GraphIdeaPrefill } from './research/ResearchIdeas';
 import { Icon } from './ui/Icon';
 import { Button, Segmented } from './ui/Primitives';
@@ -76,13 +76,7 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
       </header>
       <main className={tab === 'auto' ? 'rw-desk-scroll rw-desk-scroll--auto' : 'rw-desk-scroll'} ref={pageRef}>
         {tab === 'auto' ? (
-          <AutoResearchWorkspace
-            documents={documents}
-            onOpenDocument={onOpenDocument}
-            onReload={onReload}
-            onOpenLatexProject={onOpenLatexProject}
-            onOpenIdeaCanvas={() => selectTab('ideas')}
-          />
+          <ReadXLabWorkspace documents={documents} onOpenLatexProject={onOpenLatexProject} />
         ) : tab === 'daily' ? (
           <ResearchDaily
             data={data}

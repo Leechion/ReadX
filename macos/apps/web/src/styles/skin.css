@@ -137,6 +137,12 @@
 
 :root[data-skin='naiwa'] .rx-card,
 :root[data-skin='naiwa'] .rx-menu,
+:root[data-skin='naiwa'] .rx-select-panel,
+:root[data-skin='naiwa'] .rx-rail-popover,
+:root[data-skin='naiwa'] .reader-tool-menu,
+:root[data-skin='naiwa'] .composer-model-menu,
+:root[data-skin='naiwa'] .composer-tools-menu,
+:root[data-skin='naiwa'] .latex-dropdown,
 :root[data-skin='naiwa'] .rx-dialog {
   border-width: 2px;
   border-color: var(--color-line-strong);

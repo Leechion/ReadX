@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,9 @@ import (
 	"time"
 
 	"cbctv2/server/internal/ai"
+	"cbctv2/server/internal/autoresearch"
 	"cbctv2/server/internal/dsbot"
+	"cbctv2/server/internal/latex"
 	"cbctv2/server/internal/legacy"
 )
 
@@ -56,20 +59,35 @@ func (s *Server) dsbotEngine() *dsbot.Engine {
 				return out
 			},
 			ReadPaper: func(ctx context.Context, key string, page int, query string) (string, error) {
-				var title, authors, abstract string
-				err := s.handle.QueryRowContext(ctx, `SELECT title, authors, abstract FROM documents WHERE doc_key = ? OR id = ? LIMIT 1`, key, key).
-					Scan(&title, &authors, &abstract)
+				var docID, title, authors, venue, doi, rawJSON string
+				var year sql.NullInt64
+				err := s.handle.QueryRowContext(ctx, `SELECT id, title, authors, year, venue, doi, raw_json FROM documents WHERE key = ? OR id = ? LIMIT 1`, key, key).
+					Scan(&docID, &title, &authors, &year, &venue, &doi, &rawJSON)
 				if err != nil {
 					return "", fmt.Errorf("未找到论文: %s", key)
 				}
 				var sb strings.Builder
 				sb.WriteString(fmt.Sprintf("Title: %s\nAuthors: %s\n", title, authors))
-				if abstract != "" {
-					sb.WriteString("Abstract: " + abstract + "\n")
+				if year.Valid && year.Int64 > 0 {
+					sb.WriteString(fmt.Sprintf("Year: %d\n", year.Int64))
 				}
-				rows, qErr := s.handle.QueryContext(ctx, `SELECT page_num, text FROM document_pages WHERE doc_key = ? ORDER BY page_num ASC LIMIT 6`, key)
+				if venue != "" {
+					sb.WriteString("Venue: " + venue + "\n")
+				}
+				if doi != "" {
+					sb.WriteString("DOI: " + doi + "\n")
+				}
+				var rawMeta map[string]any
+				if json.Unmarshal([]byte(rawJSON), &rawMeta) == nil {
+					if abs, ok := rawMeta["abstract"].(string); ok && strings.TrimSpace(abs) != "" {
+						sb.WriteString("Abstract: " + strings.TrimSpace(abs) + "\n")
+					}
+				}
+				rows, qErr := s.handle.QueryContext(ctx, `SELECT page, text FROM document_pages WHERE document_id = ? ORDER BY page ASC`, docID)
 				if qErr == nil {
 					defer rows.Close()
+					written := 0
+					qLower := strings.ToLower(strings.TrimSpace(query))
 					for rows.Next() {
 						var p int
 						var txt string
@@ -77,10 +95,17 @@ func (s *Server) dsbotEngine() *dsbot.Engine {
 							if page > 0 && p != page {
 								continue
 							}
+							if qLower != "" && !strings.Contains(strings.ToLower(txt), qLower) {
+								continue
+							}
 							if len(txt) > 1600 {
 								txt = txt[:1600] + "..."
 							}
 							sb.WriteString(fmt.Sprintf("\n[Page %d]\n%s\n", p, txt))
+							written++
+							if written >= 6 {
+								break
+							}
 						}
 					}
 				}
@@ -346,20 +371,139 @@ func (s *Server) handleDSBotBotItem(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDSBotStopBot(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	s.dsbotEngine().StopBot(r.Context(), id)
+	q := r.URL.Query()
+	chatKind := dsbot.ChatKind(strings.TrimSpace(q.Get("chatKind")))
+	chatID := strings.TrimSpace(q.Get("chatId"))
+	partID := strings.TrimSpace(q.Get("partId"))
+	runID := strings.TrimSpace(q.Get("runId"))
+	if r.Body != nil {
+		var body struct {
+			ChatKind dsbot.ChatKind `json:"chatKind"`
+			ChatID   string         `json:"chatId"`
+			PartID   string         `json:"partId"`
+			RunID    string         `json:"runId"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil {
+			if chatKind == "" {
+				chatKind = body.ChatKind
+			}
+			if chatID == "" {
+				chatID = strings.TrimSpace(body.ChatID)
+			}
+			if partID == "" {
+				partID = strings.TrimSpace(body.PartID)
+			}
+			if runID == "" {
+				runID = strings.TrimSpace(body.RunID)
+			}
+		}
+	}
+	stopped := s.dsbotEngine().StopBotScoped(r.Context(), id, chatKind, chatID, partID, runID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stopped": stopped})
+}
+
+func (s *Server) handleDSBotComputeNodes(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	if r.Method == http.MethodGet {
+		nodes, err := eng.Store().ListComputeNodes(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+		return
+	}
+	var body dsbot.ComputeNodeSaveInput
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的服务器配置参数")
+		return
+	}
+	node, err := eng.Store().SaveComputeNode(r.Context(), body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	snap, _ := eng.Snapshot(r.Context())
+	eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
+	writeJSON(w, http.StatusOK, map[string]any{"node": node})
+}
+
+func (s *Server) handleDSBotComputeNodeDelete(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	id := r.PathValue("id")
+	if err := eng.Store().DeleteComputeNode(r.Context(), id); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	snap, _ := eng.Snapshot(r.Context())
+	eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDSBotComputeNodeProbe(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	id := r.PathValue("id")
+	node, err := eng.ProbeComputeNode(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node": node})
+}
+
+func (s *Server) handleDSBotGroupPreflight(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	var req dsbot.GroupPreflightRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的预检请求参数")
+		return
+	}
+	res := eng.PreflightGroupInception(r.Context(), req)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func deriveTopicGroupName(topicGoal string) string {
+	s := strings.TrimSpace(topicGoal)
+	if s == "" {
+		return "新建科研课题群"
+	}
+	if idx := strings.IndexAny(s, "\n。！？!?"); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	runes := []rune(s)
+	if len(runes) > 22 {
+		s = string(runes[:22]) + "…"
+	}
+	return "课题：" + s
 }
 
 func (s *Server) handleDSBotGroups(w http.ResponseWriter, r *http.Request) {
 	eng := s.dsbotEngine()
 	var body struct {
-		Name       string   `json:"name"`
-		Notice     string   `json:"notice"`
-		Mode       string   `json:"mode"`
-		AdminBotID string   `json:"adminBotId"`
-		Members    []string `json:"members"`
-		WorkDir    string   `json:"workDir"`
-		SectionID  string   `json:"sectionId"`
+		Name                 string   `json:"name"`
+		Notice               string   `json:"notice"`
+		Mode                 string   `json:"mode"`
+		AdminBotID           string   `json:"adminBotId"`
+		Members              []string `json:"members"`
+		WorkDir              string   `json:"workDir"`
+		SectionID            string   `json:"sectionId"`
+		TopicGoal            string   `json:"topicGoal"`
+		SeedPapers           []string `json:"seedPapers"`
+		ComputeNodeID        string   `json:"computeNodeId"`
+		AssignedGPUIDs       string   `json:"assignedGpuIds"`
+		ComputeTier          string   `json:"computeTier"`
+		PathMode             string   `json:"pathMode"`
+		RepoPath             string   `json:"repoPath"`
+		RemoteRepoPath       string   `json:"remoteRepoPath"`
+		RemoteDataMount      string   `json:"remoteDataMount"`
+		FrozenPaths          []string `json:"frozenPaths"`
+		FrozenBaselineSHA256 string   `json:"frozenBaselineSha256"`
+		TrainCmd             string   `json:"trainCmd"`
+		EvalCmd              string   `json:"evalCmd"`
+		GoalStage            string   `json:"goalStage"`
+		AutoPilot            string   `json:"autoPilot"`
+		EnsureResearchTeam   bool     `json:"ensureResearchTeam"`
+		AutoStart            bool     `json:"autoStart"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "无效的 JSON 请求体")
@@ -367,12 +511,21 @@ func (s *Server) handleDSBotGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	id := "grp_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	topicGoal := strings.TrimSpace(body.TopicGoal)
 	name := strings.TrimSpace(body.Name)
 	named := name != ""
 	if !named {
-		name = "新建群聊"
+		if topicGoal != "" {
+			name = deriveTopicGroupName(topicGoal)
+			named = true
+		} else {
+			name = "新建群聊"
+		}
 	}
 	members := body.Members
+	if body.EnsureResearchTeam {
+		members = eng.EnsureResearchTeamBots(r.Context())
+	}
 	if len(members) == 0 {
 		members = []string{"chief"}
 	}
@@ -391,30 +544,150 @@ func (s *Server) handleDSBotGroups(w http.ResponseWriter, r *http.Request) {
 		workDir = filepath.Clean(workDir)
 	}
 	_ = os.MkdirAll(workDir, 0o755)
+	repoPath := strings.TrimSpace(body.RepoPath)
+	if repoPath != "" {
+		repoPath = filepath.Clean(repoPath)
+	}
+	computeNodeID := strings.TrimSpace(body.ComputeNodeID)
+	if computeNodeID == "" {
+		computeNodeID = "local"
+	}
+	pathMode := strings.TrimSpace(body.PathMode)
+	if pathMode == "" {
+		if strings.TrimSpace(body.RemoteRepoPath) != "" && computeNodeID != "local" {
+			pathMode = "remote_direct"
+		} else if repoPath != "" {
+			pathMode = "local_only"
+		} else {
+			pathMode = "none"
+		}
+	}
+	frozenPaths := body.FrozenPaths
 	g := dsbot.Group{
-		ID:               id,
-		Name:             name,
-		Named:            named,
-		Notice:           body.Notice,
-		Mode:             mode,
-		AdminBotID:       adminID,
-		Members:          members,
-		PermissionPreset: "workspace",
-		WorkDir:          workDir,
-		SectionID:        body.SectionID,
-		Todos:            []dsbot.GroupTodo{},
-		Tasks:            []dsbot.GroupTask{},
-		CurrentPartID:    "part_1",
-		Parts:            []dsbot.ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ID:                   id,
+		Name:                 name,
+		Named:                named,
+		Notice:               body.Notice,
+		Mode:                 mode,
+		AdminBotID:           adminID,
+		Members:              members,
+		PermissionPreset:     "workspace",
+		WorkDir:              workDir,
+		SectionID:            body.SectionID,
+		TopicGoal:            topicGoal,
+		TopicLocked:          topicGoal != "",
+		SeedPapers:           body.SeedPapers,
+		ComputeNodeID:        computeNodeID,
+		AssignedGPUIDs:       strings.TrimSpace(body.AssignedGPUIDs),
+		ComputeTier:          strings.TrimSpace(body.ComputeTier),
+		PathMode:             pathMode,
+		RepoPath:             repoPath,
+		RemoteRepoPath:       strings.TrimSpace(body.RemoteRepoPath),
+		RemoteDataMount:      strings.TrimSpace(body.RemoteDataMount),
+		FrozenPaths:          frozenPaths,
+		FrozenBaselineSHA256: strings.TrimSpace(body.FrozenBaselineSHA256),
+		TrainCmd:             strings.TrimSpace(body.TrainCmd),
+		EvalCmd:              strings.TrimSpace(body.EvalCmd),
+		GoalStage:            strings.TrimSpace(body.GoalStage),
+		AutoPilot:            strings.TrimSpace(body.AutoPilot),
+		Todos:                []dsbot.GroupTodo{},
+		Tasks:                []dsbot.GroupTask{},
+		CurrentPartID:        "part_1",
+		Parts:                []dsbot.ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	if g.IsResearchGroup() {
+		if len(g.FrozenPaths) == 0 {
+			g.FrozenPaths = append([]string(nil), autoresearch.DefaultFrozenPaths...)
+		}
+		if g.PipelineStage == "" {
+			g.PipelineStage = "topic_scoping"
+		}
+		if g.GoalStage == "" {
+			g.GoalStage = "manuscript_draft"
+		}
+		if g.AutoPilot == "" {
+			g.AutoPilot = "full_auto"
+		}
+		hwTier := g.ComputeTier
+		hwSummary := ""
+		if node, _ := eng.Store().GetComputeNode(r.Context(), g.ComputeNodeID); node != nil {
+			hwSummary = node.Name
+			if g.AssignedGPUIDs != "" {
+				hwSummary += " (GPU " + g.AssignedGPUIDs + ")"
+			}
+			if hwTier == "" && node.LastHardware != nil {
+				hwTier = node.LastHardware.Tier
+			}
+		}
+		if hwTier == "" {
+			hw := autoresearch.ProbeHardware(r.Context())
+			hwTier = hw.Tier
+			if hwSummary == "" {
+				hwSummary = hw.Accelerator
+			}
+		}
+		g.ComputeTier = hwTier
+		track := "track_b_protocol"
+		if g.PathMode != "none" && (g.RepoPath != "" || g.RemoteRepoPath != "") {
+			track = "track_a_code"
+		}
+		g.PipelineMeta = &dsbot.ResearchPipelineMeta{
+			TopicTitle:      g.TopicGoal,
+			Track:           track,
+			HardwareTier:    hwTier,
+			HardwareSummary: hwSummary,
+		}
+		if g.Notice == "" {
+			g.Notice = fmt.Sprintf("已锁定研究课题 · 算力：%s · 路径模式：%s", hwSummary, g.PathMode)
+		}
 	}
 	if err := eng.Store().SaveGroup(r.Context(), g); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if g.TopicLocked && g.TopicGoal != "" {
+		pathDesc := "纯调研与预注册方案（未绑定代码仓）"
+		switch g.PathMode {
+		case "local_only":
+			pathDesc = "本机路径 · " + g.RepoPath
+		case "remote_direct":
+			pathDesc = "远端直连 · " + g.RemoteRepoPath
+		case "local_sync_remote":
+			pathDesc = fmt.Sprintf("本机改码 (%s) → 远端跑卡 (%s)", g.RepoPath, g.RemoteRepoPath)
+		}
+		computeDesc := g.ComputeNodeID
+		if g.PipelineMeta != nil && g.PipelineMeta.HardwareSummary != "" {
+			computeDesc = g.PipelineMeta.HardwareSummary
+		}
+		sysMsg := dsbot.Message{
+			ID:         "sys_" + strconv.FormatInt(time.Now().UnixNano(), 36),
+			ChatKind:   dsbot.ChatKindGroup,
+			ChatID:     g.ID,
+			PartID:     g.CurrentPartID,
+			SenderKind: "system",
+			SenderName: "立项契约已锁定",
+			Content:    fmt.Sprintf("已锁定三要素契约（跳过二次表单）\n• 研究课题：%s\n• 资源算力：%s\n• 项目路径：%s", g.TopicGoal, computeDesc, pathDesc),
+			Status:     "done",
+			CreatedAt:  now,
+		}
+		_ = eng.Store().InsertMessage(r.Context(), &sysMsg)
+	}
 	snap, _ := eng.Snapshot(r.Context())
 	eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
+
+	// If requested, automatically kick off the locked topic inside the newly created group.
+	if body.AutoStart && g.TopicLocked && g.TopicGoal != "" {
+		kickoff := fmt.Sprintf("【建群契约已锁定 · 自动启动课题】\n研究课题：%s", g.TopicGoal)
+		if len(g.SeedPapers) > 0 {
+			kickoff += "\n优先精读种子论文：" + strings.Join(g.SeedPapers, ", ")
+		}
+		go func(groupID, text string) {
+			_, _ = eng.SendUserMessage(context.Background(), dsbot.ChatKindGroup, groupID, text, "", nil)
+		}(g.ID, kickoff)
+	}
+
 	writeJSON(w, http.StatusCreated, map[string]any{"group": g})
 }
 
@@ -489,6 +762,37 @@ func (s *Server) handleDSBotGroupItem(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		g.Members = ms
+	}
+	if v, ok := patch["repoPath"].(string); ok {
+		cleaned := strings.TrimSpace(v)
+		if cleaned != "" {
+			cleaned = filepath.Clean(cleaned)
+		}
+		g.RepoPath = cleaned
+	}
+	if arr, ok := patch["frozenPaths"].([]any); ok {
+		var fp []string
+		for _, item := range arr {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				fp = append(fp, strings.TrimSpace(s))
+			}
+		}
+		g.FrozenPaths = fp
+	}
+	if v, ok := patch["trainCmd"].(string); ok {
+		g.TrainCmd = strings.TrimSpace(v)
+	}
+	if v, ok := patch["evalCmd"].(string); ok {
+		g.EvalCmd = strings.TrimSpace(v)
+	}
+	if v, ok := patch["goalStage"].(string); ok {
+		g.GoalStage = strings.TrimSpace(v)
+	}
+	if v, ok := patch["pipelineStage"].(string); ok && strings.TrimSpace(v) != "" {
+		g.PipelineStage = strings.TrimSpace(v)
+	}
+	if v, ok := patch["autoPilot"].(string); ok && (v == "full_auto" || v == "milestone_gate") {
+		g.AutoPilot = v
 	}
 	if err := eng.Store().SaveGroup(r.Context(), *g); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -727,6 +1031,27 @@ func (s *Server) handleDSBotNewPart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"message": msg})
 }
 
+func (s *Server) handleDSBotCreateWork(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	var body struct {
+		BotID     string `json:"botId"`
+		RoomID    string `json:"roomId"`
+		Goal      string `json:"goal"`
+		DeliverTo string `json:"deliverTo"` // user | silent
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效参数")
+		return
+	}
+	work, err := eng.DispatchManualWork(r.Context(), body.BotID, body.RoomID, body.Goal, body.DeliverTo)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	snap, _ := eng.Snapshot(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"work": work, "snapshot": snap})
+}
+
 func (s *Server) handleDSBotWorkAction(w http.ResponseWriter, r *http.Request) {
 	eng := s.dsbotEngine()
 	id := r.PathValue("workId")
@@ -745,6 +1070,7 @@ func (s *Server) handleDSBotWorkAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "cancel":
+		eng.StopBotScoped(r.Context(), "", dsbot.ChatKindWork, id, "main", "")
 		_, _, _ = eng.Coord().SettleWork(r.Context(), id, "stopped", "", "用户手动取消")
 	case "drop_wait":
 		_ = eng.Coord().DropWait(r.Context(), body.WaitID)
@@ -889,6 +1215,9 @@ func dsbotMaskKey(v string) string {
 func readXChannelDisplayName(kind, baseURL string) string {
 	norm := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	lower := strings.ToLower(norm)
+	if kind == ai.MagpieProvider {
+		return "Magpie 本机网关"
+	}
 	switch {
 	case strings.Contains(lower, "api.deepseek.com"):
 		return "DeepSeek (ReadX)"
@@ -956,6 +1285,60 @@ func toProviderModels(names []string) []dsbot.ProviderModel {
 	return out
 }
 
+// magpieProviderModels 把 Magpie 的真实模型元数据（展示名、上下文、是否免费/推理）
+// 转成 DS-Bot 服务商模型条目，界面直接展示模型名称而不是网关内部代号。
+func magpieProviderModels(items []ai.MagpieModel) []dsbot.ProviderModel {
+	seen := map[string]bool{}
+	out := make([]dsbot.ProviderModel, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(item.DisplayName)
+		if name == "" {
+			name = id
+		}
+		efforts := append([]string(nil), item.ReasoningLevels...)
+		if len(efforts) == 0 {
+			efforts = []string{"low", "medium", "high"}
+		}
+		out = append(out, dsbot.ProviderModel{
+			ID:              id,
+			Name:            name,
+			Efforts:         efforts,
+			ContextLength:   item.ContextLength,
+			MaxOutputTokens: item.MaxOutputTokens,
+			Free:            item.Free,
+			Reasoning:       item.Reasoning,
+			OwnedBy:         item.OwnedBy,
+		})
+	}
+	return out
+}
+
+func mergeProviderModels(primary []dsbot.ProviderModel, extraNames []string) []dsbot.ProviderModel {
+	out := append([]dsbot.ProviderModel(nil), primary...)
+	seen := map[string]bool{}
+	for _, m := range out {
+		seen[m.ID] = true
+	}
+	for _, m := range toProviderModels(extraNames) {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+type liveProviderModelDetails struct {
+	Names   []string
+	Models  []dsbot.ProviderModel
+	Catalog []ai.MagpieModelInfo
+}
+
 func (s *Server) getCachedProviderModels(kind, baseURL string) ([]string, bool) {
 	s.dsbotModelsMu.Lock()
 	defer s.dsbotModelsMu.Unlock()
@@ -998,7 +1381,21 @@ func (s *Server) listReadXSyncedProviders(ctx context.Context) []dsbot.ProviderR
 	if cfgErr == nil && cfg.Ready() {
 		defaultKey = dsbotCacheChannelKey(cfg.ProviderName(), cfg.PublicBaseURL())
 		modelNames := []string{cfg.ModelName()}
-		if cached, ok := s.getCachedProviderModels(cfg.ProviderName(), cfg.PublicBaseURL()); ok {
+		var richModels []dsbot.ProviderModel
+		if cfg.ProviderName() == ai.MagpieProvider {
+			// Magpie 的模型目录带真实展示名、上下文长度与供应商分组：每次都读取最新目录，
+			// 而不是只缓存代号，避免 DS-Bot 界面退回显示 workbuddy/... 之类内部 id。
+			mCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			if items, err := ai.MagpieModels(mCtx, cfg.PublicBaseURL(), cfg.APIKey); err == nil && len(items) > 0 {
+				ids := make([]string, 0, len(items))
+				for _, item := range items {
+					ids = append(ids, item.ID)
+				}
+				s.setCachedProviderModels(ai.MagpieProvider, cfg.PublicBaseURL(), ids)
+				richModels = magpieProviderModels(items)
+			}
+			cancel()
+		} else if cached, ok := s.getCachedProviderModels(cfg.ProviderName(), cfg.PublicBaseURL()); ok {
 			modelNames = append(modelNames, cached...)
 		} else if cfg.ProviderName() == "workbuddy" {
 			wbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1008,7 +1405,13 @@ func (s *Server) listReadXSyncedProviders(ctx context.Context) []dsbot.ProviderR
 			}
 			cancel()
 		}
-		modelNames = append(modelNames, wfModelsFor(cfg.ProviderName(), cfg.PublicBaseURL())...)
+		wfModels := wfModelsFor(cfg.ProviderName(), cfg.PublicBaseURL())
+		if len(richModels) > 0 {
+			richModels = mergeProviderModels(richModels, append([]string{cfg.ModelName()}, wfModels...))
+		} else {
+			modelNames = append(modelNames, wfModels...)
+			richModels = toProviderModels(modelNames)
+		}
 		out = append(out, dsbot.ProviderRecord{
 			Provider: dsbot.Provider{
 				ID:           "readx-default",
@@ -1019,7 +1422,8 @@ func (s *Server) listReadXSyncedProviders(ctx context.Context) []dsbot.ProviderR
 				APIKeyMasked: dsbotMaskKey(cfg.APIKey),
 				Enabled:      true,
 				ReadOnly:     true,
-				Models:       toProviderModels(modelNames),
+				Models:       richModels,
+				DefaultModel: cfg.ModelName(),
 			},
 			APIKey: cfg.APIKey,
 		})
@@ -1115,9 +1519,40 @@ func (s *Server) listReadXSyncedProviders(ctx context.Context) []dsbot.ProviderR
 	return out
 }
 
+func (s *Server) fetchLiveProviderModelDetails(ctx context.Context, kind, baseURL, apiKey string, refresh bool) (liveProviderModelDetails, error) {
+	kind = strings.TrimSpace(kind)
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if kind == ai.MagpieProvider {
+		mCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		items, err := ai.MagpieModels(mCtx, base, apiKey)
+		if err != nil {
+			return liveProviderModelDetails{}, err
+		}
+		names := make([]string, 0, len(items))
+		for _, item := range items {
+			names = append(names, item.ID)
+		}
+		s.setCachedProviderModels(ai.MagpieProvider, base, names)
+		return liveProviderModelDetails{Names: names, Models: magpieProviderModels(items), Catalog: ai.MagpieModelInfos(items)}, nil
+	}
+	names, err := s.fetchLiveProviderModels(ctx, kind, baseURL, apiKey, refresh)
+	if err != nil {
+		return liveProviderModelDetails{}, err
+	}
+	return liveProviderModelDetails{Names: names, Models: toProviderModels(names)}, nil
+}
+
 func (s *Server) fetchLiveProviderModels(ctx context.Context, kind, baseURL, apiKey string, refresh bool) ([]string, error) {
 	kind = strings.TrimSpace(kind)
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if kind == ai.MagpieProvider {
+		details, err := s.fetchLiveProviderModelDetails(ctx, kind, baseURL, apiKey, refresh)
+		if err != nil {
+			return nil, err
+		}
+		return details.Names, nil
+	}
 	if kind == "workbuddy" {
 		models, err := ai.WorkBuddyModels(ctx, s.workBuddyAuthPath())
 		if err != nil {
@@ -1263,18 +1698,22 @@ func (s *Server) handleDSBotProvidersModels(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	}
-	models, err := s.fetchLiveProviderModels(r.Context(), kind, baseURL, key, body.Refresh)
+	details, err := s.fetchLiveProviderModelDetails(r.Context(), kind, baseURL, key, body.Refresh)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if writableRec != nil && (body.SaveModels || len(models) > 0) {
-		writableRec.Provider.Models = toProviderModels(models)
+	if writableRec != nil && (body.SaveModels || len(details.Models) > 0) {
+		writableRec.Provider.Models = details.Models
 		_, _ = eng.Store().SaveProvider(r.Context(), writableRec.Provider, key)
 	}
 	snap, _ := eng.Snapshot(r.Context())
 	eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
-	writeJSON(w, http.StatusOK, map[string]any{"models": models, "snapshot": snap})
+	payload := map[string]any{"models": details.Names, "snapshot": snap}
+	if len(details.Catalog) > 0 {
+		payload["modelCatalog"] = details.Catalog
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleDSBotProvidersSyncGlobal(w http.ResponseWriter, r *http.Request) {
@@ -1298,11 +1737,11 @@ func (s *Server) handleDSBotProvidersSyncGlobal(w http.ResponseWriter, r *http.R
 		}
 		k := dsbotCacheChannelKey(bp.Kind, bp.BaseURL)
 		mCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-		liveModels, _ := s.fetchLiveProviderModels(mCtx, bp.Kind, bp.BaseURL, bp.APIKey, true)
+		liveDetails, _ := s.fetchLiveProviderModelDetails(mCtx, bp.Kind, bp.BaseURL, bp.APIKey, true)
 		cancel()
 		models := bp.Models
-		if len(liveModels) > 0 {
-			models = toProviderModels(liveModels)
+		if len(liveDetails.Models) > 0 {
+			models = liveDetails.Models
 		}
 		if prev, ok := existingByKey[k]; ok {
 			prev.Provider.Models = models
@@ -1743,6 +2182,145 @@ func (s *Server) handleDSBotSeedResearchTeam(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"group": g, "snapshot": snap})
 }
 
+func (s *Server) handleDSBotGroupWorktrees(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	g, err := eng.Store().GetGroup(r.Context(), r.PathValue("id"))
+	if err != nil || g == nil {
+		writeError(w, http.StatusNotFound, "未找到群聊")
+		return
+	}
+	if strings.TrimSpace(g.RepoPath) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"groupId":   g.ID,
+			"repoPath":  "",
+			"branches":  []any{},
+			"worktrees": []autoresearch.WorktreeBranch{},
+			"message":   "未配置本地代码仓路径",
+		})
+		return
+	}
+	list, err := autoresearch.ListWorktrees(r.Context(), g.RepoPath, eng.GroupWorktreeBaseDir(g.ID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branches := make([]map[string]any, 0, len(list))
+	for _, wt := range list {
+		intact, sha, _ := autoresearch.VerifyWorktreeFrozenIntact(g.RepoPath, wt.Path, g.FrozenPaths)
+		branches = append(branches, map[string]any{
+			"branch":       wt.Name,
+			"name":         wt.Name,
+			"path":         wt.Path,
+			"head":         wt.Head,
+			"isMain":       wt.IsMain,
+			"dirty":        wt.Dirty,
+			"changedFiles": wt.ChangedFiles,
+			"frozenIntact": intact,
+			"frozenSha256": sha,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"groupId":   g.ID,
+		"repoPath":  g.RepoPath,
+		"branches":  branches,
+		"worktrees": list,
+	})
+}
+
+func (s *Server) handleDSBotGroupDiff(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	g, err := eng.Store().GetGroup(r.Context(), r.PathValue("id"))
+	if err != nil || g == nil {
+		writeError(w, http.StatusNotFound, "未找到群聊")
+		return
+	}
+	if strings.TrimSpace(g.RepoPath) == "" {
+		writeError(w, http.StatusBadRequest, "当前群未配置本地代码仓路径")
+		return
+	}
+	branchName := strings.TrimSpace(r.URL.Query().Get("branch"))
+	filePath := strings.TrimSpace(r.URL.Query().Get("file"))
+	list, err := autoresearch.ListWorktrees(r.Context(), g.RepoPath, eng.GroupWorktreeBaseDir(g.ID))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	targetPath := g.RepoPath
+	targetName := "main"
+	if branchName != "" {
+		for _, wt := range list {
+			if wt.Name == branchName {
+				targetPath = wt.Path
+				targetName = wt.Name
+				break
+			}
+		}
+	} else if len(list) > 0 {
+		targetPath = list[len(list)-1].Path
+		targetName = list[len(list)-1].Name
+	}
+	diff := autoresearch.ComputeBranchDiff(r.Context(), g.RepoPath, targetPath, targetName, "", g.FrozenPaths, filePath)
+	intact, sha, frozenFiles := autoresearch.VerifyWorktreeFrozenIntact(g.RepoPath, targetPath, g.FrozenPaths)
+	mutableFiles := make([]string, 0, len(diff.Files))
+	changes := make([]map[string]any, 0, len(diff.Files))
+	for _, f := range diff.Files {
+		if !f.Frozen {
+			mutableFiles = append(mutableFiles, f.Path)
+		}
+		changes = append(changes, map[string]any{
+			"path":      f.Path,
+			"status":    f.Status,
+			"additions": f.Additions,
+			"deletions": f.Deletions,
+			"frozen":    f.Frozen,
+		})
+	}
+	if frozenFiles == nil {
+		frozenFiles = append([]string(nil), g.FrozenPaths...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"groupId":           g.ID,
+		"repoPath":          g.RepoPath,
+		"branch":            diff.BranchName,
+		"worktreePath":      diff.WorktreePath,
+		"frozenIntact":      intact,
+		"frozenSha256":      sha,
+		"frozenFiles":       frozenFiles,
+		"mutableFiles":      mutableFiles,
+		"changes":           changes,
+		"diffText":          diff.DiffText,
+		"activeFileName":    diff.SelectedFile,
+		"activeFileContent": diff.FileContent,
+		"summary":           diff.Summary,
+	})
+}
+
+func (s *Server) handleDSBotGroupArtifact(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	g, err := eng.Store().GetGroup(r.Context(), r.PathValue("id"))
+	if err != nil || g == nil {
+		writeError(w, http.StatusNotFound, "未找到群聊")
+		return
+	}
+	rel := strings.TrimSpace(r.URL.Query().Get("path"))
+	if rel == "" {
+		writeError(w, http.StatusBadRequest, "缺少 path 参数")
+		return
+	}
+	root := eng.GroupArtifactDir(g.ID)
+	target, err := resolveSafeWorkspaceTarget(root, rel)
+	if err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	info, statErr := os.Stat(target)
+	if statErr != nil || info.IsDir() {
+		writeError(w, http.StatusNotFound, "结果文件不存在")
+		return
+	}
+	http.ServeFile(w, r, target)
+}
+
 func (s *Server) handleDSBotSkillsList(w http.ResponseWriter, r *http.Request) {
 	eng := s.dsbotEngine()
 	writeJSON(w, http.StatusOK, map[string]any{"skills": eng.ListInstalledSkills(r.Context())})
@@ -1867,4 +2445,179 @@ func (s *Server) handleDSBotSkillsUninstall(w http.ResponseWriter, r *http.Reque
 	snap, _ := eng.Snapshot(r.Context())
 	eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
 	writeJSON(w, http.StatusOK, map[string]any{"skills": snap.InstalledSkills})
+}
+
+func (s *Server) handleDSBotGroupRuns(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	groupID := r.PathValue("id")
+	g, err := eng.Store().GetGroup(r.Context(), groupID)
+	if err != nil || g == nil {
+		writeError(w, http.StatusNotFound, "未找到科研课题群")
+		return
+	}
+	runs, err := eng.Store().ListExperimentRuns(r.Context(), g.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	agg, _, _ := eng.AggregateExperimentResults(r.Context(), g.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"groupId":     g.ID,
+		"runs":        runs,
+		"aggregation": agg,
+	})
+}
+
+func (s *Server) handleDSBotGroupManuscript(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	groupID := r.PathValue("id")
+	selectedFile := strings.TrimSpace(r.URL.Query().Get("file"))
+	bundle, err := eng.InspectManuscriptBundle(r.Context(), groupID, selectedFile)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (s *Server) handleDSBotGroupPipeline(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	groupID := r.PathValue("id")
+	g, err := eng.Store().GetGroup(r.Context(), groupID)
+	if err != nil || g == nil {
+		writeError(w, http.StatusNotFound, "未找到科研课题群")
+		return
+	}
+	var body struct {
+		Action    string         `json:"action"` // set_autopilot | advance_stage | confirm_milestone | configure | post_intake_form | verify_grounding | aggregate
+		AutoPilot string         `json:"autoPilot"`
+		Stage     string         `json:"stage"`
+		Summary   string         `json:"summary"`
+		Config    map[string]any `json:"config"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效参数")
+		return
+	}
+	switch body.Action {
+	case "set_autopilot":
+		if body.AutoPilot != "full_auto" && body.AutoPilot != "milestone_gate" {
+			writeError(w, http.StatusBadRequest, "autoPilot 必须为 full_auto 或 milestone_gate")
+			return
+		}
+		g.AutoPilot = body.AutoPilot
+		if err := eng.Store().SaveGroup(r.Context(), *g); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		snap, _ := eng.Snapshot(r.Context())
+		eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
+		writeJSON(w, http.StatusOK, map[string]any{"group": g, "snapshot": snap})
+	case "confirm_milestone", "advance_stage":
+		force := body.Action == "confirm_milestone"
+		target := body.Stage
+		if target == "" && g.PipelineMeta != nil {
+			target = g.PipelineMeta.PendingMilestone
+		}
+		msg, _, _, err := eng.AdvancePipelineStage(r.Context(), g.ID, target, body.Summary, force)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		snap, _ := eng.Snapshot(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"message": msg, "snapshot": snap})
+	case "configure":
+		args := body.Config
+		if args == nil {
+			args = map[string]any{}
+		}
+		msg, _, err := eng.ConfigureResearchPipeline(r.Context(), g.ID, args)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		snap, _ := eng.Snapshot(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"message": msg, "snapshot": snap})
+	case "post_intake_form":
+		msg := eng.PostResearchIntakeCard(r.Context(), *g)
+		writeJSON(w, http.StatusOK, map[string]any{"message": msg})
+	case "verify_grounding":
+		passed, issues, _, err := eng.VerifyManuscriptGrounding(r.Context(), g.ID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		snap, _ := eng.Snapshot(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"passed": passed, "issues": issues, "snapshot": snap})
+	case "aggregate":
+		agg, _, err := eng.AggregateExperimentResults(r.Context(), g.ID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"aggregation": agg})
+	default:
+		writeError(w, http.StatusBadRequest, "不支持的流水线操作: "+body.Action)
+	}
+}
+
+func (s *Server) handleDSBotGroupManuscriptImportLatex(w http.ResponseWriter, r *http.Request) {
+	eng := s.dsbotEngine()
+	groupID := r.PathValue("id")
+	g, err := eng.Store().GetGroup(r.Context(), groupID)
+	if err != nil || g == nil {
+		writeError(w, http.StatusNotFound, "未找到科研课题群")
+		return
+	}
+	wsRoot := g.WorkDir
+	if strings.TrimSpace(wsRoot) == "" {
+		wsRoot = dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID)
+	}
+	msDir := filepath.Join(wsRoot, "manuscript")
+	st, err := os.Stat(msDir)
+	if err != nil || !st.IsDir() {
+		writeError(w, http.StatusBadRequest, "尚未生成 manuscript/ 初稿目录")
+		return
+	}
+	title := g.Name + " 初稿"
+	if g.PipelineMeta != nil && strings.TrimSpace(g.PipelineMeta.TopicTitle) != "" {
+		title = g.PipelineMeta.TopicTitle
+	}
+	svc := s.latexService()
+	proj, err := svc.Create(r.Context(), title, latex.Engine("xelatex"), "main.tex")
+	if err != nil {
+		writeLatexError(w, err)
+		return
+	}
+	copied := 0
+	_ = filepath.Walk(msDir, func(path string, info os.FileInfo, wErr error) error {
+		if wErr != nil || info == nil || info.IsDir() {
+			return nil
+		}
+		rel, rErr := filepath.Rel(msDir, path)
+		if rErr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		raw, rErr := os.ReadFile(path)
+		if rErr != nil {
+			return nil
+		}
+		if _, wErr := svc.WriteFile(r.Context(), proj.ID, relSlash, raw, ""); wErr == nil {
+			copied++
+		}
+		return nil
+	})
+	if g.PipelineMeta == nil {
+		g.PipelineMeta = &dsbot.ResearchPipelineMeta{}
+	}
+	g.PipelineMeta.LatexProjectID = proj.ID
+	_ = eng.Store().SaveGroup(r.Context(), *g)
+	snap, _ := eng.Snapshot(r.Context())
+	eng.Bus().Publish(dsbot.SSEEvent{Type: "roster", Payload: snap})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"project":     proj,
+		"copiedFiles": copied,
+		"snapshot":    snap,
+	})
 }

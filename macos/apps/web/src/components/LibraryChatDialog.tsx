@@ -2,6 +2,7 @@ import { Fragment, useMemo, useRef, useState } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { streamLibraryChat, type LibraryChatSource, type SearchCoverage } from '../api/client';
 import { AppDialog } from './AppDialog';
+import { RxSelect } from './ui/Primitives';
 
 interface Turn {
   id: string;
@@ -224,7 +225,7 @@ export function LibraryChatDialog({
           </div>
 
           {scope === 'category' ? (
-            <select
+            <RxSelect
               value={category}
               onChange={(event) => setCategory(event.target.value)}
               disabled={busy || !categories.length}
@@ -239,7 +240,7 @@ export function LibraryChatDialog({
               ) : (
                 <option value="">暂无书架</option>
               )}
-            </select>
+            </RxSelect>
           ) : null}
 
           {turns.length ? (

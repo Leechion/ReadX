@@ -13,6 +13,8 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { useAIPreferences } from '../hooks/useAIPreferences';
 import { ChatWorkspace } from './ChatWorkspace';
 import { PrecisionReading } from './PrecisionReading';
+import { ModelBrandIcon } from './ModelBrandIcon';
+import { resolveModel } from '../modelCatalog';
 
 export type AssistantTab = 'chat' | 'reading' | 'notes';
 
@@ -92,8 +94,15 @@ export function AssistantSidebar({
             {item.label}
           </button>
         ))}
-        <span className="ml-auto max-w-[140px] truncate pr-1 text-[12px] text-ink-faint">
-          {status?.configured ? status.model || status.provider : '未配置'}
+        <span className="ml-auto flex max-w-[190px] items-center gap-1.5 truncate pr-1 text-[12px] text-ink-faint">
+          {status?.configured ? (
+            status.model ? (
+              <>
+                <ModelBrandIcon modelId={status.model} displayName={resolveModel(status.model, preferences.providerCatalog).name} size={14} />
+                <span className="truncate" title={status.model}>{resolveModel(status.model, preferences.providerCatalog).name}</span>
+              </>
+            ) : status.provider
+          ) : '未配置'}
         </span>
       </div>
 

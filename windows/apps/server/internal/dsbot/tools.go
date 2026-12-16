@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"cbctv2/server/internal/autoresearch"
 )
 
 // StaticSystemRules matches DS-Bot host/prompt.js TEAM_RULES (byte-stable across turns & Bots).
@@ -93,6 +95,36 @@ func BuildSystemPromptWithSkills(bot Bot, room *Group, skills []InstalledSkill) 
 		if room.Goal != nil && (room.Goal.Status == "running" || room.Goal.Status == "drafting") {
 			sb.WriteString(fmt.Sprintf("\nActive Group Goal [%s] (%s): %s", room.Goal.Status, room.Goal.Title, room.Goal.Objective))
 		}
+		if room.IsResearchGroup() {
+			sb.WriteString("\n\n## ReadX Lab 科研课题群锁定契约与硬护栏")
+			if strings.TrimSpace(room.TopicGoal) != "" {
+				sb.WriteString(fmt.Sprintf("\n- **已锁定研究课题 (topicGoal)**: %s", strings.TrimSpace(room.TopicGoal)))
+			}
+			if len(room.SeedPapers) > 0 {
+				sb.WriteString(fmt.Sprintf("\n- **关联种子论文 (seedPapers)**: %s（Scout 优先使用 readx_read_paper 精读）", strings.Join(room.SeedPapers, ", ")))
+			}
+			sb.WriteString(fmt.Sprintf("\n- **资源算力节点 (computeNodeId)**: %s · 分配显卡: %s · 算力档位: %s",
+				emptyOr(room.ComputeNodeID, "local"),
+				emptyOr(room.AssignedGPUIDs, "自动"),
+				emptyOr(room.ComputeTier, "自动探测"),
+			))
+			sb.WriteString(fmt.Sprintf("\n- **项目路径模式 (pathMode)**: %s · 本机代码仓: %s · 远端项目路径: %s",
+				emptyOr(room.PathMode, "local_only"),
+				emptyOr(room.RepoPath, "未配置"),
+				emptyOr(room.RemoteRepoPath, "未配置"),
+			))
+			if strings.TrimSpace(room.RemoteDataMount) != "" {
+				sb.WriteString(fmt.Sprintf("\n- **远端数据集挂载映射**: %s", room.RemoteDataMount))
+			}
+			sb.WriteString(fmt.Sprintf("\n- 评测保护区 (frozenPaths): %s", strings.Join(room.FrozenPaths, ", ")))
+			sb.WriteString(fmt.Sprintf("\n- 训练命令 (trainCmd): %s", emptyOr(room.TrainCmd, "未配置")))
+			sb.WriteString(fmt.Sprintf("\n- 评测命令 (evalCmd): %s", emptyOr(room.EvalCmd, "未配置")))
+			sb.WriteString(fmt.Sprintf("\n- 目标阶段 (goalStage): %s", emptyOr(room.GoalStage, "manuscript_draft")))
+			sb.WriteString(fmt.Sprintf("\n- 当前流水线阶段 (pipelineStage): %s · 巡航模式: %s", emptyOr(room.PipelineStage, "topic_scoping"), emptyOr(room.AutoPilot, "full_auto")))
+			sb.WriteString("\n- **建群即绑定原则**：课题、算力节点与项目路径已在建群时锁定，严禁再次弹出立项表单打扰用户，直接按已锁定环境推进五阶段流水线。")
+			sb.WriteString("\n- **严格禁止假数据护栏**：若路径模式为 none 或代码仓/运行命令未配置，必须切入轨道 B（预注册实验协议），初稿中以 [PENDING REAL RUN] 占位，严禁编造任何假分支、假代码 Diff 或假实验指标！")
+			sb.WriteString("\n- **7-Bot 角色权限隔离**：Chief 负责配置/阶段推进/聚合；Scout 仅可写 survey/ 并登记真实引用；Architect 仅可写 plan/ 与 results/；Engineer 仅可写可变代码区（Frozen Zone SHA-256 双锁）；Runner 强制零 Token 写不可变实验账本；Critic 只读并独占 veto_branch；Writer 仅可写 manuscript/ 并必须过 verify_manuscript_grounding 双闸门。")
+		}
 	}
 	sb.WriteString(ToolCallProtocolPrompt())
 	return sb.String()
@@ -136,6 +168,14 @@ Available tools:
 - rename_file({"from": "...", "to": "..."})
 - delete_file({"path": "..."})
 - run_command({"command": "..."})
+- create_worktree({"branch": "exp-..."})  [Research Engineer only]
+- read_branch_diff({"branch"?: "...", "file"?: "..."})  [Critic/Chief/Engineer/Architect]
+- veto_branch({"branch": "...", "reason": "..."})  [Critic only]
+- configure_research_pipeline({"topicTitle"?: "...", "repoPath"?: "...", "trainCmd"?: "...", "evalCmd"?: "...", "autoPilot"?: "full_auto|milestone_gate", "frozenPaths"?: [...]})  [Chief only]
+- advance_pipeline_stage({"stage"?: "topic_scoping|literature_survey|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed", "summary"?: "..."})  [Chief only]
+- aggregate_experiment_results({})  [Chief only: deterministic Go ledger aggregation + LaTeX booktabs table]
+- register_verified_citation({"citeKey": "...", "title": "...", "authors"?: "...", "year"?: 2025, "venue"?: "...", "doi"?: "...", "arxivId"?: "...", "docKey"?: "...", "bibtex"?: "..."})  [Scout/Chief]
+- verify_manuscript_grounding({})  [Writer/Critic/Chief: checks citation whitelist + metric ledger alignment]
 - readx_search_papers({"query": "...", "limit"?: 8})
 - readx_read_paper({"key": "...", "page"?: 1, "query"?: ""})
 - read_skill({"skill": "<name or id>", "file"?: "<relative path e.g. references/...>"})
@@ -187,6 +227,10 @@ func botWorkspaceRoots(e *Engine, bot Bot, room *Group) []string {
 		roots = append(roots, clean)
 	}
 	if room != nil {
+		if strings.TrimSpace(room.RepoPath) != "" {
+			add(room.RepoPath)
+			add(e.GroupWorktreeBaseDir(room.ID))
+		}
 		if strings.TrimSpace(room.WorkDir) != "" {
 			add(room.WorkDir)
 		} else {
@@ -211,32 +255,91 @@ func botWorkspaceRoots(e *Engine, bot Bot, room *Group) []string {
 }
 
 func parseToolJSON(raw string) (tool string, args map[string]any, ok bool) {
+	tryDecode := func(candidate string) (string, map[string]any, bool) {
+		c := strings.TrimSpace(candidate)
+		if !strings.HasPrefix(c, "{") || !strings.HasSuffix(c, "}") {
+			return "", nil, false
+		}
+		var payload struct {
+			Tool string         `json:"tool"`
+			Args map[string]any `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(c), &payload); err != nil || strings.TrimSpace(payload.Tool) == "" {
+			return "", nil, false
+		}
+		if payload.Args == nil {
+			payload.Args = map[string]any{}
+		}
+		return strings.TrimSpace(payload.Tool), payload.Args, true
+	}
+
 	trimmed := strings.TrimSpace(raw)
-	if !strings.HasPrefix(trimmed, "{") && strings.Contains(trimmed, "```") {
-		start := strings.Index(trimmed, "```json")
-		if start >= 0 {
-			trimmed = strings.TrimSpace(trimmed[start+7:])
-		} else if s2 := strings.Index(trimmed, "```"); s2 >= 0 {
-			trimmed = strings.TrimSpace(trimmed[s2+3:])
+	if t, a, hit := tryDecode(trimmed); hit {
+		return t, a, true
+	}
+	// Tolerate conversational prefix + fenced ```json ... ``` block (P2-6)
+	searchFrom := 0
+	for {
+		idx := strings.Index(trimmed[searchFrom:], "```")
+		if idx < 0 {
+			break
 		}
-		if end := strings.LastIndex(trimmed, "```"); end >= 0 {
-			trimmed = strings.TrimSpace(trimmed[:end])
+		fenceStart := searchFrom + idx + 3
+		rest := trimmed[fenceStart:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			lang := strings.ToLower(strings.TrimSpace(rest[:nl]))
+			if lang == "" || lang == "json" {
+				body := rest[nl+1:]
+				if end := strings.Index(body, "```"); end >= 0 {
+					if t, a, hit := tryDecode(body[:end]); hit {
+						return t, a, true
+					}
+					searchFrom = fenceStart + nl + 1 + end + 3
+					continue
+				}
+			}
+		}
+		searchFrom = fenceStart
+	}
+	// Fallback: extract balanced JSON object containing `"tool"`
+	if toolKey := strings.Index(trimmed, `"tool"`); toolKey > 0 {
+		openIdx := strings.LastIndexByte(trimmed[:toolKey], '{')
+		if openIdx >= 0 {
+			depth := 0
+			inStr := false
+			escaped := false
+			for i := openIdx; i < len(trimmed); i++ {
+				ch := trimmed[i]
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' && inStr {
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					inStr = !inStr
+					continue
+				}
+				if inStr {
+					continue
+				}
+				if ch == '{' {
+					depth++
+				} else if ch == '}' {
+					depth--
+					if depth == 0 {
+						if t, a, hit := tryDecode(trimmed[openIdx : i+1]); hit {
+							return t, a, true
+						}
+						break
+					}
+				}
+			}
 		}
 	}
-	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
-		return "", nil, false
-	}
-	var payload struct {
-		Tool string         `json:"tool"`
-		Args map[string]any `json:"args"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil || strings.TrimSpace(payload.Tool) == "" {
-		return "", nil, false
-	}
-	if payload.Args == nil {
-		payload.Args = map[string]any{}
-	}
-	return strings.TrimSpace(payload.Tool), payload.Args, true
+	return "", nil, false
 }
 
 func asString(m map[string]any, key string) string {
@@ -319,6 +422,22 @@ func toolHumanLabel(tool string, args map[string]any) string {
 		return "检索 ReadX 文献库"
 	case "readx_read_paper":
 		return "精读 ReadX 论文"
+	case "create_worktree":
+		return "创建隔离分支 " + asString(args, "branch")
+	case "read_branch_diff":
+		return "核查代码 Diff " + asString(args, "branch")
+	case "veto_branch":
+		return "审稿一票否决 " + asString(args, "branch")
+	case "configure_research_pipeline":
+		return "对齐科研配置与算力"
+	case "advance_pipeline_stage":
+		return "推进科研阶段 " + asString(args, "stage")
+	case "aggregate_experiment_results":
+		return "确定性聚合实验账本"
+	case "register_verified_citation":
+		return "登记真实引用 " + asString(args, "citeKey")
+	case "verify_manuscript_grounding":
+		return "执行初稿防幻觉双闸门核验"
 	case "read_skill":
 		return "加载科研 Skill " + asString(args, "skill")
 	default:
@@ -327,6 +446,9 @@ func toolHumanLabel(tool string, args map[string]any) string {
 }
 
 func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *Work, tool string, args map[string]any) (output string, widgets []WidgetCard, stopTurn bool, err error) {
+	if err := assertResearchToolAllowed(bot, room, tool, args); err != nil {
+		return "", nil, false, err
+	}
 	roots := botWorkspaceRoots(e, *bot, room)
 
 	switch tool {
@@ -666,31 +788,52 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			return "", nil, false, err
 		}
 		e.publishRoster(ctx)
+		// 三轨物理隔离：所有 delegate_work 子任务严格在独立工单轨道 (ChatKindWork, workId, "main") 中执行与落库，
+		// 严禁写入目标 Bot 的 1v1 私聊表 (ChatKindBot) 或修改其私聊 current_part_id。
+		workPrompt := fmt.Sprintf("[Work #%s from %s]\n%s", childWork.WorkRef, bot.Name, childWork.Goal)
 		if deliverTo == "user" {
-			go func(bw Bot, cw Work) {
-				_, _ = e.runBotTurn(context.Background(), ChatKindBot, bw.ID, bw.CurrentPartID, bw, nil, &cw,
-					fmt.Sprintf("[来自 %s 的用户直达委托 #%s] %s", bot.Name, cw.WorkRef, cw.Goal))
-			}(*targetBot, childWork)
-			return fmt.Sprintf("已委派 #%s 给 %s（将直接在其私聊回复用户）", childWork.WorkRef, targetBot.Name), nil, false, nil
+			go func(bw Bot, cw Work, rm *Group, callerName string) {
+				reply, runErr := e.runBotTurn(context.Background(), ChatKindWork, cw.WorkID, "main", bw, rm, &cw, workPrompt)
+				if runErr != nil {
+					_, _, _ = e.coord.SettleWork(context.Background(), cw.WorkID, "failed", "", runErr.Error())
+					e.publishRoster(context.Background())
+					return
+				}
+				_, _, _ = e.coord.SettleWork(context.Background(), cw.WorkID, "done", reply, "")
+				// 若起源于群聊，只把干净的结果摘要投递到群主舞台，绝不污染私聊表
+				if rm != nil && strings.TrimSpace(reply) != "" {
+					deliverMsg := Message{
+						ID:         newID("msg"),
+						ChatKind:   ChatKindGroup,
+						ChatID:     rm.ID,
+						PartID:     rm.CurrentPartID,
+						SenderKind: "bot",
+						SenderID:   bw.ID,
+						SenderName: bw.Name,
+						WorkID:     cw.WorkID,
+						Content:    reply,
+						Status:     "done",
+						CreatedAt:  nowISO(),
+					}
+					if e.store.InsertMessage(context.Background(), &deliverMsg) == nil {
+						e.bus.Publish(SSEEvent{
+							Type:       "message",
+							ChatKind:   string(ChatKindGroup),
+							ChatID:     rm.ID,
+							PartID:     rm.CurrentPartID,
+							SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, rm.CurrentPartID),
+							BotID:      bw.ID,
+							MessageID:  deliverMsg.ID,
+							Payload:    deliverMsg,
+						})
+					}
+				}
+				e.publishRoster(context.Background())
+			}(*targetBot, childWork, room, bot.Name)
+			return fmt.Sprintf("已委派后台工单 #%s 给 %s（独立工单轨运行，不污染私聊历史）", childWork.WorkRef, targetBot.Name), nil, false, nil
 		}
-		// Run delegated work synchronously within tool step so caller receives exact result immediately!
-		reply, runErr := e.runBotTurn(ctx, func() ChatKind {
-			if room != nil {
-				return ChatKindGroup
-			}
-			return ChatKindBot
-		}(), func() string {
-			if room != nil {
-				return room.ID
-			}
-			return targetBot.ID
-		}(), func() string {
-			if room != nil {
-				return room.CurrentPartID
-			}
-			return targetBot.CurrentPartID
-		}(), *targetBot, room, &childWork,
-			fmt.Sprintf("[Work #%s from %s]\n%s", childWork.WorkRef, bot.Name, childWork.Goal))
+		// Run delegated work synchronously inside isolated work channel (ChatKindWork, childWork.WorkID, "main")
+		reply, runErr := e.runBotTurn(ctx, ChatKindWork, childWork.WorkID, "main", *targetBot, room, &childWork, workPrompt)
 		if runErr != nil {
 			_, _, _ = e.coord.SettleWork(ctx, childWork.WorkID, "failed", "", runErr.Error())
 			e.publishRoster(ctx)
@@ -1243,12 +1386,25 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if cmdStr == "" {
 			return "", nil, false, fmt.Errorf("需要 command")
 		}
+		runDir := roots[0]
+		var preFrozenHash string
+		checkFrozen := room != nil && room.IsResearchGroup() && strings.TrimSpace(room.RepoPath) != ""
+		if checkFrozen {
+			preFrozenHash, _ = autoresearch.ComputeFrozenZoneSHA256(runDir, room.FrozenPaths)
+		}
 		cmdCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		cmd := shellCommand(cmdCtx, cmdStr)
-		cmd.Dir = roots[0]
+		cmd.Dir = runDir
 		cmd.Env = append(os.Environ(), e.store.ResolveSecretEnv(ctx)...)
 		outBytes, err := cmd.CombinedOutput()
+		if checkFrozen {
+			postFrozenHash, _ := autoresearch.ComputeFrozenZoneSHA256(runDir, room.FrozenPaths)
+			if preFrozenHash != postFrozenHash {
+				autoresearch.ProtectFrozenZone(runDir, room.FrozenPaths)
+				return "", nil, false, fmt.Errorf("Frozen Zone 物理完整性警报：命令执行后评测保护区 SHA-256 发生变化（%s -> %s），已拦截并重新锁定", preFrozenHash, postFrozenHash)
+			}
+		}
 		outText := string(outBytes)
 		if len(outText) > 8000 {
 			outText = outText[:8000] + "\n... (输出已截断)"
@@ -1260,6 +1416,112 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			outText = "(命令执行成功，无输出)"
 		}
 		return outText, nil, false, nil
+
+	case "create_worktree":
+		branchName := asString(args, "branch")
+		if branchName == "" {
+			return "", nil, false, fmt.Errorf("create_worktree 需要提供 branch 名称")
+		}
+		wtPath, isGit, err := autoresearch.EnsureWorktree(ctx, room.RepoPath, e.GroupWorktreeBaseDir(room.ID), branchName, room.FrozenPaths)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return fmt.Sprintf("已创建隔离分支 %s（git=%v），路径：%s（评测区已锁定只读）", branchName, isGit, wtPath), nil, false, nil
+
+	case "read_branch_diff":
+		if room == nil || strings.TrimSpace(room.RepoPath) == "" {
+			return "", nil, false, fmt.Errorf("未配置本地代码仓路径（repoPath），暂无真实代码 Diff")
+		}
+		branchName := asString(args, "branch")
+		selectedFile := asString(args, "file")
+		wtPath := room.RepoPath
+		if branches, err := autoresearch.ListWorktrees(ctx, room.RepoPath, e.GroupWorktreeBaseDir(room.ID)); err == nil {
+			for _, b := range branches {
+				if (branchName != "" && b.Name == branchName) || (branchName == "" && !b.IsMain) {
+					wtPath = b.Path
+					branchName = b.Name
+					break
+				}
+			}
+		}
+		diff := autoresearch.ComputeBranchDiff(ctx, room.RepoPath, wtPath, emptyOr(branchName, "main"), "HEAD", room.FrozenPaths, selectedFile)
+		return marshalJSON(diff, "{}"), nil, false, nil
+
+	case "veto_branch":
+		branchName := emptyOr(asString(args, "branch"), "current")
+		reason := asString(args, "reason")
+		if reason == "" {
+			return "", nil, false, fmt.Errorf("veto_branch 需要提供具体否决理由 reason")
+		}
+		if room != nil {
+			_ = e.store.UpdateExperimentRunReview(ctx, room.ID, branchName, "vetoed", reason)
+			if room.PipelineMeta == nil {
+				room.PipelineMeta = &ResearchPipelineMeta{}
+			}
+			room.PipelineMeta.VetoCount++
+			_ = e.store.SaveGroup(ctx, *room)
+			e.publishRoster(ctx)
+		}
+		return fmt.Sprintf("[Critic 一票否决] 已否决分支 %s 并标记不可变账本为 vetoed：%s", branchName, reason), nil, false, nil
+
+	case "configure_research_pipeline":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("configure_research_pipeline 仅可在科研课题群中调用")
+		}
+		summary, widgets, err := e.ConfigureResearchPipeline(ctx, room.ID, args)
+		return summary, widgets, false, err
+
+	case "advance_pipeline_stage":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("advance_pipeline_stage 仅可在科研课题群中调用")
+		}
+		summary, widgets, stop, err := e.AdvancePipelineStage(ctx, room.ID, asString(args, "stage"), asString(args, "summary"), false)
+		return summary, widgets, stop, err
+
+	case "aggregate_experiment_results":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("aggregate_experiment_results 仅可在科研课题群中调用")
+		}
+		agg, widget, err := e.AggregateExperimentResults(ctx, room.ID)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return fmt.Sprintf("确定性实验账本汇总完成：有效分支 %d 个，剔除 %d 个（已落盘 results/results_ledger.json 与 comparison_tables.tex）。", agg.ValidCount, agg.ExcludedCount), []WidgetCard{widget}, false, nil
+
+	case "register_verified_citation":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("register_verified_citation 仅可在科研课题群中调用")
+		}
+		cit := VerifiedCitation{
+			CiteKey: asString(args, "citeKey"),
+			DocKey:  asString(args, "docKey"),
+			Title:   asString(args, "title"),
+			Authors: asString(args, "authors"),
+			Year:    asInt(args, "year", 0),
+			Venue:   asString(args, "venue"),
+			DOI:     asString(args, "doi"),
+			ArxivID: asString(args, "arxivId"),
+			BibTeX:  asString(args, "bibtex"),
+		}
+		msg, err := e.RegisterVerifiedCitation(ctx, room.ID, cit)
+		return msg, nil, false, err
+
+	case "verify_manuscript_grounding":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("verify_manuscript_grounding 仅可在科研课题群中调用")
+		}
+		passed, issues, wgt, err := e.VerifyManuscriptGrounding(ctx, room.ID)
+		if err != nil {
+			return "", nil, false, err
+		}
+		if !passed {
+			return "初稿防幻觉双闸门拦截（未通过），请逐条修正后重新核验：\n- " + strings.Join(issues, "\n- "), nil, false, nil
+		}
+		var wgts []WidgetCard
+		if wgt != nil {
+			wgts = append(wgts, *wgt)
+		}
+		return "初稿已通过引用白名单与实验数值双闸门核验，已生成初稿交付卡片。", wgts, false, nil
 
 	case "readx_search_papers":
 		if e.hooks.SearchPapers == nil {

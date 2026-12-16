@@ -3,14 +3,168 @@ package dsbot
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+
+	"cbctv2/server/internal/autoresearch"
 )
+
+// sessionRunEntry tracks a single isolated bot execution slot keyed by (botID, sessionKey, runID).
+type sessionRunEntry struct {
+	RunID      string
+	SlotKey    string
+	BotID      string
+	ChatKind   ChatKind
+	ChatID     string
+	PartID     string
+	SessionKey string
+	WorkID     string
+	Cancel     context.CancelFunc
+	Activity   BotRuntimeActivity
+}
+
+// SessionRunRegistry isolates concurrent runs of the same Bot across different sessions
+// (e.g. a background group/work run and a foreground 1v1 DM run) so neither cancels nor overwrites the other.
+type SessionRunRegistry struct {
+	mu   sync.RWMutex
+	runs map[string]*sessionRunEntry // keyed by runID
+}
+
+func newSessionRunRegistry() *SessionRunRegistry {
+	return &SessionRunRegistry{runs: make(map[string]*sessionRunEntry)}
+}
+
+func (r *SessionRunRegistry) Register(botID string, chatKind ChatKind, chatID, partID, workID string, cancel context.CancelFunc, act BotRuntimeActivity) (runID string, slotKey string) {
+	runID = newID("run")
+	sk := BuildSessionKey(chatKind, chatID, partID)
+	slotKey = botID + "|" + sk
+	act.BotID = botID
+	act.ChatKind = string(chatKind)
+	act.ChatID = chatID
+	act.PartID = partID
+	act.SessionKey = sk
+	act.RunID = runID
+	r.mu.Lock()
+	r.runs[runID] = &sessionRunEntry{
+		RunID:      runID,
+		SlotKey:    slotKey,
+		BotID:      botID,
+		ChatKind:   chatKind,
+		ChatID:     chatID,
+		PartID:     partID,
+		SessionKey: sk,
+		WorkID:     workID,
+		Cancel:     cancel,
+		Activity:   act,
+	}
+	r.mu.Unlock()
+	return runID, slotKey
+}
+
+func (r *SessionRunRegistry) UpdateActivity(runID string, act BotRuntimeActivity) (BotRuntimeActivity, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.runs[runID]
+	if !ok {
+		return act, false
+	}
+	act.BotID = entry.BotID
+	act.ChatKind = string(entry.ChatKind)
+	act.ChatID = entry.ChatID
+	act.PartID = entry.PartID
+	act.SessionKey = entry.SessionKey
+	act.RunID = entry.RunID
+	entry.Activity = act
+	return act, true
+}
+
+func (r *SessionRunRegistry) Finish(runID string) (BotRuntimeActivity, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.runs[runID]
+	if !ok {
+		return BotRuntimeActivity{}, false
+	}
+	delete(r.runs, runID)
+	return BotRuntimeActivity{
+		BotID:      entry.BotID,
+		ChatKind:   string(entry.ChatKind),
+		ChatID:     entry.ChatID,
+		PartID:     entry.PartID,
+		SessionKey: entry.SessionKey,
+		RunID:      entry.RunID,
+		RoomID:     entry.Activity.RoomID,
+		WorkID:     entry.WorkID,
+		State:      "idle",
+	}, true
+}
+
+func (r *SessionRunRegistry) Snapshot() []BotRuntimeActivity {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]BotRuntimeActivity, 0, len(r.runs))
+	for _, entry := range r.runs {
+		out = append(out, entry.Activity)
+	}
+	return out
+}
+
+func (r *SessionRunRegistry) CancelMatching(botID string, chatKind ChatKind, chatID, partID, runID string) (stoppedWorkIDs []string, idleActs []BotRuntimeActivity) {
+	r.mu.Lock()
+	var matched []*sessionRunEntry
+	for _, entry := range r.runs {
+		if runID != "" {
+			if entry.RunID != runID {
+				continue
+			}
+		} else {
+			if botID != "" && entry.BotID != botID {
+				continue
+			}
+			if chatKind != "" && entry.ChatKind != chatKind {
+				continue
+			}
+			if chatID != "" && entry.ChatID != chatID {
+				continue
+			}
+			if partID != "" && entry.PartID != partID {
+				continue
+			}
+		}
+		matched = append(matched, entry)
+	}
+	for _, entry := range matched {
+		delete(r.runs, entry.RunID)
+		if entry.WorkID != "" {
+			stoppedWorkIDs = append(stoppedWorkIDs, entry.WorkID)
+		}
+		idleActs = append(idleActs, BotRuntimeActivity{
+			BotID:      entry.BotID,
+			ChatKind:   string(entry.ChatKind),
+			ChatID:     entry.ChatID,
+			PartID:     entry.PartID,
+			SessionKey: entry.SessionKey,
+			RunID:      entry.RunID,
+			RoomID:     entry.Activity.RoomID,
+			WorkID:     entry.WorkID,
+			State:      "idle",
+		})
+	}
+	r.mu.Unlock()
+	for _, entry := range matched {
+		if entry.Cancel != nil {
+			entry.Cancel()
+		}
+	}
+	return stoppedWorkIDs, idleActs
+}
 
 type Engine struct {
 	dataRoot string
@@ -20,11 +174,7 @@ type Engine struct {
 	hooks    ExternalHooks
 	testLLM  LLMCaller
 
-	actMu      sync.RWMutex
-	activities map[string]BotRuntimeActivity
-
-	cancelMu sync.Mutex
-	cancels  map[string]context.CancelFunc
+	runs *SessionRunRegistry
 }
 
 func NewEngine(db *sql.DB, dataRoot string, hooks ExternalHooks) (*Engine, error) {
@@ -33,15 +183,15 @@ func NewEngine(db *sql.DB, dataRoot string, hooks ExternalHooks) (*Engine, error
 		return nil, err
 	}
 	eng := &Engine{
-		dataRoot:   dataRoot,
-		store:      store,
-		coord:      NewCoordinationStore(db),
-		bus:        NewEventBus(),
-		hooks:      hooks,
-		activities: make(map[string]BotRuntimeActivity),
-		cancels:    make(map[string]context.CancelFunc),
+		dataRoot: dataRoot,
+		store:    store,
+		coord:    NewCoordinationStore(db),
+		bus:      NewEventBus(),
+		hooks:    hooks,
+		runs:     newSessionRunRegistry(),
 	}
 	eng.EnsureInitialBotSkillAssignments(context.Background())
+	eng.EnsureResearchTeamUpgraded(context.Background())
 	return eng, nil
 }
 
@@ -68,6 +218,106 @@ func (e *Engine) EnsureInitialBotSkillAssignments(ctx context.Context) {
 		}
 	}
 	_, _ = e.AutoAssignSkillsByRole(ctx)
+}
+
+// EnsureResearchTeamUpgraded seamlessly upgrades legacy 6-Bot research groups
+// to the 7-Bot AutoResearch team by adding Writer (论文执笔) once on startup,
+// without overwriting any existing Bot configurations or chat histories.
+func (e *Engine) EnsureResearchTeamUpgraded(ctx context.Context) {
+	prefs, err := e.store.GetPrefs(ctx)
+	if err != nil || prefs.ResearchTeamV7Upgraded {
+		return
+	}
+	groups, err := e.store.ListGroups(ctx)
+	if err != nil || len(groups) == 0 {
+		return
+	}
+	var researchGroups []Group
+	for _, g := range groups {
+		if g.IsResearchGroup() {
+			researchGroups = append(researchGroups, g)
+		}
+	}
+	if len(researchGroups) == 0 {
+		return
+	}
+
+	now := nowISO()
+	writer, _ := e.store.GetBot(ctx, "writer")
+	if writer == nil {
+		writer, _ = e.store.GetBot(ctx, "Writer")
+	}
+	writerCreated := false
+	if writer == nil {
+		w := Bot{
+			ID:               "writer",
+			Name:             "Writer",
+			Role:             "论文执笔",
+			Shape:            "acorn",
+			Color:            "blue",
+			Instructions:     "论文执笔（Writer）：物理沙箱严格锁定在 manuscript/ 目录，负责同步撰写 manuscript.md 与模块化 LaTeX 工程（main.tex / sections/*.tex），完成后必须调用 verify_manuscript_grounding 通过引用白名单与数值一致性双闸门核验。",
+			Effort:           "medium",
+			PermissionPreset: "workspace",
+			CurrentPartID:    "part_1",
+			Parts:            []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
+		if err := e.store.SaveBot(ctx, w); err == nil {
+			writer = &w
+			writerCreated = true
+		}
+	}
+	if writer == nil {
+		return
+	}
+
+	// Assign default role skills only to the newly created Writer without touching other Bots.
+	if writerCreated {
+		if bots, bErr := e.store.ListBots(ctx); bErr == nil {
+			if skills := e.ListInstalledSkills(ctx); len(skills) > 0 {
+				assignments := BuildRoleSkillAssignments(bots, skills)
+				if wSkills := assignments[writer.ID]; len(wSkills) > 0 {
+					writer.SkillIDs = wSkills
+					_ = e.store.SaveBot(ctx, *writer)
+				}
+			}
+		}
+	}
+
+	for _, g := range researchGroups {
+		hasWriter := false
+		for _, mid := range g.Members {
+			if mid == writer.ID || strings.EqualFold(mid, "writer") {
+				hasWriter = true
+				break
+			}
+		}
+		changed := false
+		if !hasWriter {
+			g.Members = append(g.Members, writer.ID)
+			changed = true
+		}
+		if g.PipelineStage == "" {
+			g.PipelineStage = "topic_scoping"
+			changed = true
+		}
+		if g.AutoPilot == "" {
+			g.AutoPilot = "full_auto"
+			changed = true
+		}
+		if strings.TrimSpace(g.Notice) == "" || !strings.Contains(g.Notice, "Writer") {
+			g.Notice = "7-Bot 全自动对话式科研团队：Chief 总管、Scout 文献、Architect 方案、Engineer 写码、Runner 零 Token 算力、Critic 对抗审稿、Writer 论文执笔。"
+			changed = true
+		}
+		if changed {
+			g.UpdatedAt = now
+			_ = e.store.SaveGroup(ctx, g)
+		}
+	}
+
+	prefs.ResearchTeamV7Upgraded = true
+	_ = e.store.SavePrefs(ctx, prefs)
 }
 
 // StartScheduler launches a lightweight periodic runner for active DS-Bot scheduled tasks.
@@ -172,49 +422,49 @@ func (e *Engine) OnBotPresenceChanged(ctx context.Context, bot Bot, prevStatus s
 	}
 }
 
-func (e *Engine) Store() *Store                  { return e.store }
-func (e *Engine) Coord() *CoordinationStore      { return e.coord }
-func (e *Engine) Bus() *EventBus                 { return e.bus }
+func (e *Engine) Store() *Store             { return e.store }
+func (e *Engine) Coord() *CoordinationStore { return e.coord }
+func (e *Engine) Bus() *EventBus            { return e.bus }
 
-func (e *Engine) setActivity(botID string, act BotRuntimeActivity) {
-	e.actMu.Lock()
-	e.activities[botID] = act
-	e.actMu.Unlock()
-	e.bus.Publish(SSEEvent{Type: "activity", BotID: botID, ChatID: act.ChatID, Payload: act})
+func (e *Engine) publishActivity(act BotRuntimeActivity) {
+	e.bus.Publish(SSEEvent{
+		Type:       "activity",
+		BotID:      act.BotID,
+		ChatKind:   act.ChatKind,
+		ChatID:     act.ChatID,
+		PartID:     act.PartID,
+		SessionKey: act.SessionKey,
+		RunID:      act.RunID,
+		Payload:    act,
+	})
 }
 
 func (e *Engine) snapshotActivities() []BotRuntimeActivity {
-	e.actMu.RLock()
-	defer e.actMu.RUnlock()
-	out := make([]BotRuntimeActivity, 0, len(e.activities))
-	for _, a := range e.activities {
-		out = append(out, a)
-	}
-	return out
+	return e.runs.Snapshot()
 }
 
-func (e *Engine) registerBotCancel(botID string, fn context.CancelFunc) {
-	e.cancelMu.Lock()
-	e.cancels[botID] = fn
-	e.cancelMu.Unlock()
-}
-
-func (e *Engine) clearBotCancel(botID string) {
-	e.cancelMu.Lock()
-	delete(e.cancels, botID)
-	e.cancelMu.Unlock()
-}
-
+// StopBot cancels all active runs for botID (legacy unscoped fallback).
 func (e *Engine) StopBot(ctx context.Context, botID string) {
-	e.cancelMu.Lock()
-	fn := e.cancels[botID]
-	e.cancelMu.Unlock()
-	if fn != nil {
-		fn()
+	e.StopBotScoped(ctx, botID, "", "", "", "")
+}
+
+// StopBotScoped cancels only the run(s) matching the given (botID, chatKind, chatID, partID, runID) scope
+// so stopping a 1v1 DM never kills background group or delegated work runs of the same Bot.
+func (e *Engine) StopBotScoped(ctx context.Context, botID string, chatKind ChatKind, chatID, partID, runID string) int {
+	workIDs, idleActs := e.runs.CancelMatching(botID, chatKind, chatID, partID, runID)
+	now := nowISO()
+	if len(workIDs) > 0 {
+		for _, wid := range workIDs {
+			_, _ = e.store.db.ExecContext(ctx, `UPDATE dsbot_works SET status = 'stopped', updated_at = ? WHERE work_id = ? AND status IN ('queued', 'working')`, now, wid)
+		}
+	} else if chatKind == "" && chatID == "" && runID == "" && botID != "" {
+		_, _ = e.store.db.ExecContext(ctx, `UPDATE dsbot_works SET status = 'stopped', updated_at = ? WHERE bot_id = ? AND status IN ('queued', 'working')`, now, botID)
 	}
-	_, _ = e.store.db.ExecContext(ctx, `UPDATE dsbot_works SET status = 'stopped', updated_at = ? WHERE bot_id = ? AND status IN ('queued', 'working')`, nowISO(), botID)
-	e.setActivity(botID, BotRuntimeActivity{BotID: botID, State: "idle"})
+	for _, act := range idleActs {
+		e.publishActivity(act)
+	}
 	e.publishRoster(ctx)
+	return len(idleActs)
 }
 
 func (e *Engine) publishRoster(ctx context.Context) {
@@ -452,6 +702,7 @@ func (e *Engine) Snapshot(ctx context.Context) (RosterSnapshot, error) {
 	works, _ := e.coord.ListWorks(ctx)
 	calls, _ := e.coord.ListCalls(ctx)
 	waits, _ := e.coord.ListWaits(ctx)
+	computeNodes, _ := e.store.ListComputeNodes(ctx)
 
 	mainIDs := make([]string, 0)
 	for _, b := range bots {
@@ -484,21 +735,26 @@ func (e *Engine) Snapshot(ctx context.Context) (RosterSnapshot, error) {
 	if installedSkills == nil {
 		installedSkills = []InstalledSkill{}
 	}
+	previews := e.store.ListChatPreviews(ctx)
+	het := CheckHeterogeneousReview(bots)
 	return RosterSnapshot{
-		Bots:            bots,
-		Groups:          groups,
-		Sections:        sections,
-		MainBotIDs:      mainIDs,
-		Prefs:           prefs,
-		Providers:       providers,
-		LocalAgents:     e.DiscoverLocalAgents(),
-		InstalledSkills: installedSkills,
-		Schedules:       schedules,
-		Secrets:         secrets,
-		Works:           works,
-		Calls:           calls,
-		Waits:           waits,
-		Activities:      e.snapshotActivities(),
+		Bots:               bots,
+		Groups:             groups,
+		Sections:           sections,
+		MainBotIDs:         mainIDs,
+		Prefs:              prefs,
+		Providers:          providers,
+		LocalAgents:        e.DiscoverLocalAgents(),
+		InstalledSkills:    installedSkills,
+		Schedules:          schedules,
+		Secrets:            secrets,
+		Works:              works,
+		Calls:              calls,
+		Waits:              waits,
+		Activities:         e.snapshotActivities(),
+		ComputeNodes:       computeNodes,
+		Previews:           previews,
+		HeterogeneousCheck: &het,
 	}, nil
 }
 
@@ -509,13 +765,18 @@ func (e *Engine) SendUserMessage(ctx context.Context, chatKind ChatKind, chatID,
 }
 
 func normalizeTurnEffort(effort string) string {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "low", "simple", "简单":
+	trimmed := strings.ToLower(strings.TrimSpace(effort))
+	switch trimmed {
+	case "":
+		return ""
+	case "simple", "简单":
 		return "low"
-	case "medium", "中度":
-		return "medium"
-	case "high", "deep", "深度":
+	case "deep", "深度":
 		return "high"
+	case "中度":
+		return "medium"
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		return trimmed
 	default:
 		return ""
 	}
@@ -656,7 +917,15 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 	if err := e.store.InsertMessage(ctx, &userMsg); err != nil {
 		return Message{}, err
 	}
-	e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, Payload: userMsg})
+	e.bus.Publish(SSEEvent{
+		Type:       "message",
+		ChatKind:   string(chatKind),
+		ChatID:     chatID,
+		PartID:     partID,
+		SessionKey: BuildSessionKey(chatKind, chatID, partID),
+		MessageID:  userMsg.ID,
+		Payload:    userMsg,
+	})
 
 	promptText := trimmed
 	if len(attachments) > 0 {
@@ -845,6 +1114,28 @@ func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer strin
 		answer = "密钥 " + target.SecretName + " 已安全保存至环境变量（不回显明文）。请继续。"
 		e.publishRoster(ctx)
 	}
+	if m.ChatKind == ChatKindGroup && target.Kind == "milestone_gate" {
+		if strings.Contains(answer, "确认") || strings.EqualFold(strings.TrimSpace(answer), "confirm_advance") {
+			var payload struct {
+				NextStage string `json:"nextStage"`
+				Summary   string `json:"summary"`
+			}
+			_ = json.Unmarshal([]byte(target.RawJSON), &payload)
+			target.Answer = "已确认，推进至 " + pipelineStageLabel(payload.NextStage)
+			if err := e.store.UpdateMessage(ctx, m); err != nil {
+				return err
+			}
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(m.ChatKind), ChatID: m.ChatID, Payload: *m})
+			_, _, _, _ = e.AdvancePipelineStage(ctx, m.ChatID, payload.NextStage, payload.Summary, true)
+			return nil
+		}
+	}
+	if m.ChatKind == ChatKindGroup && (strings.HasPrefix(target.ID, "research_intake") || target.ViewType == "form") {
+		if formatted := e.applyResearchIntakeAnswer(ctx, m.ChatID, answer); formatted != "" {
+			target.Answer = formatted
+			answer = formatted
+		}
+	}
 	if err := e.store.UpdateMessage(ctx, m); err != nil {
 		return err
 	}
@@ -856,6 +1147,75 @@ func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer strin
 		_, _ = e.SendUserMessage(ctx, m.ChatKind, targetChatID, replyPrompt, m.ID, nil)
 	}
 	return nil
+}
+
+func (e *Engine) applyResearchIntakeAnswer(ctx context.Context, groupID, rawAnswer string) string {
+	var form struct {
+		Goal        string   `json:"goal"`
+		Papers      string   `json:"papers"`
+		RepoPath    string   `json:"repoPath"`
+		TrainCmd    string   `json:"trainCmd"`
+		EvalCmd     string   `json:"evalCmd"`
+		GoalStage   string   `json:"goalStage"`
+		FrozenPaths []string `json:"frozenPaths"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rawAnswer)), &form); err != nil {
+		return ""
+	}
+	g, err := e.store.GetGroup(ctx, groupID)
+	if err != nil || g == nil {
+		return ""
+	}
+	changed := false
+	if rp := strings.TrimSpace(form.RepoPath); rp != "" {
+		g.RepoPath = filepath.Clean(rp)
+		changed = true
+	}
+	if tc := strings.TrimSpace(form.TrainCmd); tc != "" {
+		g.TrainCmd = tc
+		changed = true
+	}
+	if ec := strings.TrimSpace(form.EvalCmd); ec != "" {
+		g.EvalCmd = ec
+		changed = true
+	}
+	if gs := strings.TrimSpace(form.GoalStage); gs != "" {
+		g.GoalStage = gs
+		changed = true
+	}
+	if len(form.FrozenPaths) > 0 {
+		g.FrozenPaths = form.FrozenPaths
+		changed = true
+	} else if len(g.FrozenPaths) == 0 {
+		g.FrozenPaths = autoresearch.DefaultFrozenPaths
+		changed = true
+	}
+	if changed {
+		_ = e.store.SaveGroup(ctx, *g)
+		e.publishRoster(ctx)
+	}
+	var lines []string
+	if strings.TrimSpace(form.Goal) != "" {
+		lines = append(lines, "课题目标："+strings.TrimSpace(form.Goal))
+	}
+	if strings.TrimSpace(form.Papers) != "" {
+		lines = append(lines, "参考论文："+strings.TrimSpace(form.Papers))
+	}
+	if g.RepoPath != "" {
+		lines = append(lines, "本地代码仓："+g.RepoPath)
+	} else {
+		lines = append(lines, "本地代码仓：（未填写，仅止步于调研与方案阶段）")
+	}
+	if g.TrainCmd != "" {
+		lines = append(lines, "训练命令："+g.TrainCmd)
+	}
+	if g.EvalCmd != "" {
+		lines = append(lines, "评测命令："+g.EvalCmd)
+	}
+	if g.GoalStage != "" {
+		lines = append(lines, "目标阶段："+g.GoalStage)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (e *Engine) ToggleReaction(ctx context.Context, msgID, emoji string) (*Message, error) {
@@ -899,7 +1259,65 @@ func (e *Engine) ToggleReaction(ctx context.Context, msgID, emoji string) (*Mess
 	return m, nil
 }
 
-// SeedResearchTeam creates a complete 科研团队 preset (Scholar, Architect, Engineer, Critic, Analyst + Group) on demand.
+// PostResearchIntakeCard posts Chief's initial ask_user intake form card in a newly created research group
+// so the user confirms research goal, reference papers, local repo path, run commands, and target stage before dispatch.
+func (e *Engine) PostResearchIntakeCard(ctx context.Context, g Group) *Message {
+	chiefID := g.AdminBotID
+	if chiefID == "" {
+		chiefID = "chief"
+	}
+	chiefName := "Chief"
+	if b, _ := e.store.GetBot(ctx, chiefID); b != nil && b.Name != "" {
+		chiefName = b.Name
+	}
+	now := nowISO()
+	initPayload, _ := json.Marshal(map[string]any{
+		"repoPath":    g.RepoPath,
+		"trainCmd":    g.TrainCmd,
+		"evalCmd":     g.EvalCmd,
+		"goalStage":   emptyOr(g.GoalStage, "survey_and_plan"),
+		"frozenPaths": g.FrozenPaths,
+	})
+	card := WidgetCard{
+		ID:          "research_intake_" + newID("wgt"),
+		Kind:        "ask_user",
+		ViewType:    "form",
+		Title:       "立项访谈 · 确认课题目标与实验环境",
+		Prompt:      "请确认本课题的研究目标、参考论文、本地代码仓路径、运行命令与目标阶段；确认后我将按 6-Bot 权限分工派单（未填本地代码仓与命令时将止步于调研与方案阶段，绝不伪造实验结果）。",
+		AllowCustom: true,
+		RawJSON:     string(initPayload),
+		Status:      "pending",
+	}
+	msg := Message{
+		ID:         newID("msg"),
+		ChatKind:   ChatKindGroup,
+		ChatID:     g.ID,
+		PartID:     emptyOr(g.CurrentPartID, "part_1"),
+		SenderKind: "bot",
+		SenderID:   chiefID,
+		SenderName: chiefName,
+		Content:    "欢迎进入 **ReadX Lab 科研课题群**！在开始派单前，请先通过下方立项访谈卡确认课题目标与本地实验环境：",
+		Widgets:    []WidgetCard{card},
+		Status:     "done",
+		CreatedAt:  now,
+	}
+	if err := e.store.InsertMessage(ctx, &msg); err != nil {
+		return nil
+	}
+	e.bus.Publish(SSEEvent{
+		Type:      "message",
+		ChatKind:  string(ChatKindGroup),
+		ChatID:    g.ID,
+		BotID:     chiefID,
+		MessageID: msg.ID,
+		Payload:   msg,
+	})
+	return &msg
+}
+
+// SeedResearchTeam initializes the 7-Bot ReadX Lab research team
+// (Chief, Scout, Architect, Engineer, Runner, Critic, Writer)
+// and creates a pure-dialogue AutoResearch topic group in full_auto mode (Chat-as-Config, no blocking intake form).
 func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 	now := nowISO()
 	chief, _ := e.store.GetBot(ctx, "chief")
@@ -908,17 +1326,21 @@ func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 		chiefID = chief.ID
 	}
 	specs := []Bot{
-		{ID: "scholar", Name: "Scholar", Role: "文献侦察", Shape: "owl", Color: "cyan", Instructions: "专注 ReadX 论文检索、综述梳理与相关工作对比。善用 readx_search_papers 和 readx_read_paper。"},
-		{ID: "architect", Name: "Architect", Role: "方案架构", Shape: "star", Color: "violet", Instructions: "提出清晰、可验证的研究假设与实验方案，并主动请 Critic 审查漏洞。"},
-		{ID: "engineer", Name: "Engineer", Role: "代码实验", Shape: "octopus", Color: "green", Instructions: "在授权工作区内编写与修改实验代码、跑通复现脚本、报告客观指标。"},
-		{ID: "critic", Name: "Critic", Role: "审稿质询", Shape: "bear", Color: "orange", Instructions: "以顶会审稿人视角严苛核查数据泄漏、对照缺失、过拟合与结论严谨性。"},
-		{ID: "analyst", Name: "Analyst", Role: "数据分析", Shape: "sprout", Color: "magenta", Instructions: "汇总实验结果与图表展示，擅用 show_view 绘制对比图与指标卡。"},
+		{ID: "scout", Name: "Scout", Role: "文献侦察", Shape: "owl", Color: "cyan", Instructions: "文献侦察（Scout）：专注 ReadX 本地书库与学术检索，提炼 SOTA 与开源基线；仅可写入 survey/，并用 register_verified_citation 登记真实引用白名单。无代码写权限与算力权限。"},
+		{ID: "architect", Name: "Architect", Role: "方案架构", Shape: "star", Color: "violet", Instructions: "方案架构（Architect）：基于文献调研与历史教训提出可证伪假说与多分支实验矩阵（baseline/proposed/ablation），仅可写入 plan/ 与 results/，主动接受 Critic 对抗审查。无代码写权限。"},
+		{ID: "engineer", Name: "Engineer", Role: "代码工程", Shape: "octopus", Color: "green", Instructions: "代码工程（Engineer）：唯一允许写码的成员，可自动扫描本地仓库推断训练/评测命令，并在独立 git worktree 的可变代码区改码自检；严禁触碰冻结评测区（Frozen Zone）。"},
+		{ID: "runner", Name: "Runner", Role: "算力管家（零 Token）", Shape: "sprout", Color: "magenta", Instructions: "算力管家（Runner）：零 Token 本地命令执行器，不调用大模型，直接运行训练/评测命令、处理 OOM 降级，并将实测指标写入不可变实验账本并回传结果图。"},
+		{ID: "critic", Name: "Critic", Role: "对抗审稿", Shape: "bear", Color: "orange", Instructions: "对抗审稿（Critic）：只读代码 Diff、实验账本与初稿，在方案预审、实验审查、初稿终审三道关卡核查数据泄露与伪影问题，必要时调用 veto_branch 一票否决。无写码权限。"},
+		{ID: "writer", Name: "Writer", Role: "论文执笔", Shape: "acorn", Color: "blue", Instructions: "论文执笔（Writer）：物理沙箱严格锁定在 manuscript/ 目录，负责同步撰写 manuscript.md 与模块化 LaTeX 工程（main.tex / sections/*.tex），完成后必须调用 verify_manuscript_grounding 通过引用白名单与数值一致性双闸门核验。"},
 	}
 	var memberIDs []string
 	memberIDs = append(memberIDs, chiefID)
 	allSkills := e.ListInstalledSkills(ctx)
 	for _, spec := range specs {
-		existing, _ := e.store.GetBot(ctx, spec.Name)
+		existing, _ := e.store.GetBot(ctx, spec.ID)
+		if existing == nil {
+			existing, _ = e.store.GetBot(ctx, spec.Name)
+		}
 		if existing != nil {
 			memberIDs = append(memberIDs, existing.ID)
 			continue
@@ -935,31 +1357,64 @@ func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 	if len(allSkills) > 0 {
 		_, _ = e.AutoAssignSkillsByRole(ctx)
 	}
-	grpName := "科研实验团队"
+	grpName := "科研课题群"
 	if existingGrp, _ := e.store.GetGroup(ctx, grpName); existingGrp != nil {
+		// Upgrade existing 6-Bot group seamlessly to include Writer + default pipeline metadata
+		hasWriter := false
+		for _, mid := range existingGrp.Members {
+			if mid == "writer" {
+				hasWriter = true
+				break
+			}
+		}
+		if !hasWriter {
+			existingGrp.Members = append(existingGrp.Members, "writer")
+		}
+		if existingGrp.PipelineStage == "" {
+			existingGrp.PipelineStage = "topic_scoping"
+		}
+		if existingGrp.AutoPilot == "" {
+			existingGrp.AutoPilot = "full_auto"
+		}
+		existingGrp.Notice = "7-Bot 全自动对话式科研团队：Chief 总管、Scout 文献、Architect 方案、Engineer 写码、Runner 零 Token 算力、Critic 对抗审稿、Writer 论文执笔。"
+		_ = e.store.SaveGroup(ctx, *existingGrp)
 		e.publishRoster(ctx)
 		return existingGrp, nil
 	}
 	grpID := newID("grp")
 	grpWorkDir := DefaultWorkspaceDir(e.dataRoot, grpID)
 	_ = os.MkdirAll(grpWorkDir, 0o755)
+	hw := autoresearch.ProbeHardware(ctx)
+	hwSummary := hw.Accelerator
+	if hw.GPUName != "" {
+		hwSummary = fmt.Sprintf("%s (%s, %dGB)", hw.Accelerator, hw.GPUName, hw.VRAMGB)
+	}
 	g := Group{
 		ID:               grpID,
 		Name:             grpName,
 		Named:            true,
-		Notice:           "在群内直接提出研究想法，@ 特定成员或交给 Chief 统筹分工与实验验证。",
+		Notice:           "7-Bot 全自动对话式科研团队：Chief 总管、Scout 文献、Architect 方案、Engineer 写码、Runner 零 Token 算力、Critic 对抗审稿、Writer 论文执笔。",
 		Mode:             "admin",
 		AdminBotID:       chiefID,
 		Members:          memberIDs,
 		PermissionPreset: "workspace",
 		WorkDir:          grpWorkDir,
 		Pinned:           true,
-		Todos:            []GroupTodo{},
-		Tasks:            []GroupTask{},
-		CurrentPartID:    "part_1",
-		Parts:            []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		FrozenPaths:      append([]string(nil), autoresearch.DefaultFrozenPaths...),
+		GoalStage:        "manuscript_draft",
+		PipelineStage:    "topic_scoping",
+		AutoPilot:        "full_auto",
+		PipelineMeta: &ResearchPipelineMeta{
+			Track:           "track_b_protocol",
+			HardwareTier:    hw.Tier,
+			HardwareSummary: hwSummary,
+		},
+		Todos:         []GroupTodo{},
+		Tasks:         []GroupTask{},
+		CurrentPartID: "part_1",
+		Parts:         []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	if err := e.store.SaveGroup(ctx, g); err != nil {
 		return nil, err
@@ -971,11 +1426,299 @@ func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 		PartID:     g.CurrentPartID,
 		SenderKind: "system",
 		SenderName: "系统",
-		Content:    "已就绪科研协作团队：Chief（总管）、Scholar（文献）、Architect（架构）、Engineer（工程）、Critic（质询）、Analyst（分析）",
+		Content:    "已初始化 7-Bot 全自动科研课题群（Chat-as-Config · 全自动巡航就绪）：Chief、Scout、Architect、Engineer、Runner（0-Token）、Critic、Writer。直接发一句话即可启动五阶段闭环。",
 		Status:     "done",
 		CreatedAt:  now,
 	}
 	_ = e.store.InsertMessage(ctx, &sys)
 	e.publishRoster(ctx)
 	return &g, nil
+}
+
+// DispatchManualWork creates and launches an isolated background work order (chat_kind='work')
+// assigned directly by the user to a target Bot without polluting the Bot's 1v1 private DM.
+func (e *Engine) DispatchManualWork(ctx context.Context, botID, roomID, goal, deliverTo string) (*Work, error) {
+	goal = strings.TrimSpace(goal)
+	if goal == "" {
+		return nil, fmt.Errorf("派单目标不能为空")
+	}
+	targetBot, err := e.store.GetBot(ctx, strings.TrimSpace(botID))
+	if err != nil || targetBot == nil {
+		return nil, fmt.Errorf("未找到目标 Bot: %s", botID)
+	}
+	if deliverTo != "user" && deliverTo != "silent" {
+		deliverTo = "user"
+	}
+	var room *Group
+	if strings.TrimSpace(roomID) != "" {
+		room, _ = e.store.GetGroup(ctx, strings.TrimSpace(roomID))
+	}
+	if targetBot.PresenceStatus == "dnd" {
+		_ = e.coord.EnqueueNote(ctx, "user", "用户", targetBot.ID, strings.TrimSpace(roomID), "[勿扰期间手动派单] "+goal)
+		return nil, fmt.Errorf("%s 当前处于勿扰模式，任务已存入其静默收件箱，切回 Online 后自动处理", targetBot.Name)
+	}
+	cw, _, err := e.coord.CreateDelegatedWork(ctx, "", "user", targetBot.ID, strings.TrimSpace(roomID), deliverTo, goal)
+	if err != nil {
+		return nil, err
+	}
+	// Persist the initial dispatch prompt inside the isolated work track so audit views immediately show it.
+	dispatchMsg := Message{
+		ID:         newID("msg"),
+		ChatKind:   ChatKindWork,
+		ChatID:     cw.WorkID,
+		PartID:     "main",
+		SenderKind: "user",
+		SenderID:   "user",
+		SenderName: "派单指令",
+		WorkID:     cw.WorkID,
+		Content:    goal,
+		Status:     "done",
+		CreatedAt:  nowISO(),
+	}
+	_ = e.store.InsertMessage(ctx, &dispatchMsg)
+	e.publishRoster(ctx)
+
+	workPrompt := fmt.Sprintf("[Work #%s Manual Dispatch]\n%s", cw.WorkRef, cw.Goal)
+	go func(bw Bot, w Work, rm *Group) {
+		reply, runErr := e.runBotTurn(context.Background(), ChatKindWork, w.WorkID, "main", bw, rm, &w, workPrompt)
+		if runErr != nil {
+			_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "failed", "", runErr.Error())
+			e.publishRoster(context.Background())
+			return
+		}
+		_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "done", reply, "")
+		if w.DeliverTo == "user" && rm != nil && strings.TrimSpace(reply) != "" {
+			deliverMsg := Message{
+				ID:         newID("msg"),
+				ChatKind:   ChatKindGroup,
+				ChatID:     rm.ID,
+				PartID:     rm.CurrentPartID,
+				SenderKind: "bot",
+				SenderID:   bw.ID,
+				SenderName: bw.Name,
+				WorkID:     w.WorkID,
+				Content:    fmt.Sprintf("【工单 #%s 已完成】\n%s", w.WorkRef, reply),
+				Status:     "done",
+				CreatedAt:  nowISO(),
+			}
+			if e.store.InsertMessage(context.Background(), &deliverMsg) == nil {
+				e.bus.Publish(SSEEvent{
+					Type:       "message",
+					ChatKind:   string(ChatKindGroup),
+					ChatID:     rm.ID,
+					PartID:     rm.CurrentPartID,
+					SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, rm.CurrentPartID),
+					BotID:      bw.ID,
+					MessageID:  deliverMsg.ID,
+					Payload:    deliverMsg,
+				})
+			}
+		}
+		e.publishRoster(context.Background())
+	}(*targetBot, cw, room)
+
+	return &cw, nil
+}
+
+// ProbeComputeNode probes either local or remote SSH compute hardware, persists the cached report & TOFU host fingerprint, and returns the updated node.
+func (e *Engine) ProbeComputeNode(ctx context.Context, nodeID string) (*ComputeNode, error) {
+	cfg, err := e.store.ResolveComputeNodeConfig(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	rep, err := autoresearch.ProbeNodeHardware(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	hw := convertNodeHardware(rep)
+	if err := e.store.UpdateComputeNodeProbe(ctx, cfg.ID, hw, rep.HostFingerprint); err != nil {
+		return nil, err
+	}
+	e.publishRoster(ctx)
+	return e.store.GetComputeNode(ctx, cfg.ID)
+}
+
+func convertNodeHardware(rep autoresearch.NodeHardwareReport) ComputeNodeHardware {
+	gpus := make([]GpuDevice, 0, len(rep.GPUs))
+	for _, g := range rep.GPUs {
+		gpus = append(gpus, GpuDevice{
+			Index:          g.Index,
+			Name:           g.Name,
+			MemoryTotalMB:  g.MemoryTotalMB,
+			MemoryFreeMB:   g.MemoryFreeMB,
+			UtilizationPct: g.UtilizationPct,
+		})
+	}
+	return ComputeNodeHardware{
+		Tier:             rep.Tier,
+		Accelerator:      rep.Accelerator,
+		GPUs:             gpus,
+		CPUCores:         rep.CPUCores,
+		RAMGB:            rep.RAMGB,
+		DiskFreeGB:       rep.DiskFreeGB,
+		PythonPath:       rep.PythonPath,
+		TorchCUDA:        rep.TorchCUDA,
+		OS:               rep.OS,
+		Summary:          rep.Summary,
+		RecommendedScale: rep.RecommendedScale,
+		Notes:            rep.Notes,
+	}
+}
+
+// PreflightGroupInception verifies SSH/local compute connectivity, GPU budget for assignedGpuIds,
+// repository existence/writability/git status, and infers train/eval/frozen defaults before creating a group.
+func (e *Engine) PreflightGroupInception(ctx context.Context, req GroupPreflightRequest) GroupPreflightResult {
+	res := GroupPreflightResult{
+		OK:     true,
+		Checks: make([]PreflightCheckItem, 0, 4),
+	}
+	nodeID := strings.TrimSpace(req.ComputeNodeID)
+	if nodeID == "" {
+		nodeID = "local"
+	}
+	cfg, err := e.store.ResolveComputeNodeConfig(ctx, nodeID)
+	if err != nil {
+		res.OK = false
+		res.Error = err.Error()
+		res.Checks = append(res.Checks, PreflightCheckItem{Key: "compute", Label: "算力节点配置", Status: "error", Message: err.Error()})
+		return res
+	}
+
+	rep, err := autoresearch.ProbeNodeHardware(ctx, cfg)
+	if err != nil {
+		res.OK = false
+		res.Error = err.Error()
+		res.Checks = append(res.Checks, PreflightCheckItem{Key: "compute", Label: "算力连通与 GPU 探测", Status: "error", Message: err.Error()})
+		return res
+	}
+	tier, _, scale, summary := autoresearch.ComputeTierForGPUs(rep, req.AssignedGPUIDs)
+	hw := convertNodeHardware(rep)
+	hw.Tier = tier
+	hw.Summary = summary
+	hw.RecommendedScale = scale
+	_ = e.store.UpdateComputeNodeProbe(ctx, cfg.ID, hw, rep.HostFingerprint)
+
+	res.ComputeTier = tier
+	res.Hardware = &hw
+	res.HostFingerprint = rep.HostFingerprint
+	res.DiskFreeGB = rep.DiskFreeGB
+	gpuMsg := summary
+	if strings.TrimSpace(req.AssignedGPUIDs) != "" {
+		gpuMsg = fmt.Sprintf("锁定 GPU [%s] · %s", strings.TrimSpace(req.AssignedGPUIDs), summary)
+	}
+	res.Checks = append(res.Checks, PreflightCheckItem{Key: "compute", Label: "算力连通与显存探测", Status: "ok", Message: gpuMsg})
+
+	pathMode := strings.TrimSpace(req.PathMode)
+	if pathMode == "" {
+		if cfg.Kind == "remote_ssh" {
+			if strings.TrimSpace(req.RemoteRepoPath) != "" {
+				pathMode = "remote_direct"
+			} else {
+				pathMode = "none"
+			}
+		} else if strings.TrimSpace(req.RepoPath) != "" {
+			pathMode = "local_only"
+		} else {
+			pathMode = "none"
+		}
+	}
+
+	if pathMode == "none" {
+		res.InferredFrozenPaths = append([]string(nil), autoresearch.DefaultFrozenPaths...)
+		res.Checks = append(res.Checks, PreflightCheckItem{
+			Key:     "path",
+			Label:   "项目路径绑定",
+			Status:  "skipped",
+			Message: "纯调研与预注册方案模式（未绑定代码仓，自动启用防造假护栏）",
+		})
+		return res
+	}
+
+	scan, scanErr := autoresearch.ScanRepo(ctx, cfg, pathMode, req.RepoPath, req.RemoteRepoPath)
+	if scanErr != nil {
+		res.OK = false
+		res.Error = scanErr.Error()
+		res.Checks = append(res.Checks, PreflightCheckItem{Key: "path", Label: "项目路径校验", Status: "error", Message: scanErr.Error()})
+		return res
+	}
+
+	res.IsGitRepo = scan.IsGitRepo
+	res.InferredTrainCmd = scan.InferredTrainCmd
+	res.InferredEvalCmd = scan.InferredEvalCmd
+	res.InferredFrozenPaths = scan.InferredFrozenPaths
+	res.FrozenBaselineSHA256 = scan.FrozenBaselineSHA256
+	if scan.DiskFreeGB > 0 {
+		res.DiskFreeGB = scan.DiskFreeGB
+		if scan.DiskFreeGB < 5 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("目标目录剩余磁盘空间仅 %d GB，建议清理空间后再跑长训练", scan.DiskFreeGB))
+		}
+	}
+	pathMsg := "目录可读写"
+	if scan.IsGitRepo {
+		pathMsg += " · Git 仓库已就绪（支持 Worktree 分支隔离）"
+	} else {
+		pathMsg += " · 非 Git 仓库（将启用目录快照沙箱）"
+	}
+	res.Checks = append(res.Checks, PreflightCheckItem{Key: "path", Label: "项目路径与 Git 核验", Status: "ok", Message: pathMsg})
+
+	cmdMsg := "未自动识别到标准 train/eval 脚本，可手动填写或交由 Engineer 进群探测"
+	cmdStatus := "warn"
+	if scan.InferredTrainCmd != "" || scan.InferredEvalCmd != "" {
+		cmdStatus = "ok"
+		cmdMsg = fmt.Sprintf("已推断训练：%s · 评测：%s", emptyOr(scan.InferredTrainCmd, "待定"), emptyOr(scan.InferredEvalCmd, "待定"))
+	}
+	res.Checks = append(res.Checks, PreflightCheckItem{Key: "scripts", Label: "脚本自动推断与冻结区", Status: cmdStatus, Message: cmdMsg})
+	return res
+}
+
+// EnsureResearchTeamBots guarantees all 7 canonical research team Bots exist and returns their ordered IDs.
+func (e *Engine) EnsureResearchTeamBots(ctx context.Context) []string {
+	now := nowISO()
+	chiefID := "chief"
+	if chief, _ := e.store.GetBot(ctx, "chief"); chief != nil {
+		chiefID = chief.ID
+	}
+	specs := []Bot{
+		{ID: "scout", Name: "Scout", Role: "文献侦察", Shape: "owl", Color: "cyan", Instructions: "文献侦察（Scout）：专注 ReadX 本地书库与学术检索，提炼 SOTA 与开源基线；仅可写入 survey/，并用 register_verified_citation 登记真实引用白名单。无代码写权限与算力权限。"},
+		{ID: "architect", Name: "Architect", Role: "方案架构", Shape: "star", Color: "violet", Instructions: "方案架构（Architect）：基于文献调研与历史教训提出可证伪假说与多分支实验矩阵（baseline/proposed/ablation），仅可写入 plan/ 与 results/，主动接受 Critic 对抗审查。无代码写权限。"},
+		{ID: "engineer", Name: "Engineer", Role: "代码工程", Shape: "octopus", Color: "green", Instructions: "代码工程（Engineer）：唯一允许写码的成员，可自动扫描本地或远端仓库推断训练/评测命令，并在独立 git worktree 的可变代码区改码自检；严禁触碰冻结评测区（Frozen Zone）。"},
+		{ID: "runner", Name: "Runner", Role: "算力管家（零 Token）", Shape: "sprout", Color: "magenta", Instructions: "算力管家（Runner）：零 Token 本地/远端 SSH 命令执行器，不调用大模型，直接运行训练/评测命令、处理 OOM 降级，并将实测指标写入不可变实验账本并回传结果图。"},
+		{ID: "critic", Name: "Critic", Role: "对抗审稿", Shape: "bear", Color: "orange", Instructions: "对抗审稿（Critic）：只读代码 Diff、实验账本与初稿，在方案预审、实验审查、初稿终审三道关卡核查数据泄露与伪影问题，必要时调用 veto_branch 一票否决。无写码权限。"},
+		{ID: "writer", Name: "Writer", Role: "论文执笔", Shape: "acorn", Color: "blue", Instructions: "论文执笔（Writer）：物理沙箱严格锁定在 manuscript/ 目录，负责同步撰写 manuscript.md 与模块化 LaTeX 工程（main.tex / sections/*.tex），完成后必须调用 verify_manuscript_grounding 通过引用白名单与数值一致性双闸门核验。"},
+	}
+	ids := []string{chiefID}
+	createdAny := false
+	for _, spec := range specs {
+		existing, _ := e.store.GetBot(ctx, spec.ID)
+		if existing == nil {
+			existing, _ = e.store.GetBot(ctx, spec.Name)
+		}
+		if existing != nil {
+			ids = append(ids, existing.ID)
+			continue
+		}
+		spec.Effort = "medium"
+		spec.PermissionPreset = "workspace"
+		spec.CurrentPartID = "part_1"
+		spec.Parts = []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}}
+		spec.CreatedAt = now
+		spec.UpdatedAt = now
+		_ = e.store.SaveBot(ctx, spec)
+		ids = append(ids, spec.ID)
+		createdAny = true
+	}
+	if createdAny {
+		if bots, err := e.store.ListBots(ctx); err == nil {
+			if skills := e.ListInstalledSkills(ctx); len(skills) > 0 {
+				assignments := BuildRoleSkillAssignments(bots, skills)
+				for _, b := range bots {
+					if len(b.SkillIDs) == 0 && len(assignments[b.ID]) > 0 {
+						b.SkillIDs = assignments[b.ID]
+						_ = e.store.SaveBot(ctx, b)
+					}
+				}
+			}
+		}
+	}
+	return ids
 }

@@ -13,7 +13,21 @@ const (
 	ChatKindBot   ChatKind = "bot"
 	ChatKindGroup ChatKind = "group"
 	ChatKindSide  ChatKind = "side"
+	ChatKindWork  ChatKind = "work"
 )
+
+// BuildSessionKey builds the canonical 3-part session coordinate: chatKind:chatId:partId.
+func BuildSessionKey(kind ChatKind, chatID, partID string) string {
+	pid := partID
+	if pid == "" {
+		if kind == ChatKindWork {
+			pid = "main"
+		} else {
+			pid = "part_1"
+		}
+	}
+	return string(kind) + ":" + chatID + ":" + pid
+}
 
 // TurnOptions overrides a bot's model/effort/permission for a single turn
 // without mutating the persisted bot configuration.
@@ -24,16 +38,16 @@ type TurnOptions struct {
 }
 
 type Bot struct {
-	ID               string     `json:"id"`
-	Name             string     `json:"name"`
-	Role             string     `json:"role"`
-	Shape            string     `json:"shape"`
-	Color            string     `json:"color"`
-	AvatarImage      string     `json:"avatarImage,omitempty"`
-	IsMain           bool       `json:"isMain"`
-	Engine           string     `json:"engine,omitempty"`
-	ModelRef         string     `json:"modelRef,omitempty"`
-	Effort           string     `json:"effort,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Role        string `json:"role"`
+	Shape       string `json:"shape"`
+	Color       string `json:"color"`
+	AvatarImage string `json:"avatarImage,omitempty"`
+	IsMain      bool   `json:"isMain"`
+	Engine      string `json:"engine,omitempty"`
+	ModelRef    string `json:"modelRef,omitempty"`
+	Effort      string `json:"effort,omitempty"`
 	// ForcedEffort carries a per-turn effort override from the composer; it is
 	// never persisted or serialized.
 	ForcedEffort     string     `json:"-"`
@@ -139,7 +153,25 @@ type Group struct {
 	Pinned           bool        `json:"pinned"`
 	PinOrder         int         `json:"pinOrder"`
 	Hidden           bool        `json:"hidden"`
-	Goal             *Goal       `json:"goal,omitempty"`
+	RepoPath             string                `json:"repoPath,omitempty"`
+	FrozenPaths          []string              `json:"frozenPaths,omitempty"`
+	TrainCmd             string                `json:"trainCmd,omitempty"`
+	EvalCmd              string                `json:"evalCmd,omitempty"`
+	GoalStage            string                `json:"goalStage,omitempty"`
+	PipelineStage        string                `json:"pipelineStage,omitempty"`
+	AutoPilot            string                `json:"autoPilot,omitempty"`
+	PipelineMeta         *ResearchPipelineMeta `json:"pipelineMeta,omitempty"`
+	TopicGoal            string                `json:"topicGoal,omitempty"`
+	TopicLocked          bool                  `json:"topicLocked,omitempty"`
+	SeedPapers           []string              `json:"seedPapers,omitempty"`
+	ComputeNodeID        string                `json:"computeNodeId,omitempty"`
+	AssignedGPUIDs       string                `json:"assignedGpuIds,omitempty"`
+	ComputeTier          string                `json:"computeTier,omitempty"`
+	PathMode             string                `json:"pathMode,omitempty"` // local_only | remote_direct | local_sync_remote | none
+	RemoteRepoPath       string                `json:"remoteRepoPath,omitempty"`
+	RemoteDataMount      string                `json:"remoteDataMount,omitempty"`
+	FrozenBaselineSHA256 string                `json:"frozenBaselineSha256,omitempty"`
+	Goal             *Goal                 `json:"goal,omitempty"`
 	PastGoals        []Goal      `json:"pastGoals,omitempty"`
 	Todos            []GroupTodo `json:"todos"`
 	Tasks            []GroupTask `json:"tasks"`
@@ -147,6 +179,140 @@ type Group struct {
 	Parts            []ChatPart  `json:"parts"`
 	CreatedAt        string      `json:"createdAt"`
 	UpdatedAt        string      `json:"updatedAt"`
+}
+
+// IsResearchGroup reports whether a group is configured as a ReadX Lab research topic group.
+func (g Group) IsResearchGroup() bool {
+	if g.TopicGoal != "" || g.TopicLocked || g.RepoPath != "" || g.RemoteRepoPath != "" || g.TrainCmd != "" || g.EvalCmd != "" || g.GoalStage != "" || g.PipelineStage != "" || len(g.FrozenPaths) > 0 {
+		return true
+	}
+	researchMembers := 0
+	for _, id := range g.Members {
+		switch id {
+		case "scout", "scholar", "architect", "engineer", "runner", "critic", "writer":
+			researchMembers++
+		}
+	}
+	return researchMembers >= 2
+}
+
+type ResearchPipelineMeta struct {
+	TopicTitle           string   `json:"topicTitle,omitempty"`
+	Track                string   `json:"track,omitempty"` // track_a_code | track_b_protocol
+	HardwareTier         string   `json:"hardwareTier,omitempty"`
+	HardwareSummary      string   `json:"hardwareSummary,omitempty"`
+	InferredCommands     bool     `json:"inferredCommands,omitempty"`
+	PendingMilestone     string   `json:"pendingMilestone,omitempty"`
+	PendingMilestoneDesc string   `json:"pendingMilestoneDesc,omitempty"`
+	GroundingPassed      bool     `json:"groundingPassed,omitempty"`
+	GroundingCheckedAt   string   `json:"groundingCheckedAt,omitempty"`
+	GroundingErrors      []string `json:"groundingErrors,omitempty"`
+	VerifiedCitations    int      `json:"verifiedCitations,omitempty"`
+	ManuscriptReady      bool     `json:"manuscriptReady,omitempty"`
+	LatexProjectID       string   `json:"latexProjectId,omitempty"`
+	ActiveBranch         string   `json:"activeBranch,omitempty"`
+	VetoCount            int      `json:"vetoCount,omitempty"`
+	LastStageNote        string   `json:"lastStageNote,omitempty"`
+}
+
+type ExperimentRun struct {
+	ID            string             `json:"id"`
+	GroupID       string             `json:"groupId"`
+	Branch        string             `json:"branch"`
+	RoleTag       string             `json:"roleTag"` // baseline | proposed | ablation | sanity
+	CommitSHA     string             `json:"commitSha,omitempty"`
+	Command       string             `json:"command"`
+	FinalCommand  string             `json:"finalCommand,omitempty"`
+	WorkDir       string             `json:"workDir,omitempty"`
+	HardwareLabel string             `json:"hardwareLabel,omitempty"`
+	ExitCode      int                `json:"exitCode"`
+	Success       bool               `json:"success"`
+	OOMDowngrades int                `json:"oomDowngrades"`
+	RuntimeSec    float64            `json:"runtimeSec"`
+	FrozenIntact  bool               `json:"frozenIntact"`
+	FrozenSHA256  string             `json:"frozenSha256,omitempty"`
+	Metrics       map[string]float64 `json:"metrics"`
+	Artifacts     []string           `json:"artifacts"`
+	StdoutTail    string             `json:"stdoutTail,omitempty"`
+	StderrTail    string             `json:"stderrTail,omitempty"`
+	ReviewStatus  string             `json:"reviewStatus"` // pending | approved | vetoed
+	ReviewNote    string             `json:"reviewNote,omitempty"`
+	CreatedAt     string             `json:"createdAt"`
+}
+
+type ExperimentAggregationRow struct {
+	RunID         string             `json:"runId"`
+	Branch        string             `json:"branch"`
+	RoleTag       string             `json:"roleTag"`
+	Metrics       map[string]float64 `json:"metrics"`
+	Deltas        map[string]float64 `json:"deltas"`
+	OOMDowngrades int                `json:"oomDowngrades"`
+	RuntimeSec    float64            `json:"runtimeSec"`
+	FrozenIntact  bool               `json:"frozenIntact"`
+	FrozenSHA256  string             `json:"frozenSha256,omitempty"`
+	ReviewStatus  string             `json:"reviewStatus"`
+	ReviewNote    string             `json:"reviewNote,omitempty"`
+	Artifacts     []string           `json:"artifacts"`
+	Excluded      bool               `json:"excluded"`
+	ExcludeReason string             `json:"excludeReason,omitempty"`
+}
+
+type ExperimentAggregation struct {
+	GroupID        string                     `json:"groupId"`
+	BaselineBranch string                     `json:"baselineBranch,omitempty"`
+	MetricKeys     []string                   `json:"metricKeys"`
+	ValidCount     int                        `json:"validCount"`
+	ExcludedCount  int                        `json:"excludedCount"`
+	Rows           []ExperimentAggregationRow `json:"rows"`
+	LatexTable     string                     `json:"latexTable"`
+	GeneratedAt    string                     `json:"generatedAt"`
+}
+
+type VerifiedCitation struct {
+	ID        string `json:"id"`
+	GroupID   string `json:"groupId"`
+	CiteKey   string `json:"citeKey"`
+	DocKey    string `json:"docKey,omitempty"`
+	Title     string `json:"title"`
+	Authors   string `json:"authors,omitempty"`
+	Year      int    `json:"year,omitempty"`
+	Venue     string `json:"venue,omitempty"`
+	DOI       string `json:"doi,omitempty"`
+	ArxivID   string `json:"arxivId,omitempty"`
+	BibTeX    string `json:"bibtex,omitempty"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type ManuscriptFile struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"` // markdown | latex | bibtex | table | other
+	SizeBytes int64  `json:"sizeBytes"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+type ManuscriptBundle struct {
+	GroupID          string             `json:"groupId"`
+	Title            string             `json:"title,omitempty"`
+	Track            string             `json:"track,omitempty"`
+	Files            []ManuscriptFile   `json:"files"`
+	ActiveFile       string             `json:"activeFile,omitempty"`
+	ActiveContent    string             `json:"activeContent,omitempty"`
+	Citations        []VerifiedCitation `json:"citations"`
+	GroundingPassed  bool               `json:"groundingPassed"`
+	GroundingErrors  []string           `json:"groundingErrors,omitempty"`
+	LatexReady       bool               `json:"latexReady"`
+	LatexProjectID   string             `json:"latexProjectId,omitempty"`
+	HasRealRuns      bool               `json:"hasRealRuns"`
+}
+
+type HeterogeneousCheck struct {
+	SameFamily       bool   `json:"sameFamily"`
+	ArchitectModel   string `json:"architectModel,omitempty"`
+	CriticModel      string `json:"criticModel,omitempty"`
+	ArchitectFamily  string `json:"architectFamily,omitempty"`
+	CriticFamily     string `json:"criticFamily,omitempty"`
+	WarningMessage   string `json:"warningMessage,omitempty"`
 }
 
 type Section struct {
@@ -346,10 +512,15 @@ type SecretEntry struct {
 }
 
 type ProviderModel struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Efforts        []string `json:"efforts,omitempty"`
-	SupportsVision bool     `json:"supportsVision,omitempty"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Efforts         []string `json:"efforts,omitempty"`
+	SupportsVision  bool     `json:"supportsVision,omitempty"`
+	ContextLength   int      `json:"contextLength,omitempty"`
+	MaxOutputTokens int      `json:"maxOutputTokens,omitempty"`
+	Free            bool     `json:"free,omitempty"`
+	Reasoning       bool     `json:"reasoning,omitempty"`
+	OwnedBy         string   `json:"ownedBy,omitempty"`
 }
 
 type Provider struct {
@@ -360,6 +531,7 @@ type Provider struct {
 	APIKeyMasked string          `json:"apiKeyMasked"`
 	HasKey       bool            `json:"hasKey"`
 	Models       []ProviderModel `json:"models"`
+	DefaultModel string          `json:"defaultModel,omitempty"`
 	Enabled      bool            `json:"enabled"`
 	ReadOnly     bool            `json:"readOnly,omitempty"`
 	CreatedAt    string          `json:"createdAt,omitempty"`
@@ -410,18 +582,18 @@ type CustomThemeSpec struct {
 }
 
 type AppearancePrefs struct {
-	Theme         string            `json:"theme"` // deepseek | mono | paper | moonlight | fei | my-*
-	Mode          string            `json:"mode"`  // system | light | dark
-	Accent        string            `json:"accent,omitempty"`
-	Layout        string            `json:"layout"`      // bubble | flat
-	Density       string            `json:"density"`     // compact | standard | roomy
-	AvatarMotion  string            `json:"avatarMotion"` // quiet | normal | lively
-	Effects       string            `json:"effects"`     // full | reduced | off
-	MessageWidth  int               `json:"messageWidth"` // 55..100 (%)
-	FontSize      int               `json:"fontSize"`     // 12..18
-	ShowThinking  bool              `json:"showThinking"`
-	CustomThemes  []CustomThemeSpec `json:"customThemes,omitempty"`
-	CustomCSS     string            `json:"customCss,omitempty"`
+	Theme        string            `json:"theme"` // deepseek | mono | paper | moonlight | fei | my-*
+	Mode         string            `json:"mode"`  // system | light | dark
+	Accent       string            `json:"accent,omitempty"`
+	Layout       string            `json:"layout"`       // bubble | flat
+	Density      string            `json:"density"`      // compact | standard | roomy
+	AvatarMotion string            `json:"avatarMotion"` // quiet | normal | lively
+	Effects      string            `json:"effects"`      // full | reduced | off
+	MessageWidth int               `json:"messageWidth"` // 55..100 (%)
+	FontSize     int               `json:"fontSize"`     // 12..18
+	ShowThinking bool              `json:"showThinking"`
+	CustomThemes []CustomThemeSpec `json:"customThemes,omitempty"`
+	CustomCSS    string            `json:"customCss,omitempty"`
 }
 
 type InstalledSkill struct {
@@ -448,20 +620,25 @@ type TeamPrefs struct {
 	MemorySizeTeam     int             `json:"memorySizeTeam"`
 	MemorySizeGroup    int             `json:"memorySizeGroup"`
 	MemorySizeBot      int             `json:"memorySizeBot"`
-	BackgroundAfterSec int             `json:"backgroundAfterSec"`
-	SkillsAssignedInit bool            `json:"skillsAssignedInit,omitempty"`
-	DisabledSkillIDs   []string        `json:"disabledSkillIds,omitempty"`
+	BackgroundAfterSec     int             `json:"backgroundAfterSec"`
+	SkillsAssignedInit     bool            `json:"skillsAssignedInit,omitempty"`
+	ResearchTeamV7Upgraded bool            `json:"researchTeamV7Upgraded,omitempty"`
+	DisabledSkillIDs       []string        `json:"disabledSkillIds,omitempty"`
 	PinnedSkillIDs     []string        `json:"pinnedSkillIds,omitempty"`
 }
 
 type BotRuntimeActivity struct {
-	BotID   string `json:"botId"`
-	ChatID  string `json:"chatId"`
-	State   string `json:"state"` // idle | work | ask
-	Doing   string `json:"doing,omitempty"`
-	Since   string `json:"since,omitempty"`
-	WorkID  string `json:"workId,omitempty"`
-	RoomID  string `json:"roomId,omitempty"`
+	BotID      string `json:"botId"`
+	ChatKind   string `json:"chatKind,omitempty"`
+	ChatID     string `json:"chatId"`
+	PartID     string `json:"partId,omitempty"`
+	SessionKey string `json:"sessionKey,omitempty"`
+	RunID      string `json:"runId,omitempty"`
+	State      string `json:"state"` // idle | work | ask
+	Doing      string `json:"doing,omitempty"`
+	Since      string `json:"since,omitempty"`
+	WorkID     string `json:"workId,omitempty"`
+	RoomID     string `json:"roomId,omitempty"`
 }
 
 type RosterSnapshot struct {
@@ -478,19 +655,114 @@ type RosterSnapshot struct {
 	Works           []Work               `json:"works"`
 	Calls           []Call               `json:"calls"`
 	Waits           []Wait               `json:"waits"`
-	Activities      []BotRuntimeActivity `json:"activities"`
+	Activities         []BotRuntimeActivity `json:"activities"`
+	ComputeNodes       []ComputeNode        `json:"computeNodes,omitempty"`
+	Previews           map[string]string    `json:"previews,omitempty"`
+	HeterogeneousCheck *HeterogeneousCheck  `json:"heterogeneousCheck,omitempty"`
+}
+
+type GpuDevice struct {
+	Index          int    `json:"index"`
+	Name           string `json:"name"`
+	MemoryTotalMB  int    `json:"memoryTotalMb"`
+	MemoryFreeMB   int    `json:"memoryFreeMb"`
+	UtilizationPct int    `json:"utilizationPct"`
+}
+
+type ComputeNodeHardware struct {
+	Tier             string      `json:"tier,omitempty"`
+	Accelerator      string      `json:"accelerator,omitempty"`
+	GPUs             []GpuDevice `json:"gpus,omitempty"`
+	CPUCores         int         `json:"cpuCores,omitempty"`
+	RAMGB            int         `json:"ramGb,omitempty"`
+	DiskFreeGB       int         `json:"diskFreeGb,omitempty"`
+	PythonPath       string      `json:"pythonPath,omitempty"`
+	TorchCUDA        bool        `json:"torchCuda,omitempty"`
+	OS               string      `json:"os,omitempty"`
+	Summary          string      `json:"summary,omitempty"`
+	RecommendedScale string      `json:"recommendedScale,omitempty"`
+	Notes            string      `json:"notes,omitempty"`
+}
+
+type ComputeNode struct {
+	ID              string               `json:"id"`
+	Name            string               `json:"name"`
+	Kind            string               `json:"kind"` // local | remote_ssh
+	Host            string               `json:"host,omitempty"`
+	Port            int                  `json:"port,omitempty"`
+	SSHUser         string               `json:"sshUser,omitempty"`
+	ProxyJump       string               `json:"proxyJump,omitempty"`
+	AuthKind        string               `json:"authKind,omitempty"` // local | key_path | secret_key | secret_password | ssh_agent
+	AuthRef         string               `json:"authRef,omitempty"`
+	HasSecret       bool                 `json:"hasSecret,omitempty"`
+	HostFingerprint string               `json:"hostFingerprint,omitempty"`
+	EnvInitCmd      string               `json:"envInitCmd,omitempty"`
+	LastHardware    *ComputeNodeHardware `json:"lastHardware,omitempty"`
+	LastProbedAt    string               `json:"lastProbedAt,omitempty"`
+	CreatedAt       string               `json:"createdAt,omitempty"`
+	UpdatedAt       string               `json:"updatedAt,omitempty"`
+}
+
+type ComputeNodeSaveInput struct {
+	ID              string `json:"id,omitempty"`
+	Name            string `json:"name"`
+	Kind            string `json:"kind"`
+	Host            string `json:"host"`
+	Port            int    `json:"port"`
+	SSHUser         string `json:"sshUser"`
+	ProxyJump       string `json:"proxyJump"`
+	AuthKind        string `json:"authKind"`
+	AuthRef         string `json:"authRef"`
+	SecretValue     string `json:"secretValue,omitempty"` // 明文私钥或密码，仅在写入时经 secretbox 加密，绝不回传前端
+	HostFingerprint string `json:"hostFingerprint,omitempty"`
+	EnvInitCmd      string `json:"envInitCmd"`
+}
+
+type GroupPreflightRequest struct {
+	ComputeNodeID   string `json:"computeNodeId"`
+	AssignedGPUIDs  string `json:"assignedGpuIds"`
+	PathMode        string `json:"pathMode"` // local_only | remote_direct | local_sync_remote | none
+	RepoPath        string `json:"repoPath"`
+	RemoteRepoPath  string `json:"remoteRepoPath"`
+	RemoteDataMount string `json:"remoteDataMount"`
+}
+
+type PreflightCheckItem struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Status  string `json:"status"` // ok | warn | error | skipped
+	Message string `json:"message"`
+}
+
+type GroupPreflightResult struct {
+	OK                   bool                 `json:"ok"`
+	ComputeTier          string               `json:"computeTier"`
+	Hardware             *ComputeNodeHardware `json:"hardware,omitempty"`
+	HostFingerprint      string               `json:"hostFingerprint,omitempty"`
+	InferredTrainCmd     string               `json:"inferredTrainCmd,omitempty"`
+	InferredEvalCmd      string               `json:"inferredEvalCmd,omitempty"`
+	InferredFrozenPaths  []string             `json:"inferredFrozenPaths,omitempty"`
+	FrozenBaselineSHA256 string               `json:"frozenBaselineSha256,omitempty"`
+	IsGitRepo            bool                 `json:"isGitRepo"`
+	DiskFreeGB           int                  `json:"diskFreeGb,omitempty"`
+	Checks               []PreflightCheckItem `json:"checks"`
+	Warnings             []string             `json:"warnings,omitempty"`
+	Error                string               `json:"error,omitempty"`
 }
 
 type SSEEvent struct {
-	Seq       int64  `json:"seq"`
-	BootID    string `json:"bootId,omitempty"`
-	Type      string `json:"type"` // hello | resync_required | roster | message | stream_delta | stream_thinking | tool_call | work | memory_updated | activity | usage
-	ChatKind  string `json:"chatKind,omitempty"`
-	ChatID    string `json:"chatId,omitempty"`
-	BotID     string `json:"botId,omitempty"`
-	MessageID string `json:"messageId,omitempty"`
-	Payload   any    `json:"payload,omitempty"`
-	Timestamp string `json:"timestamp"`
+	Seq        int64  `json:"seq"`
+	BootID     string `json:"bootId,omitempty"`
+	Type       string `json:"type"` // hello | resync_required | roster | message | stream_delta | stream_thinking | tool_call | work | memory_updated | activity | usage
+	ChatKind   string `json:"chatKind,omitempty"`
+	ChatID     string `json:"chatId,omitempty"`
+	PartID     string `json:"partId,omitempty"`
+	SessionKey string `json:"sessionKey,omitempty"`
+	RunID      string `json:"runId,omitempty"`
+	BotID      string `json:"botId,omitempty"`
+	MessageID  string `json:"messageId,omitempty"`
+	Payload    any    `json:"payload,omitempty"`
+	Timestamp  string `json:"timestamp"`
 }
 
 // ExternalHooks connects DSBot Engine to ReadX's server capabilities.

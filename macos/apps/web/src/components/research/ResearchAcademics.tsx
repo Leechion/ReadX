@@ -13,7 +13,7 @@ import {
 } from '../../lib/researchWorkbench';
 import { AppDialog } from '../AppDialog';
 import { Icon } from '../ui/Icon';
-import { Button, EmptyState, IconButton } from '../ui/Primitives';
+import { Button, EmptyState, IconButton, RxSelect } from '../ui/Primitives';
 
 function DegreeSettings({ data, onSave, onClose }: {
   data: WorkbenchData;
@@ -43,9 +43,9 @@ function DegreeSettings({ data, onSave, onClose }: {
           </label>
           <label>
             培养年限
-            <select value={draft.programYears} onChange={event => setDraft({ ...draft, programYears: Number(event.target.value) })}>
+            <RxSelect value={draft.programYears} onChange={event => setDraft({ ...draft, programYears: Number(event.target.value) })}>
               {[2, 2.5, 3, 4, 5, 6, 7, 8].map(year => <option key={year} value={year}>{year} 年</option>)}
-            </select>
+            </RxSelect>
           </label>
         </div>
         <div className="rw-form-columns">
@@ -364,9 +364,9 @@ export function ResearchAcademics({ data, setData, now, settingsOpen, onCloseSet
             </div>
             <label>
               当前阶段
-              <select value={paper.status} onChange={event => setPaper({ ...paper, status: event.target.value as PaperStatus })}>
+              <RxSelect value={paper.status} onChange={event => setPaper({ ...paper, status: event.target.value as PaperStatus })}>
                 {Object.entries(paperStatuses).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
-              </select>
+              </RxSelect>
             </label>
             <footer>
               {data.papers.some(item => item.id === paper.id) ? (

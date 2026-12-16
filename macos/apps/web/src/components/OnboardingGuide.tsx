@@ -4,6 +4,7 @@ import { readJSON, STORAGE_KEYS, writeJSON } from '../lib/storage';
 import type { SettingsTab } from './AISettingsDialog';
 import { Icon } from './ui/Icon';
 import { Button } from './ui/Primitives';
+import { resolveModel } from '../modelCatalog';
 
 interface OnboardingState {
   collapsed: boolean;
@@ -30,13 +31,14 @@ function sanitizeState(raw: unknown): OnboardingState | null {
 function formatAIProvider(settings: AISettings | null): string {
   if (!settings?.status?.configured) return '待配置';
   const p = settings.provider;
+  const resolvedName = settings.model ? resolveModel(settings.model, null).name : '';
   const label = p === 'claude' ? 'Claude Code'
     : p === 'codex' ? 'Codex'
       : p === 'kimi' ? 'Kimi Code'
         : p === 'workbuddy' ? 'WorkBuddy'
           : p === 'anthropic' ? 'Anthropic'
-            : settings.model || p.toUpperCase();
-  return settings.model && label !== settings.model ? `${label} · ${settings.model}` : label;
+            : resolvedName || p.toUpperCase();
+  return resolvedName && label !== resolvedName ? `${label} · ${resolvedName}` : label;
 }
 
 export function OnboardingGuide({

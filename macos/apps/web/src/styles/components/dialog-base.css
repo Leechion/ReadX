@@ -1,19 +1,17 @@
-/* 通用弹窗外壳与轻量工具弹窗（随首屏加载） */
-.app-dialog { margin:auto;width:min(640px,90vw);max-height:85vh;padding:24px;border:1px solid var(--color-line);border-radius:16px;background:var(--color-surface);color:var(--color-ink);box-shadow:0 20px 80px rgb(0 0 0 / .25);overflow:auto;font-size:13px; }
+/* 通用弹窗外壳与轻量工具弹窗（对齐 DS-Bot 20px 毛玻璃模态框） */
+.app-dialog { margin:auto;width:min(640px,90vw);max-height:85vh;padding:24px;border:.5px solid var(--color-line-strong);border-radius:var(--radius-xl);background:var(--color-glass-bg,var(--color-surface));backdrop-filter:blur(24px) saturate(180%);-webkit-backdrop-filter:blur(24px) saturate(180%);color:var(--color-ink);box-shadow:var(--elev-3);overflow:auto;font-size:13.5px; }
 
-.app-dialog::backdrop { background:rgb(0 0 0 / .32);backdrop-filter:blur(3px); }
+.app-dialog::backdrop { background:rgb(20 30 25 / .28);backdrop-filter:blur(8px); }
 .app-dialog header { display:flex;align-items:center;justify-content:space-between;margin-bottom:20px; }
-.app-dialog h2 { font-size:18px;font-weight:600; }
+.app-dialog h2 { font-size:17px;font-weight:600;letter-spacing:-.01em; }
 .app-dialog label { display:block;margin:14px 0; }
-.app-dialog label>input:not([type=checkbox]):not(.rx-field-control),.app-dialog select:not(.rx-field-control) { display:block;width:100%;margin-top:6px;border:1px solid var(--color-line);border-radius:7px;padding:9px;background:var(--color-surface); }
+.app-dialog label>input:not([type=checkbox]):not(.rx-field-control),.app-dialog select:not(.rx-field-control),.app-dialog .rx-select-trigger:not(.rx-field-control) { display:flex;width:100%;margin-top:6px;border:1px solid var(--color-line);border-radius:var(--radius-md);padding:9px 11px;background:var(--color-surface-sunk); }
 .app-dialog .checkbox-label { display:flex;align-items:center;gap:6px; }
-.app-dialog small { display:block;color:var(--color-ink-faint);font-size:11px;margin-top:4px; }
-.app-dialog .file-drop { padding:25px;border:1px dashed var(--color-line-strong);border-radius:10px;text-align:center; }
+.app-dialog small { display:block;color:var(--color-ink-faint);font-size:12px;margin-top:4px; }
+.app-dialog .file-drop { padding:25px;border:1px dashed var(--color-line-strong);border-radius:var(--radius-lg);text-align:center; }
 .app-dialog .file-drop input { border:0!important; }
 .dialog-actions,.app-dialog footer { display:flex;gap:10px;margin:16px 0; }
 .app-dialog footer { justify-content:flex-end;margin-bottom:0; }
-.app-dialog { border-radius:20px; border-color:var(--color-line); box-shadow:0 30px 100px rgb(20 30 25 / .22); }
-.app-dialog::backdrop { background:rgb(0 0 0 / .32); backdrop-filter:blur(6px); }
 
 .reader-error { flex-shrink:0;padding:8px 16px;color:var(--color-bad);font-size:12px; }
 
@@ -84,7 +82,7 @@
 .library-rag-head p { margin:3px 0 0; font-size:12px; color:var(--color-ink-soft); }
 .library-rag-head button { width:28px; height:28px; border:1px solid var(--color-line); border-radius:7px; background:var(--color-surface); color:var(--color-ink-soft); font-size:15px; }
 .library-rag-scope { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.library-rag-scope select { padding:5px 8px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
+.library-rag-scope select,.library-rag-scope .rx-select-trigger { padding:5px 8px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-canvas); color:var(--color-ink); font-size:12px; }
 .library-rag-clear { margin-left:auto; padding:5px 9px; border:1px solid var(--color-line); border-radius:8px; background:var(--color-surface); color:var(--color-ink-soft); font-size:12px; }
 .library-rag-picker { display:flex; flex-direction:column; gap:6px; padding:8px; border:1px solid var(--color-line); border-radius:9px; background:var(--color-canvas); }
 .library-rag-picker input[type="search"] { padding:6px 9px; border:1px solid var(--color-line); border-radius:7px; background:var(--color-surface); color:var(--color-ink); font-size:12px; }

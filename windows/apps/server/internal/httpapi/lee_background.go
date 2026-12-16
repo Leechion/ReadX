@@ -80,6 +80,9 @@ func (s *Server) runLeeTranslationInBackground(ctx context.Context, jobKey, docu
 		defer bridge.Close()
 		baseURL, apiKey = bridge.BaseURL, bridge.Token
 	}
+	if config.ProviderName() == ai.MagpieProvider && strings.TrimSpace(apiKey) == "" {
+		apiKey = "magpie-local"
+	}
 	if baseURL == "" {
 		fail(errors.New("AI 助手设置中缺少模型服务地址"))
 		return

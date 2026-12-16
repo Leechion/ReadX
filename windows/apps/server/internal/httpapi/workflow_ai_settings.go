@@ -36,7 +36,7 @@ func isValidWorkflowKind(kind string) bool {
 }
 
 func isValidAIProvider(provider string) bool {
-	return provider == "openai" || provider == "anthropic" || provider == "codex" || provider == "claude" || provider == "kimi" || provider == "workbuddy"
+	return provider == "openai" || provider == "anthropic" || provider == "codex" || provider == "claude" || provider == "kimi" || provider == "workbuddy" || provider == ai.MagpieProvider
 }
 
 func normalizeReasoningEffort(provider, effort string) string {
@@ -129,6 +129,9 @@ func (s *Server) readWorkflowMap() (map[string]workflowAISettingStored, map[stri
 		if (item.Provider == "openai" || item.Provider == "anthropic") && item.BaseURL == "" {
 			continue
 		}
+		if item.Provider == ai.MagpieProvider && item.BaseURL == "" {
+			item.BaseURL = ai.MagpieDefaultBaseURL
+		}
 		out[kind] = item
 	}
 	return out, raw, nil
@@ -145,7 +148,7 @@ func channelReadyKey(provider, baseURL string, raw map[string]any) string {
 
 func resolveWorkflowChannelConfig(global ai.Config, item workflowAISettingStored, raw map[string]any) ai.Config {
 	key := ""
-	if item.Provider == "openai" || item.Provider == "anthropic" {
+	if item.Provider == "openai" || item.Provider == "anthropic" || item.Provider == ai.MagpieProvider {
 		key = channelReadyKey(item.Provider, item.BaseURL, raw)
 	}
 	return global.WithChannel(item.Provider, item.BaseURL, item.Model, key, item.ReasoningEffort)
@@ -215,7 +218,7 @@ func (s *Server) savedChannelsView(global ai.Config) []SavedChannelView {
 	appendChannel := func(provider, baseURL, key string) {
 		provider = strings.TrimSpace(provider)
 		baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-		if provider != "openai" && provider != "anthropic" {
+		if provider != "openai" && provider != "anthropic" && provider != ai.MagpieProvider {
 			return
 		}
 		if baseURL == "" {
@@ -237,7 +240,7 @@ func (s *Server) savedChannelsView(global ai.Config) []SavedChannelView {
 			KeyConfigured: strings.TrimSpace(key) != "" && !strings.Contains(key, ai.PlaceholderMarker),
 		})
 	}
-	if global.ProviderName() == "openai" || global.ProviderName() == "anthropic" {
+	if global.ProviderName() == "openai" || global.ProviderName() == "anthropic" || global.ProviderName() == ai.MagpieProvider {
 		appendChannel(global.ProviderName(), global.PublicBaseURL(), global.APIKey)
 	}
 	for dest, v := range connections {
@@ -284,7 +287,16 @@ func applyWorkflowInputs(raw map[string]any, inputs map[string]WorkflowAISetting
 		baseURL := strings.TrimSpace(input.BaseURL)
 		model := strings.TrimSpace(input.Model)
 		effort := normalizeReasoningEffort(provider, input.ReasoningEffort)
-		if provider == "openai" || provider == "anthropic" {
+		if provider == ai.MagpieProvider {
+			normalized, err := ai.NormalizeMagpieBaseURL(baseURL)
+			if err != nil {
+				return fmt.Errorf("流程 %s：%v", kind, err)
+			}
+			baseURL = normalized
+			if strings.TrimSpace(input.APIKey) != "" {
+				connections[provider+"|"+baseURL] = strings.TrimSpace(input.APIKey)
+			}
+		} else if provider == "openai" || provider == "anthropic" {
 			if baseURL == "" {
 				return fmt.Errorf("流程 %s 使用 HTTP 渠道时必须填写 API 地址", kind)
 			}

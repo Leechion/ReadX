@@ -148,8 +148,8 @@ func (c *Client) postRaw(ctx context.Context, payload any, timeout time.Duration
 		if refreshErr != nil {
 			return nil, refreshErr
 		}
-	} else {
-		request.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	} else if key := strings.TrimSpace(c.cfg.APIKey); key != "" {
+		request.Header.Set("Authorization", "Bearer "+key)
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -366,7 +366,7 @@ func (c *Client) generateWithTimeout(ctx context.Context, system, user string, t
 		timeout = RequestTimeout
 	}
 	timeout = c.operationTimeout(timeout)
-	if c.cfg.ProviderName() != "openai" || c.requiresStreaming() {
+	if (c.cfg.ProviderName() != "openai" && c.cfg.ProviderName() != MagpieProvider) || c.requiresStreaming() {
 		return c.StreamWithTimeout(ctx, []Message{{Role: "system", Content: system}, {Role: "user", Content: user}}, temperature, nil, timeout)
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)

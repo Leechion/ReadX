@@ -65,7 +65,7 @@ func (e *Engine) resolveBotAIConfig(ctx context.Context, bot Bot) (ai.Config, er
 		if !matched.Enabled {
 			return ai.Config{}, fmt.Errorf("服务商 %s 已被禁用", matched.Name)
 		}
-		noKeyNeeded := matched.Kind == "ollama" || matched.Kind == "workbuddy" || matched.Kind == "codex" || matched.Kind == "claude" || matched.Kind == "kimi"
+		noKeyNeeded := matched.Kind == "ollama" || matched.Kind == "workbuddy" || matched.Kind == "codex" || matched.Kind == "claude" || matched.Kind == "kimi" || matched.Kind == "magpie"
 		if !noKeyNeeded && strings.TrimSpace(matched.APIKey) == "" {
 			return ai.Config{}, fmt.Errorf("服务商 %s 尚未配置 API Key", matched.Name)
 		}
@@ -82,6 +82,8 @@ func (e *Engine) resolveBotAIConfig(ctx context.Context, bot Bot) (ai.Config, er
 				baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
 			case "ollama":
 				baseURL = "http://127.0.0.1:11434/v1"
+			case "magpie":
+				baseURL = ai.MagpieDefaultBaseURL
 			}
 		}
 		if e.hooks.ResolveAIClient != nil {
@@ -142,7 +144,7 @@ func (e *Engine) callBotLLM(ctx context.Context, bot Bot, messages []ai.Message,
 	return out, cfg.ProviderName(), cfg.ModelName(), err
 }
 
-func (e *Engine) buildMemoryTail(ctx context.Context, bot Bot, room *Group) string {
+func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot, room *Group) string {
 	var parts []string
 	if mems, err := e.store.ListMemories(ctx, "team", ""); err == nil {
 		var lines []string
@@ -155,7 +157,9 @@ func (e *Engine) buildMemoryTail(ctx context.Context, bot Bot, room *Group) stri
 			parts = append(parts, "### Team Shared Memory\n"+strings.Join(lines, "\n"))
 		}
 	}
-	if room != nil {
+	// 上下文严格隔离：群聊/工单轨只读团队与群记忆；1v1 私聊轨只读团队与 Bot 个人记忆，绝不混入群正文，
+	// 仅在私聊附一行只读后台活跃工单状态摘要以便用户随口追问进度。
+	if (chatKind == ChatKindGroup || chatKind == ChatKindWork) && room != nil {
 		if mems, err := e.store.ListMemories(ctx, "group", room.ID); err == nil {
 			var lines []string
 			for _, m := range mems {
@@ -168,15 +172,29 @@ func (e *Engine) buildMemoryTail(ctx context.Context, bot Bot, room *Group) stri
 			}
 		}
 	}
-	if mems, err := e.store.ListMemories(ctx, "bot", bot.ID); err == nil {
-		var lines []string
-		for _, m := range mems {
-			if m.Enabled {
-				lines = append(lines, "- "+m.Content)
+	if chatKind == ChatKindBot || chatKind == ChatKindSide {
+		if mems, err := e.store.ListMemories(ctx, "bot", bot.ID); err == nil {
+			var lines []string
+			for _, m := range mems {
+				if m.Enabled {
+					lines = append(lines, "- "+m.Content)
+				}
+			}
+			if len(lines) > 0 {
+				parts = append(parts, "### Your Memory\n"+strings.Join(lines, "\n"))
 			}
 		}
-		if len(lines) > 0 {
-			parts = append(parts, "### Your Memory\n"+strings.Join(lines, "\n"))
+		if works, err := e.coord.ListWorks(ctx); err == nil {
+			var activeLines []string
+			for _, w := range works {
+				if w.BotID == bot.ID && w.RoomID != "" && (w.Status == "working" || w.Status == "queued" || w.Status == "paused") {
+					goalSnippet := firstLineClip(w.Goal, 80)
+					activeLines = append(activeLines, fmt.Sprintf("- #%s [%s]: %s", w.WorkRef, w.Status, goalSnippet))
+				}
+			}
+			if len(activeLines) > 0 {
+				parts = append(parts, "### Background Active Works (Read-Only Status)\n"+strings.Join(activeLines, "\n"))
+			}
 		}
 	}
 	if notes, err := e.coord.ConsumeUnreadInbox(ctx, bot.ID); err == nil && len(notes) > 0 {
@@ -204,29 +222,57 @@ func approxTokens(s string) int {
 }
 
 func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, partID string, bot Bot, room *Group, work *Work, userInput string) (string, error) {
+	if partID == "" {
+		if chatKind == ChatKindWork {
+			partID = "main"
+		} else {
+			partID = "part_1"
+		}
+	}
+	sessionKey := BuildSessionKey(chatKind, chatID, partID)
+	workID := ""
+	if work != nil {
+		workID = work.WorkID
+	}
+	roomID := ""
+	if room != nil {
+		roomID = room.ID
+	}
+
 	turnCtx, cancel := context.WithCancel(ctx)
-	e.registerBotCancel(bot.ID, cancel)
+	initAct := BotRuntimeActivity{
+		BotID:      bot.ID,
+		ChatKind:   string(chatKind),
+		ChatID:     chatID,
+		PartID:     partID,
+		SessionKey: sessionKey,
+		State:      "work",
+		Doing:      "思考中",
+		Since:      nowISO(),
+		RoomID:     roomID,
+		WorkID:     workID,
+	}
+	runID, _ := e.runs.Register(bot.ID, chatKind, chatID, partID, workID, cancel, initAct)
+	initAct.RunID = runID
+	e.publishActivity(initAct)
 	defer func() {
 		cancel()
-		e.clearBotCancel(bot.ID)
-		e.setActivity(bot.ID, BotRuntimeActivity{BotID: bot.ID, ChatID: chatID, State: "idle"})
+		if idleAct, ok := e.runs.Finish(runID); ok {
+			e.publishActivity(idleAct)
+		}
 	}()
 
+	// Runner（算力管家）强制零 Token：严禁调用大模型，直接执行真实本地命令并回传指标表格与结果图。
+	if canonicalResearchRole(bot) == "runner" {
+		return e.runZeroTokenRunnerTurn(turnCtx, chatKind, chatID, partID, runID, bot, room, work, userInput)
+	}
+
 	started := time.Now()
-	e.setActivity(bot.ID, BotRuntimeActivity{
-		BotID:  bot.ID,
-		ChatID: chatID,
-		State:  "work",
-		Doing:  "思考中",
-		Since:  nowISO(),
-		RoomID: func() string { if room != nil { return room.ID }; return "" }(),
-		WorkID: func() string { if work != nil { return work.WorkID }; return "" }(),
-	})
 
 	installedSkills := e.ListInstalledSkills(turnCtx)
 	botSkills := SkillsForBot(bot, installedSkills)
 	sysPrompt := BuildSystemPromptWithSkills(bot, room, botSkills)
-	memTail := e.buildMemoryTail(turnCtx, bot, room)
+	memTail := e.buildMemoryTail(turnCtx, chatKind, bot, room)
 
 	// Build conversation history inside the current part (prefix stays clean).
 	historyRows, _ := e.store.ListMessages(turnCtx, chatKind, chatID, partID, 24)
@@ -273,21 +319,29 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		SenderKind: "bot",
 		SenderID:   bot.ID,
 		SenderName: bot.Name,
-		WorkID:     func() string { if work != nil { return work.WorkID }; return "" }(),
-		Content:    "",
-		Status:     "streaming",
-		CreatedAt:  nowISO(),
+		WorkID: func() string {
+			if work != nil {
+				return work.WorkID
+			}
+			return ""
+		}(),
+		Content:   "",
+		Status:    "streaming",
+		CreatedAt: nowISO(),
 	}
 	if err := e.store.InsertMessage(turnCtx, &msg); err != nil {
 		return "", err
 	}
 	e.bus.Publish(SSEEvent{
-		Type:      "message",
-		ChatKind:  string(chatKind),
-		ChatID:    chatID,
-		BotID:     bot.ID,
-		MessageID: msg.ID,
-		Payload:   msg,
+		Type:       "message",
+		ChatKind:   string(chatKind),
+		ChatID:     chatID,
+		PartID:     partID,
+		SessionKey: sessionKey,
+		RunID:      runID,
+		BotID:      bot.ID,
+		MessageID:  msg.ID,
+		Payload:    msg,
 	})
 
 	var totalInTok, totalCacheTok, totalOutTok int
@@ -301,7 +355,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			msg.Content = finalReply
 			msg.DurationMs = time.Since(started).Milliseconds()
 			_ = e.store.UpdateMessage(context.Background(), &msg)
-			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 			return finalReply, turnCtx.Err()
 		}
 
@@ -321,12 +375,24 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			}
 			if !suppressStream {
 				e.bus.Publish(SSEEvent{
-					Type:      "stream_delta",
-					ChatKind:  string(chatKind),
-					ChatID:    chatID,
-					BotID:     bot.ID,
-					MessageID: msg.ID,
-					Payload:   map[string]any{"delta": delta, "messageId": msg.ID},
+					Type:       "stream_delta",
+					ChatKind:   string(chatKind),
+					ChatID:     chatID,
+					PartID:     partID,
+					SessionKey: sessionKey,
+					RunID:      runID,
+					BotID:      bot.ID,
+					MessageID:  msg.ID,
+					Payload: map[string]any{
+						"delta":      delta,
+						"messageId":  msg.ID,
+						"sessionKey": sessionKey,
+						"chatKind":   string(chatKind),
+						"chatId":     chatID,
+						"partId":     partID,
+						"runId":      runID,
+						"botId":      bot.ID,
+					},
 				})
 			}
 		})
@@ -336,27 +402,34 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			msg.Content = "调用模型失败：" + err.Error()
 			msg.DurationMs = time.Since(started).Milliseconds()
 			_ = e.store.UpdateMessage(context.Background(), &msg)
-			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 			return "", err
 		}
 		totalOutTok += approxTokens(rawOut)
 
 		if toolName, args, isTool := parseToolJSON(rawOut); isTool {
 			if work != nil {
-				stagnated, _ := e.coord.RecordProgress(turnCtx, work.WorkID, toolName+":"+asString(args, "path")+asString(args, "to"))
+				stageKey := ""
+				if room != nil {
+					stageKey = room.PipelineStage
+				}
+				progressKey := stageKey + "|" + asString(args, "branch") + "|" + toolName + ":" + asString(args, "path") + asString(args, "to") + asString(args, "stage")
+				stagnated, _ := e.coord.RecordProgress(turnCtx, work.WorkID, progressKey)
 				if stagnated {
 					msg.Status = "done"
 					msg.Content = "检测到连续重复无进展操作，任务已暂停，等待你的确认后再继续。"
 					msg.DurationMs = time.Since(started).Milliseconds()
 					_ = e.store.UpdateMessage(turnCtx, &msg)
-					e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+					e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 					e.publishRoster(turnCtx)
 					return msg.Content, nil
 				}
 			}
 
 			label := toolHumanLabel(toolName, args)
-			e.setActivity(bot.ID, BotRuntimeActivity{BotID: bot.ID, ChatID: chatID, State: "work", Doing: label, Since: nowISO()})
+			if updatedAct, ok := e.runs.UpdateActivity(runID, BotRuntimeActivity{State: "work", Doing: label, Since: nowISO(), RoomID: roomID, WorkID: workID}); ok {
+				e.publishActivity(updatedAct)
+			}
 			thinkingLines = append(thinkingLines, "调用工具："+label)
 			tc := ToolCallTrace{
 				ID:     newID("tc"),
@@ -368,7 +441,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			msg.ToolCalls = append(msg.ToolCalls, tc)
 			msg.Thinking = strings.Join(thinkingLines, "\n")
 			_ = e.store.UpdateMessage(turnCtx, &msg)
-			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 
 			t0 := time.Now()
 			toolOut, widgets, stopTurn, toolErr := e.executeTool(turnCtx, &bot, room, work, toolName, args)
@@ -387,7 +460,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 				msg.Widgets = append(msg.Widgets, widgets...)
 			}
 			_ = e.store.UpdateMessage(turnCtx, &msg)
-			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 
 			if stopTurn {
 				finalReply = toolOut
@@ -419,13 +492,9 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		OutputTokens:    totalOutTok,
 	}
 	_ = e.store.UpdateMessage(turnCtx, &msg)
-	roomID := ""
-	if room != nil {
-		roomID = room.ID
-	}
 	_ = e.store.RecordUsage(turnCtx, bot.ID, roomID, lastProvider, lastModel, totalInTok, totalCacheTok, totalOutTok, 1)
-	e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
-	e.bus.Publish(SSEEvent{Type: "usage", BotID: bot.ID, Payload: msg.Usage})
+	e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+	e.bus.Publish(SSEEvent{Type: "usage", BotID: bot.ID, SessionKey: sessionKey, RunID: runID, Payload: msg.Usage})
 	return finalReply, nil
 }
 

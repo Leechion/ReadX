@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import { Icon } from '../ui/Icon';
-import { Button, IconButton, SearchInput, Segmented } from '../ui/Primitives';
+import { Button, DropdownPresence, IconButton, RxSelect, SearchInput, Segmented } from '../ui/Primitives';
 import type { GridDensity, Layout, SortKey, StatusFilter, ViewId } from './types';
 
 export interface LibraryToolbarProps {
@@ -192,35 +192,37 @@ export const LibraryToolbar = memo(function LibraryToolbar({
             aria-expanded={moreOpen}
             onClick={() => setMoreOpen((v) => !v)}
           />
-          {moreOpen ? (
-            <div className="rx-menu absolute right-0 top-[calc(100%+6px)] z-40 min-w-[210px]" role="menu" onClick={() => setMoreOpen(false)}>
-              <button type="button" className="rx-menu-item" onClick={onOpenRag}>
-                <Icon name="chat" size={14} /><span>跨库 RAG 问答</span>
-              </button>
-              <button type="button" className="rx-menu-item" onClick={onOpenFlashcards}>
-                <Icon name="star" size={14} /><span>记忆闪卡复习</span>
-              </button>
-              <button type="button" className="rx-menu-item" onClick={onOpenGlossary}>
-                <Icon name="translate" size={14} /><span>学科术语库管理</span>
-              </button>
-              <button type="button" className="rx-menu-item" onClick={() => void api.exportMarkdownVault(categoryFilter ? { category: categoryFilter } : undefined)}>
-                <Icon name="export" size={14} /><span>导出笔记库 ZIP</span>
-              </button>
-              <button type="button" className="rx-menu-item" onClick={onOpenShare}>
-                <Icon name="link" size={14} /><span>只读分享 / 局域网浏览</span>
-              </button>
-              {missingPdfCount > 0 ? (
-                <button type="button" className="rx-menu-item" disabled={fetchingArxiv} onClick={onFetchMissingArxiv}>
-                  <Icon name="import" size={14} /><span>{fetchingArxiv ? '正在获取缺失 PDF…' : `自动补全缺失 PDF（${missingPdfCount}）`}</span>
+          <DropdownPresence open={moreOpen}>
+            {(menuState) => (
+              <div className="rx-menu absolute right-0 top-[calc(100%+6px)] z-40 min-w-[210px]" role="menu" data-align="end" data-dropdown-state={menuState} onClick={() => setMoreOpen(false)}>
+                <button type="button" className="rx-menu-item" onClick={onOpenRag}>
+                  <Icon name="chat" size={14} /><span>跨库 RAG 问答</span>
                 </button>
-              ) : null}
-              {fetchingArxiv ? (
-                <button type="button" className="rx-menu-item text-bad" onClick={onStopFetchingArxiv}>
-                  <Icon name="x" size={14} /><span>停止自动获取</span>
+                <button type="button" className="rx-menu-item" onClick={onOpenFlashcards}>
+                  <Icon name="star" size={14} /><span>记忆闪卡复习</span>
                 </button>
-              ) : null}
-            </div>
-          ) : null}
+                <button type="button" className="rx-menu-item" onClick={onOpenGlossary}>
+                  <Icon name="translate" size={14} /><span>学科术语库管理</span>
+                </button>
+                <button type="button" className="rx-menu-item" onClick={() => void api.exportMarkdownVault(categoryFilter ? { category: categoryFilter } : undefined)}>
+                  <Icon name="export" size={14} /><span>导出笔记库 ZIP</span>
+                </button>
+                <button type="button" className="rx-menu-item" onClick={onOpenShare}>
+                  <Icon name="link" size={14} /><span>只读分享 / 局域网浏览</span>
+                </button>
+                {missingPdfCount > 0 ? (
+                  <button type="button" className="rx-menu-item" disabled={fetchingArxiv} onClick={onFetchMissingArxiv}>
+                    <Icon name="import" size={14} /><span>{fetchingArxiv ? '正在获取缺失 PDF…' : `自动补全缺失 PDF（${missingPdfCount}）`}</span>
+                  </button>
+                ) : null}
+                {fetchingArxiv ? (
+                  <button type="button" className="rx-menu-item text-bad" onClick={onStopFetchingArxiv}>
+                    <Icon name="x" size={14} /><span>停止自动获取</span>
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </DropdownPresence>
         </div>
 
         <IconButton
@@ -269,7 +271,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
         <span className="rx-sep" />
 
         {tags.length > 0 ? (
-          <select
+          <RxSelect
             aria-label="标签筛选"
             value={tagFilter}
             onChange={(e) => onTagFilterChange(e.target.value)}
@@ -279,10 +281,10 @@ export const LibraryToolbar = memo(function LibraryToolbar({
             {tags.map((tag) => (
               <option key={tag} value={tag}>{tag}</option>
             ))}
-          </select>
+          </RxSelect>
         ) : null}
 
-        <select
+        <RxSelect
           aria-label="排序方式"
           value={`${sort.key}:${sort.reverse ? 'desc' : 'asc'}`}
           onChange={(e) => {
@@ -295,7 +297,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
           <option value="year:desc">最新年份</option>
           <option value="year:asc">最早年份</option>
           <option value="status:asc">按阅读状态</option>
-        </select>
+        </RxSelect>
 
         <div className="relative" ref={viewMenuRef}>
           <Button
@@ -310,61 +312,63 @@ export const LibraryToolbar = memo(function LibraryToolbar({
             <span>{layout === 'list' ? '列表' : layout === 'grid' ? (gridDensity === 'compact' ? '封面 · 紧凑' : '封面') : '表格'}</span>
             <Icon name="down" size={12} />
           </Button>
-          {viewMenuOpen ? (
-            <div className="rx-menu absolute right-0 top-[calc(100%+6px)] z-40 min-w-[172px]" role="menu" aria-label="视图与密度">
-              <div className="px-2.5 py-1 text-xs font-medium text-ink-faint">视图模式</div>
-              {(
-                [
-                  ['list', 'list', '列表'],
-                  ['grid', 'grid', '封面'],
-                  ['table', 'compare', '表格'],
-                ] as const
-              ).map(([value, iconName, label]) => (
-                <button
-                  key={value}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={layout === value}
-                  className={`rx-menu-item${layout === value ? ' active' : ''}`}
-                  onClick={() => {
-                    onLayoutChange(value);
-                    if (value !== 'grid') setViewMenuOpen(false);
-                  }}
-                >
-                  <Icon name={iconName} size={14} />
-                  <span className="flex-1">{label}</span>
-                  {layout === value ? <Icon name="check" size={13} /> : null}
-                </button>
-              ))}
-              {layout === 'grid' ? (
-                <>
-                  <div className="my-1 h-px bg-line" />
-                  <div className="px-2.5 py-1 text-xs font-medium text-ink-faint">封面密度</div>
-                  {(
-                    [
-                      ['comfortable', '舒适'],
-                      ['compact', '紧凑'],
-                    ] as const
-                  ).map(([value, label]) => (
-                    <button
-                      key={value}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={gridDensity === value}
-                      className={`rx-menu-item${gridDensity === value ? ' active' : ''}`}
-                      onClick={() => {
-                        onGridDensityChange(value);
-                        setViewMenuOpen(false);
-                      }}
-                    >
-                      <span className="flex-1">{label}</span>
-                      {gridDensity === value ? <Icon name="check" size={13} /> : null}
-                    </button>
-                  ))}
-                </>
-              ) : null}
-            </div>
-          ) : null}
+          <DropdownPresence open={viewMenuOpen}>
+            {(menuState) => (
+              <div className="rx-menu absolute right-0 top-[calc(100%+6px)] z-40 min-w-[172px]" role="menu" aria-label="视图与密度" data-align="end" data-dropdown-state={menuState}>
+                <div className="px-2.5 py-1 text-xs font-medium text-ink-faint">视图模式</div>
+                {(
+                  [
+                    ['list', 'list', '列表'],
+                    ['grid', 'grid', '封面'],
+                    ['table', 'compare', '表格'],
+                  ] as const
+                ).map(([value, iconName, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={layout === value}
+                    className={`rx-menu-item${layout === value ? ' active' : ''}`}
+                    onClick={() => {
+                      onLayoutChange(value);
+                      if (value !== 'grid') setViewMenuOpen(false);
+                    }}
+                  >
+                    <Icon name={iconName} size={14} />
+                    <span className="flex-1">{label}</span>
+                    {layout === value ? <Icon name="check" size={13} /> : null}
+                  </button>
+                ))}
+                {layout === 'grid' ? (
+                  <>
+                    <div className="my-1 h-px bg-line" />
+                    <div className="px-2.5 py-1 text-xs font-medium text-ink-faint">封面密度</div>
+                    {(
+                      [
+                        ['comfortable', '舒适'],
+                        ['compact', '紧凑'],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={gridDensity === value}
+                        className={`rx-menu-item${gridDensity === value ? ' active' : ''}`}
+                        onClick={() => {
+                          onGridDensityChange(value);
+                          setViewMenuOpen(false);
+                        }}
+                      >
+                        <span className="flex-1">{label}</span>
+                        {gridDensity === value ? <Icon name="check" size={13} /> : null}
+                      </button>
+                    ))}
+                  </>
+                ) : null}
+              </div>
+            )}
+          </DropdownPresence>
         </div>
       </div>
     </>

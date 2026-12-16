@@ -1,6 +1,11 @@
 // Shared TypeScript contracts for ReadX's 1:1 DS-Bot backend replication.
 
-export type DSChatKind = 'bot' | 'group' | 'side';
+export type DSChatKind = 'bot' | 'group' | 'side' | 'work';
+
+export function buildSessionKey(kind: DSChatKind, chatId: string, partId?: string): string {
+  const pid = partId && partId.trim() ? partId.trim() : kind === 'work' ? 'main' : 'part_1';
+  return `${kind}:${chatId}:${pid}`;
+}
 
 export interface DSChatPart {
   id: string;
@@ -103,6 +108,24 @@ export interface DSGroup {
   permissionPreset: string;
   workDir?: string;
   extraDirs?: string[];
+  repoPath?: string;
+  frozenPaths?: string[];
+  trainCmd?: string;
+  evalCmd?: string;
+  goalStage?: string;
+  pipelineStage?: DSResearchPipelineStage;
+  autoPilot?: DSAutoPilotMode;
+  pipelineMeta?: DSResearchPipelineMeta;
+  topicGoal?: string;
+  topicLocked?: boolean;
+  seedPapers?: string[];
+  computeNodeId?: string;
+  assignedGpuIds?: string;
+  computeTier?: string;
+  pathMode?: DSPathMode;
+  remoteRepoPath?: string;
+  remoteDataMount?: string;
+  frozenBaselineSha256?: string;
   sectionId?: string;
   pinned: boolean;
   pinOrder: number;
@@ -151,7 +174,7 @@ export interface DSWidgetChartPoint {
 
 export interface DSWidgetCard {
   id: string;
-  kind: 'ask_user' | 'secret' | 'deepview' | 'confirm' | string;
+  kind: 'ask_user' | 'secret' | 'deepview' | 'confirm' | 'config_receipt' | 'milestone_gate' | 'manuscript_delivery' | string;
   title?: string;
   prompt?: string;
   viewType?: 'bar' | 'line' | 'donut' | 'table' | 'metrics' | 'steps' | 'form' | string;
@@ -319,6 +342,11 @@ export interface DSProviderModel {
   name: string;
   efforts?: string[];
   supportsVision?: boolean;
+  contextLength?: number;
+  maxOutputTokens?: number;
+  free?: boolean;
+  reasoning?: boolean;
+  ownedBy?: string;
 }
 
 export interface DSProvider {
@@ -329,6 +357,7 @@ export interface DSProvider {
   apiKeyMasked: string;
   hasKey: boolean;
   models: DSProviderModel[];
+  defaultModel?: string;
   enabled: boolean;
   readOnly?: boolean;
 }
@@ -423,7 +452,11 @@ export interface DSTeamPrefs {
 
 export interface DSBotActivity {
   botId: string;
+  chatKind?: DSChatKind;
   chatId: string;
+  partId?: string;
+  sessionKey?: string;
+  runId?: string;
   state: 'idle' | 'work' | 'ask' | string;
   doing?: string;
   since?: string;
@@ -446,6 +479,286 @@ export interface DSRosterSnapshot {
   calls: DSCall[];
   waits: DSWait[];
   activities: DSBotActivity[];
+  computeNodes?: DSComputeNode[];
+  previews?: Record<string, string>;
+  heterogeneousCheck?: DSHeterogeneousCheck;
+}
+
+export type DSPathMode = 'local_only' | 'remote_direct' | 'local_sync_remote' | 'none' | string;
+
+export interface DSGpuDevice {
+  index: number;
+  name: string;
+  memoryTotalMb: number;
+  memoryFreeMb: number;
+  utilizationPct: number;
+}
+
+export interface DSComputeNodeHardware {
+  tier?: string;
+  accelerator?: string;
+  gpus?: DSGpuDevice[];
+  cpuCores?: number;
+  ramGb?: number;
+  diskFreeGb?: number;
+  pythonPath?: string;
+  torchCuda?: boolean;
+  os?: string;
+  summary?: string;
+  recommendedScale?: string;
+  notes?: string;
+}
+
+export interface DSComputeNode {
+  id: string;
+  name: string;
+  kind: 'local' | 'remote_ssh' | string;
+  host?: string;
+  port?: number;
+  sshUser?: string;
+  proxyJump?: string;
+  authKind?: 'local' | 'key_path' | 'secret_key' | 'secret_password' | 'ssh_agent' | string;
+  authRef?: string;
+  hasSecret?: boolean;
+  hostFingerprint?: string;
+  envInitCmd?: string;
+  lastHardware?: DSComputeNodeHardware | null;
+  lastProbedAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface DSComputeNodeSaveInput {
+  id?: string;
+  name: string;
+  kind?: 'local' | 'remote_ssh';
+  host: string;
+  port?: number;
+  sshUser: string;
+  proxyJump?: string;
+  authKind: 'key_path' | 'secret_key' | 'secret_password' | 'ssh_agent';
+  authRef?: string;
+  secretValue?: string;
+  hostFingerprint?: string;
+  envInitCmd?: string;
+}
+
+export interface DSGroupPreflightRequest {
+  computeNodeId: string;
+  assignedGpuIds?: string;
+  pathMode: DSPathMode;
+  repoPath?: string;
+  remoteRepoPath?: string;
+  remoteDataMount?: string;
+}
+
+export interface DSPreflightCheckItem {
+  key: string;
+  label: string;
+  status: 'ok' | 'warn' | 'error' | 'skipped' | string;
+  message: string;
+}
+
+export interface DSGroupPreflightResult {
+  ok: boolean;
+  computeTier?: string;
+  hardware?: DSComputeNodeHardware | null;
+  hostFingerprint?: string;
+  inferredTrainCmd?: string;
+  inferredEvalCmd?: string;
+  inferredFrozenPaths?: string[];
+  frozenBaselineSha256?: string;
+  isGitRepo: boolean;
+  diskFreeGb?: number;
+  checks: DSPreflightCheckItem[];
+  warnings?: string[];
+  error?: string;
+}
+
+export interface DSWorktreeBranch {
+  branch: string;
+  path: string;
+  head?: string;
+  isMain?: boolean;
+  dirty?: boolean;
+  changedFiles?: number;
+  frozenIntact?: boolean;
+  frozenSha256?: string;
+}
+
+export interface DSBranchFileChange {
+  path: string;
+  status: string;
+  frozen?: boolean;
+}
+
+export interface DSBranchCodeDiff {
+  groupId: string;
+  repoPath: string;
+  branch: string;
+  worktreePath: string;
+  frozenIntact: boolean;
+  frozenSha256: string;
+  frozenFiles: string[];
+  mutableFiles: string[];
+  changes: DSBranchFileChange[];
+  diffText: string;
+  activeFileName: string;
+  activeFileContent: string;
+}
+
+export type DSResearchPipelineStage =
+  | 'topic_scoping'
+  | 'literature_survey'
+  | 'experiment_plan'
+  | 'experiment_exec'
+  | 'result_synthesis'
+  | 'manuscript_draft'
+  | 'completed'
+  | string;
+
+export type DSAutoPilotMode = 'full_auto' | 'milestone_gate' | string;
+
+export interface DSResearchPipelineMeta {
+  topicTitle?: string;
+  track?: 'track_a_code' | 'track_b_protocol' | string;
+  hardwareTier?: string;
+  hardwareSummary?: string;
+  inferredCommands?: boolean;
+  pendingMilestone?: string;
+  pendingMilestoneDesc?: string;
+  groundingPassed?: boolean;
+  groundingCheckedAt?: string;
+  groundingErrors?: string[];
+  verifiedCitations?: number;
+  manuscriptReady?: boolean;
+  latexProjectId?: string;
+  activeBranch?: string;
+  vetoCount?: number;
+  lastStageNote?: string;
+}
+
+export interface DSExperimentRun {
+  id: string;
+  groupId: string;
+  branch: string;
+  roleTag: 'baseline' | 'proposed' | 'ablation' | 'sanity' | string;
+  commitSha?: string;
+  command: string;
+  finalCommand?: string;
+  workDir?: string;
+  hardwareLabel?: string;
+  exitCode: number;
+  success: boolean;
+  oomDowngrades: number;
+  runtimeSec: number;
+  frozenIntact: boolean;
+  frozenSha256?: string;
+  metrics: Record<string, number>;
+  artifacts: string[];
+  stdoutTail?: string;
+  stderrTail?: string;
+  reviewStatus: 'pending' | 'approved' | 'vetoed' | string;
+  reviewNote?: string;
+  createdAt: string;
+}
+
+export interface DSExperimentAggregationRow {
+  runId: string;
+  branch: string;
+  roleTag: string;
+  metrics: Record<string, number>;
+  deltas: Record<string, number>;
+  oomDowngrades: number;
+  runtimeSec: number;
+  frozenIntact: boolean;
+  frozenSha256?: string;
+  reviewStatus: string;
+  reviewNote?: string;
+  artifacts: string[];
+  excluded: boolean;
+  excludeReason?: string;
+}
+
+export interface DSExperimentAggregation {
+  groupId: string;
+  baselineBranch?: string;
+  metricKeys: string[];
+  validCount: number;
+  excludedCount: number;
+  rows: DSExperimentAggregationRow[];
+  latexTable: string;
+  generatedAt: string;
+}
+
+export interface DSVerifiedCitation {
+  id: string;
+  groupId: string;
+  citeKey: string;
+  docKey?: string;
+  title: string;
+  authors?: string;
+  year?: number;
+  venue?: string;
+  doi?: string;
+  arxivId?: string;
+  bibtex?: string;
+  createdAt: string;
+}
+
+export interface DSManuscriptFile {
+  path: string;
+  name: string;
+  kind: 'markdown' | 'latex' | 'bibtex' | 'table' | 'other' | string;
+  sizeBytes: number;
+  updatedAt?: string;
+}
+
+export interface DSManuscriptBundle {
+  groupId: string;
+  title?: string;
+  track?: string;
+  files: DSManuscriptFile[];
+  activeFile?: string;
+  activeContent?: string;
+  citations: DSVerifiedCitation[];
+  groundingPassed: boolean;
+  groundingErrors?: string[];
+  latexReady: boolean;
+  latexProjectId?: string;
+  hasRealRuns: boolean;
+}
+
+export interface DSHeterogeneousCheck {
+  sameFamily: boolean;
+  architectModel?: string;
+  criticModel?: string;
+  architectFamily?: string;
+  criticFamily?: string;
+  warningMessage?: string;
+}
+
+export function isDSResearchGroup(group?: DSGroup | null, botsById?: Record<string, DSBot>): boolean {
+  if (!group) return false;
+  if (group.topicGoal || group.topicLocked || group.repoPath || group.remoteRepoPath || group.trainCmd || group.evalCmd || group.goalStage || group.pipelineStage || (group.frozenPaths?.length ?? 0) > 0) {
+    return true;
+  }
+  const memberSet = new Set((group.members ?? []).map((m) => m.toLowerCase()));
+  const coreIds = ['chief', 'scout', 'architect', 'engineer', 'runner', 'critic', 'writer'];
+  if (coreIds.filter((id) => memberSet.has(id)).length >= 3) return true;
+  if (botsById) {
+    let matched = 0;
+    for (const mid of group.members ?? []) {
+      const b = botsById[mid];
+      if (!b) continue;
+      const text = `${b.id} ${b.name} ${b.role}`.toLowerCase();
+      if (/(chief|scout|architect|engineer|runner|critic|writer|科研|架构|工程|算力|审稿|文献|执笔)/.test(text)) {
+        matched += 1;
+      }
+    }
+    if (matched >= 3) return true;
+  }
+  return /(科研|实验|课题|lab|research)/i.test(group.name || '');
 }
 
 export interface DSSSEEvent {
@@ -454,6 +767,9 @@ export interface DSSSEEvent {
   type: 'hello' | 'resync_required' | 'roster' | 'message' | 'stream_delta' | 'stream_thinking' | 'tool_call' | 'work' | 'memory_updated' | 'activity' | 'usage' | string;
   chatKind?: string;
   chatId?: string;
+  partId?: string;
+  sessionKey?: string;
+  runId?: string;
   botId?: string;
   messageId?: string;
   payload?: unknown;

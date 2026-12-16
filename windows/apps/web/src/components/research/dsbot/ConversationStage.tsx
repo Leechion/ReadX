@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  DSBot,
-  DSChatKind,
-  DSGroup,
-  DSMessage,
-  DSMessageAttachment,
-  DSRosterSnapshot,
-  DocumentSummary,
+import {
+  isDSResearchGroup,
+  type DSBot,
+  type DSChatKind,
+  type DSGroup,
+  type DSMessage,
+  type DSMessageAttachment,
+  type DSRosterSnapshot,
+  type DocumentSummary,
 } from '@cbct/shared';
+import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 import { BotMark } from './CharacterMark';
 import { DeepViewCard, ToolActivityRow } from './DeepViewRenderer';
+import { WorkDispatchCard } from './autoresearch-ui/WorkDispatchHub';
+import { api } from '../../../api/client';
 import { MathText } from '../../FormulaContent';
 import { inkCssText } from './tokens';
 import type { ActiveChatRef } from './useDSBotStore';
@@ -19,6 +23,7 @@ import {
   LabThinkingBadge,
   LabThinkingOrb,
 } from './leibox/LabLeiBoxKit';
+import { resolveProviderModel } from '../../../modelCatalog';
 import { DEFAULT_MODELS, DeepAgentComposer } from './deep-agent/DeepAgentComposer';
 import type {
   ComposerExtraAction,
@@ -48,6 +53,46 @@ function MentionBadge({ bot }: { bot: DSBot }) {
       <BotMark bot={bot} size={15} badge={false} />
       <span>{bot.name}</span>
     </span>
+  );
+}
+
+function ArtifactImage({ groupId, att }: { groupId?: string; att: DSMessageAttachment }) {
+  const [src, setSrc] = useState<string>(() => (att.dataUrl?.startsWith('data:') ? att.dataUrl : ''));
+
+  useEffect(() => {
+    if (att.dataUrl?.startsWith('data:')) {
+      setSrc(att.dataUrl);
+      return;
+    }
+    const artifactPath = att.path || '';
+    if (!groupId || !artifactPath) return;
+    const ac = new AbortController();
+    let objectUrl = '';
+    api
+      .dsbotGroupArtifactBlob(groupId, artifactPath, ac.signal)
+      .then((blob) => {
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      })
+      .catch(() => {});
+    return () => {
+      ac.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [groupId, att.dataUrl, att.path]);
+
+  if (!src) {
+    return <span className="dsb-att-chip">🖼 {att.name}</span>;
+  }
+  return (
+    <figure style={{ margin: '6px 0 0', display: 'inline-flex', flexDirection: 'column', gap: 4, maxWidth: 360 }}>
+      <img
+        src={src}
+        alt={att.name}
+        style={{ maxWidth: '100%', maxHeight: 260, borderRadius: 8, border: '1px solid rgba(128,128,128,0.2)', objectFit: 'contain' }}
+      />
+      <figcaption style={{ fontSize: 11, opacity: 0.7 }}>{att.name}</figcaption>
+    </figure>
   );
 }
 
@@ -176,6 +221,8 @@ export function ConversationStage({
   snapshot,
   botsById,
   activeChat,
+  activePartId,
+  activeSessionKey,
   activeBot,
   activeGroup,
   messages,
@@ -183,7 +230,9 @@ export function ConversationStage({
   flatLayout,
   showThinking,
   enterToSend,
+  externalDraft,
   onSendMessage,
+  onUpdateBotModel,
   onStopBot,
   onAnswerWidget,
   onReaction,
@@ -191,10 +240,16 @@ export function ConversationStage({
   onSeedResearchTeam,
   onOpenSideChat,
   onSelectChat,
+  onOpenDrawerTab,
+  onOpenLatexProject,
+  onPrefillDraft,
+  onRefresh,
 }: {
   snapshot: DSRosterSnapshot;
   botsById: Record<string, DSBot>;
   activeChat: ActiveChatRef;
+  activePartId?: string;
+  activeSessionKey?: string;
   activeBot: DSBot | null;
   activeGroup: DSGroup | null;
   messages: DSMessage[];
@@ -202,6 +257,7 @@ export function ConversationStage({
   flatLayout: boolean;
   showThinking: boolean;
   enterToSend: boolean;
+  externalDraft?: { text: string; seq: number } | null;
   onSendMessage: (
     text: string,
     opts?: {
@@ -212,14 +268,23 @@ export function ConversationStage({
       permissionPreset?: string;
     },
   ) => Promise<void>;
-  onStopBot: (botId: string) => void | Promise<void>;
+  onUpdateBotModel?: (botId: string, modelRef: string) => void | Promise<void>;
+  onStopBot: (
+    botId: string,
+    scope?: { chatKind?: DSChatKind; chatId?: string; partId?: string; runId?: string },
+  ) => void | Promise<void>;
   onAnswerWidget: (msgId: string, widgetId: string, answer: string) => Promise<void>;
   onReaction: (msgId: string, emoji: string) => void;
   onNewPart: () => void;
   onSeedResearchTeam: () => void;
   onOpenSideChat: () => void;
   onSelectChat: (kind: DSChatKind, id: string) => void;
+  onOpenDrawerTab?: (tab: DrawerTargetTab, filePath?: string) => void;
+  onOpenLatexProject?: (projectId: string) => void;
+  onPrefillDraft?: (text: string) => void;
+  onRefresh?: () => void;
 }) {
+  const isResearchGrp = isDSResearchGroup(activeGroup, botsById);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [replyTarget, setReplyTarget] = useState<DSMessage | null>(null);
@@ -237,16 +302,27 @@ export function ConversationStage({
     return map;
   }, [snapshot.bots]);
 
-  const isAnyWorking = useMemo(() => {
-    const acts = snapshot.activities ?? [];
-    if (activeBot) return acts.some((a) => a.botId === activeBot.id && a.state === 'work');
-    if (activeGroup) {
-      return acts.some(
-        (a) => a.roomId === activeGroup.id && a.state === 'work',
-      );
+  const activeSessionActivities = useMemo(() => {
+    const acts = (snapshot.activities ?? []).filter((a) => a.state === 'work');
+    if (activeBot) {
+      return acts.filter((a) => {
+        if (a.botId !== activeBot.id) return false;
+        if (activeSessionKey && a.sessionKey) return a.sessionKey === activeSessionKey;
+        if (a.chatKind) return a.chatKind === 'bot' && a.chatId === activeBot.id;
+        return !a.roomId && !a.workId;
+      });
     }
-    return false;
-  }, [snapshot.activities, activeBot, activeGroup]);
+    if (activeGroup) {
+      return acts.filter((a) => {
+        if (a.roomId === activeGroup.id) return true;
+        if (activeSessionKey && a.sessionKey === activeSessionKey) return true;
+        return a.chatKind === 'group' && a.chatId === activeGroup.id;
+      });
+    }
+    return [];
+  }, [snapshot.activities, activeBot, activeGroup, activeSessionKey]);
+
+  const isAnyWorking = activeSessionActivities.length > 0;
 
   useEffect(() => {
     if (!showScrollBottom) {
@@ -323,8 +399,13 @@ export function ConversationStage({
       await onSendMessage(payload.text, {
         replyToMsgId: replyTarget?.id,
         attachments: mapped.length > 0 ? mapped : undefined,
-        model: payload.model,
-        effort: effortMap[payload.thinking] ?? payload.thinking,
+        // 群聊中每个 Bot 使用各自在设置里配置的模型/推理档位，不把输入框当前模型强加给所有成员。
+        ...(activeGroup
+          ? {}
+          : {
+              model: payload.model,
+              effort: effortMap[payload.thinking] ?? payload.thinking,
+            }),
         permissionPreset: permissionMap[payload.permission] ?? payload.permission,
       });
       setReplyTarget(null);
@@ -348,29 +429,73 @@ export function ConversationStage({
   const stopTargetId = activeBot?.id ?? activeGroup?.adminBotId;
 
   const handleStop = async () => {
-    if (!stopTargetId || stopping) return;
+    if (stopping) return;
     setStopping(true);
     try {
-      await onStopBot(stopTargetId);
+      if (activeBot) {
+        await onStopBot(activeBot.id, {
+          chatKind: 'bot',
+          chatId: activeBot.id,
+          partId: activePartId || undefined,
+          runId: activeSessionActivities[0]?.runId || undefined,
+        });
+      } else if (activeGroup) {
+        if (activeSessionActivities.length > 0) {
+          await Promise.all(
+            activeSessionActivities.map((act) =>
+              onStopBot(act.botId, {
+                chatKind: act.chatKind,
+                chatId: act.chatId,
+                partId: act.partId || undefined,
+                runId: act.runId || undefined,
+              }),
+            ),
+          );
+        } else if (stopTargetId) {
+          await onStopBot(stopTargetId, {
+            chatKind: 'group',
+            chatId: activeGroup.id,
+            partId: activePartId || undefined,
+          });
+        }
+      }
     } finally {
       setStopping(false);
     }
   };
 
+  const composerTargetBot = activeBot ?? (activeGroup ? botsById[activeGroup.adminBotId] ?? null : null);
+  const fallbackDefaultModelRef = useMemo(() => {
+    const providers = snapshot.providers ?? [];
+    const defaultProvider = providers.find((p) => p.id === 'readx-default' && p.enabled)
+      ?? providers.find((p) => p.enabled);
+    if (defaultProvider?.defaultModel) return `${defaultProvider.id}/${defaultProvider.defaultModel}`;
+    return '';
+  }, [snapshot.providers]);
   const composerModels = useMemo<ComposerModel[]>(() => {
     const list: ComposerModel[] = [];
     for (const provider of snapshot.providers ?? []) {
       if (!provider.enabled) continue;
       for (const model of provider.models ?? []) {
+        const resolved = resolveProviderModel(model);
         list.push({
           id: `${provider.id}/${model.id}`,
-          label: model.name || model.id,
+          label: resolved.name,
           icon: /reason|think|r1|o1|o3|qwq|deep/i.test(model.id) ? 'lightbulb' : 'feather',
+          brand: resolved.brand,
+          contextLabel: resolved.contextLabel,
+          free: resolved.free,
+          efforts: resolved.reasoningLevels?.length ? resolved.reasoningLevels : undefined,
         });
       }
     }
     return list.length > 0 ? list.slice(0, 60) : DEFAULT_MODELS;
   }, [snapshot.providers]);
+
+  const configuredComposerModel = (composerTargetBot?.modelRef || '').trim()
+    || (snapshot.prefs?.defaultBotModel || '').trim()
+    || fallbackDefaultModelRef;
+  const composerSelectedModel = configuredComposerModel || composerModels[0]?.id || '';
 
   const composerDocuments = useMemo(
     () => documents.map((doc) => ({ id: doc.key, title: doc.title || doc.key })),
@@ -469,12 +594,25 @@ export function ConversationStage({
                   </div>
                 ) : null}
 
-                {/* Compact Tool Activity Rows */}
+                {/* Compact Tool Activity Rows & LeiBox Dispatch Cards */}
                 {msg.toolCalls?.length ? (
                   <div className="dsb-tools-stack">
-                    {msg.toolCalls.map((tc) => (
-                      <ToolActivityRow key={tc.id} trace={tc} />
-                    ))}
+                    {msg.toolCalls.map((tc) =>
+                      tc.tool === 'delegate_work' ? (
+                        <WorkDispatchCard
+                          key={tc.id}
+                          trace={tc}
+                          callerBot={sender}
+                          botsById={botsById}
+                          works={snapshot.works ?? []}
+                          activities={snapshot.activities ?? []}
+                          onSelectChat={onSelectChat}
+                          onRefresh={onRefresh}
+                        />
+                      ) : (
+                        <ToolActivityRow key={tc.id} trace={tc} />
+                      ),
+                    )}
                   </div>
                 ) : null}
 
@@ -518,6 +656,20 @@ export function ConversationStage({
                           <RichMarkdownBody content={msg.content} botsByName={botsByName} />
                         )}
 
+                        {msg.attachments?.length ? (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                            {msg.attachments.map((att, ai) =>
+                              att.kind === 'image' ? (
+                                <ArtifactImage key={ai} groupId={activeGroup?.id} att={att} />
+                              ) : (
+                                <span key={ai} className="dsb-att-chip">
+                                  📄 {att.name}
+                                </span>
+                              ),
+                            )}
+                          </div>
+                        ) : null}
+
                         {msg.widgets?.length ? (
                           <div className="dsb-widgets-stack">
                             {msg.widgets.map((w) => (
@@ -525,7 +677,13 @@ export function ConversationStage({
                                 key={w.id}
                                 messageId={msg.id}
                                 widget={w}
+                                groupId={activeGroup?.id}
+                                botsById={botsById}
                                 onAnswer={onAnswerWidget}
+                                onOpenDrawerTab={onOpenDrawerTab}
+                                onOpenLatexProject={onOpenLatexProject}
+                                onPrefillDraft={onPrefillDraft}
+                                onRefresh={onRefresh}
                               />
                             ))}
                           </div>
@@ -585,7 +743,51 @@ export function ConversationStage({
           {messages.length === 0 && (
             <div className="dsb-empty-chat">
               <LabMatrixPulse size={96} active />
-              {activeGroup ? (
+              {isResearchGrp && activeGroup ? (
+                <>
+                  <p className="dsb-empty-research-title">
+                    一句话启动 7-Bot 全自动科研闭环（确立选题 → 调研文献 → 实验方案 → 结果汇总 → 论文初稿）
+                  </p>
+                  <p className="dsb-empty-research-sub">
+                    直接说出你的研究想法、参考论文或本地代码仓路径，Chief 将自动探测算力并驱动团队接力推进。
+                  </p>
+                  <div className="dsb-starter-pills">
+                    <button
+                      type="button"
+                      className="dsb-starter-pill"
+                      onClick={() =>
+                        onPrefillDraft?.(
+                          '帮我围绕低剂量 CBCT 金属伪影去除找一个轻量创新点，基于本地代码仓 /path/to/repo 跑完基线和 2 组消融实验，汇总对比表并写出英文顶会初稿。',
+                        )
+                      }
+                    >
+                      ⚡ 找创新点 + 本地仓库真跑 + 写初稿
+                    </button>
+                    <button
+                      type="button"
+                      className="dsb-starter-pill"
+                      onClick={() =>
+                        onPrefillDraft?.(
+                          '暂不绑定本地代码仓（轨道 B），请先调研我书库和近期稀疏视角 CBCT 重建文献，确立可证伪创新方案与预注册实验协议，并产出带占位符的初稿。',
+                        )
+                      }
+                    >
+                      📚 仅文献综述 + 预注册实验方案（轨道 B）
+                    </button>
+                    <button
+                      type="button"
+                      className="dsb-starter-pill"
+                      onClick={() =>
+                        onPrefillDraft?.(
+                          '基于我当前的基线代码仓 /path/to/repo，帮我设计 2 组消融实验验证核心模块贡献，运行零 Token 实验后直接生成 LaTeX booktabs 三线表与结果分析。',
+                        )
+                      }
+                    >
+                      🧪 已有基线 · 补跑消融并汇总三线表
+                    </button>
+                  </div>
+                </>
+              ) : activeGroup ? (
                 <p>在群聊 {activeGroup.name} 中发消息，@ 成员或直接告诉管理员你的需求。</p>
               ) : (
                 <p>与 {targetName} 开始对话，直接输入任务即可。</p>
@@ -635,8 +837,15 @@ export function ConversationStage({
             stopping={stopping}
             onStop={handleStop}
             enterToSend={enterToSend}
+            externalDraft={externalDraft}
             mentions={mentionTargets}
             models={composerModels}
+            selectedModel={composerSelectedModel}
+            onModelSelect={(nextModel) => {
+              if (!composerTargetBot) return;
+              if (nextModel === (composerTargetBot.modelRef || '')) return;
+              void onUpdateBotModel?.(composerTargetBot.id, nextModel);
+            }}
             documents={composerDocuments}
             extraActions={composerActions}
             contextUsed={Math.round(

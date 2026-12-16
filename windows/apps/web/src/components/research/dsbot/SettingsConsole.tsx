@@ -14,19 +14,24 @@ import type { SettingsPageId } from './DSBotSidebar';
 import { ACCENT_INKS, BUILT_IN_THEMES, INKS } from './tokens';
 import { api } from '../../../api/client';
 import { ProviderLogo } from '../../providerLogos';
+import { ModelBrandIcon } from '../../ModelBrandIcon';
+import { resolveModel, resolveProviderModel, type ModelCatalogEntry } from '../../../modelCatalog';
 import { DropdownPresence } from '../../ui/DropdownMotion';
 import { RxSelect } from '../../ui/Primitives';
+import { ModelSelect } from '../../ui/ModelSelect';
+import { defaultEffortForLevels, modelRefEfforts } from './modelEfforts';
 import {
   LabEffortSlider,
   LabStackedTags,
   LabTactileButton,
   LabThinkingOrb,
 } from './leibox/LabLeiBoxKit';
+import { ComputeNodesSettingsPanel } from './autoresearch-ui/GroupInceptionModal';
 
 interface LabProviderPreset {
   id: string;
   name: string;
-  kind: 'openai' | 'anthropic' | 'workbuddy';
+  kind: 'openai' | 'anthropic' | 'workbuddy' | 'magpie';
   baseUrl?: string;
   model?: string;
 }
@@ -51,6 +56,7 @@ const LAB_PROVIDER_PRESETS: LabProviderPreset[] = [
   { id: 'openrouter', name: 'OpenRouter', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1' },
   { id: 'ollama', name: '本机 Ollama', kind: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b' },
   { id: 'lmstudio', name: '本机 LM Studio', kind: 'openai', baseUrl: 'http://127.0.0.1:1234/v1' },
+  { id: 'magpie', name: 'Magpie 本机网关', kind: 'magpie', baseUrl: 'http://127.0.0.1:3425/v1', model: 'workbuddy/deepseek-v4.1-flash, workbuddy/hy4flash-free' },
   { id: 'workbuddy', name: 'WorkBuddy 国内版', kind: 'workbuddy', model: 'deepseek-v4.1-flash' },
   { id: 'custom', name: '自定义服务商', kind: 'openai' },
 ];
@@ -59,7 +65,7 @@ function inferLogoId(kind: string, baseUrl = ''): string {
   const norm = baseUrl.trim().replace(/\/+$/, '').toLowerCase();
   const matched = LAB_PROVIDER_PRESETS.find((p) => p.baseUrl && p.baseUrl.toLowerCase() === norm);
   if (matched) return matched.id;
-  if (kind === 'workbuddy' || kind === 'anthropic' || kind === 'deepseek' || kind === 'openai' || kind === 'gemini' || kind === 'ollama') {
+  if (kind === 'workbuddy' || kind === 'anthropic' || kind === 'deepseek' || kind === 'openai' || kind === 'gemini' || kind === 'ollama' || kind === 'magpie') {
     return kind;
   }
   return 'custom';
@@ -71,6 +77,7 @@ const NAV_ITEMS: Array<{ id: SettingsPageId; label: string }> = [
   { id: 'appearance', label: '外观' },
   { id: 'skills', label: '科研 Skill' },
   { id: 'models', label: '模型与服务商' },
+  { id: 'compute', label: '算力服务器' },
   { id: 'bots', label: 'Bot 成员' },
   { id: 'groups', label: '群聊' },
   { id: 'schedules', label: '定时任务' },
@@ -119,6 +126,7 @@ export function SettingsConsole({
   const [prvModelsText, setPrvModelsText] = useState('gpt-4o, gpt-4.1');
   const [prvTestStatus, setPrvTestStatus] = useState('');
   const [prvFetchedModels, setPrvFetchedModels] = useState<string[]>([]);
+  const [prvFetchedCatalog, setPrvFetchedCatalog] = useState<ModelCatalogEntry[]>([]);
   const [prvModelsLoading, setPrvModelsLoading] = useState(false);
   const [prvSyncing, setPrvSyncing] = useState(false);
   const [prvRowBusyId, setPrvRowBusyId] = useState('');
@@ -164,19 +172,82 @@ export function SettingsConsole({
   const app = prefs.appearance;
   const editingBot = snapshot.bots.find((b) => b.id === editBotId) ?? snapshot.bots[0] ?? null;
   const editingGroup = snapshot.groups.find((g) => g.id === editGroupId) ?? snapshot.groups[0] ?? null;
+  const editingBotEfforts = editingBot ? modelRefEfforts(snapshot, editingBot.modelRef, prefs.defaultBotModel) : undefined;
+  const editingBotEffortValue = editingBotEfforts
+    ? (editingBot?.effort && editingBotEfforts.includes(editingBot.effort) ? editingBot.effort : defaultEffortForLevels(editingBotEfforts))
+    : (editingBot?.effort || 'medium');
 
-  const modelChoices: Array<{ ref: string; label: string }> = [];
+  type ModelChoice = {
+    ref: string;
+    modelId: string;
+    name: string;
+    contextLabel?: string;
+    badge?: string;
+    providerLabel: string;
+    label: string;
+  };
+  const modelChoices: ModelChoice[] = [];
   for (const p of snapshot.providers) {
     for (const m of p.models ?? []) {
-      modelChoices.push({ ref: `${p.id}/${m.id}`, label: `${m.name || m.id} (${p.name})` });
+      const resolvedModel = resolveProviderModel(m);
+      modelChoices.push({
+        ref: `${p.id}/${m.id}`,
+        modelId: m.id,
+        name: resolvedModel.name,
+        contextLabel: resolvedModel.contextLabel,
+        badge: resolvedModel.free ? 'FREE' : undefined,
+        providerLabel: p.name,
+        label: `${resolvedModel.name}${resolvedModel.contextLabel ? ` · ${resolvedModel.contextLabel}` : ''} (${p.name})`,
+      });
     }
   }
   for (const la of snapshot.localAgents) {
     if (!la.available) continue;
     for (const m of la.models ?? []) {
-      modelChoices.push({ ref: m, label: `${m} (${la.name})` });
+      const resolvedModel = resolveModel(m, null);
+      modelChoices.push({
+        ref: m,
+        modelId: m,
+        name: resolvedModel.name,
+        contextLabel: resolvedModel.contextLabel,
+        badge: resolvedModel.free ? 'FREE' : undefined,
+        providerLabel: la.name,
+        label: `${resolvedModel.name} (${la.name})`,
+      });
     }
   }
+  const modelChoiceEntries = modelChoices.map((c) => ({
+    value: c.ref,
+    modelId: c.modelId,
+    name: c.name,
+    contextLabel: c.contextLabel,
+    badge: c.badge,
+    provider: c.providerLabel,
+    keywords: `${c.modelId} ${c.ref}`,
+  }));
+  const defaultModelChoice = (() => {
+    const explicitRef = (prefs.defaultBotModel || '').trim();
+    if (explicitRef) return modelChoices.find((c) => c.ref === explicitRef);
+    const defaultProvider = (snapshot.providers ?? []).find((p) => p.id === 'readx-default' && p.enabled)
+      ?? (snapshot.providers ?? []).find((p) => p.enabled);
+    if (defaultProvider?.defaultModel) {
+      return modelChoices.find((c) => c.ref === `${defaultProvider.id}/${defaultProvider.defaultModel}`);
+    }
+    return undefined;
+  })();
+  const renderModelChoiceInline = (ref: string, fallbackText: string) => {
+    const choice = ref ? modelChoices.find((c) => c.ref === ref) : defaultModelChoice;
+    if (!choice) return <span>{fallbackText}</span>;
+    return (
+      <span className="dsb-model-inline" title={choice.ref}>
+        <ModelBrandIcon modelId={choice.modelId} displayName={choice.name} size={14} />
+        <span className="dsb-model-inline-name">{choice.name}</span>
+        {choice.badge ? <span className="dsb-model-inline-free">{choice.badge}</span> : null}
+        {choice.contextLabel ? <small>· {choice.contextLabel}</small> : null}
+        <span className="dsb-model-inline-provider">({choice.providerLabel})</span>
+      </span>
+    );
+  };
 
   const maxDayTok = Math.max(
     1,
@@ -247,7 +318,7 @@ export function SettingsConsole({
                             <BotMark bot={b} size={40} main={b.isMain} badge />
                           </span>
                           <span className="bt-ov-bot-name">{b.name}</span>
-                          <span className="bt-ov-bot-model">{b.role || b.modelRef || '默认模型'}</span>
+                          <span className="bt-ov-bot-model">{b.role || renderModelChoiceInline(b.modelRef || '', '默认模型')}</span>
                         </button>
                       ))}
                       <button
@@ -349,16 +420,13 @@ export function SettingsConsole({
                         <span className="bt-set-copy">
                           <span>默认新 Bot 模型</span>
                         </span>
-                        <RxSelect
+                        <ModelSelect
                           className="bt-input dsb-w260"
                           value={prefs.defaultBotModel || ''}
                           onChange={(e) => void onSavePrefs({ defaultBotModel: e.target.value })}
-                        >
-                          <option value="">跟随 ReadX 全局 AI</option>
-                          {modelChoices.map((c) => (
-                            <option key={c.ref} value={c.ref}>{c.label}</option>
-                          ))}
-                        </RxSelect>
+                          emptyLabel="跟随 ReadX 全局 AI"
+                          entries={modelChoiceEntries}
+                        />
                       </div>
                       <div className="bt-set-row">
                         <span className="bt-set-copy">
@@ -1127,9 +1195,24 @@ export function SettingsConsole({
                               </span>
                               <span className="bt-set-hint">
                                 {p.baseUrl || (p.kind === 'workbuddy' ? 'WorkBuddy 国内版' : '默认地址')}
-                                {models.length > 0
-                                  ? ` · ${models.slice(0, 6).map((m) => m.id).join(', ')}${models.length > 6 ? ` 等 ${models.length} 个` : ''}`
-                                  : ' · 点击获取模型'}
+                                {models.length > 0 ? (
+                                  <>
+                                    {' · '}
+                                    <span className="dsb-prv-model-inline">
+                                      {models.slice(0, 4).map((m) => {
+                                        const r = resolveProviderModel(m);
+                                        return (
+                                          <span key={m.id} className="dsb-prv-model-inline-item" title={m.id}>
+                                            <ModelBrandIcon modelId={m.id} displayName={r.name} size={13} />
+                                            <span>{r.name}</span>
+                                            {r.contextLabel ? <small>{r.contextLabel}</small> : null}
+                                          </span>
+                                        );
+                                      })}
+                                      {models.length > 4 ? <span>等 {models.length} 个</span> : null}
+                                    </span>
+                                  </>
+                                ) : ' · 点击获取模型'}
                               </span>
                             </span>
                             <div className="dsb-skill-actions">
@@ -1247,6 +1330,7 @@ export function SettingsConsole({
                               else if (k === 'gemini') setPrvBaseUrl('https://generativelanguage.googleapis.com/v1beta/openai');
                               else if (k === 'ollama') setPrvBaseUrl('http://127.0.0.1:11434/v1');
                               else if (k === 'workbuddy') setPrvBaseUrl('');
+                              else if (k === 'magpie') setPrvBaseUrl('http://127.0.0.1:3425/v1');
                             }}
                           >
                             <option value="openai">OpenAI 兼容</option>
@@ -1255,6 +1339,7 @@ export function SettingsConsole({
                             <option value="gemini">Gemini</option>
                             <option value="ollama">Ollama 本地</option>
                             <option value="workbuddy">WorkBuddy 国内版</option>
+                            <option value="magpie">Magpie 本机网关</option>
                             <option value="custom">自定义</option>
                           </RxSelect>
                         </label>
@@ -1290,6 +1375,7 @@ export function SettingsConsole({
                                   refresh: true,
                                 });
                                 setPrvFetchedModels(res.models ?? []);
+                                setPrvFetchedCatalog(res.modelCatalog ?? []);
                                 if ((res.models ?? []).length > 0 && !prvModelsText.trim()) {
                                   setPrvModelsText(res.models.slice(0, 8).join(', '));
                                 }
@@ -1319,12 +1405,14 @@ export function SettingsConsole({
                               .split(',')
                               .map((x) => x.trim())
                               .includes(m);
+                            const resolved = resolveModel(m, prvFetchedCatalog);
                             return (
                               <button
                                 key={m}
                                 type="button"
-                                className="bt-main-pill"
+                                className="bt-main-pill dsb-prv-model-pill"
                                 aria-pressed={selected}
+                                title={m}
                                 onClick={() => {
                                   const list = prvModelsText
                                     .split(',')
@@ -1334,7 +1422,9 @@ export function SettingsConsole({
                                   setPrvModelsText(next.join(', '));
                                 }}
                               >
-                                {m}
+                                <ModelBrandIcon modelId={m} displayName={resolved.name} size={15} />
+                                <span>{resolved.name}</span>
+                                {resolved.contextLabel ? <small>{resolved.contextLabel}</small> : null}
                               </button>
                             );
                           })}
@@ -1366,7 +1456,19 @@ export function SettingsConsole({
                               .split(',')
                               .map((s) => s.trim())
                               .filter(Boolean)
-                              .map((id) => ({ id, name: id, efforts: ['low', 'medium', 'high'] }));
+                              .map((id) => {
+                                const resolved = resolveModel(id, prvFetchedCatalog);
+                                const catalogEntry = prvFetchedCatalog.find((entry) => entry.id === id);
+                                return {
+                                  id,
+                                  name: resolved.name,
+                                  efforts: catalogEntry?.reasoningLevels?.length ? catalogEntry.reasoningLevels : ['low', 'medium', 'high'],
+                                  ...(resolved.contextLength ? { contextLength: resolved.contextLength } : {}),
+                                  ...(resolved.free ? { free: true } : {}),
+                                  ...(resolved.reasoning ? { reasoning: true } : {}),
+                                  ...(catalogEntry?.ownedBy ? { ownedBy: catalogEntry.ownedBy } : {}),
+                                };
+                              });
                             await api.dsbotSaveProvider({
                               name: prvName.trim() || prvKind,
                               kind: prvKind,
@@ -1378,6 +1480,7 @@ export function SettingsConsole({
                             setPrvName('');
                             setPrvKey('');
                             setPrvFetchedModels([]);
+                            setPrvFetchedCatalog([]);
                             onRefresh();
                           }}
                         >
@@ -1407,16 +1510,13 @@ export function SettingsConsole({
                     <h3>批量切换 Bot 模型</h3>
                     <div className="bt-set-card">
                       <div className="bt-set-row">
-                        <RxSelect
+                        <ModelSelect
                           className="bt-input"
                           value={batchTargetModel}
                           onChange={(e) => setBatchTargetModel(e.target.value)}
-                        >
-                          <option value="">选择目标模型…</option>
-                          {modelChoices.map((c) => (
-                            <option key={c.ref} value={c.ref}>{c.label}</option>
-                          ))}
-                        </RxSelect>
+                          emptyLabel="选择目标模型…"
+                          entries={modelChoiceEntries}
+                        />
                         <LabTactileButton
                           variant="primary"
                           size="sm"
@@ -1446,7 +1546,7 @@ export function SettingsConsole({
                           <BotMark bot={b} size={26} badge={false} />
                           <span className="bt-set-copy">
                             <span>{b.name}</span>
-                            <span className="bt-set-hint">{b.modelRef || '跟随默认'}</span>
+                            <span className="bt-set-hint">{renderModelChoiceInline(b.modelRef || '', '跟随默认')}</span>
                           </span>
                         </label>
                       ))}
@@ -1546,12 +1646,14 @@ export function SettingsConsole({
                       <div className="bt-field">
                         <span className="bt-field-label">推理深度</span>
                         <LabEffortSlider
-                          value={editingBot.effort || 'medium'}
+                          value={editingBotEffortValue}
+                          levels={editingBotEfforts}
                           onChange={async (next) => {
                             await api.dsbotUpdateBot(editingBot.id, { effort: next });
                             onRefresh();
                           }}
                         />
+                        {editingBotEfforts ? <small className="bt-set-hint">该模型支持：{editingBotEfforts.join(' / ')}</small> : null}
                       </div>
                       {(editingBot.skillIds ?? []).length > 0 && (
                         <div className="bt-field">
@@ -1857,6 +1959,13 @@ export function SettingsConsole({
                     </div>
                   </div>
                 </>
+              )}
+
+              {page === 'compute' && (
+                <ComputeNodesSettingsPanel
+                  nodes={snapshot.computeNodes ?? [{ id: 'local', name: '本机算力 (Local)', kind: 'local', authKind: 'local' }]}
+                  onRefresh={onRefresh}
+                />
               )}
 
               {page === 'about' && (

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon, type IconName } from './ui/Icon';
-import { ProgressRing } from './ui/Primitives';
+import { DropdownPresence, ProgressRing } from './ui/Primitives';
 import { SkinMascot } from './skin/SkinMascot';
 import type { SkinChoice, ThemeChoice } from '../hooks/useTheme';
 
@@ -195,45 +195,47 @@ export function ActivityRail({
           <Icon name={theme === 'dark' ? 'moon' : 'sun'} size={18} />
           <span className="rx-tip">主题：{THEME_LABELS[theme]}</span>
         </button>
-        {themeMenuOpen ? (
-          <div className="rx-rail-popover" role="menu" aria-label="界面主题">
-            {(['light', 'dark', 'paper', 'system'] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                role="menuitemradio"
-                aria-checked={theme === item}
-                className="rx-menu-item"
-                onClick={() => {
-                  onThemeChange(item);
-                  setThemeMenuOpen(false);
-                }}
-              >
-                <Icon name={item === 'dark' ? 'moon' : item === 'system' ? 'sliders' : 'sun'} size={14} />
-                <span className="flex-1">{THEME_LABELS[item]}</span>
-                {theme === item ? <Icon name="check" size={14} /> : null}
-              </button>
-            ))}
-            <div className="rx-menu-group">角色主题</div>
-            {(['none', 'naiwa', 'ggbond'] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                role="menuitemradio"
-                aria-checked={skin === item}
-                className="rx-menu-item"
-                onClick={() => {
-                  onSkinChange(item);
-                  setThemeMenuOpen(false);
-                }}
-              >
-                {item === 'none' ? <Icon name="star" size={14} /> : <SkinMascot skin={item} size={20} animate={false} />}
-                <span className="flex-1">{SKIN_LABELS[item]}</span>
-                {skin === item ? <Icon name="check" size={14} /> : null}
-              </button>
-            ))}
-          </div>
-        ) : null}
+        <DropdownPresence open={themeMenuOpen}>
+          {(menuState) => (
+            <div className="rx-rail-popover" role="menu" aria-label="界面主题" data-dropdown-state={menuState}>
+              {(['light', 'dark', 'paper', 'system'] as const).map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={theme === item}
+                  className="rx-menu-item"
+                  onClick={() => {
+                    onThemeChange(item);
+                    setThemeMenuOpen(false);
+                  }}
+                >
+                  <Icon name={item === 'dark' ? 'moon' : item === 'system' ? 'sliders' : 'sun'} size={14} />
+                  <span className="flex-1">{THEME_LABELS[item]}</span>
+                  {theme === item ? <Icon name="check" size={14} /> : null}
+                </button>
+              ))}
+              <div className="rx-menu-group">角色主题</div>
+              {(['none', 'naiwa', 'ggbond'] as const).map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={skin === item}
+                  className="rx-menu-item"
+                  onClick={() => {
+                    onSkinChange(item);
+                    setThemeMenuOpen(false);
+                  }}
+                >
+                  {item === 'none' ? <Icon name="star" size={14} /> : <SkinMascot skin={item} size={20} animate={false} />}
+                  <span className="flex-1">{SKIN_LABELS[item]}</span>
+                  {skin === item ? <Icon name="check" size={14} /> : null}
+                </button>
+              ))}
+            </div>
+          )}
+        </DropdownPresence>
       </div>
 
       <button

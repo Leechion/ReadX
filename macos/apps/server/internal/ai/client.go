@@ -35,10 +35,17 @@ func (c *Client) operationTimeout(requested time.Duration) time.Duration {
 	return requested
 }
 
+// ImageInput 是随消息发送的一张图片（原始字节 + MIME 类型）。
+type ImageInput struct {
+	Data []byte
+	MIME string
+}
+
 // Message 是一条对话消息；Role 用 OpenAI 的 system/user/assistant。
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string       `json:"role"`
+	Content string       `json:"content"`
+	Images  []ImageInput `json:"-"`
 }
 
 type chatRequest struct {
@@ -141,8 +148,8 @@ func (c *Client) postRaw(ctx context.Context, payload any, timeout time.Duration
 		if refreshErr != nil {
 			return nil, refreshErr
 		}
-	} else {
-		request.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	} else if key := strings.TrimSpace(c.cfg.APIKey); key != "" {
+		request.Header.Set("Authorization", "Bearer "+key)
 	}
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -359,7 +366,7 @@ func (c *Client) generateWithTimeout(ctx context.Context, system, user string, t
 		timeout = RequestTimeout
 	}
 	timeout = c.operationTimeout(timeout)
-	if c.cfg.ProviderName() != "openai" || c.requiresStreaming() {
+	if (c.cfg.ProviderName() != "openai" && c.cfg.ProviderName() != MagpieProvider) || c.requiresStreaming() {
 		return c.StreamWithTimeout(ctx, []Message{{Role: "system", Content: system}, {Role: "user", Content: user}}, temperature, nil, timeout)
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -428,11 +435,44 @@ func (c *Client) StreamWithTimeout(ctx context.Context, messages []Message, temp
 	timeout = c.operationTimeout(timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	hasImages := messagesHaveImages(messages)
+	if hasImages {
+		if err := validateMessageImages(messages); err != nil {
+			return "", err
+		}
+	}
 	if c.cfg.IsCLI() {
+		if hasImages {
+			return c.streamCLIWithImages(ctx, messages, messageImageBytes(messages), onDelta)
+		}
 		return c.streamCLI(ctx, messages, onDelta)
 	}
 	if c.cfg.ProviderName() == "anthropic" {
 		return c.streamAnthropic(ctx, messages, temperature, onDelta)
+	}
+	if hasImages {
+		payloadMessages := make([]any, 0, len(messages))
+		for _, m := range messages {
+			payloadMessages = append(payloadMessages, map[string]any{
+				"role":    m.Role,
+				"content": openAIContentWithImages(m),
+			})
+		}
+		payload := map[string]any{
+			"model":       c.cfg.ModelName(),
+			"messages":    payloadMessages,
+			"stream":      true,
+			"temperature": temperature,
+		}
+		if effort := c.openAIReasoningEffort(); effort != "" {
+			payload["reasoning_effort"] = effort
+		}
+		text, err := c.streamRawOpenAI(ctx, payload, timeout, onDelta)
+		if err != nil && payload["reasoning_effort"] != nil && isUnsupportedReasoningEffortError(err) {
+			delete(payload, "reasoning_effort")
+			return c.streamRawOpenAI(ctx, payload, timeout, onDelta)
+		}
+		return text, err
 	}
 	reqPayload := chatRequest{
 		Model:           c.cfg.ModelName(),

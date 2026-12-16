@@ -102,6 +102,9 @@ func (s *Server) runLeePDFImport(ctx context.Context, jobKey, name string, pdf [
 		translationAPIKey = bridge.Token
 		translationProtocol = "openai"
 	}
+	if aiConfig.ProviderName() == ai.MagpieProvider && strings.TrimSpace(translationAPIKey) == "" {
+		translationAPIKey = "magpie-local"
+	}
 	if translationBaseURL == "" {
 		return "", errors.New("AI 助手设置中缺少模型服务地址")
 	}

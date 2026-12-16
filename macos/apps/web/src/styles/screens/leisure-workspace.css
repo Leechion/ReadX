@@ -663,10 +663,10 @@
   gap: 2px;
   min-width: 148px;
   padding: 5px;
-  border: 1px solid var(--color-line);
+  border: 1px solid var(--color-line-strong);
   border-radius: 10px;
-  background: var(--color-surface);
-  box-shadow: var(--shadow-md);
+  background: var(--color-surface-raised);
+  box-shadow: var(--elev-2);
 }
 
 .slack-card__menu button {

@@ -39,7 +39,15 @@
 .ai-model-menu { position:absolute;z-index:30;top:calc(100% + 6px);left:0;right:0;padding:8px;border:1px solid var(--color-line);border-radius:11px;background:var(--color-surface);box-shadow:0 16px 40px rgb(38 32 25 / 20%); }
 .ai-model-menu .ai-model-search { display:block;width:100%;margin:0 0 6px;padding:6px 9px;border:1px solid var(--color-line);border-radius:8px;background:var(--color-surface-sunk)!important;font-size:12px; }
 .ai-model-menu .ai-model-scroll { display:flex;flex-direction:column;gap:2px;max-height:216px;overflow-y:auto;overscroll-behavior:contain; }
-.ai-model-menu .ai-model-item { display:block;width:100%;text-align:left;border:0!important;background:transparent!important;border-radius:7px;padding:6px 9px;font-size:12px;color:var(--color-ink-soft);cursor:pointer; }
+.ai-model-menu .ai-model-item { display:flex;width:100%;align-items:center;justify-content:space-between;gap:10px;text-align:left;border:0!important;background:transparent!important;border-radius:8px;padding:7px 9px;font-size:12.5px;color:var(--color-ink-soft);cursor:pointer; }
+.ai-model-item-main { display:flex;align-items:center;gap:8px;min-width:0;flex:1; }
+.ai-model-item-name { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.ai-model-item-meta { display:inline-flex;align-items:center;gap:6px;flex-shrink:0;color:var(--color-ink-faint);font-size:11px; }
+.ai-model-context { font-variant-numeric:tabular-nums;letter-spacing:.01em; }
+.ai-model-free { padding:1px 5px;border-radius:999px;background:color-mix(in oklab, var(--color-good) 14%, transparent);color:var(--color-good);font-size:10px;font-weight:600; }
+.ai-model-group { display:flex;flex-direction:column;gap:2px; }
+.ai-model-group + .ai-model-group { margin-top:6px;padding-top:6px;border-top:1px solid var(--color-line); }
+.ai-model-group-head { display:flex;align-items:center;justify-content:space-between;padding:4px 8px 2px;color:var(--color-ink-faint);font-size:11px;font-weight:600; }
 .ai-model-menu .ai-model-item:hover { background:var(--color-surface-sunk)!important;color:var(--color-ink); }
 .ai-model-menu .ai-model-item.active { background:var(--color-accent-soft)!important;color:var(--color-accent);font-weight:600; }
 .ai-model-menu .ai-model-empty { margin:6px 2px;color:var(--color-ink-faint);font-size:11px; }
@@ -265,7 +273,8 @@
   color: var(--color-ink);
 }
 .rx-field input:not([type=checkbox]),
-.rx-field select {
+.rx-field select,
+.rx-field .rx-select-trigger {
   width: 100%;
   height: 36px;
   padding: 0 10px;
@@ -276,7 +285,8 @@
   font-size: 13px;
 }
 .rx-field input:not([type=checkbox]):focus,
-.rx-field select:focus {
+.rx-field select:focus,
+.rx-field .rx-select-trigger:focus-visible {
   outline: none;
   border-color: var(--color-accent);
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-accent) 18%, transparent);
@@ -305,7 +315,8 @@
 .rx-flow td:last-child {
   text-align: right;
 }
-.rx-flow select.rx-flow-select {
+.rx-flow select.rx-flow-select,
+.rx-flow .rx-select-trigger.rx-flow-select {
   width: auto;
   min-width: 140px;
   max-width: 100%;
@@ -316,15 +327,18 @@
   background: transparent;
   color: var(--color-ink-soft);
   font-size: 13px;
-  text-align-last: right;
+  justify-content: flex-end;
+  text-align: right;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
-.rx-flow select.rx-flow-select:hover:not(:disabled) {
+.rx-flow select.rx-flow-select:hover:not(:disabled),
+.rx-flow .rx-select-trigger.rx-flow-select:hover:not(:disabled) {
   background: var(--color-surface-sunk);
   color: var(--color-ink);
 }
-.rx-flow select.rx-flow-select:focus {
+.rx-flow select.rx-flow-select:focus,
+.rx-flow .rx-select-trigger.rx-flow-select:focus-visible {
   outline: none;
   border-color: var(--color-accent);
   background: var(--color-surface);
@@ -348,7 +362,8 @@
   color: var(--color-ink-soft);
 }
 .rx-flow-edit input,
-.rx-flow-edit select {
+.rx-flow-edit select,
+.rx-flow-edit .rx-select-trigger {
   width: 100%;
   min-width: 0;
   padding: 5px 8px;
@@ -495,3 +510,12 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+
+/* 模型展示名 + 图标（精读记录、AI 状态、工作流模型） */
+.ai-model-resolved { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
+.rx-flow-edit .rx-model-combo { width: 100%; }
+.rx-flow-edit .rx-model-combo-input { width: 100%; min-width: 0; }
+
+
+.ai-model-no-effort { display: inline-flex; align-items: center; min-height: 34px; color: var(--color-ink-faint); font-size: 12px; }

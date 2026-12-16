@@ -184,3 +184,74 @@ func readResponseBody(response *http.Response) ([]byte, error) {
 	}
 	return body, nil
 }
+
+// NormalizeImageMIME maps common image MIME aliases to the media types accepted by providers.
+func NormalizeImageMIME(mime string) string {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	switch mime {
+	case "", "image/jpg":
+		return "image/png"
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+		return mime
+	default:
+		return mime
+	}
+}
+
+func messagesHaveImages(messages []Message) bool {
+	for _, m := range messages {
+		if len(m.Images) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func messageImageBytes(messages []Message) [][]byte {
+	var out [][]byte
+	for _, m := range messages {
+		for _, img := range m.Images {
+			out = append(out, img.Data)
+		}
+	}
+	return out
+}
+
+func validateMessageImages(messages []Message) error {
+	total := 0
+	for _, m := range messages {
+		for _, img := range m.Images {
+			total++
+			if total > 4 {
+				return fmt.Errorf("每条消息最多附带 4 张图片")
+			}
+			if len(img.Data) == 0 || len(img.Data) > MaxImageBytes {
+				return fmt.Errorf("图片为空或超过 8 MiB 上限")
+			}
+		}
+	}
+	return nil
+}
+
+// imageDataURLForMIME assembles an OpenAI-compatible data URL preserving the image MIME type.
+func imageDataURLForMIME(data []byte, mime string) string {
+	mime = NormalizeImageMIME(mime)
+	if mime == "" {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+func openAIContentWithImages(m Message) any {
+	if len(m.Images) == 0 {
+		return m.Content
+	}
+	parts := []any{map[string]any{"type": "text", "text": m.Content}}
+	for _, img := range m.Images {
+		parts = append(parts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": imageDataURLForMIME(img.Data, img.MIME)},
+		})
+	}
+	return parts
+}

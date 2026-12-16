@@ -1,6 +1,6 @@
 import type { MotionRuntime } from './motion-runtime';
 
-export type EffortValue = 'simple' | 'medium' | 'deep';
+export type EffortValue = string;
 
 export declare const EFFORT_VALUES: EffortValue[];
 export declare const EFFORT_LABELS: string[];

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  DSBot,
-  DSBotActivity,
-  DSChatKind,
-  DSGroup,
-  DSMessage,
-  DSMessageAttachment,
-  DSRosterSnapshot,
-  DSTeamPrefs,
-  DSUsageSummary,
+import {
+  buildSessionKey,
+  type DSBot,
+  type DSBotActivity,
+  type DSChatKind,
+  type DSGroup,
+  type DSMessage,
+  type DSMessageAttachment,
+  type DSRosterSnapshot,
+  type DSTeamPrefs,
+  type DSUsageSummary,
 } from '@cbct/shared';
 import { api } from '../../../api/client';
 
@@ -17,13 +18,71 @@ export interface ActiveChatRef {
   id: string;
 }
 
+export interface DSStreamBuffer {
+  runId: string;
+  sessionKey: string;
+  messageId: string;
+  botId?: string;
+  content: string;
+}
+
+/**
+ * 幂等归并会话消息桶：按 message.id 去重更新，按 seq 升序（兜底 createdAt）排列；
+ * 绝不用空数组或晚到达的过期片段覆盖已有完整历史。
+ */
+export function upsertMergeSessionMessages(existing: DSMessage[], incoming: DSMessage[]): DSMessage[] {
+  if (incoming.length === 0) return existing;
+  const byId = new Map<string, DSMessage>();
+  for (const m of existing) {
+    byId.set(m.id, m);
+  }
+  for (const next of incoming) {
+    const prev = byId.get(next.id);
+    if (!prev) {
+      byId.set(next.id, next);
+      continue;
+    }
+    // Never downgrade a finalized message back to streaming
+    if (prev.status === 'done' && next.status === 'streaming') {
+      continue;
+    }
+    byId.set(next.id, {
+      ...prev,
+      ...next,
+      toolCalls: next.toolCalls?.length ? next.toolCalls : prev.toolCalls,
+      widgets: next.widgets?.length ? next.widgets : prev.widgets,
+      attachments: next.attachments?.length ? next.attachments : prev.attachments,
+      reactions: next.reactions ?? prev.reactions,
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    if (a.seq !== b.seq && a.seq > 0 && b.seq > 0) return a.seq - b.seq;
+    return (a.createdAt || '').localeCompare(b.createdAt || '');
+  });
+}
+
+function resolvePartIdFromSnapshot(snap: DSRosterSnapshot | null, kind: DSChatKind, id: string, explicitPartId?: string): string {
+  if (explicitPartId && explicitPartId.trim()) return explicitPartId.trim();
+  if (kind === 'work') return 'main';
+  if (snap) {
+    if (kind === 'group') {
+      const g = snap.groups.find((x) => x.id === id);
+      if (g?.currentPartId) return g.currentPartId;
+    } else {
+      const b = snap.bots.find((x) => x.id === id);
+      if (b?.currentPartId) return b.currentPartId;
+    }
+  }
+  return 'part_1';
+}
+
 export function useDSBotStore() {
   const [snapshot, setSnapshot] = useState<DSRosterSnapshot | null>(null);
   const [activeChat, setActiveChatState] = useState<ActiveChatRef>({ kind: 'bot', id: 'chief' });
-  const [messagesByKey, setMessagesByKey] = useState<Record<string, DSMessage[]>>({});
+  const [messagesBySession, setMessagesBySession] = useState<Record<string, DSMessage[]>>({});
   const [previewsByKey, setPreviewsByKey] = useState<Record<string, string>>({});
   const [unreadByKey, setUnreadByKey] = useState<Record<string, boolean>>({});
-  const [streamingByMsgId, setStreamingByMsgId] = useState<Record<string, string>>({});
+  const [streamsByRunId, setStreamsByRunId] = useState<Record<string, DSStreamBuffer>>({});
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting' | 'error'>('connecting');
   const [memoryBannerBotId, setMemoryBannerBotId] = useState<string>('');
   const [usageSummary, setUsageSummary] = useState<DSUsageSummary | null>(null);
@@ -35,13 +94,17 @@ export function useDSBotStore() {
   activeChatRef.current = activeChat;
   const snapshotRef = useRef<DSRosterSnapshot | null>(null);
   snapshotRef.current = snapshot;
+  const fetchGenerationRef = useRef<Record<string, number>>({});
 
-  const chatKey = (kind: DSChatKind, id: string) => `${kind}:${id}`;
+  const previewKey = (kind: DSChatKind, id: string) => `${kind}:${id}`;
 
   const loadSnapshot = useCallback(async () => {
     try {
       const snap = await api.dsbotState();
       setSnapshot(snap);
+      if (snap.previews) {
+        setPreviewsByKey((prev) => ({ ...snap.previews, ...prev }));
+      }
       setError('');
       setLoading(false);
       // Ensure active chat still exists
@@ -61,16 +124,31 @@ export function useDSBotStore() {
     }
   }, []);
 
-  const loadMessages = useCallback(async (kind: DSChatKind, id: string, partId = '') => {
+  const loadMessages = useCallback(async (kind: DSChatKind, id: string, explicitPartId = '') => {
+    const partId = resolvePartIdFromSnapshot(snapshotRef.current, kind, id, explicitPartId);
+    const sk = buildSessionKey(kind, id, partId);
+    const gen = (fetchGenerationRef.current[sk] ?? 0) + 1;
+    fetchGenerationRef.current[sk] = gen;
     try {
       const res = await api.dsbotMessages(kind, id, partId);
+      // 丢弃过期竞态请求，防止切窗口后慢请求覆盖新会话
+      if (fetchGenerationRef.current[sk] !== gen) return;
       const list = res.messages ?? [];
-      const key = chatKey(kind, id);
-      setMessagesByKey((prev) => ({ ...prev, [key]: list }));
-      const lastNonSys = [...list].reverse().find((m) => m.senderKind !== 'system' && m.content.trim());
-      if (lastNonSys) {
-        const line = (lastNonSys.senderKind === 'bot' && kind === 'group' ? `${lastNonSys.senderName}: ` : '') + lastNonSys.content.replace(/\s+/g, ' ').trim();
-        setPreviewsByKey((prev) => ({ ...prev, [key]: line }));
+      setMessagesBySession((prev) => {
+        const existing = prev[sk] ?? [];
+        if (list.length === 0 && existing.length > 0) {
+          return prev;
+        }
+        return { ...prev, [sk]: upsertMergeSessionMessages(existing, list) };
+      });
+      if (kind === 'bot' || kind === 'group') {
+        const lastNonSys = [...list].reverse().find((m) => m.senderKind !== 'system' && m.content.trim());
+        if (lastNonSys) {
+          const line =
+            (lastNonSys.senderKind === 'bot' && kind === 'group' ? `${lastNonSys.senderName}: ` : '') +
+            lastNonSys.content.replace(/\s+/g, ' ').trim();
+          setPreviewsByKey((prev) => ({ ...prev, [previewKey(kind, id)]: line }));
+        }
       }
     } catch {
       /* ignore transient fetch failure */
@@ -86,39 +164,37 @@ export function useDSBotStore() {
     }
   }, []);
 
-  const selectChat = useCallback((kind: DSChatKind, id: string) => {
-    setActiveChatState({ kind, id });
-    setUnreadByKey((prev) => {
-      const key = chatKey(kind, id);
-      if (!prev[key]) return prev;
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-    void loadMessages(kind, id);
-  }, [loadMessages]);
+  const selectChat = useCallback(
+    (kind: DSChatKind, id: string) => {
+      setActiveChatState({ kind, id });
+      setUnreadByKey((prev) => {
+        const key = previewKey(kind, id);
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      void loadMessages(kind, id);
+    },
+    [loadMessages],
+  );
 
-  // Initial load + previews for all chats
+  // Initial load
   useEffect(() => {
     let alive = true;
     void (async () => {
       const snap = await loadSnapshot();
       if (!alive || !snap) return;
       void loadUsage();
-      void loadMessages('bot', activeChatRef.current.id);
-      for (const b of snap.bots.slice(0, 8)) {
-        if (b.id !== activeChatRef.current.id) void loadMessages('bot', b.id);
-      }
-      for (const g of snap.groups.slice(0, 8)) {
-        void loadMessages('group', g.id);
-      }
+      const cur = activeChatRef.current;
+      void loadMessages(cur.kind, cur.id, resolvePartIdFromSnapshot(snap, cur.kind, cur.id));
     })();
     return () => {
       alive = false;
     };
   }, [loadSnapshot, loadMessages, loadUsage]);
 
-  // Cursor-based SSE subscription
+  // Cursor-based SSE subscription with strict SessionKey + RunID isolation
   useEffect(() => {
     let disposed = false;
     let attempt = 0;
@@ -143,65 +219,103 @@ export function useDSBotStore() {
                 return;
               }
               if (ev.type === 'roster' && ev.payload) {
-                setSnapshot(ev.payload as DSRosterSnapshot);
+                const nextSnap = ev.payload as DSRosterSnapshot;
+                setSnapshot(nextSnap);
+                if (nextSnap.previews) {
+                  setPreviewsByKey((prev) => ({ ...nextSnap.previews, ...prev }));
+                }
                 return;
               }
               if (ev.type === 'activity' && ev.payload) {
                 const act = ev.payload as DSBotActivity;
                 setSnapshot((prev) => {
                   if (!prev) return prev;
-                  const filtered = prev.activities.filter((a) => a.botId !== act.botId);
-                  return { ...prev, activities: [...filtered, act] };
+                  // Multi-slot isolation: match by runId (or sessionKey+botId), NEVER wipe other concurrent sessions of the same bot
+                  const matchesSlot = (a: DSBotActivity) => {
+                    if (act.runId && a.runId) return a.runId === act.runId;
+                    if (act.sessionKey && a.sessionKey) return a.botId === act.botId && a.sessionKey === act.sessionKey;
+                    return a.botId === act.botId && a.chatId === act.chatId;
+                  };
+                  const rest = prev.activities.filter((a) => !matchesSlot(a));
+                  return {
+                    ...prev,
+                    activities: act.state === 'idle' ? rest : [...rest, act],
+                  };
                 });
                 return;
               }
               if (ev.type === 'stream_delta' && ev.payload) {
-                const p = ev.payload as { delta?: string; messageId?: string };
+                const p = ev.payload as {
+                  delta?: string;
+                  messageId?: string;
+                  sessionKey?: string;
+                  chatKind?: DSChatKind;
+                  chatId?: string;
+                  partId?: string;
+                  runId?: string;
+                  botId?: string;
+                };
                 if (p.messageId && p.delta) {
-                  setStreamingByMsgId((prev) => ({
-                    ...prev,
-                    [p.messageId!]: (prev[p.messageId!] ?? '') + p.delta,
-                  }));
+                  const sk =
+                    p.sessionKey ||
+                    ev.sessionKey ||
+                    (p.chatKind && p.chatId ? buildSessionKey(p.chatKind, p.chatId, p.partId) : '');
+                  const rKey = p.runId || ev.runId || p.messageId;
+                  setStreamsByRunId((prev) => {
+                    const existing = prev[rKey];
+                    return {
+                      ...prev,
+                      [rKey]: {
+                        runId: rKey,
+                        sessionKey: sk || existing?.sessionKey || '',
+                        messageId: p.messageId!,
+                        botId: p.botId || ev.botId || existing?.botId,
+                        content: (existing?.content ?? '') + p.delta,
+                      },
+                    };
+                  });
                 }
                 return;
               }
               if ((ev.type === 'message' || ev.type === 'tool_call') && ev.payload) {
                 const msg = ev.payload as DSMessage;
-                const key = chatKey(msg.chatKind, msg.chatId);
+                const sk = buildSessionKey(msg.chatKind, msg.chatId, msg.partId);
                 if (msg.status !== 'streaming') {
-                  setStreamingByMsgId((prev) => {
-                    if (!prev[msg.id]) return prev;
-                    const next = { ...prev };
-                    delete next[msg.id];
-                    return next;
+                  setStreamsByRunId((prev) => {
+                    let changed = false;
+                    const next: Record<string, DSStreamBuffer> = {};
+                    for (const [k, v] of Object.entries(prev)) {
+                      if (v.messageId === msg.id || (ev.runId && v.runId === ev.runId)) {
+                        changed = true;
+                        continue;
+                      }
+                      next[k] = v;
+                    }
+                    return changed ? next : prev;
                   });
                 }
-                setMessagesByKey((prev) => {
-                  const existing = prev[key] ?? [];
-                  const idx = existing.findIndex((m) => m.id === msg.id);
-                  const updated =
-                    idx >= 0
-                      ? existing.map((m, i) => (i === idx ? msg : m))
-                      : [...existing, msg];
-                  return { ...prev, [key]: updated };
-                });
-                if (msg.senderKind !== 'system' && msg.content.trim()) {
+                setMessagesBySession((prev) => ({
+                  ...prev,
+                  [sk]: upsertMergeSessionMessages(prev[sk] ?? [], [msg]),
+                }));
+                if ((msg.chatKind === 'bot' || msg.chatKind === 'group') && msg.senderKind !== 'system' && msg.content.trim()) {
+                  const pKey = previewKey(msg.chatKind, msg.chatId);
                   const previewLine =
                     (msg.senderKind === 'bot' && msg.chatKind === 'group' ? `${msg.senderName}: ` : '') +
                     msg.content.replace(/\s+/g, ' ').trim();
-                  setPreviewsByKey((prev) => ({ ...prev, [key]: previewLine }));
-                }
-                const cur = activeChatRef.current;
-                const senderBot = msg.senderId
-                  ? snapshotRef.current?.bots.find((b) => b.id === msg.senderId)
-                  : undefined;
-                if (
-                  (cur.kind !== msg.chatKind || cur.id !== msg.chatId) &&
-                  msg.status === 'done' &&
-                  msg.senderKind === 'bot' &&
-                  senderBot?.presenceStatus !== 'dnd'
-                ) {
-                  setUnreadByKey((prev) => ({ ...prev, [key]: true }));
+                  setPreviewsByKey((prev) => ({ ...prev, [pKey]: previewLine }));
+                  const cur = activeChatRef.current;
+                  const senderBot = msg.senderId
+                    ? snapshotRef.current?.bots.find((b) => b.id === msg.senderId)
+                    : undefined;
+                  if (
+                    (cur.kind !== msg.chatKind || cur.id !== msg.chatId) &&
+                    msg.status === 'done' &&
+                    msg.senderKind === 'bot' &&
+                    senderBot?.presenceStatus !== 'dnd'
+                  ) {
+                    setUnreadByKey((prev) => ({ ...prev, [pKey]: true }));
+                  }
                 }
                 return;
               }
@@ -251,20 +365,46 @@ export function useDSBotStore() {
 
   const activeBot = activeChat.kind === 'bot' || activeChat.kind === 'side' ? botsById[activeChat.id] ?? null : null;
   const activeGroup = activeChat.kind === 'group' ? groupsById[activeChat.id] ?? null : null;
+  const activePartId = useMemo(
+    () => resolvePartIdFromSnapshot(snapshot, activeChat.kind, activeChat.id),
+    [snapshot, activeChat.kind, activeChat.id],
+  );
+  const activeSessionKey = useMemo(
+    () => buildSessionKey(activeChat.kind, activeChat.id, activePartId),
+    [activeChat.kind, activeChat.id, activePartId],
+  );
 
+  // Strict session-key filter: ONLY apply stream deltas belonging to activeSessionKey
   const activeMessages = useMemo(() => {
-    const raw = messagesByKey[chatKey(activeChat.kind, activeChat.id)] ?? [];
+    const raw = messagesBySession[activeSessionKey] ?? [];
+    const streamByMsg: Record<string, string> = {};
+    for (const buf of Object.values(streamsByRunId)) {
+      if (buf.sessionKey === activeSessionKey) {
+        streamByMsg[buf.messageId] = buf.content;
+      }
+    }
     return raw.map((m) => {
-      const delta = streamingByMsgId[m.id];
+      const delta = streamByMsg[m.id];
       if (m.status === 'streaming' && delta) {
         return { ...m, content: delta };
       }
       return m;
     });
-  }, [messagesByKey, activeChat, streamingByMsgId]);
+  }, [messagesBySession, activeSessionKey, streamsByRunId]);
 
   const sendMessage = useCallback(
-    async (text: string, options?: { kind?: DSChatKind; chatId?: string; replyToMsgId?: string; attachments?: DSMessageAttachment[]; model?: string; effort?: string; permissionPreset?: string }) => {
+    async (
+      text: string,
+      options?: {
+        kind?: DSChatKind;
+        chatId?: string;
+        replyToMsgId?: string;
+        attachments?: DSMessageAttachment[];
+        model?: string;
+        effort?: string;
+        permissionPreset?: string;
+      },
+    ) => {
       const k = options?.kind ?? activeChatRef.current.kind;
       const cid = options?.chatId ?? activeChatRef.current.id;
       await api.dsbotSendMessage({
@@ -281,48 +421,83 @@ export function useDSBotStore() {
     [],
   );
 
-  const savePrefs = useCallback(async (patch: Partial<DSTeamPrefs>) => {
-    if (!snapshot) return;
-    const next: DSTeamPrefs = {
-      ...snapshot.prefs,
-      ...patch,
-      appearance: {
-        ...snapshot.prefs.appearance,
-        ...(patch.appearance ?? {}),
-      },
-    };
-    setSnapshot((prev) => (prev ? { ...prev, prefs: next } : prev));
-    await api.dsbotSavePrefs(next);
-  }, [snapshot]);
+  const stopBotScoped = useCallback(
+    async (botId: string, scope?: { chatKind?: DSChatKind; chatId?: string; partId?: string; runId?: string }) => {
+      await api.dsbotStopBot(botId, scope);
+      void loadSnapshot();
+    },
+    [loadSnapshot],
+  );
 
-  const updateBotStatus = useCallback(async (botId: string, nextStatus: 'online' | 'focus' | 'dnd') => {
-    setSnapshot((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        bots: prev.bots.map((b) => (b.id === botId ? { ...b, presenceStatus: nextStatus } : b)),
+  const savePrefs = useCallback(
+    async (patch: Partial<DSTeamPrefs>) => {
+      if (!snapshot) return;
+      const next: DSTeamPrefs = {
+        ...snapshot.prefs,
+        ...patch,
+        appearance: {
+          ...snapshot.prefs.appearance,
+          ...(patch.appearance ?? {}),
+        },
       };
-    });
-    try {
-      await api.dsbotUpdateBot(botId, { presenceStatus: nextStatus });
-      void loadSnapshot();
-    } catch {
-      void loadSnapshot();
-    }
-  }, [loadSnapshot]);
+      setSnapshot((prev) => (prev ? { ...prev, prefs: next } : prev));
+      await api.dsbotSavePrefs(next);
+    },
+    [snapshot],
+  );
+
+  const updateBotModel = useCallback(
+    async (botId: string, modelRef: string) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          bots: prev.bots.map((b) => (b.id === botId ? { ...b, modelRef } : b)),
+        };
+      });
+      try {
+        await api.dsbotUpdateBot(botId, { modelRef });
+        void loadSnapshot();
+      } catch {
+        void loadSnapshot();
+      }
+    },
+    [loadSnapshot],
+  );
+
+  const updateBotStatus = useCallback(
+    async (botId: string, nextStatus: 'online' | 'focus' | 'dnd') => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          bots: prev.bots.map((b) => (b.id === botId ? { ...b, presenceStatus: nextStatus } : b)),
+        };
+      });
+      try {
+        await api.dsbotUpdateBot(botId, { presenceStatus: nextStatus });
+        void loadSnapshot();
+      } catch {
+        void loadSnapshot();
+      }
+    },
+    [loadSnapshot],
+  );
 
   return {
     snapshot,
     botsById,
     groupsById,
     activeChat,
+    activePartId,
+    activeSessionKey,
     activeBot,
     activeGroup,
     activeMessages,
-    messagesByKey,
+    messagesBySession,
     previewsByKey,
     unreadByKey,
-    streamingByMsgId,
+    streamsByRunId,
     connectionState,
     memoryBannerBotId,
     usageSummary,
@@ -334,7 +509,9 @@ export function useDSBotStore() {
     loadMessages,
     loadUsage,
     sendMessage,
+    stopBotScoped,
     savePrefs,
+    updateBotModel,
     updateBotStatus,
   };
 }

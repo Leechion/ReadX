@@ -85,6 +85,21 @@ func LoadConfig(path string) (Config, error) {
 
 // Endpoint 校验并返回 chat/completions 的完整地址。
 func (c Config) Endpoint() (string, error) {
+	if c.ProviderName() == MagpieProvider {
+		base, err := NormalizeMagpieBaseURL(c.BaseURL)
+		if err != nil {
+			return "", err
+		}
+		suffix := "/chat/completions"
+		if !strings.HasSuffix(base, suffix) {
+			base += suffix
+		}
+		parsed, err := url.Parse(base)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return "", fmt.Errorf("Magpie 网关地址无效，应形如 %s", MagpieDefaultBaseURL)
+		}
+		return parsed.String(), nil
+	}
 	if c.ProviderName() == "workbuddy" {
 		if !c.Ready() {
 			return "", fmt.Errorf("请先登录 WorkBuddy")
@@ -111,7 +126,11 @@ func (c Config) Endpoint() (string, error) {
 
 // PublicBaseURL excludes accidental credentials in legacy endpoint strings.
 func (c Config) PublicBaseURL() string {
-	u, err := url.Parse(c.BaseURL)
+	raw := c.BaseURL
+	if c.ProviderName() == MagpieProvider {
+		raw = c.MagpieBaseURL()
+	}
+	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
@@ -123,6 +142,10 @@ func (c Config) PublicBaseURL() string {
 
 // Ready 判断是否真的可用（有 key、有地址、不是占位符）。
 func (c Config) Ready() bool {
+	if c.ProviderName() == MagpieProvider {
+		_, err := NormalizeMagpieBaseURL(c.BaseURL)
+		return err == nil
+	}
 	if c.ProviderName() == "workbuddy" {
 		return strings.TrimSpace(c.WorkBuddyAuth.AccessToken) != ""
 	}
@@ -146,6 +169,9 @@ func (c Config) ModelName() string {
 		}
 		if c.ProviderName() == "anthropic" {
 			return "claude-sonnet-4-5"
+		}
+		if c.ProviderName() == MagpieProvider {
+			return MagpieDefaultModel
 		}
 		return "glm-4.6"
 	}
@@ -177,7 +203,11 @@ func (c Config) Redact() Redacted {
 		return Redacted{Provider: c.ProviderName(), Configured: false, Error: message}
 	}
 	host := ""
-	if u, err := url.Parse(c.BaseURL); err == nil {
+	baseForHost := c.BaseURL
+	if c.ProviderName() == MagpieProvider {
+		baseForHost = c.MagpieBaseURL()
+	}
+	if u, err := url.Parse(baseForHost); err == nil {
 		host = u.Host
 	}
 	return Redacted{Provider: c.ProviderName(), Configured: true, Model: c.ModelName(), ReasoningEffort: c.ReasoningEffort, Host: host}

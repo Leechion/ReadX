@@ -8,7 +8,7 @@ import {
   IDEA_STATUS_ORDER,
 } from '../../../lib/researchIdeas';
 import { Icon } from '../../ui/Icon';
-import { Button } from '../../ui/Primitives';
+import { Button, RxSelect } from '../../ui/Primitives';
 
 export function IdeaDetailDrawer({
   idea,
@@ -61,7 +61,7 @@ export function IdeaDetailDrawer({
       <header className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <select
+            <RxSelect
               aria-label="更新想法状态"
               className="rx-input h-7 w-[112px] px-2 text-xs"
               value={idea.status}
@@ -72,7 +72,7 @@ export function IdeaDetailDrawer({
                   {IDEA_STATUS_META[status].label}
                 </option>
               ))}
-            </select>
+            </RxSelect>
             <span className="font-mono text-[11px] text-ink-faint">
               更新于 {(idea.updatedAt || idea.createdAt || '').slice(0, 10)}
             </span>

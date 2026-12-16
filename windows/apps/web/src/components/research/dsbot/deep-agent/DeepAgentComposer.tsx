@@ -37,7 +37,6 @@ import {
 import {
   createEffortMotion,
   createMorphController,
-  EFFORT_LABELS,
   EFFORT_VALUES,
 } from './DeepAgentComposerEngine';
 import type { EffortMotion, EffortValue, MorphController } from './DeepAgentComposerEngine';
@@ -46,6 +45,8 @@ import type { MotionRuntime } from './motion-runtime';
 import { UploadTray } from '../leibox/upload-tile/UploadTray';
 import type { RemoveReason, UploadFile, UploadFn } from '../leibox/upload-tile/UploadTray';
 import './DeepAgentComposer.css';
+import { ModelBrandIcon } from '../../../ModelBrandIcon';
+import type { ModelBrand } from '../../../../modelCatalog';
 
 export type { EffortValue };
 export type PermissionValue = 'ask' | 'auto' | 'full';
@@ -85,6 +86,11 @@ export interface ComposerModel {
   id: string;
   label?: string;
   icon?: 'feather' | 'lightbulb' | 'brain';
+  brand?: ModelBrand;
+  contextLabel?: string;
+  free?: boolean;
+  /** 该模型自身支持的推理档位；为空时回退旧版简单/中度/深度三档。 */
+  efforts?: string[];
 }
 
 export interface ComposerSubmitPayload {
@@ -101,6 +107,7 @@ export interface DeepAgentComposerProps {
   models?: ComposerModel[];
   selectedModel?: string;
   onModelChange?: (model: string) => void;
+  onModelSelect?: (model: string) => void;
   thinking?: EffortValue;
   defaultThinking?: EffortValue;
   onThinkingChange?: (value: EffortValue) => void;
@@ -124,11 +131,12 @@ export interface DeepAgentComposerProps {
   contextLimit?: number;
   className?: string;
   autoFocus?: boolean;
+  externalDraft?: { text: string; seq: number } | null;
 }
 
 export const DEFAULT_MODELS: ComposerModel[] = [
-  { id: 'deepseek-chat', label: 'deepseek-chat', icon: 'feather' },
-  { id: 'deepseek-reasoner', label: 'deepseek-reasoner', icon: 'lightbulb' },
+  { id: 'deepseek-chat', label: 'DeepSeek Chat', icon: 'feather', brand: 'deepseek' },
+  { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', icon: 'lightbulb', brand: 'deepseek' },
 ];
 
 const PERMISSIONS: Array<{ value: PermissionValue; label: string; Icon: typeof ShieldCheck }> = [
@@ -138,12 +146,34 @@ const PERMISSIONS: Array<{ value: PermissionValue; label: string; Icon: typeof S
 ];
 
 const EFFORT_ICONS = [Feather, Lightbulb, Brain] as const;
+const EFFORT_VALUE_LABELS: Record<string, string> = {
+  simple: '简单',
+  medium: '中度',
+  deep: '深度',
+  none: '关闭',
+  minimal: '最低',
+  low: '低',
+  high: '高',
+  xhigh: '超高',
+  max: '最高',
+  ultra: 'Ultra',
+};
+
+export function composerEffortLabel(value: string): string {
+  return EFFORT_VALUE_LABELS[value.toLowerCase()] ?? value;
+}
+
+function effortIconIndex(value: string): number {
+  const lower = value.toLowerCase();
+  if (['simple', 'none', 'minimal', 'low'].includes(lower)) return 0;
+  if (lower === 'medium') return 1;
+  return 2;
+}
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
 function EffortIcon({ value, size = 14 }: { value: EffortValue; size?: number }) {
-  const idx = Math.max(0, EFFORT_VALUES.indexOf(value));
-  const Icon = EFFORT_ICONS[idx] ?? Lightbulb;
+  const Icon = EFFORT_ICONS[effortIconIndex(value)] ?? Lightbulb;
   return <Icon size={size} strokeWidth={1.8} aria-hidden="true" />;
 }
 
@@ -164,6 +194,8 @@ export interface EffortSliderProps {
   reducedMotion?: boolean;
   className?: string;
   ariaLabel?: string;
+  /** 当前模型自身支持的档位；为空时使用旧版三档。 */
+  levels?: string[];
 }
 
 export function EffortSlider({
@@ -174,10 +206,15 @@ export function EffortSlider({
   reducedMotion,
   className = '',
   ariaLabel = '推理强度',
+  levels: levelsProp,
 }: EffortSliderProps) {
-  const initialValue: EffortValue = value && EFFORT_VALUES.includes(value) ? value : 'medium';
-  const max = Math.max(0, EFFORT_VALUES.length - 1);
-  const initialIdx = Math.max(0, EFFORT_VALUES.indexOf(initialValue));
+  const levelList = levelsProp && levelsProp.length > 0 ? levelsProp : EFFORT_VALUES;
+  const levelsKey = levelList.join('|');
+  const initialValue: EffortValue = value && levelList.includes(value)
+    ? value
+    : (levelList.includes('medium') ? 'medium' : (levelList[0] ?? 'medium'));
+  const max = Math.max(0, levelList.length - 1);
+  const initialIdx = Math.max(0, levelList.indexOf(initialValue));
   const [committed, setCommitted] = useState<EffortValue>(initialValue);
   const committedRef = useRef<EffortValue>(initialValue);
   const [preview, setPreview] = useState<number>(initialIdx);
@@ -203,7 +240,7 @@ export function EffortSlider({
   const callbacksRef = useRef({ onValueChange });
   callbacksRef.current.onValueChange = onValueChange;
 
-  const active = Math.max(0, EFFORT_VALUES.indexOf(committed));
+  const active = Math.max(0, levelList.indexOf(committed));
   const selected = Math.min(max, Math.max(0, Math.round(preview)));
   const ratio = max ? preview / max : 0;
 
@@ -229,7 +266,7 @@ export function EffortSlider({
     (next: number) => {
       const index = Math.max(0, Math.min(max, Math.round(next)));
       updatePreview(index);
-      const nextValue = EFFORT_VALUES[index];
+      const nextValue = levelList[index] ?? EFFORT_VALUES[index];
       if (!nextValue) return;
       if (committedRef.current !== nextValue) {
         committedRef.current = nextValue;
@@ -253,19 +290,30 @@ export function EffortSlider({
     draggingRef.current = false;
     gestureRef.current = null;
     setDragging(false);
-    const activeIdx = Math.max(0, EFFORT_VALUES.indexOf(committedRef.current));
+    const activeIdx = Math.max(0, levelList.indexOf(committedRef.current));
     updatePreview(activeIdx);
     motionRef.current?.release();
   }, [updatePreview]);
 
   // Controlled value updates / rollback.
   useEffect(() => {
-    if (!value || !EFFORT_VALUES.includes(value)) return;
+    if (!value || !levelList.includes(value)) return;
     if (committedRef.current !== value) {
       committedRef.current = value;
       setCommitted(value);
     }
-  }, [value]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, levelsKey]);
+
+  // 切换模型后档位列表变化：若当前值不再受支持，回到该模型的中档/首档。
+  useEffect(() => {
+    if (levelList.includes(committedRef.current)) return;
+    const fallback = levelList.includes('medium') ? 'medium' : (levelList[0] ?? 'medium');
+    committedRef.current = fallback;
+    setCommitted(fallback);
+    callbacksRef.current.onValueChange?.(fallback);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [levelsKey]);
 
   // Sync preview from the committed value unless the user is dragging.
   useEffect(() => {
@@ -307,7 +355,7 @@ export function EffortSlider({
       data-maximum={selected === max || undefined}
       data-disabled={disabled || undefined}
       data-value={committed}
-      data-preview={EFFORT_VALUES[selected]}
+      data-preview={levelList[selected]}
       style={height != null ? { minHeight: height } : undefined}
     >
       <p className="da-effort-title">{ariaLabel}</p>
@@ -381,7 +429,7 @@ export function EffortSlider({
             <canvas ref={canvasRef} />
           </div>
           <div className="reasoning-effort-dots" aria-hidden="true">
-            {EFFORT_VALUES.map((stop) => (
+            {levelList.map((stop) => (
               <span key={stop} />
             ))}
           </div>
@@ -391,11 +439,14 @@ export function EffortSlider({
           className="reasoning-effort-input-thumb"
           aria-label={ariaLabel}
           aria-valuenow={selected}
-          aria-valuetext={EFFORT_LABELS[selected]}
+          aria-valuetext={composerEffortLabel(levelList[selected] ?? '')}
         />
       </Slider.Root>
-      <div className="reasoning-effort-stops">
-        {EFFORT_VALUES.map((stopValue, index) => (
+      <div
+        className="reasoning-effort-stops"
+        style={{ gridTemplateColumns: `repeat(${levelList.length}, minmax(0, 1fr))` }}
+      >
+        {levelList.map((stopValue, index) => (
           <button
             key={stopValue}
             type="button"
@@ -404,7 +455,7 @@ export function EffortSlider({
             className="reasoning-effort-stop"
             onClick={() => commit(index)}
           >
-            {EFFORT_LABELS[index]}
+            {composerEffortLabel(stopValue)}
           </button>
         ))}
       </div>
@@ -623,6 +674,7 @@ function ModelMenu({
   onThinkingChange,
   reducedMotion,
   anchorRef,
+  levels,
 }: {
   open: boolean;
   onRequestClose: () => void;
@@ -633,6 +685,7 @@ function ModelMenu({
   onThinkingChange: (value: EffortValue) => void;
   reducedMotion: boolean;
   anchorRef: React.RefObject<HTMLDivElement | null>;
+  levels?: string[];
 }) {
   const panelContentRef = useRef<HTMLDivElement>(null);
   const selectedIndex = Math.max(
@@ -722,8 +775,13 @@ function ModelMenu({
                 className="da-model-row"
                 onClick={() => onSelectModel(model.id)}
               >
-                <ModelIcon icon={model.icon} size={14} />
+                {model.brand && model.brand !== 'generic' ? (
+                  <ModelBrandIcon modelId={model.id} displayName={model.label} brand={model.brand} size={16} />
+                ) : (
+                  <ModelIcon icon={model.icon} size={14} />
+                )}
                 <span className="da-model-row-label">{model.label ?? model.id}</span>
+                {model.contextLabel ? <span className="da-model-row-context">{model.contextLabel}</span> : null}
                 <span className="da-model-row-check" aria-hidden="true">
                   <Check size={14} strokeWidth={2} />
                 </span>
@@ -736,6 +794,7 @@ function ModelMenu({
           value={thinking}
           onValueChange={onThinkingChange}
           reducedMotion={reducedMotion}
+          levels={levels}
         />
       </div>
     </div>
@@ -768,6 +827,7 @@ export function DeepAgentComposer({
   models = DEFAULT_MODELS,
   selectedModel,
   onModelChange,
+  onModelSelect,
   thinking,
   defaultThinking = 'medium',
   onThinkingChange,
@@ -791,8 +851,10 @@ export function DeepAgentComposer({
   contextLimit = 128000,
   className = '',
   autoFocus = false,
+  externalDraft = null,
 }: DeepAgentComposerProps) {
   const [text, setText] = useState('');
+  const lastDraftSeqRef = useRef(0);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [internalModel, setInternalModel] = useState<string>(
     selectedModel ?? models[0]?.id ?? 'deepseek-chat',
@@ -813,6 +875,19 @@ export function DeepAgentComposer({
 
   const composerRootRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!externalDraft || !externalDraft.text || externalDraft.seq === lastDraftSeqRef.current) return;
+    lastDraftSeqRef.current = externalDraft.seq;
+    setText(externalDraft.text);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+    });
+  }, [externalDraft]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const modelAnchorRef = useRef<HTMLDivElement>(null);
@@ -854,9 +929,14 @@ export function DeepAgentComposer({
 
   const runtime = getRuntime();
   const currentModel = selectedModel ?? internalModel;
-  const currentThinking: EffortValue = (thinking && EFFORT_VALUES.includes(thinking)
-    ? thinking
-    : internalThinking);
+  const currentModelOption = models.find((m) => m.id === currentModel);
+  const currentModelEfforts = currentModelOption?.efforts?.length ? currentModelOption.efforts : undefined;
+  const currentEffortLevels = currentModelEfforts ?? EFFORT_VALUES;
+  const currentEffortKey = currentEffortLevels.join('|');
+  const rawThinking: EffortValue = thinking ?? internalThinking;
+  const currentThinking: EffortValue = rawThinking && currentEffortLevels.includes(rawThinking)
+    ? rawThinking
+    : (currentEffortLevels.includes('medium') ? 'medium' : (currentEffortLevels[0] ?? 'medium'));
   const currentPermission: PermissionValue = permission ?? internalPermission;
 
   // Keep the selected model valid when the available model list changes.
@@ -868,6 +948,18 @@ export function DeepAgentComposer({
     if (selectedModel === undefined) setInternalModel(first.id);
     onModelChange?.(first.id);
   }, [models, currentModel, selectedModel, onModelChange]);
+
+  // 模型切换后若原推理档位不在新模型支持列表中，回落到该模型支持的中档/首档。
+  useEffect(() => {
+    if (!currentModelEfforts?.length) return;
+    if (rawThinking && currentModelEfforts.includes(rawThinking)) return;
+    const fallback = currentModelEfforts.includes('medium')
+      ? 'medium'
+      : (currentModelEfforts[0] ?? 'medium');
+    if (thinking === undefined) setInternalThinking(fallback);
+    onThinkingChange?.(fallback);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentModel, currentEffortKey]);
 
   const showStatus = useCallback((type: 'success' | 'error', message: string) => {
     setStatus({ type, message });
@@ -1187,7 +1279,10 @@ export function DeepAgentComposer({
 
   const selectModel = (id: string) => {
     if (selectedModel === undefined) setInternalModel(id);
-    if (id !== currentModel) onModelChange?.(id);
+    if (id !== currentModel) {
+      onModelChange?.(id);
+      onModelSelect?.(id);
+    }
   };
 
   const selectThinking = (next: EffortValue) => {
@@ -1221,7 +1316,6 @@ export function DeepAgentComposer({
     [attachments],
   );
   const contextPct = contextLimit > 0 ? clamp((contextUsed / contextLimit) * 100, 0, 100) : 0;
-  const thinkingIdx = Math.max(0, EFFORT_VALUES.indexOf(currentThinking));
 
   return (
     <div
@@ -1561,12 +1655,16 @@ export function DeepAgentComposer({
                   setModelMenuOpen((v) => !v);
                 }}
               >
-                <ModelIcon icon={models.find((m) => m.id === currentModel)?.icon} size={14} />
+                {currentModelOption?.brand && currentModelOption.brand !== 'generic' ? (
+                  <ModelBrandIcon modelId={currentModelOption.id} displayName={currentModelOption.label} brand={currentModelOption.brand} size={16} />
+                ) : (
+                  <ModelIcon icon={currentModelOption?.icon} size={14} />
+                )}
                 <span className="da-pill-label">
-                  {models.find((m) => m.id === currentModel)?.label ?? currentModel}
+                  {currentModelOption?.label ?? currentModel}
                 </span>
                 <span className="da-pill-divider" aria-hidden="true" />
-                <span className="da-pill-effort" title={`推理强度：${EFFORT_LABELS[thinkingIdx]}`}>
+                <span className="da-pill-effort" title={`推理强度：${composerEffortLabel(currentThinking)}`}>
                   <EffortIcon value={currentThinking} size={14} />
                 </span>
                 <ChevronDown size={13} strokeWidth={2} className="da-chevron" aria-hidden="true" />
@@ -1589,6 +1687,7 @@ export function DeepAgentComposer({
                     onThinkingChange={selectThinking}
                     reducedMotion={reduced}
                     anchorRef={modelAnchorRef}
+                    levels={currentModelEfforts}
                   />
                 </MorphingMenuShell>
               </AnchoredPortal>

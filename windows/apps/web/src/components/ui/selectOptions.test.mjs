@@ -95,3 +95,30 @@ test('computeSelectPopupGeometry flips above when near bottom edge and clamps X 
   assert.equal(upward.minWidth, 132);
   assert.ok(upward.left + upward.minWidth <= 1280 - 10);
 });
+
+
+test('parseSelectChildren keeps rich model metadata and typeahead matches model id', () => {
+  const parsed = parseSelectChildren([
+    createElement(
+      'option',
+      {
+        key: 'm1',
+        value: 'readx-default/workbuddy/deepseek-v4.1-flash',
+        'data-rx-model-id': 'workbuddy/deepseek-v4.1-flash',
+        'data-rx-model-name': 'DeepSeek V4.1 Flash',
+        'data-rx-model-context': '1M',
+        'data-rx-model-provider': 'ReadX 全局 AI',
+        'data-rx-model-keywords': 'workbuddy/deepseek-v4.1-flash',
+      },
+      'DeepSeek V4.1 Flash · ReadX 全局 AI · 1M',
+    ),
+  ]);
+  assert.equal(parsed.options.length, 1);
+  const option = parsed.options[0];
+  assert.equal(option?.modelId, 'workbuddy/deepseek-v4.1-flash');
+  assert.equal(option?.modelName, 'DeepSeek V4.1 Flash');
+  assert.equal(option?.modelContext, '1M');
+  assert.equal(option?.modelProvider, 'ReadX 全局 AI');
+  assert.equal(findTypeaheadOptionIndex(parsed.options, 'workbuddy'), 0);
+  assert.equal(findTypeaheadOptionIndex(parsed.options, 'flash'), 0);
+});

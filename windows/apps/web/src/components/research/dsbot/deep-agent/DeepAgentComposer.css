@@ -505,6 +505,18 @@
   white-space: nowrap;
 }
 
+.da-model-row-context {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--da-ink-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.da-model-row-context ~ .da-model-row-check {
+  margin-left: 0;
+}
+
 .da-model-sep {
   height: 1px;
   background: var(--da-line);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { zotero, type ZoteroCollection, type ZoteroPage, type ZoteroSelection } from '../api/zotero';
+import { RxSelect } from './ui/Primitives';
 import './zotero-import.css';
 
 export function ZoteroImportPanel({ busy, queuedKeys, onAdd }: {
@@ -65,9 +66,9 @@ export function ZoteroImportPanel({ busy, queuedKeys, onAdd }: {
       {connected && <>
         <div className="zotero-import-filters">
           <input aria-label="搜索 Zotero 文献" placeholder="搜索标题、作者" value={query} disabled={busy} onChange={event => { setQuery(event.target.value); setStart(0); }} />
-          <select aria-label="Zotero 分类" value={collection} disabled={busy} onChange={event => { setCollection(event.target.value); setStart(0); }}>
+          <RxSelect aria-label="Zotero 分类" value={collection} disabled={busy} onChange={event => { setCollection(event.target.value); setStart(0); }}>
             <option value="">全部分类</option>{collections.map(item => <option key={item.key} value={item.key}>{item.parent ? `${collections.find(parent => parent.key === item.parent)?.name ?? ''} / ` : ''}{item.name}</option>)}
-          </select>
+          </RxSelect>
         </div>
         {loading ? <p className="zotero-import-empty" role="status">正在读取文献与 PDF 附件…</p> : page && <>
           <div className="zotero-import-list-heading"><label><input ref={headerCheckbox} type="checkbox" disabled={busy || !available.length} checked={available.length > 0 && checkedCount === available.length} onChange={event => {

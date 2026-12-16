@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from './Icon';
+import { ModelBrandIcon } from '../ModelBrandIcon';
 import { DROPDOWN_CLOSE_MS, useAnimatedDisclosure } from './DropdownMotion';
 import {
   computeSelectPopupGeometry,
@@ -109,6 +110,7 @@ export function RxSelect({
   const [geometry, setGeometry] = useState<DropdownGeometry | null>(null);
   const [pillRect, setPillRect] = useState<{ top: number; height: number } | null>(null);
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null);
+  const [popupLeft, setPopupLeft] = useState<number | null>(null);
 
   const updateGeometry = useCallback(() => {
     const el = triggerRef.current;
@@ -160,6 +162,25 @@ export function RxSelect({
     const activeBtn = optionRefs.current[activeIndex];
     activeBtn?.scrollIntoView({ block: 'nearest' });
   }, [open, activeIndex]);
+
+  // 面板实际宽度由内容决定，可能比触发器宽（最宽 360px）；渲染后按真实宽度校正 left，
+  // 避免在右侧抽屉等窄容器里右边缘溢出视口。
+  useLayoutEffect(() => {
+    if (!present || !geometry) {
+      setPopupLeft(null);
+      return;
+    }
+    const el = popupRef.current;
+    if (!el) {
+      setPopupLeft(null);
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const margin = 10;
+    const maxLeft = Math.max(margin, window.innerWidth - margin - rect.width);
+    const nextLeft = Math.min(Math.max(geometry.left, margin), maxLeft);
+    setPopupLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+  }, [present, geometry, options.length, state]);
 
   useEffect(() => {
     if (!open) return;
@@ -300,7 +321,19 @@ export function RxSelect({
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => commitOption(opt.index)}
       >
-        <span className="rx-select-option-label">{opt.label}</span>
+        <span className="rx-select-option-label">
+          {opt.modelId || opt.modelName ? (
+            <span className="rx-select-model">
+              <ModelBrandIcon modelId={opt.modelId ?? opt.value} displayName={opt.modelName ?? opt.label} size={16} />
+              <span className="rx-select-model-text">
+                <span className="rx-select-model-name">{opt.modelName ?? opt.label}</span>
+                {opt.modelProvider ? <span className="rx-select-model-provider">{opt.modelProvider}</span> : null}
+              </span>
+              {opt.modelBadge ? <span className="rx-select-model-badge">{opt.modelBadge}</span> : null}
+              {opt.modelContext ? <span className="rx-select-model-context">{opt.modelContext}</span> : null}
+            </span>
+          ) : opt.label}
+        </span>
         {selected ? <Icon name="check" size={13} className="rx-select-check" /> : null}
       </button>
     );
@@ -326,8 +359,8 @@ export function RxSelect({
                 position: 'fixed',
                 top: geometry.side === 'bottom' ? `${geometry.top}px` : undefined,
                 bottom: geometry.side === 'top' ? `${Math.max(10, window.innerHeight - geometry.top)}px` : undefined,
-                left: `${geometry.left}px`,
-                minWidth: `${geometry.minWidth}px`,
+                left: `${popupLeft ?? geometry.left}px`,
+                minWidth: `${Math.min(geometry.minWidth, Math.min(360, window.innerWidth - 20))}px`,
                 maxWidth: 'min(360px, calc(100vw - 20px))',
                 maxHeight: `${geometry.maxHeight}px`,
                 zIndex: 9999,
@@ -380,7 +413,16 @@ export function RxSelect({
         }}
         onKeyDown={handleKeyDown}
       >
-        <span className="rx-select-value">{selectedOption?.label ?? '请选择'}</span>
+        <span className={`rx-select-value${selectedOption && (selectedOption.modelId || selectedOption.modelName) ? ' has-model' : ''}`}>
+          {selectedOption && (selectedOption.modelId || selectedOption.modelName) ? (
+            <span className="rx-select-model rx-select-model-trigger">
+              <ModelBrandIcon modelId={selectedOption.modelId ?? selectedOption.value} displayName={selectedOption.modelName ?? selectedOption.label} size={15} />
+              <span className="rx-select-model-name">{selectedOption.modelName ?? selectedOption.label}</span>
+              {selectedOption.modelBadge ? <span className="rx-select-model-badge">{selectedOption.modelBadge}</span> : null}
+              {selectedOption.modelContext ? <span className="rx-select-model-context">{selectedOption.modelContext}</span> : null}
+            </span>
+          ) : (selectedOption?.label ?? '请选择')}
+        </span>
         <Icon name="down" size={13} className="rx-select-chevron" />
       </button>
       {name ? <input type="hidden" name={name} value={currentValue} /> : null}

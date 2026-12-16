@@ -364,12 +364,12 @@ func TestRoleBasedSkillAssignmentAndScoping(t *testing.T) {
 
 	// Create representative Nature & CCFA skill files on disk
 	samples := map[string]string{
-		"nature-skills/nature-academic-search": "---\nname: nature-academic-search\ndescription: search lit\n---\nLit body",
-		"nature-skills/nature-writing":         "---\nname: nature-writing\ndescription: draft paper\n---\nWrite body",
-		"ccfa-skills/ccf-research-engineer":    "---\nname: ccf-research-engineer\ndescription: impl code\n---\nCode body",
-		"nature-skills/nature-reviewer":        "---\nname: nature-reviewer\ndescription: peer review\n---\nReview body",
-		"nature-skills/nature-figure":          "---\nname: nature-figure\ndescription: plot charts\n---\nPlot body",
-		"ccfa-skills/ccf-pipeline-orchestrator":"---\nname: ccf-pipeline-orchestrator\ndescription: coordinate\n---\nOrch body",
+		"nature-skills/nature-academic-search":  "---\nname: nature-academic-search\ndescription: search lit\n---\nLit body",
+		"nature-skills/nature-writing":          "---\nname: nature-writing\ndescription: draft paper\n---\nWrite body",
+		"ccfa-skills/ccf-research-engineer":     "---\nname: ccf-research-engineer\ndescription: impl code\n---\nCode body",
+		"nature-skills/nature-reviewer":         "---\nname: nature-reviewer\ndescription: peer review\n---\nReview body",
+		"nature-skills/nature-figure":           "---\nname: nature-figure\ndescription: plot charts\n---\nPlot body",
+		"ccfa-skills/ccf-pipeline-orchestrator": "---\nname: ccf-pipeline-orchestrator\ndescription: coordinate\n---\nOrch body",
 	}
 	for rel, body := range samples {
 		p := filepath.Join(dir, "app", "dsbot", "skills", filepath.FromSlash(rel))
@@ -381,7 +381,7 @@ func TestRoleBasedSkillAssignmentAndScoping(t *testing.T) {
 		}
 	}
 
-	// Seed research team bots (Chief, Scholar, Architect, Engineer, Critic, Analyst)
+	// Seed research team bots (Chief, Scout, Architect, Engineer, Runner, Critic)
 	if _, err := eng.SeedResearchTeam(ctx); err != nil {
 		t.Fatalf("SeedResearchTeam: %v", err)
 	}
@@ -392,11 +392,11 @@ func TestRoleBasedSkillAssignmentAndScoping(t *testing.T) {
 		botsByID[b.ID] = b
 	}
 	expect := map[string]string{
-		"scholar":   "nature-skills/nature-academic-search",
+		"scout":     "nature-skills/nature-academic-search",
 		"architect": "nature-skills/nature-writing",
 		"engineer":  "ccfa-skills/ccf-research-engineer",
 		"critic":    "nature-skills/nature-reviewer",
-		"analyst":   "nature-skills/nature-figure",
+		"runner":    "nature-skills/nature-figure",
 		"chief":     "ccfa-skills/ccf-pipeline-orchestrator",
 	}
 	for botID, wantSkill := range expect {
@@ -408,22 +408,22 @@ func TestRoleBasedSkillAssignmentAndScoping(t *testing.T) {
 
 	// Prompt isolation & read_skill access check
 	allSkills := eng.ListInstalledSkills(ctx)
-	scholar := botsByID["scholar"]
-	scholarPrompt := BuildSystemPromptWithSkills(scholar, nil, SkillsForBot(scholar, allSkills))
-	if !strings.Contains(scholarPrompt, "nature-academic-search") || strings.Contains(scholarPrompt, "ccf-research-engineer") {
-		t.Fatalf("expected scholar prompt scoped only to its assigned skills, got:\n%s", scholarPrompt)
+	scout := botsByID["scout"]
+	scoutPrompt := BuildSystemPromptWithSkills(scout, nil, SkillsForBot(scout, allSkills))
+	if !strings.Contains(scoutPrompt, "nature-academic-search") || strings.Contains(scoutPrompt, "ccf-research-engineer") {
+		t.Fatalf("expected scout prompt scoped only to its assigned skills, got:\n%s", scoutPrompt)
 	}
-	if _, _, _, err := eng.executeTool(ctx, &scholar, nil, nil, "read_skill", map[string]any{"skill": "ccf-research-engineer"}); err == nil {
-		t.Fatalf("expected scholar to be blocked from unassigned engineer skill")
+	if _, _, _, err := eng.executeTool(ctx, &scout, nil, nil, "read_skill", map[string]any{"skill": "ccf-research-engineer"}); err == nil {
+		t.Fatalf("expected scout to be blocked from unassigned engineer skill")
 	}
 
-	// Arbitrary manual reassignment: assign ccf-research-engineer to Scholar too
-	if _, err := eng.ToggleSkillForBot(ctx, "scholar", "ccfa-skills/ccf-research-engineer", true); err != nil {
+	// Arbitrary manual reassignment: assign ccf-research-engineer to Scout too
+	if _, err := eng.ToggleSkillForBot(ctx, "scout", "ccfa-skills/ccf-research-engineer", true); err != nil {
 		t.Fatalf("ToggleSkillForBot: %v", err)
 	}
-	reloaded, _ := eng.Store().GetBot(ctx, "scholar")
+	reloaded, _ := eng.Store().GetBot(ctx, "scout")
 	if _, _, _, err := eng.executeTool(ctx, reloaded, nil, nil, "read_skill", map[string]any{"skill": "ccf-research-engineer"}); err != nil {
-		t.Fatalf("expected scholar to access newly assigned skill, got err: %v", err)
+		t.Fatalf("expected scout to access newly assigned skill, got err: %v", err)
 	}
 }
 
@@ -534,5 +534,97 @@ func TestGroupAndBotWorkspaceCRUDTools(t *testing.T) {
 	}
 	if _, _, _, err := eng.executeTool(ctx, chief, room, nil, "delete_file", map[string]any{"path": "."}); err == nil {
 		t.Fatalf("expected deleting workspace root rejected")
+	}
+}
+
+func TestSixBotResearchIsolationIntakeAndZeroTokenRunner(t *testing.T) {
+	ctx := context.Background()
+	eng, dir := openTestEngine(t)
+
+	g, err := eng.SeedResearchTeam(ctx)
+	if err != nil {
+		t.Fatalf("SeedResearchTeam: %v", err)
+	}
+	if !g.IsResearchGroup() {
+		t.Fatalf("expected seeded group to be recognized as research group")
+	}
+
+	// 1. SeedResearchTeam initializes 7-Bot Chat-as-Config welcome without blocking form,
+	//    and on-demand PostResearchIntakeCard still works & Snapshot.Previews includes the group.
+	eng.PostResearchIntakeCard(ctx, *g)
+	msgs, err := eng.Store().ListMessages(ctx, ChatKindGroup, g.ID, g.CurrentPartID, 20)
+	if err != nil || len(msgs) < 2 {
+		t.Fatalf("expected intake message posted, got %d messages (err=%v)", len(msgs), err)
+	}
+	var intakeMsg *Message
+	for i := range msgs {
+		if len(msgs[i].Widgets) > 0 && strings.HasPrefix(msgs[i].Widgets[0].ID, "research_intake") {
+			intakeMsg = &msgs[i]
+			break
+		}
+	}
+	if intakeMsg == nil {
+		t.Fatalf("expected Chief research_intake ask_user card in group messages")
+	}
+	snap, err := eng.Snapshot(ctx)
+	if err != nil || snap.Previews["group:"+g.ID] == "" {
+		t.Fatalf("expected Snapshot.Previews to contain group preview, got %+v", snap.Previews)
+	}
+
+	// 2. Role permission isolation: Scout/Architect/Critic cannot write code; Engineer cannot touch Frozen Zone; only Critic can veto
+	scout, _ := eng.Store().GetBot(ctx, "scout")
+	engineer, _ := eng.Store().GetBot(ctx, "engineer")
+	critic, _ := eng.Store().GetBot(ctx, "critic")
+	runner, _ := eng.Store().GetBot(ctx, "runner")
+
+	repoDir := filepath.Join(dir, "demo_repo")
+	_ = os.MkdirAll(repoDir, 0o755)
+	g.RepoPath = repoDir
+	g.FrozenPaths = []string{"eval.py", "data/splits/"}
+	_ = eng.Store().SaveGroup(ctx, *g)
+
+	if _, _, _, err := eng.executeTool(ctx, scout, g, nil, "write_file", map[string]any{"path": "model.py", "content": "x=1"}); err == nil {
+		t.Fatalf("expected Scout write_file blocked")
+	}
+	if _, _, _, err := eng.executeTool(ctx, engineer, g, nil, "write_file", map[string]any{"path": "eval.py", "content": "hack"}); err == nil {
+		t.Fatalf("expected Engineer writing Frozen Zone eval.py blocked")
+	}
+	if _, _, _, err := eng.executeTool(ctx, engineer, g, nil, "veto_branch", map[string]any{"branch": "exp1", "reason": "bad"}); err == nil {
+		t.Fatalf("expected Engineer veto_branch blocked")
+	}
+	if _, _, _, err := eng.executeTool(ctx, critic, g, nil, "veto_branch", map[string]any{"branch": "exp1", "reason": "data leakage"}); err != nil {
+		t.Fatalf("expected Critic veto_branch allowed, got %v", err)
+	}
+
+	// 3. Zero-Token Runner: no LLM called; no-fake-data guard when trainCmd/evalCmd empty; real metrics + image when configured
+	var llmCalls int32
+	eng.testLLM = func(ctx context.Context, bot Bot, messages []ai.Message, onDelta func(string)) (string, string, string, error) {
+		atomic.AddInt32(&llmCalls, 1)
+		return "should not be called for runner", "mock", "mock", nil
+	}
+	outGuard, err := eng.runBotTurn(ctx, ChatKindGroup, g.ID, g.CurrentPartID, *runner, g, nil, "跑一下实验")
+	if err != nil || !strings.Contains(outGuard, "零 Token 护栏拦截") {
+		t.Fatalf("expected Runner no-fake-data guard notice, err=%v out=%s", err, outGuard)
+	}
+	if atomic.LoadInt32(&llmCalls) != 0 {
+		t.Fatalf("expected 0 LLM calls for Runner")
+	}
+
+	g.TrainCmd = `printf 'psnr=35.25 ssim=0.951\n' && printf 'fake-png' > loss_curve.png`
+	_ = eng.Store().SaveGroup(ctx, *g)
+	outRun, err := eng.runBotTurn(ctx, ChatKindGroup, g.ID, g.CurrentPartID, *runner, g, nil, "运行训练")
+	if err != nil || !strings.Contains(outRun, "Runner 零 Token 执行完成") {
+		t.Fatalf("expected Runner execution success, err=%v out=%s", err, outRun)
+	}
+	if atomic.LoadInt32(&llmCalls) != 0 {
+		t.Fatalf("expected 0 LLM calls for Runner after execution")
+	}
+	latestMsgs, _ := eng.Store().ListMessages(ctx, ChatKindGroup, g.ID, g.CurrentPartID, 20)
+	last := latestMsgs[len(latestMsgs)-1]
+	if len(last.Widgets) == 0 || last.Widgets[0].Kind != "deepview" || last.Widgets[0].ViewType != "table" {
+		t.Fatalf("expected Runner to post DeepView metrics table card, got %+v", last.Widgets)
+	}
+	if len(last.Attachments) == 0 || last.Attachments[0].Kind != "image" {
+		t.Fatalf("expected Runner to attach generated image, got %+v", last.Attachments)
 	}
 }

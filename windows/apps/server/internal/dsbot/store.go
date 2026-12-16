@@ -321,7 +321,11 @@ func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, named, notice, avatar_image, mode, admin_bot_id, members_json,
 		       permission_preset, work_dir, extra_dirs_json, section_id, pinned, pin_order,
-		       hidden, goal_json, past_goals_json, todos_json, tasks_json, current_part_id,
+		       hidden, repo_path, frozen_paths_json, train_cmd, eval_cmd, goal_stage,
+		       pipeline_stage, auto_pilot, pipeline_meta_json,
+		       topic_goal, topic_locked, seed_papers_json, compute_node_id, assigned_gpu_ids,
+		       compute_tier, path_mode, remote_repo_path, remote_data_mount, frozen_baseline_sha256,
+		       goal_json, past_goals_json, todos_json, tasks_json, current_part_id,
 		       parts_json, created_at, updated_at
 		FROM dsbot_groups
 		ORDER BY pinned DESC, pin_order ASC, created_at ASC
@@ -333,12 +337,16 @@ func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
 	out := make([]Group, 0)
 	for rows.Next() {
 		var g Group
-		var named, pinned, hidden int
-		var membersJSON, extraJSON, goalJSON, pastGoalsJSON, todosJSON, tasksJSON, partsJSON string
+		var named, pinned, hidden, topicLocked int
+		var membersJSON, extraJSON, frozenJSON, metaJSON, seedPapersJSON, goalJSON, pastGoalsJSON, todosJSON, tasksJSON, partsJSON string
 		if err := rows.Scan(
 			&g.ID, &g.Name, &named, &g.Notice, &g.AvatarImage, &g.Mode, &g.AdminBotID,
 			&membersJSON, &g.PermissionPreset, &g.WorkDir, &extraJSON, &g.SectionID,
-			&pinned, &g.PinOrder, &hidden, &goalJSON, &pastGoalsJSON, &todosJSON,
+			&pinned, &g.PinOrder, &hidden, &g.RepoPath, &frozenJSON, &g.TrainCmd, &g.EvalCmd, &g.GoalStage,
+			&g.PipelineStage, &g.AutoPilot, &metaJSON,
+			&g.TopicGoal, &topicLocked, &seedPapersJSON, &g.ComputeNodeID, &g.AssignedGPUIDs,
+			&g.ComputeTier, &g.PathMode, &g.RemoteRepoPath, &g.RemoteDataMount, &g.FrozenBaselineSHA256,
+			&goalJSON, &pastGoalsJSON, &todosJSON,
 			&tasksJSON, &g.CurrentPartID, &partsJSON, &g.CreatedAt, &g.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -346,8 +354,23 @@ func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
 		g.Named = named == 1
 		g.Pinned = pinned == 1
 		g.Hidden = hidden == 1
+		g.TopicLocked = topicLocked == 1
+		if g.ComputeNodeID == "" {
+			g.ComputeNodeID = "local"
+		}
 		_ = json.Unmarshal([]byte(membersJSON), &g.Members)
 		_ = json.Unmarshal([]byte(extraJSON), &g.ExtraDirs)
+		_ = json.Unmarshal([]byte(frozenJSON), &g.FrozenPaths)
+		_ = json.Unmarshal([]byte(seedPapersJSON), &g.SeedPapers)
+		if metaJSON != "" && metaJSON != "{}" && metaJSON != "null" {
+			var meta ResearchPipelineMeta
+			if json.Unmarshal([]byte(metaJSON), &meta) == nil {
+				g.PipelineMeta = &meta
+			}
+		}
+		if g.AutoPilot == "" {
+			g.AutoPilot = "full_auto"
+		}
 		if goalJSON != "" && goalJSON != "null" {
 			var goal Goal
 			if json.Unmarshal([]byte(goalJSON), &goal) == nil && goal.ID != "" {
@@ -360,6 +383,9 @@ func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
 		_ = json.Unmarshal([]byte(partsJSON), &g.Parts)
 		if g.Members == nil {
 			g.Members = []string{}
+		}
+		if g.FrozenPaths == nil {
+			g.FrozenPaths = []string{}
 		}
 		if g.Todos == nil {
 			g.Todos = []GroupTodo{}
@@ -411,13 +437,30 @@ func (s *Store) SaveGroup(ctx context.Context, g Group) error {
 	if g.Goal != nil {
 		goalJSON = marshalJSON(g.Goal, "null")
 	}
+	metaJSON := "{}"
+	if g.PipelineMeta != nil {
+		metaJSON = marshalJSON(g.PipelineMeta, "{}")
+	}
+	if g.AutoPilot != "milestone_gate" {
+		g.AutoPilot = "full_auto"
+	}
+	if g.PipelineStage == "" && g.IsResearchGroup() {
+		g.PipelineStage = "topic_scoping"
+	}
+	if g.ComputeNodeID == "" {
+		g.ComputeNodeID = "local"
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO dsbot_groups (
 			id, name, named, notice, avatar_image, mode, admin_bot_id, members_json,
 			permission_preset, work_dir, extra_dirs_json, section_id, pinned, pin_order,
-			hidden, goal_json, past_goals_json, todos_json, tasks_json, current_part_id,
+			hidden, repo_path, frozen_paths_json, train_cmd, eval_cmd, goal_stage,
+			pipeline_stage, auto_pilot, pipeline_meta_json,
+			topic_goal, topic_locked, seed_papers_json, compute_node_id, assigned_gpu_ids,
+			compute_tier, path_mode, remote_repo_path, remote_data_mount, frozen_baseline_sha256,
+			goal_json, past_goals_json, todos_json, tasks_json, current_part_id,
 			parts_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			named = excluded.named,
@@ -433,6 +476,24 @@ func (s *Store) SaveGroup(ctx context.Context, g Group) error {
 			pinned = excluded.pinned,
 			pin_order = excluded.pin_order,
 			hidden = excluded.hidden,
+			repo_path = excluded.repo_path,
+			frozen_paths_json = excluded.frozen_paths_json,
+			train_cmd = excluded.train_cmd,
+			eval_cmd = excluded.eval_cmd,
+			goal_stage = excluded.goal_stage,
+			pipeline_stage = excluded.pipeline_stage,
+			auto_pilot = excluded.auto_pilot,
+			pipeline_meta_json = excluded.pipeline_meta_json,
+			topic_goal = excluded.topic_goal,
+			topic_locked = excluded.topic_locked,
+			seed_papers_json = excluded.seed_papers_json,
+			compute_node_id = excluded.compute_node_id,
+			assigned_gpu_ids = excluded.assigned_gpu_ids,
+			compute_tier = excluded.compute_tier,
+			path_mode = excluded.path_mode,
+			remote_repo_path = excluded.remote_repo_path,
+			remote_data_mount = excluded.remote_data_mount,
+			frozen_baseline_sha256 = excluded.frozen_baseline_sha256,
 			goal_json = excluded.goal_json,
 			past_goals_json = excluded.past_goals_json,
 			todos_json = excluded.todos_json,
@@ -443,11 +504,177 @@ func (s *Store) SaveGroup(ctx context.Context, g Group) error {
 	`,
 		g.ID, g.Name, boolToInt(g.Named), g.Notice, g.AvatarImage, g.Mode, g.AdminBotID,
 		marshalJSON(g.Members, "[]"), g.PermissionPreset, g.WorkDir, marshalJSON(g.ExtraDirs, "[]"),
-		g.SectionID, boolToInt(g.Pinned), g.PinOrder, boolToInt(g.Hidden), goalJSON,
-		marshalJSON(g.PastGoals, "[]"), marshalJSON(g.Todos, "[]"), marshalJSON(g.Tasks, "[]"),
+		g.SectionID, boolToInt(g.Pinned), g.PinOrder, boolToInt(g.Hidden),
+		strings.TrimSpace(g.RepoPath), marshalJSON(g.FrozenPaths, "[]"), strings.TrimSpace(g.TrainCmd), strings.TrimSpace(g.EvalCmd), strings.TrimSpace(g.GoalStage),
+		strings.TrimSpace(g.PipelineStage), g.AutoPilot, metaJSON,
+		strings.TrimSpace(g.TopicGoal), boolToInt(g.TopicLocked), marshalJSON(g.SeedPapers, "[]"),
+		strings.TrimSpace(g.ComputeNodeID), strings.TrimSpace(g.AssignedGPUIDs), strings.TrimSpace(g.ComputeTier),
+		strings.TrimSpace(g.PathMode), strings.TrimSpace(g.RemoteRepoPath), strings.TrimSpace(g.RemoteDataMount), strings.TrimSpace(g.FrozenBaselineSHA256),
+		goalJSON, marshalJSON(g.PastGoals, "[]"), marshalJSON(g.Todos, "[]"), marshalJSON(g.Tasks, "[]"),
 		g.CurrentPartID, marshalJSON(g.Parts, "[]"), g.CreatedAt, g.UpdatedAt,
 	)
 	return err
+}
+
+func (s *Store) InsertExperimentRun(ctx context.Context, r ExperimentRun) error {
+	if r.ID == "" {
+		r.ID = newID("run")
+	}
+	if r.CreatedAt == "" {
+		r.CreatedAt = nowISO()
+	}
+	if r.RoleTag == "" {
+		r.RoleTag = "proposed"
+	}
+	if r.ReviewStatus == "" {
+		r.ReviewStatus = "pending"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO dsbot_experiment_runs (
+			id, group_id, branch, role_tag, commit_sha, command, final_command, work_dir,
+			hardware_label, exit_code, success, oom_downgrades, runtime_sec,
+			frozen_intact, frozen_sha256, metrics_json, artifacts_json,
+			stdout_tail, stderr_tail, review_status, review_note, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		r.ID, r.GroupID, r.Branch, r.RoleTag, r.CommitSHA, r.Command, r.FinalCommand, r.WorkDir,
+		r.HardwareLabel, r.ExitCode, boolToInt(r.Success), r.OOMDowngrades, r.RuntimeSec,
+		boolToInt(r.FrozenIntact), r.FrozenSHA256, marshalJSON(r.Metrics, "{}"), marshalJSON(r.Artifacts, "[]"),
+		r.StdoutTail, r.StderrTail, r.ReviewStatus, r.ReviewNote, r.CreatedAt,
+	)
+	return err
+}
+
+func (s *Store) ListExperimentRuns(ctx context.Context, groupID string) ([]ExperimentRun, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, group_id, branch, role_tag, commit_sha, command, final_command, work_dir,
+		       hardware_label, exit_code, success, oom_downgrades, runtime_sec,
+		       frozen_intact, frozen_sha256, metrics_json, artifacts_json,
+		       stdout_tail, stderr_tail, review_status, review_note, created_at
+		FROM dsbot_experiment_runs
+		WHERE group_id = ?
+		ORDER BY created_at DESC
+	`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ExperimentRun, 0)
+	for rows.Next() {
+		var r ExperimentRun
+		var succ, intact int
+		var metricsJSON, artsJSON string
+		if err := rows.Scan(
+			&r.ID, &r.GroupID, &r.Branch, &r.RoleTag, &r.CommitSHA, &r.Command, &r.FinalCommand, &r.WorkDir,
+			&r.HardwareLabel, &r.ExitCode, &succ, &r.OOMDowngrades, &r.RuntimeSec,
+			&intact, &r.FrozenSHA256, &metricsJSON, &artsJSON,
+			&r.StdoutTail, &r.StderrTail, &r.ReviewStatus, &r.ReviewNote, &r.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.Success = succ == 1
+		r.FrozenIntact = intact == 1
+		r.Metrics = map[string]float64{}
+		_ = json.Unmarshal([]byte(metricsJSON), &r.Metrics)
+		r.Artifacts = []string{}
+		_ = json.Unmarshal([]byte(artsJSON), &r.Artifacts)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpdateExperimentRunReview(ctx context.Context, groupID, branch, status, note string) error {
+	if status != "approved" && status != "vetoed" && status != "pending" {
+		status = "vetoed"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE dsbot_experiment_runs
+		SET review_status = ?, review_note = ?
+		WHERE group_id = ? AND (branch = ? OR id = ?)
+	`, status, strings.TrimSpace(note), groupID, strings.TrimSpace(branch), strings.TrimSpace(branch))
+	return err
+}
+
+func (s *Store) UpsertVerifiedCitation(ctx context.Context, c VerifiedCitation) error {
+	if c.ID == "" {
+		c.ID = newID("cit")
+	}
+	if c.CreatedAt == "" {
+		c.CreatedAt = nowISO()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO dsbot_verified_citations (
+			id, group_id, cite_key, doc_key, title, authors, year, venue, doi, arxiv_id, bibtex, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(group_id, cite_key) DO UPDATE SET
+			doc_key = excluded.doc_key,
+			title = excluded.title,
+			authors = excluded.authors,
+			year = excluded.year,
+			venue = excluded.venue,
+			doi = excluded.doi,
+			arxiv_id = excluded.arxiv_id,
+			bibtex = excluded.bibtex
+	`, c.ID, c.GroupID, strings.TrimSpace(c.CiteKey), strings.TrimSpace(c.DocKey), strings.TrimSpace(c.Title),
+		strings.TrimSpace(c.Authors), c.Year, strings.TrimSpace(c.Venue), strings.TrimSpace(c.DOI),
+		strings.TrimSpace(c.ArxivID), strings.TrimSpace(c.BibTeX), c.CreatedAt)
+	return err
+}
+
+func (s *Store) ListVerifiedCitations(ctx context.Context, groupID string) ([]VerifiedCitation, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, group_id, cite_key, doc_key, title, authors, year, venue, doi, arxiv_id, bibtex, created_at
+		FROM dsbot_verified_citations
+		WHERE group_id = ?
+		ORDER BY created_at ASC
+	`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]VerifiedCitation, 0)
+	for rows.Next() {
+		var c VerifiedCitation
+		if err := rows.Scan(&c.ID, &c.GroupID, &c.CiteKey, &c.DocKey, &c.Title, &c.Authors, &c.Year, &c.Venue, &c.DOI, &c.ArxivID, &c.BibTeX, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListChatPreviews returns the latest message summary keyed by "bot:<id>" / "group:<id>"
+// in a single query so the frontend roster avoids N+1 message fetches on mount.
+func (s *Store) ListChatPreviews(ctx context.Context) map[string]string {
+	out := map[string]string{}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.chat_kind, m.chat_id, m.content
+		FROM dsbot_messages m
+		INNER JOIN (
+			SELECT chat_kind, chat_id, MAX(seq) AS max_seq
+			FROM dsbot_messages
+			WHERE chat_kind IN ('bot', 'group') AND TRIM(content) != ''
+			GROUP BY chat_kind, chat_id
+		) latest
+		ON m.chat_kind = latest.chat_kind AND m.chat_id = latest.chat_id AND m.seq = latest.max_seq
+	`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ck, cid, content string
+		if rows.Scan(&ck, &cid, &content) != nil {
+			continue
+		}
+		text := strings.Join(strings.Fields(strings.TrimSpace(content)), " ")
+		runes := []rune(text)
+		if len(runes) > 80 {
+			text = string(runes[:80]) + "…"
+		}
+		out[ck+":"+cid] = text
+	}
+	return out
 }
 
 func (s *Store) DeleteGroup(ctx context.Context, groupID string) error {
@@ -1059,7 +1286,7 @@ func (s *Store) DeleteSchedule(ctx context.Context, id string) error {
 }
 
 func (s *Store) ListSecrets(ctx context.Context) ([]SecretEntry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, masked, delivery, created_at, updated_at FROM dsbot_secrets ORDER BY name ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, masked, delivery, created_at, updated_at FROM dsbot_secrets WHERE name NOT LIKE 'COMPUTE_NODE_%' ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,12 @@ export interface ParsedSelectOption {
   disabled: boolean;
   title?: string;
   group?: string;
+  modelId?: string;
+  modelName?: string;
+  modelContext?: string;
+  modelProvider?: string;
+  modelBadge?: string;
+  keywords?: string;
 }
 
 export interface ParsedSelectGroup {
@@ -72,6 +78,16 @@ function collectInto(
         (typeof el.props.label === 'string' ? el.props.label : '');
       const rawValue = el.props.value;
       const value = rawValue !== undefined && rawValue !== null ? String(rawValue) : label;
+      const readData = (key: string): string | undefined => {
+        const raw = el.props[key];
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+      };
+      const modelId = readData('data-rx-model-id');
+      const modelName = readData('data-rx-model-name');
+      const modelContext = readData('data-rx-model-context');
+      const modelProvider = readData('data-rx-model-provider');
+      const modelBadge = readData('data-rx-model-badge');
+      const keywords = readData('data-rx-model-keywords');
       const option: ParsedSelectOption = {
         kind: 'option',
         index: flatOptions.length,
@@ -80,6 +96,11 @@ function collectInto(
         disabled: Boolean(el.props.disabled) || Boolean(groupContext?.disabled),
         title: typeof el.props.title === 'string' ? el.props.title : undefined,
         group: groupContext?.label,
+        ...(modelId || modelName ? { modelId, modelName } : {}),
+        ...(modelContext ? { modelContext } : {}),
+        ...(modelProvider ? { modelProvider } : {}),
+        ...(modelBadge ? { modelBadge } : {}),
+        ...(keywords ? { keywords } : {}),
       };
       flatOptions.push(option);
       if (groupContext) {
@@ -139,17 +160,18 @@ export function findTypeaheadOptionIndex(
   if (!needle || !options.length) return -1;
   const len = options.length;
   const offset = startAfterIndex >= 0 ? startAfterIndex + 1 : 0;
+  const searchText = (opt: ParsedSelectOption) => `${opt.label} ${opt.modelName ?? ''} ${opt.keywords ?? ''} ${opt.modelId ?? ''}`.toLowerCase();
   for (let step = 0; step < len; step += 1) {
     const idx = (offset + step) % len;
     const opt = options[idx];
-    if (opt && !opt.disabled && opt.label.toLowerCase().startsWith(needle)) {
+    if (opt && !opt.disabled && searchText(opt).startsWith(needle)) {
       return idx;
     }
   }
   for (let step = 0; step < len; step += 1) {
     const idx = (offset + step) % len;
     const opt = options[idx];
-    if (opt && !opt.disabled && opt.label.toLowerCase().includes(needle)) {
+    if (opt && !opt.disabled && searchText(opt).includes(needle)) {
       return idx;
     }
   }

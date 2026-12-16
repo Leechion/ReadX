@@ -8,6 +8,7 @@ import {
 } from '../../../../lib/researchIdeas';
 import type { IdeaStatus } from '../../../../api/client';
 import { Icon } from '../../../ui/Icon';
+import { RxSelect } from '../../../ui/Primitives';
 import { useIdeaCanvasView } from '../ideaCanvasContext';
 import {
   DETAIL_CARD_HEIGHT,
@@ -70,7 +71,7 @@ export const IdeaDetailNode = memo(function IdeaDetailNode({
         className={`${DRAG_HANDLE_CLASS} relative flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface-sunk/60 px-3.5 py-2 cursor-grab active:cursor-grabbing`}
       >
         <div className="flex min-w-0 items-center gap-2">
-          <select
+          <RxSelect
             aria-label="更新想法状态"
             className="nodrag rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink outline-none focus:border-accent"
             value={idea.status}
@@ -81,7 +82,7 @@ export const IdeaDetailNode = memo(function IdeaDetailNode({
                 {IDEA_STATUS_META[status].label}
               </option>
             ))}
-          </select>
+          </RxSelect>
           <span className="truncate text-[11px] text-ink-faint">拖拽顶栏移动</span>
         </div>
         <div className="nodrag flex shrink-0 items-center gap-1">

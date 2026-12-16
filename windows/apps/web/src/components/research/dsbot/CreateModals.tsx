@@ -11,6 +11,8 @@ import { PICKER_SHAPES } from './characters';
 import { CHARACTER_COLORS, paintCss } from './tokens';
 import { api } from '../../../api/client';
 import { RxSelect } from '../../ui/Primitives';
+import { ModelSelect } from '../../ui/ModelSelect';
+import { resolveModel, resolveProviderModel } from '../../../modelCatalog';
 import { LabTactileButton } from './leibox/LabLeiBoxKit';
 
 export function CharacterLookGrid({
@@ -159,25 +161,44 @@ export function CreateBotModal({
 
             <label className="bt-field">
               <span className="bt-field-label">模型</span>
-              <RxSelect className="bt-input" value={modelRef} onChange={(e) => setModelRef(e.target.value)}>
-                <option value="">跟随团队 / ReadX 默认模型</option>
-                {snapshot.providers.flatMap((p) =>
-                  (p.models ?? []).map((m) => (
-                    <option key={`${p.id}/${m.id}`} value={`${p.id}/${m.id}`}>
-                      {m.name || m.id} ({p.name})
-                    </option>
-                  )),
-                )}
-                {snapshot.localAgents
-                  .filter((a) => a.available)
-                  .flatMap((a) =>
-                    (a.models ?? []).map((m) => (
-                      <option key={m} value={m}>
-                        {m} ({a.name})
-                      </option>
-                    )),
-                  )}
-              </RxSelect>
+              <ModelSelect
+                className="bt-input"
+                value={modelRef}
+                onChange={(e) => setModelRef(e.target.value)}
+                emptyLabel="跟随团队 / ReadX 默认模型"
+                entries={[
+                  ...snapshot.providers.flatMap((p) =>
+                    (p.models ?? []).map((m) => {
+                      const resolved = resolveProviderModel(m);
+                      return {
+                        value: `${p.id}/${m.id}`,
+                        modelId: m.id,
+                        name: resolved.name,
+                        contextLabel: resolved.contextLabel,
+                        badge: resolved.free ? 'FREE' : undefined,
+                        provider: p.name,
+                        keywords: `${m.id} ${p.id}/${m.id}`,
+                      };
+                    }),
+                  ),
+                  ...snapshot.localAgents
+                    .filter((a) => a.available)
+                    .flatMap((a) =>
+                      (a.models ?? []).map((m) => {
+                        const resolved = resolveModel(m, null);
+                        return {
+                          value: m,
+                          modelId: m,
+                          name: resolved.name,
+                          contextLabel: resolved.contextLabel,
+                          badge: resolved.free ? 'FREE' : undefined,
+                          provider: a.name,
+                          keywords: m,
+                        };
+                      }),
+                    ),
+                ]}
+              />
             </label>
 
             <div className="bt-field">

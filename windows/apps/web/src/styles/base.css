@@ -170,3 +170,20 @@
   border-color: var(--color-line-strong);
   opacity: 1;
 }
+
+
+/* 模型品牌图标（DeepSeek / MiniMax / Qwen / GLM / Hunyuan 等） */
+.model-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.model-brand-icon.model-brand-fallback {
+  border-radius: 6px;
+  background: var(--color-surface-sunk);
+  color: var(--color-ink-soft);
+  font-weight: 700;
+  line-height: 1;
+}

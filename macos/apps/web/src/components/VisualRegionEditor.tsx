@@ -3,6 +3,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { api, type LeeVisualBlock } from '../api/client';
 import type { PaperVisual, ReadingKind, VisualBounds, VisualSelection } from '../hooks/usePaperVisuals';
 import { AppDialog } from './AppDialog';
+import { RxSelect } from './ui/Primitives';
 
 const STEPS: { value: ReadingKind; label: string }[] = [{ value: 'motivation', label: '实验动机' }, { value: 'method', label: '方法公式' }, { value: 'experiment', label: '实验配置' }, { value: 'results', label: '结果分析' }, { value: 'reproduction', label: '代码复现' }];
 function clamp(bounds: VisualBounds): VisualBounds {
@@ -95,11 +96,11 @@ export function VisualRegionEditor({ documentKey, document, visual, activeStep, 
           return <div key={`${block.index}-${block.kind}`} className="visual-region-ocr" style={{ left: `${x * 100}%`, top: `${y * 100}%`, width: `${width * 100}%`, height: `${height * 100}%` }}><span>OCR {block.kind === 'table' ? '表格' : '图片'}</span></div>;
         })}
       </div>}
-    </div><aside className="visual-region-controls"><label>原 PDF 页码<select value={pageNumber} disabled={busy || !!visual} onChange={(e) => setPageNumber(Number(e.target.value))}>{Array.from({ length: document.numPages }, (_, i) => <option key={i + 1} value={i + 1}>Page {i + 1}</option>)}</select></label>
+    </div><aside className="visual-region-controls"><label>原 PDF 页码<RxSelect value={pageNumber} disabled={busy || !!visual} onChange={(e) => setPageNumber(Number(e.target.value))}>{Array.from({ length: document.numPages }, (_, i) => <option key={i + 1} value={i + 1}>Page {i + 1}</option>)}</RxSelect></label>
       <p className="visual-region-ocr-status" role="status">{ocrLoading ? '正在读取该页 OCR 图表框…' : ocrBlocks.length ? `OCR 识别到 ${ocrBlocks.length} 个结构框。蓝色虚线为 OCR 框，绿色实线为当前图表选区。` : '该页 OCR 未返回表格或图片结构框；可结合原页调整图表选区。'}</p>
-      <label>图表类型<select value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as 'figure' | 'table')}><option value="figure">插图</option><option value="table">表格</option></select></label>
+      <label>图表类型<RxSelect value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as 'figure' | 'table')}><option value="figure">插图</option><option value="table">表格</option></RxSelect></label>
       <label>{visual ? '原图注' : '标题（可选）'}<textarea value={caption} readOnly={!!visual} disabled={busy} onChange={(e) => setCaption(e.target.value)} rows={4} maxLength={3900} placeholder="图注" /></label>
-      <label>所属精读步骤<select value={step} disabled={busy} onChange={(e) => setStep(e.target.value as ReadingKind)}>{STEPS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}</select></label>
+      <label>所属精读步骤<RxSelect value={step} disabled={busy} onChange={(e) => setStep(e.target.value as ReadingKind)}>{STEPS.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}</RxSelect></label>
       <fieldset disabled={busy || loading}><legend>微调边界（页面百分比）</legend>{([['x', '左边距'], ['y', '顶边距'], ['width', '宽度'], ['height', '高度']] as const).map(([key, label]) => <label key={key}>{label}<input type="number" min={key === 'width' || key === 'height' ? 1 : 0} max={100} step={0.1} value={Math.round(bounds[key] * 1000) / 10} onChange={(e) => { if (e.target.value !== '') setBounds((b) => clamp({ ...b, [key]: Number(e.target.value) / 100 })); }} />%</label>)}</fieldset>
       {error && <p role="alert" className="text-bad">{error}</p>}
     </aside></div><footer><button className="precision-button" disabled={busy} onClick={onClose}>取消</button><button className="precision-button primary" disabled={busy || loading || !preview} onClick={() => void save()}>{busy ? '保存高清选区…' : '保存选区'}</button></footer>

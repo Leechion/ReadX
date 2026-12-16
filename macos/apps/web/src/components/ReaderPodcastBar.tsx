@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type PodcastSegment } from '../api/client';
+import { RxSelect } from './ui/Primitives';
 
 export function ReaderPodcastBar({
   documentKey,
@@ -165,7 +166,7 @@ export function ReaderPodcastBar({
           >
             ⏭
           </button>
-          <select
+          <RxSelect
             value={rate}
             aria-label="朗读倍速"
             onChange={(event) => {
@@ -178,7 +179,7 @@ export function ReaderPodcastBar({
             <option value={1}>1.0x</option>
             <option value={1.25}>1.25x</option>
             <option value={1.5}>1.5x</option>
-          </select>
+          </RxSelect>
           <button
             type="button"
             onClick={() => {

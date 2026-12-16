@@ -4,6 +4,9 @@ import { api, type AISettings, type CodexModel, type OCRSettings, type WorkflowA
 import type { InterfaceDensity, ReadingFont, SkinChoice, ThemeChoice } from '../hooks/useTheme';
 import { reasoningOptionsForSelection } from './AIModelControls';
 import { ProviderLogo } from './providerLogos';
+import { ModelBrandIcon } from './ModelBrandIcon';
+import { ModelInput } from './ui/ModelInput';
+import { groupModelsByProvider, normalizeReasoningLevels, resolveModel, resolveModelReasoning, type ModelCatalogEntry } from '../modelCatalog';
 import { AppDialog } from './AppDialog';
 import { ProcessingPolicySettings } from './ProcessingPolicySettings';
 import { SyncSettingsPane } from './SyncSettingsDialog';
@@ -20,7 +23,7 @@ import { PENDANT_MASCOTS, usePendantMascot, type PendantMascotId } from './slack
 interface ProviderPreset {
   id: string;
   name: string;
-  kind: 'openai' | 'anthropic' | 'codex' | 'claude' | 'kimi' | 'workbuddy';
+  kind: 'openai' | 'anthropic' | 'codex' | 'claude' | 'kimi' | 'workbuddy' | 'magpie';
   baseURL?: string;
   model?: string;
   local?: boolean;
@@ -52,6 +55,7 @@ const PRESETS: ProviderPreset[] = [
   { id: 'openrouter', name: 'OpenRouter', kind: 'openai', baseURL: 'https://openrouter.ai/api/v1' },
   { id: 'ollama', name: '本机 Ollama', kind: 'openai', baseURL: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b', local: true },
   { id: 'lmstudio', name: '本机 LM Studio', kind: 'openai', baseURL: 'http://127.0.0.1:1234/v1', local: true },
+  { id: 'magpie', name: 'Magpie 本机网关', kind: 'magpie', baseURL: 'http://127.0.0.1:3425/v1', model: 'workbuddy/deepseek-v4.1-flash', local: true },
   { id: 'codex', name: 'Codex Desktop / CLI', kind: 'codex', logo: 'openai' },
     { id: 'workbuddy', name: 'WorkBuddy 国内版', kind: 'workbuddy', logo: 'workbuddy' },
   { id: 'claude-cli', name: 'Claude Code CLI', kind: 'claude', logo: 'claude' },
@@ -100,9 +104,10 @@ function workflowChannelLabel(wf: WorkflowAISettingInput): string {
       : wf.provider === 'codex' ? 'Codex'
         : wf.provider === 'kimi' ? 'Kimi Code'
           : wf.provider === 'workbuddy' ? 'WorkBuddy'
+            : wf.provider === 'magpie' ? 'Magpie'
             : (preset?.name ?? (wf.baseURL ? (() => { try { return new URL(wf.baseURL).host; } catch { return wf.baseURL; } })() : wf.provider));
   const parts = [baseName];
-  if (wf.model) parts.push(wf.model);
+  if (wf.model) parts.push(resolveModel(wf.model, null).name);
   if (wf.reasoningEffort) parts.push(capEffort(wf.reasoningEffort));
   return parts.join(' · ');
 }
@@ -183,6 +188,7 @@ export function AISettingsDialog({
   const [reasoningEffort, setReasoningEffort] = useState('');
   const [translationPreparation, setTranslationPreparation] = useState<'off' | 'artifacts_only' | 'terms' | 'terms+style' | 'editorial'>('off');
   const [workflows, setWorkflows] = useState<Record<WorkflowKind, WorkflowAISettingInput>>(defaultWorkflows);
+  const [workflowCatalogs, setWorkflowCatalogs] = useState<Partial<Record<WorkflowKind, ModelCatalogEntry[]>>>({});
   const [editingWorkflow, setEditingWorkflow] = useState<WorkflowKind | null>(null);
   const [catalog, setCatalog] = useState<CodexModel[]>([]);
   const [key, setKey] = useState('');
@@ -191,6 +197,7 @@ export function AISettingsDialog({
   const [notice, setNotice] = useState('');
   const [test, setTest] = useState<{ state: TestState; detail: string; latencyMs?: number }>({ state: 'idle', detail: '' });
   const [models, setModels] = useState<string[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogEntry[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelError, setModelError] = useState('');
   const [modelOpen, setModelOpen] = useState(false);
@@ -218,9 +225,16 @@ export function AISettingsDialog({
       return () => window.clearTimeout(timer);
     }
   }, [tab, focusSection]);
-  const filteredModels = modelQuery.trim()
-    ? models.filter((item) => item.toLowerCase().includes(modelQuery.trim().toLowerCase()))
-    : models;
+  const resolvedModels = models.map((item) => resolveModel(item, modelCatalog));
+  const resolvedGroups = groupModelsByProvider(resolvedModels);
+  const groupedModels = resolvedGroups.some((group) => group.label);
+  const modelSearch = modelQuery.trim().toLowerCase();
+  const filteredModels = modelSearch
+    ? resolvedModels.filter((item) => item.id.toLowerCase().includes(modelSearch) || item.name.toLowerCase().includes(modelSearch) || (item.group ?? '').toLowerCase().includes(modelSearch))
+    : resolvedModels;
+  const filteredGroups = groupModelsByProvider(filteredModels);
+  const selectedResolved = model.trim() ? resolveModel(model, modelCatalog) : undefined;
+  const groupTotal = (label: string) => resolvedGroups.find((group) => group.label === label)?.items.length ?? 0;
 
   // 点面板外部或按 Esc 收起：自绘下拉必须自己管关闭，否则会一直浮在卡片上。
   useEffect(() => {
@@ -301,15 +315,17 @@ export function AISettingsDialog({
 
   useEffect(() => {
     const sequence = ++modelRequest.current;
-    setModels([]); setCatalog([]); setModelError(''); setModelOpen(false);
+    setModels([]); setCatalog([]); setModelCatalog([]); setModelError(''); setModelOpen(false);
     setLoadingModels(false);
-    if (provider !== 'codex' && !(provider === 'workbuddy' && settings?.workbuddy?.authenticated)) return;
+    if (provider !== 'codex' && provider !== 'magpie' && !(provider === 'workbuddy' && settings?.workbuddy?.authenticated)) return;
     let alive = true;
     setLoadingModels(true);
-    void api.listModels({ provider, baseURL: '' }).then((result) => {
+    void api.listModels({ provider, baseURL: provider === 'magpie' ? baseURL : '' }).then((result) => {
       if (alive && sequence === modelRequest.current) {
         setModels(result.models);
         setCatalog(result.catalog ?? []);
+        setModelCatalog(result.modelCatalog ?? []);
+        if (provider === 'magpie' && !model.trim()) setModel(result.models[0] ?? '');
         if (provider === 'workbuddy' && !settings?.model?.trim()) setModel(result.models[0] ?? '');
       }
     }).catch((cause) => { if (alive && sequence === modelRequest.current) setModelError(cause instanceof Error ? cause.message : String(cause)); })
@@ -318,6 +334,36 @@ export function AISettingsDialog({
   }, [provider, baseURL, settings?.workbuddy?.authenticated, settings?.model]);
   const selectedCodexModel = catalog.find((item) => model ? item.model === model || item.id === model : item.isDefault);
   const selectedCodexEfforts = reasoningOptionsForSelection(catalog, model, selectedCodexModel);
+  const selectedModelReasoning = resolveModelReasoning(
+    selectedResolved,
+    provider === 'codex' || provider === 'magpie' ? undefined : ['low', 'medium', 'high'],
+  );
+  const availableEfforts = provider === 'codex'
+    ? selectedCodexEfforts.map((opt) => opt.reasoningEffort)
+    : selectedModelReasoning.levels;
+  const effortOptions = availableEfforts.map((value) => ({ value, label: capEffort(value) }));
+  const effortOptionsKey = availableEfforts.join('|');
+  const canValidateEffort = provider === 'codex'
+    ? selectedCodexEfforts.length > 0
+    : selectedModelReasoning.known && selectedModelReasoning.levels.length > 0;
+  useEffect(() => {
+    if (!reasoningEffort || !canValidateEffort) return;
+    if (!availableEfforts.includes(reasoningEffort)) setReasoningEffort('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reasoningEffort, canValidateEffort, effortOptionsKey]);
+
+  const selectModelValue = (nextModel: string) => {
+    setModel(nextModel);
+    const resolved = resolveModel(nextModel, modelCatalog);
+    const nextLevels = normalizeReasoningLevels(resolved.reasoningLevels);
+    if (
+      provider === 'codex'
+      || resolved.reasoning === false
+      || (nextLevels.length > 0 && reasoningEffort && !nextLevels.includes(reasoningEffort))
+    ) {
+      setReasoningEffort('');
+    }
+  };
 
   const pick = (preset: ProviderPreset) => {
     setReasoningEffort('');
@@ -442,11 +488,13 @@ export function AISettingsDialog({
       if (sequence !== modelRequest.current) return;
       setModels(result.models);
       setCatalog(result.catalog ?? []);
+      setModelCatalog(result.modelCatalog ?? []);
       if (!result.models.length) setModelError('该地址没有返回任何模型，请确认地址与权限。');
       else if (!model.trim() && provider !== 'codex') setModel(result.models[0] ?? '');
     } catch (cause) {
       if (sequence !== modelRequest.current) return;
       setModels([]);
+      setModelCatalog([]);
       setModelError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (sequence === modelRequest.current) setLoadingModels(false);
@@ -526,7 +574,7 @@ export function AISettingsDialog({
           <h2>设置</h2>
           <span className={`rx-chip${settings?.status.configured ? ' good' : ''}`}>
             <Icon name={settings?.status.configured ? 'check' : 'alert'} size={12} />
-            <span>{settings?.status.configured ? (activeName || model || '已配置') : '待配置'}</span>
+            <span>{settings?.status.configured ? (provider === 'magpie' && model ? resolveModel(model, modelCatalog).name : (activeName || model || '已配置')) : '待配置'}</span>
           </span>
           {tab === 'sync' ? (
             <span className={`rx-chip${syncProvider === 'jianguoyun' ? ' good' : ''}`}>
@@ -641,6 +689,29 @@ export function AISettingsDialog({
                     {workBuddyLoginURL ? <a className="text-[12px] text-accent" href={workBuddyLoginURL} target="_blank" rel="noreferrer">如果登录页未自动打开，点击这里继续</a> : null}
                   </div>
                 </div>
+              ) : provider === 'magpie' ? (
+                <div className="rx-field-row">
+                  <div className="rx-field">
+                    <label htmlFor="rx-ai-base-url">Magpie 网关地址</label>
+                    <input
+                      id="rx-ai-base-url"
+                      value={baseURL}
+                      disabled={busy}
+                      onChange={(event) => setBaseURL(event.target.value)}
+                      placeholder="http://127.0.0.1:3425/v1"
+                    />
+                    <small>本机 Magpie 默认 http://127.0.0.1:3425/v1，无需 API 密钥；模型来自 Magpie 已登录的供应商。</small>
+                  </div>
+                  <div className="rx-field">
+                    <label>Magpie 网关状态</label>
+                    <span className={`rx-chip${settings?.magpie?.available ? ' good' : ''}`}>
+                      {settings?.magpie?.available
+                        ? `运行中${settings.magpie.version ? ` · v${settings.magpie.version}` : ''}${settings.magpie.modelCount ? ` · ${settings.magpie.modelCount} 个模型` : ''}`
+                        : (settings?.magpie?.error || '未检测到运行中的 Magpie 网关')}
+                    </span>
+                    <small>请先启动 Magpie；模型列表由 Magpie 的 /v1/models 实时提供。</small>
+                  </div>
+                </div>
               ) : (
                 <div className="rx-field-row">
                   <div className="rx-field">
@@ -747,26 +818,68 @@ export function AISettingsDialog({
                           className="ai-model-search"
                           value={modelQuery}
                           onChange={(event) => setModelQuery(event.target.value)}
-                          placeholder={`筛选 ${models.length} 个模型`}
+                          placeholder={`筛选 ${models.length} 个模型（名称或代号）`}
                           aria-label="筛选模型名"
                           autoFocus
                         />
                         <div className="ai-model-scroll" role="listbox" aria-label="模型列表">
-                          {filteredModels.map((item) => (
+                          {groupedModels ? filteredGroups.map((group) => (
+                            <div key={group.label || 'ungrouped'} className="ai-model-group">
+                              {group.label ? (
+                                <div className="ai-model-group-head">
+                                  <span>{group.label}</span>
+                                  <span>{group.items.length} / {groupTotal(group.label)}</span>
+                                </div>
+                              ) : null}
+                              {group.items.map((item) => (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={item.id === model}
+                                  className={`ai-model-item${item.id === model ? ' active' : ''}`}
+                                  title={item.id}
+                                  onClick={() => {
+                                    selectModelValue(item.id);
+                                    setModelOpen(false);
+                                    setModelQuery('');
+                                  }}
+                                >
+                                  <span className="ai-model-item-main">
+                                    <ModelBrandIcon modelId={item.id} displayName={item.name} size={18} />
+                                    <span className="ai-model-item-name">{item.name}</span>
+                                    {item.free ? <span className="ai-model-free">FREE</span> : null}
+                                  </span>
+                                  <span className="ai-model-item-meta">
+                                    {item.contextLabel ? <span className="ai-model-context">{item.contextLabel}</span> : null}
+                                    {item.id === model ? <Icon name="check" size={15} /> : null}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )) : filteredModels.map((item) => (
                             <button
-                              key={item}
+                              key={item.id}
                               type="button"
                               role="option"
-                              aria-selected={item === model}
-                              className={`ai-model-item${item === model ? ' active' : ''}`}
+                              aria-selected={item.id === model}
+                              className={`ai-model-item${item.id === model ? ' active' : ''}`}
+                              title={item.id}
                               onClick={() => {
-                                setModel(item);
-                                if (provider === 'codex') setReasoningEffort('');
+                                selectModelValue(item.id);
                                 setModelOpen(false);
                                 setModelQuery('');
                               }}
                             >
-                              {item}
+                              <span className="ai-model-item-main">
+                                <ModelBrandIcon modelId={item.id} displayName={item.name} size={18} />
+                                <span className="ai-model-item-name">{item.name}</span>
+                                {item.free ? <span className="ai-model-free">FREE</span> : null}
+                              </span>
+                              <span className="ai-model-item-meta">
+                                {item.contextLabel ? <span className="ai-model-context">{item.contextLabel}</span> : null}
+                                {item.id === model ? <Icon name="check" size={15} /> : null}
+                              </span>
                             </button>
                           ))}
                           {filteredModels.length === 0 ? <p className="ai-model-empty">没有匹配的模型名</p> : null}
@@ -777,34 +890,55 @@ export function AISettingsDialog({
                   {modelError ? (
                     <small className="text-bad">{modelError}</small>
                   ) : models.length ? (
-                    <small>已获取 {models.length} 个模型，点击列表或输入筛选。</small>
+                    <small>
+                      已获取 {models.length} 个模型，点击列表或输入筛选。
+                      {selectedResolved && selectedResolved.name !== selectedResolved.id ? (
+                        <span className="ai-model-resolved">
+                          {' '}当前：<ModelBrandIcon modelId={selectedResolved.id} displayName={selectedResolved.name} size={14} />
+                          {selectedResolved.name}{selectedResolved.contextLabel ? ` · ${selectedResolved.contextLabel} 上下文` : ''}
+                        </span>
+                      ) : null}
+                    </small>
                   ) : null}
                 </div>
 
                 <div className="rx-field">
                   <label>推理强度</label>
-                  <Segmented<string>
-                    ariaLabel="推理强度"
-                    value={reasoningEffort}
-                    onChange={(next) => {
-                      if (busy) return;
-                      setReasoningEffort((prev) => (prev === next ? '' : next));
-                    }}
-                    options={
-                      provider === 'codex' && selectedCodexEfforts.length > 0
-                        ? selectedCodexEfforts.map((opt) => ({
-                            value: opt.reasoningEffort,
-                            label: capEffort(opt.reasoningEffort),
-                          }))
-                        : [
-                            { value: 'low', label: 'Low' },
-                            { value: 'medium', label: 'Medium' },
-                            { value: 'high', label: 'High' },
-                          ]
-                    }
-                  />
+                  {effortOptions.length > 0 ? (
+                    <Segmented<string>
+                      ariaLabel="推理强度"
+                      value={reasoningEffort}
+                      onChange={(next) => {
+                        if (busy) return;
+                        setReasoningEffort((prev) => (prev === next ? '' : next));
+                      }}
+                      options={effortOptions}
+                    />
+                  ) : (
+                    <span className="ai-model-no-effort">
+                      {provider === 'codex'
+                        ? '当前为 Codex 全局选项，或点击左侧获取模型目录。'
+                        : selectedModelReasoning.known && !selectedModelReasoning.supported
+                          ? '该模型不支持调节推理强度。'
+                          : selectedModelReasoning.known
+                            ? '该模型未返回可选推理档位，保持默认。'
+                            : '读取模型列表后显示该模型支持的推理档位。'}
+                    </span>
+                  )}
                   {provider === 'codex' && !selectedCodexModel ? (
                     <small>当前为 Codex 全局选项，或点击左侧获取目录。</small>
+                  ) : null}
+                  {provider !== 'codex' && selectedModelReasoning.known && selectedModelReasoning.levels.length > 0 ? (
+                    <small>该模型支持的档位：{selectedModelReasoning.levels.map(capEffort).join(' / ')}；再点一次已选项恢复默认。</small>
+                  ) : null}
+                  {provider !== 'codex' && selectedModelReasoning.known && selectedModelReasoning.levels.length === 0 ? (
+                    <small>{selectedModelReasoning.supported ? '该模型未返回可选推理档位，保持默认。' : '该模型不支持调节推理强度。'}</small>
+                  ) : null}
+                  {provider !== 'codex' && !selectedModelReasoning.known && selectedModelReasoning.fallback ? (
+                    <small>该渠道未返回模型档位信息，以下为通用档位。</small>
+                  ) : null}
+                  {provider === 'magpie' && !selectedResolved?.hasMetadata ? (
+                    <small>未读取到该模型的档位信息，保持网关默认。</small>
                   ) : null}
                 </div>
               </div>
@@ -854,9 +988,14 @@ export function AISettingsDialog({
                         const defaultModel = preset?.model ?? '';
                         const optKey = `${ch.provider}|${ch.baseURL.replace(/\/+$/, '')}|${defaultModel}|`;
                         presetValues.add(optKey);
+                        const providerLabel = preset?.name ?? ch.host ?? ch.baseURL;
+                        const resolvedDefault = defaultModel ? resolveModel(defaultModel, null) : undefined;
                         return {
                           key: optKey,
-                          label: `${preset?.name ?? ch.host ?? ch.baseURL}${defaultModel ? ` · ${defaultModel}` : ''}`,
+                          label: `${providerLabel}${resolvedDefault ? ` · ${resolvedDefault.name}` : ''}`,
+                          modelId: defaultModel,
+                          modelName: resolvedDefault?.name,
+                          providerLabel,
                           input: {
                             followGlobal: false,
                             provider: ch.provider,
@@ -867,6 +1006,15 @@ export function AISettingsDialog({
                         };
                       });
                       const isCustomValue = currentKey !== 'follow' && !presetValues.has(currentKey);
+                      const wfChannelMatchesGlobal = (wf.provider || 'openai') === provider
+                        && (wf.baseURL ?? '').replace(/\/+$/, '') === baseURL.replace(/\/+$/, '');
+                      const wfCatalog = wfChannelMatchesGlobal ? modelCatalog : (workflowCatalogs[kind] ?? []);
+                      const wfResolvedModel = wf.model ? resolveModel(wf.model, wfCatalog) : undefined;
+                      const wfReasoning = resolveModelReasoning(
+                        wfResolvedModel,
+                        (wf.provider || 'openai') === 'magpie' ? undefined : ['low', 'medium', 'high'],
+                      );
+                      const wfEffortLevels = wfReasoning.levels;
 
                       const handleSelectWorkflow = (val: string) => {
                         if (val === 'follow') {
@@ -934,7 +1082,9 @@ export function AISettingsDialog({
                                             provider: nextProv,
                                             baseURL: nextProv === 'openai' || nextProv === 'anthropic'
                                               ? (prev[kind].baseURL || baseURL || 'https://api.openai.com/v1')
-                                              : '',
+                                              : nextProv === 'magpie'
+                                                ? (prev[kind].baseURL || 'http://127.0.0.1:3425/v1')
+                                                : '',
                                           },
                                         }));
                                       }}
@@ -945,9 +1095,10 @@ export function AISettingsDialog({
                                       <option value="codex">Codex</option>
                                       <option value="kimi">Kimi Code</option>
                                       <option value="workbuddy">WorkBuddy</option>
+                                      <option value="magpie">Magpie 本机网关</option>
                                     </RxSelect>
                                   </label>
-                                  {(wf.provider === 'openai' || wf.provider === 'anthropic' || !wf.provider) ? (
+                                  {(wf.provider === 'openai' || wf.provider === 'anthropic' || wf.provider === 'magpie' || !wf.provider) ? (
                                     <label>
                                       <span>API 地址</span>
                                       <input
@@ -974,26 +1125,45 @@ export function AISettingsDialog({
                                         }))}
                                       >
                                         <option value="">默认</option>
-                                        <option value="low">Low</option>
-                                        <option value="medium">Medium</option>
-                                        <option value="high">High</option>
+                                        {wfEffortLevels.map((level) => (
+                                          <option key={level} value={level}>{capEffort(level)}</option>
+                                        ))}
+                                        {wf.reasoningEffort && !wfEffortLevels.includes(wf.reasoningEffort) ? (
+                                          <option value={wf.reasoningEffort}>{capEffort(wf.reasoningEffort)} · 当前</option>
+                                        ) : null}
                                       </RxSelect>
                                     </label>
                                   )}
                                   <label>
-                                    <span>模型名</span>
-                                    <input
+                                    <span>模型</span>
+                                    <ModelInput
                                       aria-label={`${label}模型名`}
                                       value={wf.model ?? ''}
                                       disabled={busy}
-                                      placeholder={wf.provider === 'claude' || wf.provider === 'codex' || wf.provider === 'kimi' ? '留空用 CLI 默认' : '例如 deepseek-chat'}
-                                      onChange={(ev) => setWorkflows((prev) => ({
-                                        ...prev,
-                                        [kind]: { ...prev[kind], followGlobal: false, model: ev.target.value },
-                                      }))}
+                                      provider={wf.provider || 'openai'}
+                                      baseURL={wf.baseURL || ''}
+                                      apiKey={(wf.provider || 'openai') === provider && (wf.baseURL ?? '').replace(/\/+$/, '') === baseURL.replace(/\/+$/, '') ? key : undefined}
+                                      initialModels={(wf.provider || 'openai') === provider && (wf.baseURL ?? '').replace(/\/+$/, '') === baseURL.replace(/\/+$/, '') ? models : undefined}
+                                      initialCatalog={(wf.provider || 'openai') === provider && (wf.baseURL ?? '').replace(/\/+$/, '') === baseURL.replace(/\/+$/, '') ? modelCatalog : undefined}
+                                      placeholder={wf.provider === 'claude' || wf.provider === 'codex' || wf.provider === 'kimi' ? '留空用 CLI 默认' : '选择或填写模型'}
+                                      onCatalogLoaded={(_nextModels, nextCatalog) => setWorkflowCatalogs((prev) => ({ ...prev, [kind]: nextCatalog }))}
+                                      onChange={(next) => {
+                                        const resolvedNext = resolveModel(next, wfCatalog);
+                                        const nextLevels = normalizeReasoningLevels(resolvedNext.reasoningLevels);
+                                        setWorkflows((prev) => {
+                                          const currentEffort = prev[kind].reasoningEffort ?? '';
+                                          const keepEffort = currentEffort
+                                            && resolvedNext.reasoning !== false
+                                            && (nextLevels.length === 0 || nextLevels.includes(currentEffort));
+                                          return {
+                                            ...prev,
+                                            [kind]: { ...prev[kind], followGlobal: false, model: next, reasoningEffort: keepEffort ? currentEffort : '' },
+                                          };
+                                        });
+                                      }}
                                     />
                                   </label>
-                                  {(wf.provider === 'openai' || wf.provider === 'anthropic' || !wf.provider) ? (
+                                  {(wf.provider === 'openai' || wf.provider === 'anthropic' || wf.provider === 'magpie' || !wf.provider) ? (
                                     <label>
                                       <span>推理强度</span>
                                       <RxSelect
@@ -1006,9 +1176,12 @@ export function AISettingsDialog({
                                         }))}
                                       >
                                         <option value="">默认</option>
-                                        <option value="low">Low</option>
-                                        <option value="medium">Medium</option>
-                                        <option value="high">High</option>
+                                        {wfEffortLevels.map((level) => (
+                                          <option key={level} value={level}>{capEffort(level)}</option>
+                                        ))}
+                                        {wf.reasoningEffort && !wfEffortLevels.includes(wf.reasoningEffort) ? (
+                                          <option value={wf.reasoningEffort}>{capEffort(wf.reasoningEffort)} · 当前</option>
+                                        ) : null}
                                       </RxSelect>
                                     </label>
                                   ) : null}
@@ -1030,22 +1203,40 @@ export function AISettingsDialog({
                                 >
                                   <option value="follow">跟随全局</option>
                                   {isCustomValue ? (
-                                    <option value={currentKey}>{workflowChannelLabel(wf)}</option>
+                                    <option
+                                      value={currentKey}
+                                      {...(wf.model ? {
+                                        'data-rx-model-id': wf.model,
+                                        'data-rx-model-name': resolveModel(wf.model, null).name,
+                                      } : {})}
+                                    >
+                                      {workflowChannelLabel(wf)}
+                                    </option>
                                   ) : null}
                                   <optgroup label="本机 CLI / 账号">
-                                    <option value="claude||high">Claude Code · High</option>
-                                    <option value="claude||medium">Claude Code · Medium</option>
-                                    <option value="claude||low">Claude Code · Low</option>
-                                    <option value="codex||high">Codex · High</option>
-                                    <option value="codex||medium">Codex · Medium</option>
-                                    <option value="codex||low">Codex · Low</option>
-                                    <option value="kimi||">Kimi Code</option>
-                                    <option value="workbuddy||">WorkBuddy 国内版</option>
+                                    <option value="claude||high" data-rx-model-id="claude" data-rx-model-name="Claude Code · High">Claude Code · High</option>
+                                    <option value="claude||medium" data-rx-model-id="claude" data-rx-model-name="Claude Code · Medium">Claude Code · Medium</option>
+                                    <option value="claude||low" data-rx-model-id="claude" data-rx-model-name="Claude Code · Low">Claude Code · Low</option>
+                                    <option value="codex||high" data-rx-model-id="codex" data-rx-model-name="Codex · High">Codex · High</option>
+                                    <option value="codex||medium" data-rx-model-id="codex" data-rx-model-name="Codex · Medium">Codex · Medium</option>
+                                    <option value="codex||low" data-rx-model-id="codex" data-rx-model-name="Codex · Low">Codex · Low</option>
+                                    <option value="kimi||" data-rx-model-id="kimi" data-rx-model-name="Kimi Code">Kimi Code</option>
+                                    <option value="workbuddy||" data-rx-model-id="workbuddy" data-rx-model-name="WorkBuddy 国内版">WorkBuddy 国内版</option>
                                   </optgroup>
                                   {savedOptions.length ? (
                                     <optgroup label="已保存连接">
                                       {savedOptions.map((opt) => (
-                                        <option key={opt.key} value={opt.key}>{opt.label}</option>
+                                        <option
+                                          key={opt.key}
+                                          value={opt.key}
+                                          {...(opt.modelId ? {
+                                            'data-rx-model-id': opt.modelId,
+                                            'data-rx-model-name': opt.modelName ?? opt.modelId,
+                                            'data-rx-model-provider': opt.providerLabel,
+                                          } : {})}
+                                        >
+                                          {opt.label}
+                                        </option>
                                       ))}
                                     </optgroup>
                                   ) : null}

@@ -16,7 +16,7 @@ import {
 } from '../../lib/researchWorkbench';
 import { AppDialog } from '../AppDialog';
 import { Icon } from '../ui/Icon';
-import { Button, EmptyState, IconButton, Segmented } from '../ui/Primitives';
+import { Button, EmptyState, IconButton, RxSelect, Segmented } from '../ui/Primitives';
 import { ResearchFocus } from './ResearchFocus';
 
 function DueLabel({ due, day }: { due: string; day: string }) {
@@ -145,7 +145,7 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
               onChange={event => setTitle(event.target.value)}
             />
           </div>
-          <select
+          <RxSelect
             aria-label="新任务优先级"
             className="rx-quick-select"
             value={priority}
@@ -154,7 +154,7 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
             {Object.entries(priorityLabels).map(([value, label]) => (
               <option key={value} value={value}>优先级 · {label}</option>
             ))}
-          </select>
+          </RxSelect>
           <input
             type="date"
             aria-label="新任务截止日期"
@@ -362,9 +362,9 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
             <div className="rw-form-columns">
               <label>
                 优先级
-                <select value={editing.priority} onChange={event => setEditing({ ...editing, priority: event.target.value as Todo['priority'] })}>
+                <RxSelect value={editing.priority} onChange={event => setEditing({ ...editing, priority: event.target.value as Todo['priority'] })}>
                   {Object.entries(priorityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-                </select>
+                </RxSelect>
               </label>
               <label>
                 截止日期

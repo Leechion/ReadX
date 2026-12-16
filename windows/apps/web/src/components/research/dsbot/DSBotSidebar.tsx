@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  DSBot,
-  DSBotActivity,
-  DSChatKind,
-  DSGroup,
-  DSRosterSnapshot,
-  DSSection,
+import {
+  isDSResearchGroup,
+  type DSBot,
+  type DSBotActivity,
+  type DSChatKind,
+  type DSGroup,
+  type DSRosterSnapshot,
+  type DSSection,
 } from '@cbct/shared';
 import { BotMark, RoomCluster, renderBotAvatarSvg } from './CharacterMark';
 import { StatusPicker, type StatusValue } from './status-picker/StatusPicker';
@@ -31,6 +32,7 @@ export type SettingsPageId =
   | 'appearance'
   | 'skills'
   | 'models'
+  | 'compute'
   | 'bots'
   | 'groups'
   | 'schedules'
@@ -175,9 +177,11 @@ export function DSBotSidebar({
     setPickerPopover({ botId, top, left });
   };
 
-  const activityByBot = useMemo<Record<string, DSBotActivity>>(() => {
-    const m: Record<string, DSBotActivity> = {};
-    for (const a of snapshot.activities ?? []) m[a.botId] = a;
+  const activitiesByBot = useMemo<Record<string, DSBotActivity[]>>(() => {
+    const m: Record<string, DSBotActivity[]> = {};
+    for (const a of snapshot.activities ?? []) {
+      (m[a.botId] ??= []).push(a);
+    }
     return m;
   }, [snapshot.activities]);
 
@@ -211,14 +215,34 @@ export function DSBotSidebar({
   const renderGroupRow = (g: DSGroup) => {
     const selected = activeChat.kind === 'group' && activeChat.id === g.id;
     const unread = Boolean(unreadByKey[`group:${g.id}`]);
-    const workingMember = g.members
-      .map((mid) => activityByBot[mid])
-      .filter((a): a is DSBotActivity => Boolean(a))
-      .find((a) => a.roomId === g.id && a.state === 'work');
+    const workingMember = (snapshot.activities ?? []).find(
+      (a) => a.roomId === g.id && a.state === 'work',
+    );
     const preview =
       workingMember && botsById[workingMember.botId]
         ? `${botsById[workingMember.botId]!.name}: ${workingMember.doing || '工作中…'}`
         : previewsByKey[`group:${g.id}`] || g.notice || `${g.members.length} 位成员`;
+    const isRes = isDSResearchGroup(g, botsById);
+    const stageBadge = (() => {
+      if (!isRes) return '';
+      switch (g.pipelineStage) {
+        case 'topic_scoping':
+          return '1/5';
+        case 'literature_survey':
+          return '2/5';
+        case 'experiment_plan':
+        case 'experiment_exec':
+          return '3/5';
+        case 'result_synthesis':
+          return '4/5';
+        case 'manuscript_draft':
+          return '5/5';
+        case 'completed':
+          return '✓';
+        default:
+          return '1/5';
+      }
+    })();
 
     return (
       <button
@@ -238,6 +262,7 @@ export function DSBotSidebar({
           <span className="bt-row-body">
             <span className="bt-row-name">
               <span className="bt-row-title">{g.name}</span>
+              {stageBadge && <span className="dsb-stage-mini-badge">{stageBadge}</span>}
               {workingMember && <LabThinkingOrb state="working" size={20} />}
               {g.pinned && <span className="bt-pin-dot" title="已置顶" />}
             </span>
@@ -252,12 +277,19 @@ export function DSBotSidebar({
   const renderBotRow = (b: DSBot) => {
     const selected = activeChat.kind === 'bot' && activeChat.id === b.id;
     const unread = Boolean(unreadByKey[`bot:${b.id}`]);
-    const act = activityByBot[b.id];
-    const markState = act?.state === 'work' ? 'work' : act?.state === 'ask' ? 'alert' : 'idle';
+    const botActs = activitiesByBot[b.id] ?? [];
+    const dmWorking = botActs.find(
+      (a) => a.state === 'work' && (a.chatKind === 'bot' || (!a.roomId && !a.workId)),
+    );
+    const anyWorking = dmWorking ?? botActs.find((a) => a.state === 'work');
+    const anyAsk = botActs.find((a) => a.state === 'ask');
+    const markState = anyWorking ? 'work' : anyAsk ? 'alert' : 'idle';
     const preview =
-      act?.state === 'work'
-        ? act.doing || '工作中…'
-        : previewsByKey[`bot:${b.id}`] || b.instructions || b.role || '待命';
+      dmWorking
+        ? dmWorking.doing || '工作中…'
+        : anyWorking
+          ? `后台工单：${anyWorking.doing || '执行中…'}`
+          : previewsByKey[`bot:${b.id}`] || b.instructions || b.role || '待命';
 
     const statusVal: StatusValue = resolveBotStatus(b);
     const statusMeta = BOT_STATUS_META[statusVal];
@@ -283,7 +315,19 @@ export function DSBotSidebar({
               <span className="bt-row-name">
                 <span className="bt-row-title">{b.name}</span>
                 {markState === 'work' && <LabThinkingOrb state="working" size={20} />}
-                {b.role ? <span className="bt-tag">{b.role}</span> : null}
+                {b.id === 'runner' ? (
+                  <span className="dsb-zero-tok-badge" title="强制零 Token 本地命令执行器">0-TOK</span>
+                ) : b.role ? (
+                  <span className="bt-tag">{b.role}</span>
+                ) : null}
+                {b.id === 'critic' && snapshot.heterogeneousCheck?.sameFamily && (
+                  <span
+                    className="dsb-het-dot"
+                    title={snapshot.heterogeneousCheck.warningMessage}
+                  >
+                    ⚠
+                  </span>
+                )}
                 {b.pinned && !b.isMain ? <span className="bt-pin-dot" title="已置顶" /> : null}
               </span>
               <span className="bt-row-preview">{preview}</span>
@@ -334,7 +378,12 @@ export function DSBotSidebar({
                     onClick={() => onSelectChat('bot', mainBot.id)}
                     title={`${mainBot.name} (${mainMeta.label})`}
                   >
-                    <BotMark bot={mainBot} size={42} main state={activityByBot[mainBot.id]?.state === 'work' ? 'work' : 'idle'} />
+                    <BotMark
+                      bot={mainBot}
+                      size={42}
+                      main
+                      state={(activitiesByBot[mainBot.id] ?? []).some((a) => a.state === 'work') ? 'work' : 'idle'}
+                    />
                   </button>
                   <button
                     type="button"
@@ -408,7 +457,7 @@ export function DSBotSidebar({
                         onOpenCreateGroup();
                       }}
                     >
-                      <span>拉个群聊</span>
+                      <span>新建课题群（锁定课题·算力·路径）</span>
                     </button>
                     <div className="bt-menu-sep" />
                     <button
@@ -448,7 +497,7 @@ export function DSBotSidebar({
           return (
             <div className="bt-tile-wrap dsb-tile-anchor">
               <LabBorderBeam
-                active={activityByBot[mainBot.id]?.state === 'work'}
+                active={(activitiesByBot[mainBot.id] ?? []).some((a) => a.state === 'work')}
                 size="sm"
                 colorVariant="forest"
                 borderRadius={16}
@@ -468,7 +517,7 @@ export function DSBotSidebar({
                     size={58}
                     main
                     pokeable
-                    state={activityByBot[mainBot.id]?.state === 'work' ? 'work' : 'idle'}
+                    state={(activitiesByBot[mainBot.id] ?? []).some((a) => a.state === 'work') ? 'work' : 'idle'}
                   />
                   <span className="bt-tile-name">{mainBot.name}</span>
                   <span className="bt-chip">{mainBot.role || '总管'}</span>

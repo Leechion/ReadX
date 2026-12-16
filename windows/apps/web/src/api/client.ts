@@ -1,19 +1,19 @@
 import type {
   ApiFailure,
-  AutoResearchBackendInfo,
   AutoResearchHardwareProfile,
   BootstrapInfo,
-  BotConfigState,
-  BotEnvelope,
-  BotMemoryBundle,
-  BotRole,
-  BotRouteConfig,
-  BranchCodeDiff,
-  BranchPatchInput,
-  CreateLabProjectInput,
   DSBot,
+  DSBranchCodeDiff,
   DSChatKind,
+  DSComputeNode,
+  DSComputeNodeSaveInput,
+  DSExperimentAggregation,
+  DSExperimentRun,
   DSGroup,
+  DSGroupPreflightRequest,
+  DSGroupPreflightResult,
+  DSPathMode,
+  DSManuscriptBundle,
   DSMemoryEntry,
   DSMemorySnapshot,
   DSMessage,
@@ -26,14 +26,7 @@ import type {
   DSSSEEvent,
   DSTeamPrefs,
   DSUsageSummary,
-  IntakeSubmission,
-  LabBranch,
-  LabCoordinationActionInput,
-  LabEvent,
-  LabProject,
-  LabProjectDetail,
-  LabRun,
-  LabStageMeta,
+  DSWorktreeBranch,
   DocumentDetail,
   DocumentsResponse,
   LatexEngine,
@@ -1253,6 +1246,7 @@ export interface AISettings {
   cli: Record<string, boolean>;
   codex?: { available: boolean; authenticated: boolean; source: string; message: string };
   workbuddy?: { authenticated: boolean; nickname?: string; expiresAt?: number; login?: { state?: string; url?: string; pending: boolean; error?: string } };
+  magpie?: { available: boolean; baseURL: string; version?: string; modelCount?: number; error?: string };
 }
 export interface CodexModel {
   id: string;
@@ -1698,7 +1692,7 @@ export const api = {
     }),
   /** 读取当前地址可用的模型列表：Key 可传刚输入的（未保存也能先看），否则用该地址已保存的。 */
   listModels: (body: { provider: string; baseURL: string; apiKey?: string; refresh?: boolean }) =>
-    request<{ models: string[]; catalog?: CodexModel[]; source?: string; notice?: string }>('/v1/ai/models', { method: 'POST', body }),
+    request<{ models: string[]; catalog?: CodexModel[]; modelCatalog?: import('../modelCatalog').ModelCatalogEntry[]; source?: string; notice?: string }>('/v1/ai/models', { method: 'POST', body }),
   workbuddyLogin: () => request<{ state: string; url: string; pending: boolean }>('/v1/ai/workbuddy/login', { method: 'POST', body: {} }),
   workbuddyLoginStatus: (signal?: AbortSignal) => request<NonNullable<AISettings['workbuddy']>>('/v1/ai/workbuddy/login', { signal }),
   workbuddyLogout: () => request<{ authenticated: boolean }>('/v1/ai/workbuddy/login', { method: 'DELETE' }),
@@ -2479,154 +2473,10 @@ export const api = {
   deleteHarnessSession: (sessionId: string) =>
     request<{ deleted: boolean; sessionId: string }>(`/v1/ai/harness/session?sessionId=${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
 
-  /** ReadX 6-Bot 科研协同工作台（AutoResearch Lab OS）API */
+  /** 本机硬件算力探测（CUDA / MPS / CPU） */
   labHardware: (signal?: AbortSignal) =>
-    request<{ hardware: AutoResearchHardwareProfile; stageMeta: LabStageMeta[] }>('/v1/autoresearch/hardware', { signal }),
-  labBackends: (signal?: AbortSignal) =>
-    request<{ backends: AutoResearchBackendInfo[] }>('/v1/autoresearch/backends', { signal }),
-  labBotsConfig: (signal?: AbortSignal) =>
-    request<BotConfigState>('/v1/autoresearch/bots/config', { signal }),
-  labSaveBotsConfig: (routes: Record<string, BotRouteConfig>, projectId?: string) =>
-    request<BotConfigState>('/v1/autoresearch/bots/config', { method: 'PUT', body: { routes, projectId } }),
-  labBotMemory: (role: BotRole, signal?: AbortSignal) =>
-    request<BotMemoryBundle>(`/v1/autoresearch/bots/${encodeURIComponent(role)}/memory`, { signal }),
-  labSaveBotMemory: (role: BotRole, markdown: string) =>
-    request<BotMemoryBundle>(`/v1/autoresearch/bots/${encodeURIComponent(role)}/memory`, { method: 'PUT', body: { markdown } }),
-  labUpdateBotMemoryEntry: (entryId: string, body: { enabled?: boolean; delete?: boolean }) =>
-    request<{ ok: boolean; deleted?: boolean; enabled?: boolean; entryId?: string }>(
-      `/v1/autoresearch/bots/memories/${encodeURIComponent(entryId)}`,
-      { method: 'PATCH', body },
-    ),
-  labControl: (id: string, action: 'start' | 'pause' | 'resume' | 'cancel') =>
-    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/control`, {
-      method: 'POST',
-      body: { action },
-    }),
-  labSubmitIntake: (id: string, body: IntakeSubmission) =>
-    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/intake`, { method: 'POST', body }),
-  labConfirmIntake: (id: string) =>
-    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/intake/confirm`, { method: 'POST', body: {} }),
-  labUpdateBranch: (id: string, branchId: string, patch: BranchPatchInput) =>
-    request<{ branch: LabBranch }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}`, { method: 'PATCH', body: patch }),
-  labDeleteBranch: (id: string, branchId: string) =>
-    request<{ ok: boolean }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}`, { method: 'DELETE' }),
-  labProjects: (signal?: AbortSignal) =>
-    request<{ projects: LabProject[]; stageMeta: LabStageMeta[] }>('/v1/autoresearch/projects', { signal }),
-  labCreateProject: (body: CreateLabProjectInput) =>
-    request<{ project: LabProject }>('/v1/autoresearch/projects', { method: 'POST', body }),
-  labProjectDetail: (id: string, signal?: AbortSignal) =>
-    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}`, { signal }),
-  labDeleteProject: (id: string) =>
-    request<{ ok: boolean }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  labBranches: (id: string, signal?: AbortSignal) =>
-    request<{ branches: LabBranch[] }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches`, { signal }),
-  labBranchAction: (id: string, branchId: string, action: 'prune' | 'stop' | 'resume') =>
-    request<{ branch: LabBranch }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/branches/${encodeURIComponent(branchId)}/action`, { method: 'POST', body: { action } }),
-  labLedger: (id: string, signal?: AbortSignal) =>
-    request<{ runs: LabRun[]; latexTable: string; markdownTable: string }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/ledger`, { signal }),
-  labExportLatex: (id: string) =>
-    request<{ latexProjectId: string; latexTable: string }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/ledger/export-latex`, { method: 'POST', body: {} }),
-  labMessages: (id: string, signal?: AbortSignal) =>
-    request<{ messages: BotEnvelope[] }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/messages`, { signal }),
-  labMention: (id: string, text: string, target?: BotRole, scope?: string) =>
-    request<{ message: BotEnvelope; reply: BotEnvelope }>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/mention`, { method: 'POST', body: { text, target, scope } }),
-  labCoordination: (id: string, body: LabCoordinationActionInput) =>
-    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/coordination`, { method: 'POST', body }),
-  labApprove: (
-    id: string,
-    approvalId: string,
-    body: { decision: 'approve' | 'reject'; approvedBranchIds?: string[]; note?: string },
-  ) =>
-    request<LabProjectDetail>(`/v1/autoresearch/projects/${encodeURIComponent(id)}/approvals/${encodeURIComponent(approvalId)}`, { method: 'POST', body }),
-  labDiff: (id: string, branchId?: string, file?: string, signal?: AbortSignal) => {
-    const params = new URLSearchParams();
-    if (branchId) params.set('branchId', branchId);
-    if (file) params.set('file', file);
-    const query = params.toString();
-    return request<BranchCodeDiff>(
-      `/v1/autoresearch/projects/${encodeURIComponent(id)}/diff${query ? `?${query}` : ''}`,
-      { signal },
-    );
-  },
-  labArtifactBlob: async (id: string, path: string, signal?: AbortSignal): Promise<Blob> => {
-    const response = await authenticatedFetch(`/v1/autoresearch/projects/${encodeURIComponent(id)}/artifact?path=${encodeURIComponent(path)}`, { signal });
-    return response.blob();
-  },
-  labSubscribe: async (
-    id: string,
-    onEvent: (ev: LabEvent) => void,
-    signal: AbortSignal,
-    cursor?: { after?: number; boot?: string },
-  ): Promise<void> => {
-    const { apiBase, token } = bootstrap();
-    const headers = new Headers({ Accept: 'text/event-stream' });
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-    const params = new URLSearchParams();
-    if (cursor && typeof cursor.after === 'number' && cursor.after >= 0) {
-      params.set('after', String(cursor.after));
-    }
-    if (cursor?.boot) {
-      params.set('boot', cursor.boot);
-    }
-    const qs = params.toString();
-    let response: Response;
-    try {
-      response = await processingFetch(`${apiBase}/v1/autoresearch/projects/${encodeURIComponent(id)}/events${qs ? `?${qs}` : ''}`, {
-        method: 'GET', headers, signal, credentials: 'omit',
-      });
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') throw error;
-      throw new ApiError('本地服务未响应，请确认 server 已启动', 0);
-    }
-    if (!response.ok) {
-      const text = await response.text().catch(() => '');
-      let message = `HTTP ${response.status}`;
-      if (text) {
-        try {
-          const payload = JSON.parse(text) as unknown;
-          if (isApiFailure(payload)) message = (payload as ApiFailure).error;
-        } catch { /* keep HTTP status */ }
-      }
-      throw new ApiError(message, response.status);
-    }
-    if (!response.body) throw new ApiError('事件流响应为空', response.status);
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const processLine = (raw: string) => {
-      const line = raw.trim();
-      if (!line.startsWith('data:')) return;
-      const payload = line.slice(5).trim();
-      if (!payload) return;
-      try {
-        onEvent(JSON.parse(payload) as LabEvent);
-      } catch { /* ignore malformed frame */ }
-    };
-    try {
-      while (!signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-        for (const raw of lines) {
-          processLine(raw);
-        }
-      }
-      if (!signal.aborted) {
-        const tail = buffer + decoder.decode();
-        if (tail) {
-          for (const raw of tail.split('\n')) {
-            processLine(raw);
-          }
-        }
-      }
-    } finally {
-      try { await reader.cancel(); } catch { /* ignore */ }
-      reader.releaseLock();
-    }
-  },
-  // ---- DS-Bot 完整团队工作台接口 ----
+    request<{ hardware: AutoResearchHardwareProfile }>('/v1/autoresearch/hardware', { signal }),
+  // ---- ReadX Lab（DS-Bot 科研团队统一工作台）接口 ----
   dsbotState: (signal?: AbortSignal) =>
     request<DSRosterSnapshot>('/v1/dsbot/state', { signal }),
   dsbotCreateBot: (body: Partial<DSBot> & { name: string }) =>
@@ -2635,10 +2485,103 @@ export const api = {
     request<{ bot: DSBot }>(`/v1/dsbot/bots/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
   dsbotDeleteBot: (id: string) =>
     request<{ ok: boolean }>(`/v1/dsbot/bots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  dsbotStopBot: (id: string) =>
-    request<{ ok: boolean }>(`/v1/dsbot/bots/${encodeURIComponent(id)}/stop`, { method: 'POST', body: {} }),
-  dsbotCreateGroup: (body: { name?: string; notice?: string; mode?: 'admin' | 'everyone'; adminBotId?: string; members: string[]; workDir?: string; sectionId?: string }) =>
-    request<{ group: DSGroup }>('/v1/dsbot/groups', { method: 'POST', body }),
+  dsbotStopBot: (
+    id: string,
+    scope?: { chatKind?: DSChatKind; chatId?: string; partId?: string; runId?: string },
+  ) =>
+    request<{ ok: boolean; stopped?: number }>(`/v1/dsbot/bots/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+      body: scope ?? {},
+    }),
+  dsbotComputeNodes: (signal?: AbortSignal) =>
+    request<{ nodes: DSComputeNode[] }>('/v1/dsbot/compute-nodes', { signal }),
+  dsbotSaveComputeNode: (body: DSComputeNodeSaveInput) =>
+    request<{ node: DSComputeNode }>('/v1/dsbot/compute-nodes', { method: 'POST', body }),
+  dsbotDeleteComputeNode: (id: string) =>
+    request<{ ok: boolean }>(`/v1/dsbot/compute-nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  dsbotProbeComputeNode: (id: string) =>
+    request<{ node: DSComputeNode }>(`/v1/dsbot/compute-nodes/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),
+  dsbotGroupPreflight: (body: DSGroupPreflightRequest) =>
+    request<DSGroupPreflightResult>('/v1/dsbot/groups/preflight', { method: 'POST', body }),
+  dsbotCreateGroup: (body: {
+    name?: string;
+    notice?: string;
+    mode?: 'admin' | 'everyone';
+    adminBotId?: string;
+    members: string[];
+    workDir?: string;
+    sectionId?: string;
+    topicGoal?: string;
+    seedPapers?: string[];
+    computeNodeId?: string;
+    assignedGpuIds?: string;
+    computeTier?: string;
+    pathMode?: DSPathMode;
+    repoPath?: string;
+    remoteRepoPath?: string;
+    remoteDataMount?: string;
+    frozenPaths?: string[];
+    frozenBaselineSha256?: string;
+    trainCmd?: string;
+    evalCmd?: string;
+    goalStage?: string;
+    autoPilot?: string;
+    ensureResearchTeam?: boolean;
+    autoStart?: boolean;
+  }) => request<{ group: DSGroup }>('/v1/dsbot/groups', { method: 'POST', body }),
+  dsbotGroupWorktrees: (id: string, signal?: AbortSignal) =>
+    request<{ groupId: string; repoPath: string; branches: DSWorktreeBranch[] }>(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/worktrees`,
+      { signal },
+    ),
+  dsbotGroupDiff: (id: string, branch?: string, file?: string, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (branch) params.set('branch', branch);
+    if (file) params.set('file', file);
+    const qs = params.toString();
+    return request<DSBranchCodeDiff>(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/diff${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  },
+  dsbotGroupArtifactBlob: async (id: string, path: string, signal?: AbortSignal): Promise<Blob> => {
+    const response = await authenticatedFetch(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/artifact?path=${encodeURIComponent(path)}`,
+      { signal },
+    );
+    return response.blob();
+  },
+  dsbotGroupRuns: (id: string, signal?: AbortSignal) =>
+    request<{ groupId: string; runs: DSExperimentRun[]; aggregation: DSExperimentAggregation }>(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/runs`,
+      { signal },
+    ),
+  dsbotGroupManuscript: (id: string, file?: string, signal?: AbortSignal) => {
+    const qs = file ? `?file=${encodeURIComponent(file)}` : '';
+    return request<DSManuscriptBundle>(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/manuscript${qs}`,
+      { signal },
+    );
+  },
+  dsbotGroupPipeline: (
+    id: string,
+    body: {
+      action: 'set_autopilot' | 'advance_stage' | 'confirm_milestone' | 'configure' | 'post_intake_form' | 'verify_grounding' | 'aggregate';
+      autoPilot?: 'full_auto' | 'milestone_gate';
+      stage?: string;
+      summary?: string;
+      config?: Record<string, unknown>;
+    },
+  ) =>
+    request<{ message?: string; group?: DSGroup; snapshot?: DSRosterSnapshot; passed?: boolean; issues?: string[]; aggregation?: DSExperimentAggregation }>(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/pipeline`,
+      { method: 'POST', body },
+    ),
+  dsbotGroupImportLatex: (id: string) =>
+    request<{ project: LatexProject; copiedFiles: number; snapshot?: DSRosterSnapshot }>(
+      `/v1/dsbot/groups/${encodeURIComponent(id)}/manuscript/import-latex`,
+      { method: 'POST', body: {} },
+    ),
   dsbotUpdateGroup: (id: string, patch: Partial<DSGroup>) =>
     request<{ group: DSGroup }>(`/v1/dsbot/groups/${encodeURIComponent(id)}`, { method: 'PATCH', body: patch }),
   dsbotDeleteGroup: (id: string) =>
@@ -2670,6 +2613,8 @@ export const api = {
     request<{ ok: boolean }>(`/v1/dsbot/messages/${encodeURIComponent(msgId)}/widgets/${encodeURIComponent(widgetId)}`, { method: 'POST', body: { answer } }),
   dsbotNewPart: (chatKind: DSChatKind, chatId: string, title = '') =>
     request<{ message: DSMessage }>('/v1/dsbot/parts/new', { method: 'POST', body: { chatKind, chatId, title } }),
+  dsbotDispatchWork: (body: { botId: string; roomId?: string; goal: string; deliverTo?: 'user' | 'silent' }) =>
+    request<{ work: DSRosterSnapshot['works'][number]; snapshot: DSRosterSnapshot }>('/v1/dsbot/works', { method: 'POST', body }),
   dsbotWorkAction: (workId: string, action: 'resume' | 'cancel' | 'drop_wait', waitId = '') =>
     request<DSRosterSnapshot>(`/v1/dsbot/works/${encodeURIComponent(workId)}/action`, { method: 'POST', body: { action, waitId } }),
   dsbotSaveProvider: (body: { id?: string; name: string; kind: string; baseUrl: string; apiKey?: string; models: DSProviderModel[]; enabled?: boolean }) =>
@@ -2679,7 +2624,7 @@ export const api = {
   dsbotTestProvider: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; model: string }) =>
     request<{ ok: boolean; reply?: string; error?: string }>('/v1/dsbot/providers/test', { method: 'POST', body }),
   dsbotFetchProviderModels: (body: { providerId?: string; kind: string; baseUrl?: string; apiKey?: string; refresh?: boolean; saveModels?: boolean }) =>
-    request<{ models: string[]; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/models', { method: 'POST', body }),
+    request<{ models: string[]; modelCatalog?: import('../modelCatalog').ModelCatalogEntry[]; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/models', { method: 'POST', body }),
   dsbotSyncReadXProviders: () =>
     request<{ syncedCount: number; snapshot: DSRosterSnapshot }>('/v1/dsbot/providers/sync-global', { method: 'POST', body: {} }),
   dsbotMemories: (scope: 'team' | 'group' | 'bot', ownerId = '', signal?: AbortSignal) =>
@@ -2796,6 +2741,12 @@ export const api = {
         const lines = buffer.split('\n');
         buffer = lines.pop() ?? '';
         for (const raw of lines) processLine(raw);
+      }
+      if (!signal.aborted) {
+        const tail = buffer + decoder.decode();
+        if (tail) {
+          for (const raw of tail.split('\n')) processLine(raw);
+        }
       }
     } finally {
       try { await reader.cancel(); } catch { /* ignore */ }

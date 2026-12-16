@@ -2052,3 +2052,173 @@ textarea.rx-field-control {
   }
 }
 
+
+
+/* 模型选择器：图标 + 展示名 + 渠道说明 + 上下文长度（RxSelect / ModelSelect） */
+.rx-select-value.has-model { overflow: hidden; }
+.rx-select-model {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+.rx-select-model-trigger { gap: 6px; }
+.rx-select-model-text {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.rx-select-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.rx-select-option .rx-select-model-name { font-weight: inherit; }
+.rx-select-model-provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-ink-faint);
+  font-size: 11px;
+  font-weight: 400;
+}
+.rx-select-model-context {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--color-ink-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.rx-select-model-badge {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--color-good) 14%, transparent);
+  color: var(--color-good);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+
+/* 通用模型输入 + 富下拉（工作流模型名等） */
+.rx-model-combo { position: relative; min-width: 0; }
+.rx-model-combo-field { position: relative; display: flex; align-items: center; }
+.rx-model-combo-leading {
+  position: absolute;
+  left: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  pointer-events: none;
+  z-index: 1;
+}
+.rx-model-combo-input.has-icon { padding-left: 31px !important; }
+.rx-model-combo-input { padding-right: 28px; }
+.rx-model-combo-caret {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink-faint);
+  cursor: pointer;
+}
+.rx-model-combo-caret:hover:not(:disabled) { color: var(--color-ink); background: var(--color-surface-sunk); }
+.rx-model-combo-loading {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-line-strong);
+  border-top-color: var(--color-accent);
+  animation: rx-spin .8s linear infinite;
+}
+.rx-model-combo-menu {
+  position: absolute;
+  z-index: 90;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 280px;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface-raised);
+  color: var(--color-ink);
+  box-shadow: var(--elev-2);
+}
+.rx-model-combo-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 6px;
+  color: var(--color-ink-faint);
+  font-size: 11px;
+}
+.rx-model-combo-refresh {
+  border: 0;
+  background: transparent;
+  color: var(--color-accent);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 5px;
+}
+.rx-model-combo-refresh:hover:not(:disabled) { background: var(--color-accent-soft); }
+.rx-model-combo-refresh:disabled { opacity: .5; }
+.rx-model-combo-scroll { display: flex; flex-direction: column; gap: 1px; max-height: 260px; overflow-y: auto; overscroll-behavior: contain; }
+.rx-model-combo-group { display: flex; flex-direction: column; gap: 1px; }
+.rx-model-combo-group + .rx-model-combo-group { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--color-line); }
+.rx-model-combo-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 2px;
+  color: var(--color-ink-faint);
+  font-size: 11px;
+  font-weight: 600;
+}
+.rx-model-combo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-soft);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.rx-model-combo-item:hover, .rx-model-combo-item.active { background: var(--color-surface-sunk); color: var(--color-ink); }
+.rx-model-combo-item.active { font-weight: 600; }
+.rx-model-combo-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rx-model-combo-item-meta { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; color: var(--color-ink-faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+.rx-model-combo-free {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--color-good) 14%, transparent);
+  color: var(--color-good);
+  font-size: 10px;
+  font-weight: 600;
+}
+.rx-model-combo-empty { margin: 6px 6px; color: var(--color-ink-faint); font-size: 11px; }
+.rx-model-combo-empty.text-bad { color: var(--color-bad); }

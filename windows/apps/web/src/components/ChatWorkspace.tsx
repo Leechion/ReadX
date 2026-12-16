@@ -12,6 +12,8 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
 import { ChatEditCard } from './ChatEditCard';
 import { HarnessToolTraceBar } from './HarnessToolTraceBar';
 import { HarnessApprovalCard } from './HarnessApprovalCard';
+import { ModelBrandIcon } from './ModelBrandIcon';
+import { resolveModel } from '../modelCatalog';
 
 interface HarnessBindingState {
   kind: 'none' | 'local' | 'latex';
@@ -514,7 +516,12 @@ export function ChatWorkspace({
               <header>
                 ◈ {turn.agentRole || 'AI 助教'}{' '}
                 <span>
-                  {turn.model || turn.provider || '默认模型'}
+                  {turn.model ? (
+                    <>
+                      <ModelBrandIcon modelId={turn.model} displayName={resolveModel(turn.model, preferences.providerCatalog).name} size={12} />
+                      {' '}<span title={turn.model}>{resolveModel(turn.model, preferences.providerCatalog).name}</span>
+                    </>
+                  ) : (turn.provider || '默认模型')}
                   {turn.reasoningEffort ? ` / ${effortLabel(turn.reasoningEffort)}` : ' / 默认强度'}
                   {turn.agentMode ? ` · ${turn.agentMode === 'agent' || turn.agentMode === 'auto' ? '直改模式' : turn.agentMode === 'readonly' ? '只读规划' : '审批模式'}` : ''}
                 </span>

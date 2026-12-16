@@ -1,8 +1,17 @@
 import { useState } from 'react';
-import type { DSBot, DSGroup, DSRosterSnapshot } from '@cbct/shared';
+import {
+  isDSResearchGroup,
+  type DSBot,
+  type DSChatKind,
+  type DSGroup,
+  type DSRosterSnapshot,
+} from '@cbct/shared';
 import { BotMark, RoomCluster } from './CharacterMark';
 import { api } from '../../../api/client';
 import { LabBorderBeam, LabStackedTags, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import { PipelineStageBar } from './autoresearch-ui/PipelineStageBar';
+import { DispatchCommandIsland } from './autoresearch-ui/WorkDispatchHub';
+import type { DrawerTabId } from './DetailsDrawer';
 
 export function HeaderPillIsland({
   snapshot,
@@ -13,6 +22,9 @@ export function HeaderPillIsland({
   connectionState,
   memoryBannerBotId,
   onToggleDrawer,
+  onOpenDrawerTab,
+  onOpenSettings,
+  onSelectChat,
   onReconnect,
   onRefresh,
 }: {
@@ -24,10 +36,14 @@ export function HeaderPillIsland({
   connectionState: string;
   memoryBannerBotId: string;
   onToggleDrawer: () => void;
+  onOpenDrawerTab?: (tab: DrawerTabId) => void;
+  onOpenSettings?: (page: 'bots' | 'models', targetId?: string) => void;
+  onSelectChat?: (kind: DSChatKind, id: string) => void;
   onReconnect: () => void;
   onRefresh: () => void;
 }) {
   const [islandExpanded, setIslandExpanded] = useState(false);
+  const isResearchGrp = isDSResearchGroup(activeGroup, botsById);
 
   const activeWorks = snapshot.works.filter((w) => w.status === 'working' || w.status === 'paused');
   const openWaits = snapshot.waits.filter((wt) => wt.status === 'open');
@@ -38,12 +54,7 @@ export function HeaderPillIsland({
       (activeGroup && activeGroup.members.includes(memoryBannerBotId)));
 
   const title = activeGroup ? activeGroup.name : activeBot?.name ?? 'Chief';
-  const showPod =
-    activeWorks.length > 0 ||
-    openWaits.length > 0 ||
-    Boolean(goal) ||
-    connectionState === 'reconnecting' ||
-    connectionState === 'error';
+  const showPod = true;
 
   const handleWorkAction = async (workId: string, action: 'resume' | 'cancel' | 'drop_wait', waitId = '') => {
     try {
@@ -90,7 +101,67 @@ export function HeaderPillIsland({
             </svg>
           </span>
         </button>
+
+        {onOpenDrawerTab && (
+          <button
+            type="button"
+            className={`dsb-head-dispatch-pill ${activeWorks.length > 0 ? 'is-live' : ''}`}
+            onClick={() => onOpenDrawerTab('dispatch')}
+            title="打开 LeiBox 派单控制台与独立工单流"
+          >
+            {activeWorks.length > 0 ? (
+              <LabThinkingOrb state="working" size={20} />
+            ) : (
+              <span className="dsb-head-dispatch-dot" aria-hidden="true" />
+            )}
+            <span>派单</span>
+            <span className="dsb-head-dispatch-cnt">
+              {activeWorks.length > 0 ? `${activeWorks.length} 运行中` : `${snapshot.works.length}`}
+            </span>
+          </button>
+        )}
       </div>
+
+      {/* Locked Three-Element Group Inception Strip (Topic + Compute/GPU + Project Path) */}
+      {activeGroup && (activeGroup.topicLocked || activeGroup.topicGoal || (activeGroup.computeNodeId && activeGroup.computeNodeId !== 'local') || activeGroup.remoteRepoPath) && (() => {
+        const node = (snapshot.computeNodes ?? []).find((n) => n.id === (activeGroup.computeNodeId || 'local'));
+        const computeLabel = node
+          ? `${node.name}${activeGroup.assignedGpuIds ? ` (GPU ${activeGroup.assignedGpuIds})` : ''}`
+          : activeGroup.pipelineMeta?.hardwareSummary || activeGroup.computeNodeId || '本机算力';
+        const pathLabel =
+          activeGroup.pathMode === 'none'
+            ? '纯调研/方案（无代码仓）'
+            : activeGroup.pathMode === 'remote_direct'
+              ? `远端：${activeGroup.remoteRepoPath || '未填写'}`
+              : activeGroup.pathMode === 'local_sync_remote'
+                ? `同步：${activeGroup.repoPath || '本机'} → ${activeGroup.remoteRepoPath || '远端'}`
+                : activeGroup.repoPath || '未绑定路径';
+        return (
+          <div className="dsb-inc-contract-strip" title={activeGroup.topicGoal || activeGroup.name}>
+            <span className="dsb-inc-contract-chip is-topic">
+              <span>课题已锁定</span>
+              {activeGroup.topicGoal ? <em>{activeGroup.topicGoal}</em> : null}
+            </span>
+            <span className="dsb-inc-contract-sep">·</span>
+            <span className="dsb-inc-contract-chip is-compute">算力：{computeLabel}</span>
+            <span className="dsb-inc-contract-sep">·</span>
+            <span className="dsb-inc-contract-chip is-path">路径：{pathLabel}</span>
+          </div>
+        );
+      })()}
+
+      {/* Five-Stage AutoResearch Pipeline Bar (only for Research Groups) */}
+      {isResearchGrp && activeGroup && (
+        <PipelineStageBar
+          group={activeGroup}
+          botsById={botsById}
+          activeWorks={activeWorks}
+          heterogeneousCheck={snapshot.heterogeneousCheck}
+          onOpenDrawerTab={(tab) => onOpenDrawerTab?.(tab)}
+          onOpenSettings={onOpenSettings}
+          onRefresh={onRefresh}
+        />
+      )}
 
       {/* Morphing Dynamic Island Pods (Connection / Active Works / Waits / Group Goal) */}
       {showPod && (
@@ -165,49 +236,14 @@ export function HeaderPillIsland({
             </div>
           )}
 
-          {activeWorks.slice(0, 3).map((w) => {
-            const b = botsById[w.botId];
-            return (
-              <LabBorderBeam
-                key={w.workId}
-                active={w.status !== 'paused'}
-                size="sm"
-                colorVariant="forest"
-                borderRadius={999}
-              >
-                <div className="bt-island-pod-bar">
-                  <LabThinkingOrb
-                    state={w.status === 'paused' ? 'breathing' : 'working'}
-                    size={20}
-                    paused={w.status === 'paused'}
-                    color={w.status === 'paused' ? '#f59e0b' : undefined}
-                  />
-                  <span className="bt-island-pod-label">
-                    {b?.name ?? w.botId} · #{w.workRef}
-                  </span>
-                  <span className="bt-island-pod-meta">
-                    {w.status === 'paused' ? w.pauseReason || '已暂停' : w.goal}
-                  </span>
-                  {w.status === 'paused' && (
-                    <button
-                      type="button"
-                      className="bt-island-act-btn"
-                      onClick={() => void handleWorkAction(w.workId, 'resume')}
-                    >
-                      继续
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="bt-island-act-btn"
-                    onClick={() => void handleWorkAction(w.workId, 'cancel')}
-                  >
-                    取消
-                  </button>
-                </div>
-              </LabBorderBeam>
-            );
-          })}
+          <DispatchCommandIsland
+            snapshot={snapshot}
+            botsById={botsById}
+            activeBot={activeBot}
+            activeGroup={activeGroup}
+            onSelectChat={onSelectChat}
+            onRefresh={onRefresh}
+          />
 
           {openWaits.slice(0, 2).map((wt) => (
             <div key={wt.waitId} className="bt-island-pod-bar is-warn">

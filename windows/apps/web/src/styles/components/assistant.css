@@ -533,3 +533,15 @@
 .harness-approval-command pre { margin:0; white-space:pre-wrap; overflow-x:auto; font-family:var(--font-mono); font-size:11.5px; color:var(--color-ink); }
 .harness-grant-pill { padding:2px 7px; border-radius:999px; background:var(--color-accent-soft); color:var(--color-accent); font-size:10.5px; font-weight:600; white-space:nowrap; }
 .harness-live-log { border:1px solid color-mix(in srgb,var(--color-accent) 32%,var(--color-line)); max-height:180px; overflow:auto; }
+
+
+/* 富模型选择器（图标 + 模型展示名 + 上下文长度） */
+.ai-model-controls-current { display:inline-flex; align-items:center; gap:6px; min-width:0; }
+.composer-model-option-rich { justify-content:flex-start; gap:10px; }
+.composer-model-option-text { flex:1; min-width:0; }
+.composer-model-option-meta { margin-left:auto; display:inline-flex; align-items:center; gap:6px; flex-shrink:0; color:var(--color-ink-faint); font-size:12px; }
+.composer-model-option-meta small { display:inline; margin-top:0; color:inherit; font-size:12px; font-variant-numeric:tabular-nums; }
+.composer-model-group { display:flex; flex-direction:column; gap:1px; }
+.composer-model-group + .composer-model-group { margin-top:4px; padding-top:4px; border-top:1px solid var(--color-line); }
+.composer-model-group-title { padding:4px 9px 2px; color:var(--color-ink-faint); font-size:11px; font-weight:600; }
+.composer-model-empty { margin:8px 9px; color:var(--color-ink-faint); font-size:12px; }

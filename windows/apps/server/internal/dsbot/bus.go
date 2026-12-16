@@ -21,11 +21,11 @@ func newID(prefix string) string {
 
 // EventBus broadcasts DS-Bot SSE frames with a monotonic seq + bootID cursor ring.
 type EventBus struct {
-	mu      sync.Mutex
-	bootID  string
-	seq     int64
-	replay  []SSEEvent
-	subs    map[chan SSEEvent]struct{}
+	mu     sync.Mutex
+	bootID string
+	seq    int64
+	replay []SSEEvent
+	subs   map[chan SSEEvent]struct{}
 }
 
 func NewEventBus() *EventBus {
@@ -46,6 +46,9 @@ func (b *EventBus) Publish(ev SSEEvent) SSEEvent {
 	ev.BootID = b.bootID
 	if ev.Timestamp == "" {
 		ev.Timestamp = nowISO()
+	}
+	if ev.SessionKey == "" && ev.ChatKind != "" && ev.ChatID != "" {
+		ev.SessionKey = BuildSessionKey(ChatKind(ev.ChatKind), ev.ChatID, ev.PartID)
 	}
 	b.replay = append(b.replay, ev)
 	if len(b.replay) > maxReplayFrames {

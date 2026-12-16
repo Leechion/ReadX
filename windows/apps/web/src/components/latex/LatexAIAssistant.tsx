@@ -6,6 +6,9 @@ import { useConfirm } from '../ConfirmDialog';
 import { ChatWorkspace } from '../ChatWorkspace';
 import { computeLineDiff } from '../../lib/latex/lineDiff';
 import { RxSelect } from '../ui/Primitives';
+import { ModelBrandIcon } from '../ModelBrandIcon';
+import { groupModelsByProvider, normalizeReasoningLevels, resolveModel, resolveModelReasoning, type ModelCatalogEntry } from '../../modelCatalog';
+import '../../styles/components/ai-settings.css';
 
 export function LatexAIAssistant({
   projectId,
@@ -94,6 +97,7 @@ export function LatexAIAssistant({
     apiKey: '',
   });
   const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogEntry[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelQuery, setModelQuery] = useState('');
   const modelBox = useRef<HTMLDivElement>(null);
@@ -189,6 +193,7 @@ export function LatexAIAssistant({
         refresh: true,
       });
       setModelOptions(result.models ?? []);
+      setModelCatalog(result.modelCatalog ?? []);
       setModelQuery('');
       setModelMenuOpen((result.models ?? []).length > 0);
       setSettingsNotice(
@@ -349,15 +354,69 @@ export function LatexAIAssistant({
     }
   };
 
+  const resolvedModelOptions = modelOptions.map((name) => resolveModel(name, modelCatalog));
+  const modelOptionGroups = groupModelsByProvider(resolvedModelOptions);
+  const groupedModelOptions = modelOptionGroups.some((group) => group.label);
+  const modelFilter = modelQuery.trim().toLowerCase();
+  const filteredResolvedModels = modelFilter
+    ? resolvedModelOptions.filter((item) => item.id.toLowerCase().includes(modelFilter) || item.name.toLowerCase().includes(modelFilter) || (item.group ?? '').toLowerCase().includes(modelFilter))
+    : resolvedModelOptions;
+  const filteredResolvedGroups = groupModelsByProvider(filteredResolvedModels);
+  const draftModelResolved = draft.model.trim() ? resolveModel(draft.model, modelCatalog) : undefined;
+  const draftModelReasoning = resolveModelReasoning(
+    draftModelResolved,
+    draft.provider === 'magpie' ? undefined : ['low', 'medium', 'high'],
+  );
+  const draftEffortLevels = draftModelReasoning.levels;
+  const latexEffortLabels: Record<string, string> = {
+    none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高', ultra: 'Ultra',
+  };
+  const renderLatexModelOption = (item: ReturnType<typeof resolveModel>) => (
+    <button
+      key={item.id}
+      type="button"
+      role="option"
+      aria-selected={item.id === draft.model}
+      className={`ai-model-item${item.id === draft.model ? ' active' : ''}`}
+      title={item.id}
+      onClick={() => {
+        const nextResolved = resolveModel(item.id, modelCatalog);
+        const nextLevels = normalizeReasoningLevels(nextResolved.reasoningLevels);
+        setDraft((current) => {
+          const keepEffort = current.reasoningEffort
+            && nextResolved.reasoning !== false
+            && (nextLevels.length === 0 || nextLevels.includes(current.reasoningEffort));
+          return { ...current, model: item.id, reasoningEffort: keepEffort ? current.reasoningEffort : '' };
+        });
+        setModelQuery('');
+        setModelMenuOpen(false);
+      }}
+    >
+      <span className="ai-model-item-main">
+        <ModelBrandIcon modelId={item.id} displayName={item.name} size={18} />
+        <span className="ai-model-item-name">{item.name}</span>
+        {item.free ? <span className="ai-model-free">FREE</span> : null}
+      </span>
+      <span className="ai-model-item-meta">
+        {item.contextLabel ? <span className="ai-model-context">{item.contextLabel}</span> : null}
+        {item.id === draft.model ? <span aria-hidden="true">✓</span> : null}
+      </span>
+    </button>
+  );
+
   return (
     <aside className="latex-ai-column" aria-label="LaTeX AI 助手">
       <header className="latex-ai-column-head">
         <div>
           <strong>LaTeX AI 助手</strong>
           <span title={modelSettings?.followGlobal ? '当前跟随全局 AI 助手设置' : '当前使用 LaTeX 单独的模型渠道'}>
-            {effective?.configured
-              ? `${effective.model || effective.provider}${modelSettings?.followGlobal ? '（跟随全局）' : '（LaTeX 单独）'}`
-              : '尚未配置可用渠道'}
+            {effective?.configured ? (
+              <>
+                {effective.model ? <ModelBrandIcon modelId={effective.model} displayName={resolveModel(effective.model, null).name} size={14} /> : null}
+                {effective.model ? ` ${resolveModel(effective.model, null).name}` : effective.provider}
+                {modelSettings?.followGlobal ? '（跟随全局）' : '（LaTeX 单独）'}
+              </>
+            ) : '尚未配置可用渠道'}
           </span>
         </div>
         <div className="latex-ai-head-actions">
@@ -407,7 +466,7 @@ export function LatexAIAssistant({
           {draft.followGlobal ? (
             <p className="latex-ai-models-hint">
               当前使用全局渠道（
-              {effective?.model || effective?.provider || '未配置'}）。想让 LaTeX 单独走别的模型，
+              {effective?.model ? resolveModel(effective.model, null).name : (effective?.provider || '未配置')}）。想让 LaTeX 单独走别的模型，
               取消勾选后填一条 HTTP 渠道即可——阅读与翻译用的渠道不会被动。
             </p>
           ) : (
@@ -466,25 +525,20 @@ export function LatexAIAssistant({
                       aria-label="筛选模型名"
                     />
                     <div className="ai-model-scroll" role="listbox" aria-label="模型列表">
-                      {modelOptions
-                        .filter((name) => name.toLowerCase().includes(modelQuery.trim().toLowerCase()))
-                        .map((name) => (
-                          <button
-                            key={name}
-                            type="button"
-                            role="option"
-                            aria-selected={name === draft.model}
-                            className={`ai-model-item${name === draft.model ? ' active' : ''}`}
-                            onClick={() => {
-                              setDraft((current) => ({ ...current, model: name }));
-                              setModelQuery('');
-                              setModelMenuOpen(false);
-                            }}
-                          >
-                            {name}
-                          </button>
-                        ))}
-                      {!modelOptions.some((name) => name.toLowerCase().includes(modelQuery.trim().toLowerCase())) ? (
+                      {groupedModelOptions
+                        ? filteredResolvedGroups.map((group) => (
+                            <div key={group.label || 'ungrouped'} className="ai-model-group">
+                              {group.label ? (
+                                <div className="ai-model-group-head">
+                                  <span>{group.label}</span>
+                                  <span>{group.items.length}</span>
+                                </div>
+                              ) : null}
+                              {group.items.map(renderLatexModelOption)}
+                            </div>
+                          ))
+                        : filteredResolvedModels.map(renderLatexModelOption)}
+                      {filteredResolvedModels.length === 0 ? (
                         <p className="ai-model-empty">没有匹配的模型名</p>
                       ) : null}
                     </div>
@@ -508,11 +562,17 @@ export function LatexAIAssistant({
                   aria-label="推理强度"
                 >
                   <option value="">推理强度：默认</option>
-                  <option value="low">低</option>
-                  <option value="medium">中</option>
-                  <option value="high">高</option>
+                  {draftEffortLevels.map((level) => (
+                    <option key={level} value={level}>{latexEffortLabels[level] ?? level}</option>
+                  ))}
+                  {draft.reasoningEffort && !draftEffortLevels.includes(draft.reasoningEffort) ? (
+                    <option value={draft.reasoningEffort}>{latexEffortLabels[draft.reasoningEffort] ?? draft.reasoningEffort} · 当前</option>
+                  ) : null}
                 </RxSelect>
               </div>
+              {draftModelReasoning.known && draftEffortLevels.length > 0 ? (
+                <p className="latex-ai-models-hint">该模型支持的推理档位：{draftEffortLevels.join(' / ')}</p>
+              ) : null}
               <p className="latex-ai-models-hint">
                 只支持 HTTP 渠道：CLI 渠道（Codex/Claude Code/Kimi Code）靠拉起本机命令行进程，
                 在后台服务里通常不可用。Key 按「渠道 + 地址」单独保存，绝不会被发到别的地址。

@@ -3,7 +3,7 @@ import type { LatexEngine, LatexNode, LatexProject, LatexToolchainReport } from 
 import { LATEX_ENGINES } from '@cbct/shared';
 import { useConfirm } from '../ConfirmDialog';
 import { Icon } from '../ui/Icon';
-import { IconButton } from '../ui/Primitives';
+import { DropdownPresence, IconButton, RxSelect } from '../ui/Primitives';
 
 /**
  * LaTeX 顶部精简工具栏：
@@ -182,12 +182,13 @@ export function LatexToolbar({
             <Icon name="down" size={12} />
           </button>
 
-          {menuOpen ? (
-            <div className="latex-dropdown" role="menu" aria-label="项目与工具菜单">
+          <DropdownPresence open={menuOpen}>
+            {(menuState) => (
+            <div className="latex-dropdown" role="menu" aria-label="项目与工具菜单" data-align="end" data-dropdown-state={menuState}>
               <div className="latex-dropdown-sec">
                 <label className="latex-dropdown-field">
                   <span>根文档</span>
-                  <select value={project.mainFile} onChange={(event) => onPatch({ mainFile: event.target.value })}>
+                  <RxSelect value={project.mainFile} onChange={(event) => onPatch({ mainFile: event.target.value })}>
                     {texFiles.some((node) => node.path === project.mainFile) ? null : (
                       <option value={project.mainFile}>{project.mainFile}（缺失）</option>
                     )}
@@ -196,12 +197,12 @@ export function LatexToolbar({
                         {node.path}
                       </option>
                     ))}
-                  </select>
+                  </RxSelect>
                 </label>
 
                 <label className="latex-dropdown-field">
                   <span>编译引擎</span>
-                  <select
+                  <RxSelect
                     value={project.engine}
                     onChange={(event) => onPatch({ engine: event.target.value as LatexEngine })}
                   >
@@ -210,7 +211,7 @@ export function LatexToolbar({
                         {item.label}
                       </option>
                     ))}
-                  </select>
+                  </RxSelect>
                 </label>
 
                 <label className="latex-dropdown-check">
@@ -283,7 +284,8 @@ export function LatexToolbar({
                 </>
               ) : null}
             </div>
-          ) : null}
+            )}
+          </DropdownPresence>
 
           <input
             ref={zipInputRef}

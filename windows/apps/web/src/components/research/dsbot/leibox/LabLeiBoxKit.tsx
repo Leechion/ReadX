@@ -388,55 +388,63 @@ export function LabElasticResizer({
   );
 }
 
-const EFFORT_STOPS: Array<{ value: 'low' | 'medium' | 'high'; label: string }> = [
-  { value: 'low', label: '简洁' },
-  { value: 'medium', label: '均衡' },
-  { value: 'high', label: '深度' },
-];
+const DEFAULT_EFFORT_LEVELS = ['low', 'medium', 'high'];
+const EFFORT_STOP_LABELS: Record<string, string> = {
+  none: '关闭',
+  minimal: '最低',
+  low: '简洁',
+  medium: '均衡',
+  high: '深度',
+  xhigh: '超高',
+  max: '最强',
+  ultra: 'Ultra',
+};
 
 /**
- * 3-stop spring effort pill selector replacing plain selects for Bot reasoning effort.
+ * Spring effort pill selector，档位由当前模型自身支持列表驱动（未知时才回退 low/medium/high）。
  */
 export function LabEffortSlider({
   value = 'medium',
   onChange,
   disabled = false,
+  levels,
 }: {
   value?: string;
-  onChange: (next: 'low' | 'medium' | 'high') => void;
+  onChange: (next: string) => void;
   disabled?: boolean;
+  levels?: string[];
 }) {
-  const normalized: 'low' | 'medium' | 'high' =
-    value === 'low' || value === 'high' ? value : 'medium';
-  const activeIdx = Math.max(
-    0,
-    EFFORT_STOPS.findIndex((s) => s.value === normalized),
-  );
+  const stops = levels && levels.length > 0 ? levels : DEFAULT_EFFORT_LEVELS;
+  const activeIdx = Math.max(0, stops.indexOf((value || '').toLowerCase()));
 
   return (
     <div
       className={`leibox-effort-track ${disabled ? 'is-disabled' : ''}`}
+      style={{ gridTemplateColumns: `repeat(${stops.length}, minmax(0, 1fr))` }}
       role="radiogroup"
       aria-label="推理深度"
     >
       <span
         className="leibox-effort-thumb"
-        style={{ transform: `translateX(${activeIdx * 100}%)` }}
+        style={{
+          width: `calc((100% - 6px) / ${stops.length})`,
+          transform: `translateX(${activeIdx * 100}%)`,
+        }}
         aria-hidden="true"
       />
-      {EFFORT_STOPS.map((stop) => {
-        const active = stop.value === normalized;
+      {stops.map((stop) => {
+        const active = stop === (value || '').toLowerCase();
         return (
           <button
-            key={stop.value}
+            key={stop}
             type="button"
             role="radio"
             aria-checked={active}
             disabled={disabled}
             className={`leibox-effort-stop ${active ? 'is-active' : ''}`}
-            onClick={() => onChange(stop.value)}
+            onClick={() => onChange(stop)}
           >
-            {stop.label}
+            {EFFORT_STOP_LABELS[stop] ?? stop.toUpperCase()}
           </button>
         );
       })}

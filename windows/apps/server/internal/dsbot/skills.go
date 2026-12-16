@@ -663,9 +663,23 @@ func RoleKeyForSkill(sk InstalledSkill) string {
 }
 
 func matchBotForRoleKey(bots []Bot, roleKey string) string {
+	aliases := map[string][]string{
+		"scholar":   {"scholar", "scout"},
+		"architect": {"architect"},
+		"engineer":  {"engineer"},
+		"critic":    {"critic"},
+		"analyst":   {"analyst", "runner"},
+		"writer":    {"writer"},
+		"chief":     {"chief"},
+	}
 	for _, b := range bots {
 		if strings.EqualFold(b.ID, roleKey) || strings.EqualFold(b.Name, roleKey) {
 			return b.ID
+		}
+		for _, alias := range aliases[roleKey] {
+			if strings.EqualFold(b.ID, alias) || strings.EqualFold(b.Name, alias) {
+				return b.ID
+			}
 		}
 	}
 	roleKeywords := map[string][]string{
@@ -674,6 +688,7 @@ func matchBotForRoleKey(bots []Bot, roleKey string) string {
 		"engineer":  {"代码", "工程", "实验", "复现", "engineer", "coder", "dev"},
 		"critic":    {"审稿", "质询", "评审", "审计", "critic", "reviewer"},
 		"analyst":   {"分析", "统计", "图表", "数据", "可视化", "analyst", "data"},
+		"writer":    {"执笔", "初稿", "写作", "writer"},
 		"chief":     {"总管", "统筹", "chief"},
 	}
 	for _, b := range bots {

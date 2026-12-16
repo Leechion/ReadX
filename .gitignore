@@ -9,6 +9,11 @@
 !/windows/
 !/macos/
 !/scripts/
+!/app/
+/app/*
+!/app/dsbot/
+/app/dsbot/*
+!/app/dsbot/skills/
 .tools/
 .DS_Store
 **/__pycache__/

@@ -30,10 +30,13 @@ import {
   Lightbulb,
   LoaderCircle,
   Paperclip,
+  Search,
   ShieldCheck,
   Square,
   Unlock,
+  X,
 } from 'lucide-react';
+import { LabThinkingOrb } from '../leibox/LabLeiBoxKit';
 import {
   createEffortMotion,
   createMorphController,
@@ -593,6 +596,7 @@ function AnchoredPortal({
   children: React.ReactNode;
 }) {
   const [rect, setRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const [darkTheme, setDarkTheme] = useState(false);
   const [measureTick, setMeasureTick] = useState(0);
 
   useLayoutEffect(() => {
@@ -605,6 +609,7 @@ function AnchoredPortal({
       return;
     }
     const update = () => {
+      setDarkTheme(Boolean(el.closest('.dsb-root')?.hasAttribute('data-ds-dark-theme')));
       const r = el.getBoundingClientRect();
       setRect((prev) =>
         prev &&
@@ -636,6 +641,7 @@ function AnchoredPortal({
     <div
       className="da-portal-layer"
       data-portal-anchor={name}
+      data-ds-dark-theme={darkTheme ? '' : undefined}
       style={{
         position: 'fixed',
         left: rect.left,
@@ -688,14 +694,58 @@ function ModelMenu({
   levels?: string[];
 }) {
   const panelContentRef = useRef<HTMLDivElement>(null);
-  const selectedIndex = Math.max(
-    0,
-    models.findIndex((m) => m.id === selectedModel),
+  const listRef = useRef<HTMLDivElement>(null);
+  const [query, setQuery] = useState('');
+  const [scrollHints, setScrollHints] = useState<{ top: boolean; bottom: boolean }>({
+    top: false,
+    bottom: false,
+  });
+
+  const filteredModels = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.label ?? '').toLowerCase().includes(q) ||
+        (m.contextLabel ?? '').toLowerCase().includes(q),
+    );
+  }, [models, query]);
+
+  const selectedIndex = useMemo(
+    () => filteredModels.findIndex((m) => m.id === selectedModel),
+    [filteredModels, selectedModel],
   );
 
+  const syncScrollHints = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 2;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    setScrollHints((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom },
+    );
+  }, []);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQuery('');
+      return;
+    }
+    const listEl = listRef.current;
+    if (listEl) {
+      const idx = models.findIndex((m) => m.id === selectedModel);
+      if (idx >= 0) {
+        const viewH = listEl.clientHeight || 172;
+        const targetTop = Math.max(0, idx * 34 - viewH / 2 + 16);
+        listEl.scrollTop = targetTop;
+      } else {
+        listEl.scrollTop = 0;
+      }
+      syncScrollHints();
+    }
     const focusTimer = window.setTimeout(() => {
+      syncScrollHints();
       const active = panelContentRef.current?.querySelector<HTMLElement>(
         '[role="menuitemradio"][aria-checked="true"]',
       );
@@ -704,7 +754,12 @@ function ModelMenu({
       active?.focus({ preventScroll: true });
     }, 60);
     return () => window.clearTimeout(focusTimer);
-  }, [open]);
+  }, [open, models, selectedModel, syncScrollHints]);
+
+  useEffect(() => {
+    if (!open) return;
+    syncScrollHints();
+  }, [open, filteredModels.length, syncScrollHints]);
 
   useEffect(() => {
     if (!open) return;
@@ -754,40 +809,109 @@ function ModelMenu({
     }
   };
 
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const rows = Array.from(
+      listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
+    );
+    if (rows.length === 0) return;
+    e.preventDefault();
+    const cur = rows.findIndex((el) => el === document.activeElement);
+    let next = cur;
+    if (e.key === 'ArrowDown') next = cur < rows.length - 1 ? cur + 1 : 0;
+    else if (e.key === 'ArrowUp') next = cur > 0 ? cur - 1 : rows.length - 1;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = rows.length - 1;
+    const targetRow = rows[next];
+    targetRow?.focus();
+    targetRow?.scrollIntoView({ block: 'nearest' });
+  };
+
   return (
     <div ref={panelContentRef} onKeyDown={handleTab} aria-hidden={!open}>
       <div className="da-model-menu-inner">
-        <p className="da-model-title">模型</p>
-        <div className="da-model-list" role="menu" aria-label="模型">
-          <span
-            className="da-model-row-bg"
-            aria-hidden="true"
-            style={{ transform: `translateY(${selectedIndex * 34}px)` }}
-          />
-          {models.map((model) => {
-            const checked = model.id === selectedModel;
-            return (
+        <div className="da-model-head">
+          <div className="da-model-title-row">
+            <LabThinkingOrb state="breathing" size={20} paused={!open} />
+            <p className="da-model-title">模型</p>
+          </div>
+          <span className="da-model-count">
+            {query.trim() ? `${filteredModels.length}/${models.length}` : `${models.length} 个`}
+          </span>
+        </div>
+
+        {models.length > 5 && (
+          <div className="da-model-search-wrap">
+            <Search size={13} strokeWidth={1.9} className="da-model-search-ico" aria-hidden="true" />
+            <input
+              type="text"
+              className="da-model-search"
+              placeholder="筛选模型…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="筛选模型"
+            />
+            {query && (
               <button
-                key={model.id}
                 type="button"
-                role="menuitemradio"
-                aria-checked={checked}
-                className="da-model-row"
-                onClick={() => onSelectModel(model.id)}
+                className="da-model-search-clear"
+                onClick={() => setQuery('')}
+                aria-label="清空筛选"
               >
-                {model.brand && model.brand !== 'generic' ? (
-                  <ModelBrandIcon modelId={model.id} displayName={model.label} brand={model.brand} size={16} />
-                ) : (
-                  <ModelIcon icon={model.icon} size={14} />
-                )}
-                <span className="da-model-row-label">{model.label ?? model.id}</span>
-                {model.contextLabel ? <span className="da-model-row-context">{model.contextLabel}</span> : null}
-                <span className="da-model-row-check" aria-hidden="true">
-                  <Check size={14} strokeWidth={2} />
-                </span>
+                <X size={12} strokeWidth={2} />
               </button>
-            );
-          })}
+            )}
+          </div>
+        )}
+
+        <div
+          className={`da-model-scroll-wrap ${scrollHints.top ? 'has-top' : ''} ${scrollHints.bottom ? 'has-bottom' : ''}`}
+        >
+          <div
+            ref={listRef}
+            className="da-model-list"
+            role="menu"
+            aria-label="模型"
+            onScroll={syncScrollHints}
+            onKeyDown={handleListKeyDown}
+          >
+            <span
+              className="da-model-row-bg"
+              aria-hidden="true"
+              style={{
+                opacity: selectedIndex >= 0 ? 1 : 0,
+                transform: `translateY(${Math.max(0, selectedIndex) * 34}px)`,
+              }}
+            />
+            {filteredModels.length === 0 ? (
+              <div className="da-model-empty">无匹配模型</div>
+            ) : (
+              filteredModels.map((model) => {
+                const checked = model.id === selectedModel;
+                return (
+                  <button
+                    key={model.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={checked}
+                    className="da-model-row"
+                    onClick={() => onSelectModel(model.id)}
+                  >
+                    {model.brand && model.brand !== 'generic' ? (
+                      <ModelBrandIcon modelId={model.id} displayName={model.label} brand={model.brand} size={16} />
+                    ) : (
+                      <ModelIcon icon={model.icon} size={14} />
+                    )}
+                    <span className="da-model-row-label">{model.label ?? model.id}</span>
+                    {model.contextLabel ? <span className="da-model-row-context">{model.contextLabel}</span> : null}
+                    <span className="da-model-row-check" aria-hidden="true">
+                      <Check size={14} strokeWidth={2.2} />
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
         </div>
         <div className="da-model-sep" />
         <EffortSlider

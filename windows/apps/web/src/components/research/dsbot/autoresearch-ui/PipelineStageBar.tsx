@@ -38,9 +38,7 @@ export function PipelineStageBar({
   group,
   botsById,
   activeWorks,
-  heterogeneousCheck,
   onOpenDrawerTab,
-  onOpenSettings,
   onRefresh,
 }: {
   group: DSGroup;
@@ -62,7 +60,6 @@ export function PipelineStageBar({
   const pendingGate = Boolean(meta?.pendingMilestone);
   const groupWork = activeWorks.find((w) => w.roomId === group.id);
   const workingBot = groupWork ? botsById[groupWork.botId] : undefined;
-  const isTrackA = meta?.track === 'track_a_code' || Boolean(group.repoPath?.trim());
 
   const setAutoPilot = async (mode: 'full_auto' | 'milestone_gate') => {
     if (switching || mode === autoPilot) return;
@@ -82,7 +79,6 @@ export function PipelineStageBar({
       <LabBorderBeam
         active={Boolean(groupWork) && !pendingGate}
         size="sm"
-        colorVariant="forest"
         borderRadius={16}
       >
         <div className="dsb-pipeline-bar">
@@ -146,38 +142,22 @@ export function PipelineStageBar({
         </div>
       </LabBorderBeam>
 
-      <div className="dsb-pipeline-sub">
-        <span className={`dsb-track-pill ${isTrackA ? 'is-track-a' : 'is-track-b'}`}>
-          {isTrackA ? '轨道 A · 真实代码实测' : '轨道 B · 预注册协议（严禁假数据）'}
-        </span>
-        {meta?.hardwareSummary && (
-          <span className="dsb-hw-pill" title={`推荐算力档位：${meta.hardwareTier || 'auto'}`}>
-            {meta.hardwareSummary}
-          </span>
-        )}
-        {groupWork && (
-          <span className="dsb-work-pill">
-            #{groupWork.workRef} {workingBot?.name ?? groupWork.botId}
-            {meta?.activeBranch ? ` · ${meta.activeBranch}` : ''}
-          </span>
-        )}
-        {pendingGate && (
-          <span className="dsb-gate-pill">
-            等待确认进入下一步
-          </span>
-        )}
-        {heterogeneousCheck?.sameFamily && (
-          <button
-            type="button"
-            className="dsb-het-warn-pill"
-            onClick={() => onOpenSettings?.('bots', 'critic')}
-            title={heterogeneousCheck.warningMessage}
-          >
-            ⚠ Critic 与 Architect 同源模型，建议异构
-          </button>
-        )}
-        {toast && <span className="dsb-pipe-toast">{toast}</span>}
-      </div>
+      {(groupWork || pendingGate || toast) && (
+        <div className="dsb-pipeline-sub">
+          {groupWork && (
+            <span className="dsb-work-pill">
+              #{groupWork.workRef} {workingBot?.name ?? groupWork.botId}
+              {meta?.activeBranch ? ` · ${meta.activeBranch}` : ''}
+            </span>
+          )}
+          {pendingGate && (
+            <span className="dsb-gate-pill">
+              等待确认进入下一步
+            </span>
+          )}
+          {toast && <span className="dsb-pipe-toast">{toast}</span>}
+        </div>
+      )}
     </div>
   );
 }

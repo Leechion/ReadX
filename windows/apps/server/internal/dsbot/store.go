@@ -312,7 +312,7 @@ func (s *Store) DeleteBot(ctx context.Context, botID string) error {
 			}
 		}
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM dsbot_messages WHERE chat_kind = 'bot' AND chat_id = ?`, botID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM dsbot_messages WHERE chat_kind = 'bot' AND (chat_id = ? OR chat_id LIKE ?)`, botID, "%::"+botID)
 	_, err = s.db.ExecContext(ctx, `DELETE FROM dsbot_bots WHERE id = ?`, botID)
 	return err
 }
@@ -679,6 +679,7 @@ func (s *Store) ListChatPreviews(ctx context.Context) map[string]string {
 
 func (s *Store) DeleteGroup(ctx context.Context, groupID string) error {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM dsbot_messages WHERE chat_kind = 'group' AND chat_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM dsbot_messages WHERE chat_kind = 'bot' AND chat_id LIKE ?`, groupID+"::%")
 	_, err := s.db.ExecContext(ctx, `DELETE FROM dsbot_groups WHERE id = ?`, groupID)
 	return err
 }
@@ -923,9 +924,10 @@ func (s *Store) StartNewPart(ctx context.Context, chatKind ChatKind, chatID, tit
 		CreatedAt: now,
 	}
 	if chatKind == ChatKindBot {
-		bot, err := s.GetBot(ctx, chatID)
+		_, realBotID := ParseScopedBotChatID(chatID)
+		bot, err := s.GetBot(ctx, realBotID)
 		if err != nil || bot == nil {
-			return part, fmt.Errorf("未找到 Bot: %s", chatID)
+			return part, fmt.Errorf("未找到 Bot: %s", realBotID)
 		}
 		bot.Parts = append(bot.Parts, part)
 		bot.CurrentPartID = part.ID

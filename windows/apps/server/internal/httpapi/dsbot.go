@@ -537,16 +537,25 @@ func (s *Server) handleDSBotGroups(w http.ResponseWriter, r *http.Request) {
 	if mode != "everyone" {
 		mode = "admin"
 	}
+	if strings.TrimSpace(body.WorkDir) != "" && strings.TrimSpace(body.RepoPath) == "" {
+		body.RepoPath = body.WorkDir
+	}
+	repoPath := strings.TrimSpace(body.RepoPath)
+	if repoPath != "" {
+		repoPath = filepath.Clean(repoPath)
+	}
 	workDir := strings.TrimSpace(body.WorkDir)
+	if workDir == "" && repoPath != "" {
+		workDir = repoPath
+	}
 	if workDir == "" {
 		workDir = dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, id)
 	} else {
 		workDir = filepath.Clean(workDir)
 	}
 	_ = os.MkdirAll(workDir, 0o755)
-	repoPath := strings.TrimSpace(body.RepoPath)
-	if repoPath != "" {
-		repoPath = filepath.Clean(repoPath)
+	if repoPath == "" {
+		repoPath = workDir
 	}
 	computeNodeID := strings.TrimSpace(body.ComputeNodeID)
 	if computeNodeID == "" {
@@ -767,6 +776,10 @@ func (s *Server) handleDSBotGroupItem(w http.ResponseWriter, r *http.Request) {
 		cleaned := strings.TrimSpace(v)
 		if cleaned != "" {
 			cleaned = filepath.Clean(cleaned)
+			defDir := filepath.Clean(dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID))
+			if strings.TrimSpace(g.WorkDir) == "" || strings.EqualFold(filepath.Clean(g.WorkDir), defDir) {
+				g.WorkDir = cleaned
+			}
 		}
 		g.RepoPath = cleaned
 	}
@@ -1703,7 +1716,7 @@ func (s *Server) handleDSBotProvidersModels(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if writableRec != nil && (body.SaveModels || len(details.Models) > 0) {
+	if writableRec != nil && body.SaveModels && len(details.Models) > 0 {
 		writableRec.Provider.Models = details.Models
 		_, _ = eng.Store().SaveProvider(r.Context(), writableRec.Provider, key)
 	}
@@ -1922,19 +1935,57 @@ func (s *Server) resolveDSBotWorkspaceRoot(ctx context.Context, ownerID string) 
 			_ = os.MkdirAll(clean, 0o755)
 			return clean, nil
 		}
+		if groups, err := eng.Store().ListGroups(ctx); err == nil {
+			for _, g := range groups {
+				if g.Hidden {
+					continue
+				}
+				isMember := g.AdminBotID == b.ID
+				for _, mid := range g.Members {
+					if mid == b.ID {
+						isMember = true
+						break
+					}
+				}
+				if !isMember {
+					continue
+				}
+				if rp := strings.TrimSpace(g.RepoPath); rp != "" {
+					clean := filepath.Clean(rp)
+					_ = os.MkdirAll(clean, 0o755)
+					return clean, nil
+				}
+				defDir := filepath.Clean(dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID))
+				if wd := strings.TrimSpace(g.WorkDir); wd != "" && !strings.EqualFold(filepath.Clean(wd), defDir) {
+					clean := filepath.Clean(wd)
+					_ = os.MkdirAll(clean, 0o755)
+					return clean, nil
+				}
+			}
+		}
 		def := dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, b.ID)
 		_ = os.MkdirAll(def, 0o755)
 		return def, nil
 	}
 	if g, _ := eng.Store().GetGroup(ctx, ownerID); g != nil {
-		if strings.TrimSpace(g.WorkDir) != "" {
-			clean := filepath.Clean(g.WorkDir)
+		defDir := filepath.Clean(dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID))
+		if wd := strings.TrimSpace(g.WorkDir); wd != "" && !strings.EqualFold(filepath.Clean(wd), defDir) {
+			clean := filepath.Clean(wd)
 			_ = os.MkdirAll(clean, 0o755)
 			return clean, nil
 		}
-		def := dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID)
-		_ = os.MkdirAll(def, 0o755)
-		return def, nil
+		if rp := strings.TrimSpace(g.RepoPath); rp != "" {
+			clean := filepath.Clean(rp)
+			_ = os.MkdirAll(clean, 0o755)
+			return clean, nil
+		}
+		if wd := strings.TrimSpace(g.WorkDir); wd != "" {
+			clean := filepath.Clean(wd)
+			_ = os.MkdirAll(clean, 0o755)
+			return clean, nil
+		}
+		_ = os.MkdirAll(defDir, 0o755)
+		return defDir, nil
 	}
 	def := dsbot.DefaultWorkspaceDir(s.cfg.DataRoot, ownerID)
 	_ = os.MkdirAll(def, 0o755)

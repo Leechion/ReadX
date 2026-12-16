@@ -448,6 +448,7 @@ export interface DSTeamPrefs {
   skillsAssignedInit?: boolean;
   disabledSkillIds?: string[];
   pinnedSkillIds?: string[];
+  selectedModelsByProvider?: Record<string, string[]>;
 }
 
 export interface DSBotActivity {

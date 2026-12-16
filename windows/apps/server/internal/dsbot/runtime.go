@@ -175,6 +175,9 @@ type Engine struct {
 	testLLM  LLMCaller
 
 	runs *SessionRunRegistry
+
+	rosterMu      sync.Mutex
+	rosterPending bool
 }
 
 func NewEngine(db *sql.DB, dataRoot string, hooks ExternalHooks) (*Engine, error) {
@@ -468,10 +471,23 @@ func (e *Engine) StopBotScoped(ctx context.Context, botID string, chatKind ChatK
 }
 
 func (e *Engine) publishRoster(ctx context.Context) {
-	snap, err := e.Snapshot(ctx)
-	if err == nil {
-		e.bus.Publish(SSEEvent{Type: "roster", Payload: snap})
+	e.rosterMu.Lock()
+	if e.rosterPending {
+		e.rosterMu.Unlock()
+		return
 	}
+	e.rosterPending = true
+	e.rosterMu.Unlock()
+
+	time.AfterFunc(120*time.Millisecond, func() {
+		e.rosterMu.Lock()
+		e.rosterPending = false
+		e.rosterMu.Unlock()
+		snap, err := e.Snapshot(context.Background())
+		if err == nil {
+			e.bus.Publish(SSEEvent{Type: "roster", Payload: snap})
+		}
+	})
 }
 
 func (e *Engine) DiscoverLocalAgents() []LocalAgentInfo {
@@ -827,12 +843,18 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 	var room *Group
 
 	if chatKind == ChatKindBot || chatKind == ChatKindSide {
-		b, err := e.store.GetBot(ctx, chatID)
+		scopedGroupID, realBotID := ParseScopedBotChatID(chatID)
+		b, err := e.store.GetBot(ctx, realBotID)
 		if err != nil || b == nil {
-			return Message{}, fmt.Errorf("未找到 Bot: %s", chatID)
+			return Message{}, fmt.Errorf("未找到 Bot: %s", realBotID)
 		}
 		bot = b
 		partID = b.CurrentPartID
+		if scopedGroupID != "" {
+			if g, gErr := e.store.GetGroup(ctx, scopedGroupID); gErr == nil && g != nil {
+				room = g
+			}
+		}
 	} else if chatKind == ChatKindGroup {
 		g, err := e.store.GetGroup(ctx, chatID)
 		if err != nil || g == nil {
@@ -961,18 +983,76 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, Payload: sys})
 			return userMsg, nil
 		}
-		work, _ := e.coord.CreateWork(ctx, bot.ID, "", "user", "user", promptText)
+		scopedRoomID := ""
+		if room != nil {
+			scopedRoomID = room.ID
+		}
+		work, _ := e.coord.CreateWork(ctx, bot.ID, scopedRoomID, "user", "user", promptText)
 		e.publishRoster(ctx)
-		go func(b Bot, w Work, txt string) {
+		go func(b Bot, w Work, txt string, scopedRoom *Group, targetChatID string) {
 			b = applyTurnOptions(b, opts)
-			_, runErr := e.runBotTurn(context.Background(), chatKind, b.ID, partID, b, nil, &w, txt)
+			activeRoom := scopedRoom
+			if activeRoom == nil && strings.Index(targetChatID, "::") < 0 {
+				// Standalone legacy DM: fall back to the bot's active research group if any.
+				if groups, gErr := e.store.ListGroups(context.Background()); gErr == nil {
+					for i := range groups {
+						g := &groups[i]
+						if g.Hidden || !g.IsResearchGroup() {
+							continue
+						}
+						isMember := g.AdminBotID == b.ID
+						for _, mid := range g.Members {
+							if mid == b.ID {
+								isMember = true
+								break
+							}
+						}
+						if isMember {
+							activeRoom = g
+							break
+						}
+					}
+				}
+			}
+			reply, runErr := e.runBotTurn(context.Background(), chatKind, targetChatID, partID, b, activeRoom, &w, txt)
 			if runErr != nil {
 				_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "failed", "", runErr.Error())
 			} else {
-				_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "done", "ok", "")
+				_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "done", reply, "")
 			}
 			e.publishRoster(context.Background())
-		}(*bot, work, promptText)
+			// If a specialist in a research group finishes work and @mentions teammates (or @Chief),
+			// mirror the report into the group chat and trigger the next relay step automatically.
+			if runErr == nil && activeRoom != nil && strings.TrimSpace(reply) != "" && mentionRe.MatchString(reply) {
+				groupPartID := emptyOr(activeRoom.CurrentPartID, "part_1")
+				groupMsg := Message{
+					ID:         newID("msg"),
+					ChatKind:   ChatKindGroup,
+					ChatID:     activeRoom.ID,
+					PartID:     groupPartID,
+					SenderKind: "bot",
+					SenderID:   b.ID,
+					SenderName: b.Name,
+					WorkID:     w.WorkID,
+					Content:    strings.TrimSpace(reply),
+					Status:     "done",
+					CreatedAt:  nowISO(),
+				}
+				if e.store.InsertMessage(context.Background(), &groupMsg) == nil {
+					e.bus.Publish(SSEEvent{
+						Type:       "message",
+						ChatKind:   string(ChatKindGroup),
+						ChatID:     activeRoom.ID,
+						PartID:     groupPartID,
+						SessionKey: BuildSessionKey(ChatKindGroup, activeRoom.ID, groupPartID),
+						BotID:      b.ID,
+						MessageID:  groupMsg.ID,
+						Payload:    groupMsg,
+					})
+				}
+				e.dispatchGroupRelay(context.Background(), activeRoom, b, reply, 0)
+			}
+		}(*bot, work, promptText, room, chatID)
 		return userMsg, nil
 	}
 
@@ -1073,18 +1153,308 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 			b = applyTurnOptions(b, opts)
 			work, _ := e.coord.CreateWork(ctx, b.ID, room.ID, "group_request", "user", promptText)
 			e.publishRoster(ctx)
-			_, runErr := e.runBotTurn(ctx, ChatKindGroup, room.ID, room.CurrentPartID, b, room, &work,
+			reply, runErr := e.runBotTurn(ctx, ChatKindGroup, room.ID, room.CurrentPartID, b, room, &work,
 				fmt.Sprintf("[群聊 %s · 来自 %s]\n%s", room.Name, callerName, promptText))
 			if runErr != nil {
 				_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "failed", "", runErr.Error())
 			} else {
-				_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", "ok", "")
+				_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", reply, "")
 			}
 			e.publishRoster(ctx)
+			if runErr == nil && strings.TrimSpace(reply) != "" {
+				e.dispatchGroupRelay(context.Background(), room, b, reply, 0)
+			}
 		}(target)
 	}
 	wg.Wait()
 	return nil
+}
+
+const maxGroupRelayHops = 20
+
+func isCriticApproved(reply string) bool {
+	upper := strings.ToUpper(reply)
+	if strings.Contains(upper, "[REVISE]") {
+		return false
+	}
+	if strings.Contains(upper, "[APPROVE]") {
+		return true
+	}
+	reviseSignals := []string{"退回修改", "需要修改", "请重写", "请修订", "待修改", "不通过", "暂不通过"}
+	for _, s := range reviseSignals {
+		if strings.Contains(reply, s) {
+			return false
+		}
+	}
+	approveSignals := []string{"评审通过", "审查通过", "审稿通过", "可以交付", "同意接收", "无需继续修改", "准予通过", "我觉得行了", "可以定稿"}
+	for _, s := range approveSignals {
+		if strings.Contains(reply, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) setGroupPipelineStage(ctx context.Context, room *Group, stage string) *Group {
+	if room == nil || stage == "" || room.PipelineStage == stage {
+		return room
+	}
+	latest, err := e.store.GetGroup(ctx, room.ID)
+	if err == nil && latest != nil {
+		room = latest
+	}
+	room.PipelineStage = stage
+	if stage == "completed" {
+		if room.PipelineMeta == nil {
+			room.PipelineMeta = &ResearchPipelineMeta{}
+		}
+		room.PipelineMeta.ManuscriptReady = true
+	}
+	_ = e.store.SaveGroup(ctx, *room)
+	e.publishRoster(ctx)
+	return room
+}
+
+// nextResearchChainStep enforces the strict linear layer-by-layer research pipeline:
+// Chief (topic analysis) -> Scout (literature) -> Chief (forward analysis) -> Architect (plan)
+// -> Engineer (implement & organize results) -> Writer (draft) <-> Critic (review loop until [APPROVE])
+// -> Chief (final summary -> completed).
+func nextResearchChainStep(room *Group, speaker Bot, replyText string, hop int) (nextRole string, nextStage string, taskHint string, markCompleted bool) {
+	role := canonicalResearchRole(speaker)
+	stage := strings.TrimSpace(room.PipelineStage)
+	if stage == "" {
+		stage = "topic_scoping"
+	}
+	switch role {
+	case "chief":
+		switch stage {
+		case "topic_scoping":
+			return "scout", "literature_survey",
+				"【第 2 层 · 文献调研】请联合使用 academic_search（arXiv/OpenAlex/Crossref）、web_search/web_fetch 与 readx_search_papers 完成全网+本地文献调研，将分析写入 survey/literature_review.md 并用 register_verified_citation 登记真实引用，完成后只回传给 @Chief。",
+				false
+		case "literature_survey":
+			return "architect", "experiment_plan",
+				"【第 3 层 · 实验方案设计】请阅读 survey/literature_review.md 与 Chief 的调研点评，设计可证伪假说与完整实验矩阵，写入 plan/experiment_plan.md，完成后只交给 @Engineer。",
+				false
+		case "result_synthesis":
+			return "", "completed", "", true
+		case "completed":
+			return "", "", "", false
+		default:
+			return "", "", "", false
+		}
+	case "scout":
+		return "chief", "literature_survey",
+			"【文献调研已回传 · 请转交架构师】Scout 已完成文献调研分析（survey/literature_review.md）。请你在群里点评提炼调研结果，然后直接传给 @Architect 设计实验方案。",
+			false
+	case "architect":
+		return "engineer", "experiment_exec",
+			"【第 4 层 · 代码实现与实验结果整理】Architect 已完成实验方案（plan/experiment_plan.md）。请在工作区完成实现与实验验证，将实验结果整理写入 results/experiment_results.md，完成后只交给 @Writer 撰写初稿。",
+			false
+	case "engineer":
+		return "writer", "manuscript_draft",
+			"【第 5 层 · 论文初稿撰写】Engineer 已完成实现并整理实验结果（results/experiment_results.md）。请结合 survey/literature_review.md、plan/experiment_plan.md 与 results/experiment_results.md，在 manuscript/manuscript.md 撰写完整初稿并调用 verify_manuscript_grounding 核验，完成后只交给 @Critic 评审。",
+			false
+	case "writer":
+		return "critic", "manuscript_draft",
+			"【第 6 层 · 评审专家审稿】Writer 已提交/修订论文初稿（manuscript/manuscript.md）。请严格评审：若需修改请写出 [REVISE] 并列出具体建议交给 @Writer；若觉得可以交付请写出 [APPROVE] 并交给 @Chief 做最终总结。",
+			false
+	case "critic":
+		if isCriticApproved(replyText) || hop >= maxGroupRelayHops-2 {
+			return "chief", "result_synthesis",
+				"【第 7 层 · 大主管最终总结】Critic 已评审通过论文初稿！请在群里做完整的项目最终总结（研究课题、文献结论、实验方案、实验结果、最终初稿路径与评审结论），正式收官交付，不再 @ 任何人。",
+				false
+		}
+		return "writer", "manuscript_draft",
+			"【初稿修订 · 响应评审意见】Critic 提出了修改建议，请逐条对照评审意见修订/重写 manuscript/manuscript.md，完成后调用 verify_manuscript_grounding 核验并交回 @Critic 复审。",
+			false
+	default:
+		return "", "", "", false
+	}
+}
+
+func findGroupBotByRole(room *Group, bots []Bot, targetRole string) (Bot, bool) {
+	memberSet := map[string]bool{}
+	for _, mid := range room.Members {
+		memberSet[mid] = true
+	}
+	if room.AdminBotID != "" {
+		memberSet[room.AdminBotID] = true
+	}
+	for _, b := range bots {
+		if !memberSet[b.ID] {
+			continue
+		}
+		if canonicalResearchRole(b) == targetRole || strings.EqualFold(b.ID, targetRole) {
+			return b, true
+		}
+	}
+	return Bot{}, false
+}
+
+// dispatchGroupRelay implements deterministic single-baton layer-by-layer relay for research groups
+// and @mention relay for general collaboration groups.
+func (e *Engine) dispatchGroupRelay(ctx context.Context, room *Group, speaker Bot, replyText string, hop int) {
+	if room == nil || hop >= maxGroupRelayHops || strings.TrimSpace(replyText) == "" {
+		return
+	}
+	latestRoom, err := e.store.GetGroup(ctx, room.ID)
+	if err == nil && latestRoom != nil {
+		room = latestRoom
+	}
+	bots, _ := e.store.ListBots(ctx)
+
+	// Strict single-baton deterministic pipeline for Research Groups.
+	if room.IsResearchGroup() {
+		nextRole, nextStage, taskHint, markCompleted := nextResearchChainStep(room, speaker, replyText, hop)
+		if markCompleted {
+			e.setGroupPipelineStage(ctx, room, "completed")
+			return
+		}
+		if nextRole != "" {
+			target, ok := findGroupBotByRole(room, bots, nextRole)
+			if !ok || target.ID == speaker.ID {
+				return
+			}
+			if target.PresenceStatus == "dnd" {
+				_ = e.coord.EnqueueNote(ctx, speaker.ID, speaker.Name, target.ID, room.ID, fmt.Sprintf("[课题流水线交接] %s\n\n%s", taskHint, replyText))
+				return
+			}
+			if nextStage != "" {
+				room = e.setGroupPipelineStage(ctx, room, nextStage)
+			}
+			go e.runRelayTarget(context.Background(), *room, speaker, target, taskHint, replyText, hop)
+			return
+		}
+	}
+
+	// Non-research groups (or ad-hoc Chief turn): follow explicit @mentions.
+	byName := map[string]Bot{}
+	for _, b := range bots {
+		byName[strings.ToLower(strings.TrimSpace(b.Name))] = b
+		byName[strings.ToLower(strings.TrimSpace(b.ID))] = b
+	}
+	memberSet := map[string]bool{}
+	for _, mid := range room.Members {
+		memberSet[mid] = true
+	}
+
+	var mentioned []Bot
+	seen := map[string]bool{speaker.ID: true}
+	for _, m := range mentionRe.FindAllStringSubmatch(replyText, -1) {
+		key := strings.ToLower(strings.TrimSpace(m[1]))
+		if b, ok := byName[key]; ok && memberSet[b.ID] && !seen[b.ID] {
+			seen[b.ID] = true
+			if b.PresenceStatus == "dnd" {
+				_ = e.coord.EnqueueNote(ctx, speaker.ID, speaker.Name, b.ID, room.ID, fmt.Sprintf("[群聊 %s @提及] %s", room.Name, replyText))
+				continue
+			}
+			mentioned = append(mentioned, b)
+		}
+	}
+	for _, target := range mentioned {
+		go e.runRelayTarget(context.Background(), *room, speaker, target, "", replyText, hop)
+	}
+}
+
+func (e *Engine) runRelayTarget(ctx context.Context, rm Group, speaker Bot, tb Bot, taskHint string, upstreamReply string, hop int) {
+	groupPartID := emptyOr(rm.CurrentPartID, "part_1")
+	isChief := canonicalResearchRole(tb) == "chief" || tb.ID == rm.AdminBotID
+
+	var goalPrompt string
+	if taskHint != "" {
+		goalPrompt = fmt.Sprintf("%s\n\n【来自 %s 的上一层汇报】\n%s", taskHint, speaker.Name, strings.TrimSpace(upstreamReply))
+	} else {
+		goalPrompt = fmt.Sprintf("【来自课题群「%s」· %s @你】\n%s", rm.Name, speaker.Name, strings.TrimSpace(upstreamReply))
+	}
+
+	work, _ := e.coord.CreateWork(ctx, tb.ID, rm.ID, "group_relay", speaker.ID, firstLineClip(emptyOr(taskHint, upstreamReply), 180))
+	e.publishRoster(ctx)
+
+	// Chief speaks directly in the Group Chat; specialist members run live inside their own
+	// conversation (ChatKindBot) so the user can watch tool progress & steer them, then report back to the group.
+	if isChief {
+		chiefReply, runErr := e.runBotTurn(ctx, ChatKindGroup, rm.ID, groupPartID, tb, &rm, &work, goalPrompt)
+		if runErr != nil {
+			_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "failed", "", runErr.Error())
+			e.publishRoster(ctx)
+			return
+		}
+		_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", chiefReply, "")
+		e.publishRoster(ctx)
+		if strings.TrimSpace(chiefReply) != "" {
+			e.dispatchGroupRelay(ctx, &rm, tb, chiefReply, hop+1)
+		}
+		return
+	}
+
+	partID := emptyOr(tb.CurrentPartID, "part_1")
+	memberChatID := ScopedBotChatID(rm.ID, tb.ID)
+	banner := Message{
+		ID:         newID("msg"),
+		ChatKind:   ChatKindBot,
+		ChatID:     memberChatID,
+		PartID:     partID,
+		SenderKind: "user",
+		SenderID:   speaker.ID,
+		SenderName: fmt.Sprintf("%s · %s", speaker.Name, rm.Name),
+		WorkID:     work.WorkID,
+		Content:    goalPrompt,
+		Status:     "done",
+		CreatedAt:  nowISO(),
+	}
+	if e.store.InsertMessage(ctx, &banner) == nil {
+		e.bus.Publish(SSEEvent{
+			Type:       "message",
+			ChatKind:   string(ChatKindBot),
+			ChatID:     memberChatID,
+			PartID:     partID,
+			SessionKey: BuildSessionKey(ChatKindBot, memberChatID, partID),
+			BotID:      tb.ID,
+			MessageID:  banner.ID,
+			Payload:    banner,
+		})
+	}
+
+	targetReply, runErr := e.runBotTurn(ctx, ChatKindBot, memberChatID, partID, tb, &rm, &work, goalPrompt)
+	if runErr != nil {
+		_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "failed", "", runErr.Error())
+		e.publishRoster(ctx)
+		return
+	}
+	_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", targetReply, "")
+	e.publishRoster(ctx)
+
+	trimmedReply := strings.TrimSpace(targetReply)
+	if trimmedReply == "" || strings.EqualFold(trimmedReply, "[PASS]") {
+		return
+	}
+	groupMsg := Message{
+		ID:         newID("msg"),
+		ChatKind:   ChatKindGroup,
+		ChatID:     rm.ID,
+		PartID:     groupPartID,
+		SenderKind: "bot",
+		SenderID:   tb.ID,
+		SenderName: tb.Name,
+		WorkID:     work.WorkID,
+		Content:    trimmedReply,
+		Status:     "done",
+		CreatedAt:  nowISO(),
+	}
+	if e.store.InsertMessage(ctx, &groupMsg) == nil {
+		e.bus.Publish(SSEEvent{
+			Type:       "message",
+			ChatKind:   string(ChatKindGroup),
+			ChatID:     rm.ID,
+			PartID:     groupPartID,
+			SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, groupPartID),
+			BotID:      tb.ID,
+			MessageID:  groupMsg.ID,
+			Payload:    groupMsg,
+		})
+	}
+	e.dispatchGroupRelay(ctx, &rm, tb, trimmedReply, hop+1)
 }
 
 func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer string) error {

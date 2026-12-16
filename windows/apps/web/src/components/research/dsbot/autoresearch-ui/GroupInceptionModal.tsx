@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectLabel,
+  SelectList,
+  SelectTrigger,
+  SelectValue,
+} from '@ui-sdk/react/select';
 import type {
   DSComputeNode,
   DSComputeNodeSaveInput,
@@ -12,48 +21,320 @@ import { BotMark } from '../CharacterMark';
 import {
   LabBorderBeam,
   LabMatrixPulse,
-  LabTactileButton,
   LabThinkingOrb,
 } from '../leibox/LabLeiBoxKit';
-import { CosmicPanels } from '../leibox/cosmic-panels/CosmicPanels';
-import { RxSelect } from '../../../ui/Primitives';
+import { Icon } from '../leibox/liquid-glass/controls/Icon';
+
+type InceptionStepKey = 'topic' | 'compute' | 'path' | 'launch';
+type GeneralStepKey = 'members' | 'mode';
+type AnyStepKey = InceptionStepKey | GeneralStepKey;
+type MorphState = 'collapsed' | 'opening-v' | 'open' | 'closing-h';
+
+interface SpringScalar {
+  value: number;
+  target: number;
+  velocity: number;
+  stiffness: number;
+  damping: number;
+}
+
+interface KnollStepMeta {
+  key: AnyStepKey;
+  indexLabel: string;
+  label: string;
+  kicker: string;
+  desc: string;
+  words: string[];
+  art: 'topic' | 'compute' | 'path' | 'launch' | 'members' | 'mode';
+}
+
+/* Pure white architectural inline SVG artwork — zero dark fills, zero remote assets */
+const STEP_ARTWORK: Record<KnollStepMeta['art'], string> = {
+  topic: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><defs><linearGradient id="kw-t" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ffffff"/><stop offset="100%" stop-color="#f0fdf4"/></linearGradient></defs><rect width="600" height="116" fill="url(#kw-t)"/><rect x="348" y="16" width="212" height="78" rx="12" fill="#ffffff" stroke="#d1fae5" stroke-width="1.2"/><circle cx="508" cy="55" r="22" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1.2"/><line x1="366" y1="44" x2="462" y2="44" stroke="#10b981" stroke-width="2.2" stroke-linecap="round"/><line x1="366" y1="62" x2="438" y2="62" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/></svg>`,
+  compute: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><g stroke="#cbd5e1" fill="none" stroke-width="1"><circle cx="480" cy="58" r="46"/><circle cx="480" cy="58" r="30"/><circle cx="480" cy="58" r="14"/><line x1="416" y1="58" x2="544" y2="58"/><line x1="480" y1="6" x2="480" y2="110"/></g><circle cx="510" cy="34" r="5.5" fill="#059669"/><rect x="344" y="30" width="58" height="56" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/></svg>`,
+  path: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><rect x="352" y="16" width="208" height="22" rx="7" fill="#ffffff" stroke="#e2e8f0"/><rect x="372" y="47" width="188" height="22" rx="7" fill="#ecfdf5" stroke="#34d399"/><rect x="352" y="78" width="208" height="22" rx="7" fill="#ffffff" stroke="#e2e8f0"/><circle cx="388" cy="58" r="4.5" fill="#059669"/></svg>`,
+  launch: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#ffffff"/><path d="M290 94 C365 20, 465 98, 566 18" fill="none" stroke="#059669" stroke-width="2.2"/><path d="M290 106 C375 38, 460 108, 566 42" fill="none" stroke="#cbd5e1" stroke-width="1.3"/><circle cx="488" cy="52" r="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/></svg>`,
+  members: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><circle cx="426" cy="58" r="22" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/><circle cx="468" cy="58" r="22" fill="#ecfdf5" stroke="#34d399" stroke-width="1.4"/><circle cx="510" cy="58" r="22" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/></svg>`,
+  mode: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><polygon points="396,94 468,18 540,94" fill="#ecfdf5" stroke="#34d399" stroke-width="1.4"/><circle cx="468" cy="64" r="12" fill="#059669"/></svg>`,
+};
+
+const RESEARCH_STEPS: KnollStepMeta[] = [
+  {
+    key: 'topic',
+    indexLabel: '01',
+    label: '研究课题',
+    kicker: 'Step 01 · Topic & Team',
+    desc: 'Lock research goal, seed papers and 7-Bot squad',
+    words: ['Lock', 'research', 'goal,', 'seed', 'papers', 'and', '7-Bot', 'squad'],
+    art: 'topic',
+  },
+  {
+    key: 'compute',
+    indexLabel: '02',
+    label: '算力与显卡',
+    kicker: 'Step 02 · Compute & GPU',
+    desc: 'Select local or encrypted SSH GPU node',
+    words: ['Select', 'local', 'or', 'encrypted', 'SSH', 'GPU', 'node'],
+    art: 'compute',
+  },
+  {
+    key: 'path',
+    indexLabel: '03',
+    label: '项目路径',
+    kicker: 'Step 03 · Project Path',
+    desc: 'Bind code repository, commands and frozen zone',
+    words: ['Bind', 'code', 'repository,', 'commands', 'and', 'frozen', 'zone'],
+    art: 'path',
+  },
+  {
+    key: 'launch',
+    indexLabel: '04',
+    label: '预检与创建',
+    kicker: 'Step 04 · Preflight & Launch',
+    desc: 'Verify environment contract and launch Lab',
+    words: ['Verify', 'environment', 'contract', 'and', 'launch', 'Lab'],
+    art: 'launch',
+  },
+];
+
+const GENERAL_STEPS: KnollStepMeta[] = [
+  {
+    key: 'members',
+    indexLabel: '01',
+    label: '群名与成员',
+    kicker: 'Step 01 · Members',
+    desc: 'Name room and assemble collaborating bots',
+    words: ['Name', 'room', 'and', 'assemble', 'collaborating', 'bots'],
+    art: 'members',
+  },
+  {
+    key: 'mode',
+    indexLabel: '02',
+    label: '回复与统筹',
+    kicker: 'Step 02 · Orchestration',
+    desc: 'Choose coordinator or round-robin reply mode',
+    words: ['Choose', 'coordinator', 'or', 'round-robin', 'reply', 'mode'],
+    art: 'mode',
+  },
+];
 
 const PATH_MODE_META: Array<{
   id: DSPathMode;
   title: string;
   tag: string;
-  desc: string;
   forKind: 'local' | 'remote' | 'both';
 }> = [
-  {
-    id: 'local_only',
-    title: '模式 A · 本机项目路径',
-    tag: '本机默认',
-    desc: '代码、环境与数据都在当前电脑，直接走本机 Git Worktree 与 0-Token Runner',
-    forKind: 'local',
-  },
-  {
-    id: 'remote_direct',
-    title: '模式 B · 远端服务器路径直连',
-    tag: '远端推荐',
-    desc: '代码与大数据集在实验室 GPU 服务器上，SSH 远端建 Worktree 跑卡、SFTP 回显 Diff 与图表',
-    forKind: 'remote',
-  },
-  {
-    id: 'local_sync_remote',
-    title: '模式 C · 本机改码 + 远端同步跑卡',
-    tag: '混合协同',
-    desc: '本机 Worktree 改码，Runner 自动 Tar-over-SSH 增量同步至远端并软链大数据集跑卡',
-    forKind: 'remote',
-  },
-  {
-    id: 'none',
-    title: '模式 D · 暂不绑定代码仓',
-    tag: '纯调研/方案',
-    desc: '先做文献综述、方案设计与预注册实验协议，物理护栏禁止编造假分支与假指标',
-    forKind: 'both',
-  },
+  { id: 'local_only', title: '模式 A · 本机项目路径', tag: '本机默认', forKind: 'local' },
+  { id: 'remote_direct', title: '模式 B · 远端服务器路径直连', tag: '远端推荐', forKind: 'remote' },
+  { id: 'local_sync_remote', title: '模式 C · 本机改码 + 远端同步跑卡', tag: '混合协同', forKind: 'remote' },
+  { id: 'none', title: '模式 D · 暂不绑定代码仓', tag: '纯调研/方案', forKind: 'both' },
 ];
+
+const GOAL_STAGE_OPTIONS = [
+  { value: 'manuscript_draft', label: '直达论文初稿' },
+  { value: 'full', label: '止步于实验结果汇总' },
+  { value: 'survey', label: '仅文献调研与方案设计' },
+];
+
+const AUTOPILOT_OPTIONS = [
+  { value: 'full_auto', label: '全自动巡航' },
+  { value: 'milestone_gate', label: '关键节点审批确认' },
+];
+
+const RESEARCH_SQUAD_ROLES: Array<{ key: string; name: string; role: string }> = [
+  { key: 'chief', name: 'Chief', role: '总管统筹' },
+  { key: 'scout', name: 'Scout', role: '文献侦察' },
+  { key: 'architect', name: 'Architect', role: '方案架构' },
+  { key: 'engineer', name: 'Engineer', role: '代码实验' },
+  { key: 'runner', name: 'Runner', role: '算力管家' },
+  { key: 'critic', name: 'Critic', role: '审稿质检' },
+  { key: 'writer', name: 'Writer', role: '论文执笔' },
+];
+
+const AUTH_KIND_OPTIONS = [
+  { value: 'key_path', label: '本机 SSH 私钥文件路径' },
+  { value: 'secret_key', label: '粘贴私钥（AES-256-GCM 加密库）' },
+  { value: 'secret_password', label: 'SSH 密码（AES-256-GCM 加密库）' },
+  { value: 'ssh_agent', label: '使用本机 SSH Agent' },
+];
+
+const REPLY_MODE_OPTIONS = [
+  { value: 'admin', label: '由管理员统筹' },
+  { value: 'everyone', label: '全员依次回应' },
+];
+
+function makeSpring(value: number, stiffness: number, damping: number): SpringScalar {
+  return { value, target: value, velocity: 0, stiffness, damping };
+}
+
+/* Solid White Non-Glass Controls (Zero WebGL / Zero Glass Backdrop) */
+
+function SolidButton({
+  children,
+  variant = 'secondary',
+  size = 'md',
+  className = '',
+  icon,
+  disabled,
+  type = 'button',
+  ...rest
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: 'primary' | 'secondary' | 'danger' | 'icon';
+  size?: 'sm' | 'md';
+  icon?: ReactNode;
+}) {
+  return (
+    <button
+      type={type}
+      disabled={disabled}
+      className={`dsb-solid-btn is-${variant} is-${size} ${className}`}
+      {...rest}
+    >
+      {icon}
+      {children}
+    </button>
+  );
+}
+
+function SolidInput({
+  value,
+  onValueChange,
+  placeholder,
+  size = 'md',
+  type = 'text',
+  start,
+  clearable = true,
+  autoFocus,
+  className = '',
+}: {
+  value: string;
+  onValueChange: (next: string) => void;
+  placeholder?: string;
+  size?: 'sm' | 'md';
+  type?: string;
+  start?: ReactNode;
+  clearable?: boolean;
+  autoFocus?: boolean;
+  className?: string;
+}) {
+  return (
+    <div className={`dsb-solid-input-wrap is-${size} ${className}`}>
+      {start && <span className="dsb-solid-input-start">{start}</span>}
+      <input
+        type={type}
+        autoFocus={autoFocus}
+        className="dsb-solid-input"
+        value={value}
+        onChange={(e) => onValueChange(e.target.value)}
+        placeholder={placeholder}
+      />
+      {clearable && value.length > 0 && (
+        <button
+          type="button"
+          className="dsb-solid-input-clear"
+          aria-label="清空"
+          onClick={() => onValueChange('')}
+        >
+          <Icon name="close" size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+function SolidSelect({
+  label,
+  value,
+  onValueChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onValueChange: (next: string | null) => void;
+  options: Array<{ value: string; label: string }>;
+}) {
+  return (
+    <Select value={value} onValueChange={(next: unknown) => onValueChange((next as string | null) ?? null)}>
+      <div className="dsb-solid-select-field">
+        <SelectLabel className="bt-field-label">{label}</SelectLabel>
+        <SelectTrigger className="dsb-solid-select-trigger">
+          <SelectValue />
+          <Icon name="chevron-down" size={14} className="dsb-solid-select-chev" />
+        </SelectTrigger>
+      </div>
+      <SelectContent sideOffset={6} className="dsb-solid-select-content">
+        <SelectList className="dsb-solid-select-list">
+          {options.map((opt) => (
+            <SelectItem key={opt.value} value={opt.value} className="dsb-solid-select-item">
+              <span>{opt.label}</span>
+              {opt.value === value && <Icon name="check" size={13} className="dsb-solid-select-check" />}
+            </SelectItem>
+          ))}
+        </SelectList>
+      </SelectContent>
+    </Select>
+  );
+}
+
+function SolidSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  const id = useId();
+  return (
+    <label htmlFor={id} className="dsb-solid-switch-wrap">
+      <button
+        id={id}
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        className={`dsb-solid-switch ${checked ? 'is-on' : ''}`}
+        onClick={() => onChange(!checked)}
+      >
+        <span className="dsb-solid-switch-thumb" />
+      </button>
+      <span className="dsb-solid-switch-label">{label}</span>
+    </label>
+  );
+}
+
+function SolidCheckbox({
+  checked,
+  onChange,
+  label,
+  circle = false,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label?: string;
+  circle?: boolean;
+}) {
+  const id = useId();
+  return (
+    <span className="dsb-solid-check-wrap">
+      <button
+        id={id}
+        type="button"
+        role="checkbox"
+        aria-checked={checked}
+        className={`dsb-solid-checkbox ${checked ? 'is-on' : ''} ${circle ? 'is-circle' : ''}`}
+        onClick={() => onChange(!checked)}
+      >
+        {checked && <Icon name="check" size={11} strokeWidth={2.6} />}
+      </button>
+      {label && (
+        <label htmlFor={id} className="dsb-solid-check-label">
+          {label}
+        </label>
+      )}
+    </span>
+  );
+}
 
 export function ComputeNodeEditorDrawer({
   initialNode,
@@ -121,93 +402,58 @@ export function ComputeNodeEditorDrawer({
   };
 
   return (
-    <div className="dsb-inc-server-drawer">
+    <div className="dsb-knoll-server-drawer">
       <div className="dsb-inc-server-drawer-head">
         <span>{initialNode ? '编辑远程 GPU 服务器' : '新增远程 GPU 服务器（AES-256-GCM 静态加密）'}</span>
-        <button type="button" className="bt-more" onClick={onCancel}>
+        <SolidButton size="sm" onClick={onCancel}>
           收起
-        </button>
+        </SolidButton>
       </div>
       <div className="dsb-inc-grid-2">
-        <label className="bt-field">
+        <div className="bt-field">
           <span className="bt-field-label">服务器别名</span>
-          <input
-            className="bt-input"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="如：Lab-4x4090-Node01"
-          />
-        </label>
-        <label className="bt-field">
+          <SolidInput size="sm" value={name} onValueChange={setName} placeholder="如：Lab-4x4090-Node01" />
+        </div>
+        <div className="bt-field">
           <span className="bt-field-label">SSH 用户名 *</span>
-          <input
-            className="bt-input"
-            value={sshUser}
-            onChange={(e) => setSshUser(e.target.value)}
-            placeholder="如：ubuntu / root / lab"
-          />
-        </label>
-        <label className="bt-field">
+          <SolidInput size="sm" value={sshUser} onValueChange={setSshUser} placeholder="如：ubuntu / root / lab" />
+        </div>
+        <div className="bt-field">
           <span className="bt-field-label">服务器 Host / IP *</span>
-          <input
-            className="bt-input"
-            value={host}
-            onChange={(e) => setHost(e.target.value)}
-            placeholder="如：10.16.22.88 或 gpu.lab.edu"
-          />
-        </label>
-        <label className="bt-field">
+          <SolidInput size="sm" value={host} onValueChange={setHost} placeholder="如：10.16.22.88 或 gpu.lab.edu" />
+        </div>
+        <div className="bt-field">
           <span className="bt-field-label">SSH 端口</span>
-          <input
-            className="bt-input"
-            value={port}
-            onChange={(e) => setPort(e.target.value)}
-            placeholder="22"
-          />
-        </label>
+          <SolidInput size="sm" value={port} onValueChange={setPort} placeholder="22" clearable={false} />
+        </div>
       </div>
 
       <div className="dsb-inc-grid-2">
-        <label className="bt-field">
+        <div className="bt-field">
           <span className="bt-field-label">跳板机 ProxyJump（选填）</span>
-          <input
-            className="bt-input"
-            value={proxyJump}
-            onChange={(e) => setProxyJump(e.target.value)}
-            placeholder="如：jumpuser@bastion.edu.cn:22"
-          />
-        </label>
-        <label className="bt-field">
-          <span className="bt-field-label">认证方式</span>
-          <RxSelect
-            className="bt-input"
-            value={authKind}
-            onChange={(e) => setAuthKind(e.target.value as 'key_path' | 'secret_key' | 'secret_password' | 'ssh_agent')}
-          >
-            <option value="key_path">本机 SSH 私钥文件路径</option>
-            <option value="secret_key">粘贴私钥（AES-256-GCM 加密库）</option>
-            <option value="secret_password">SSH 密码（AES-256-GCM 加密库）</option>
-            <option value="ssh_agent">使用本机 SSH Agent</option>
-          </RxSelect>
-        </label>
+          <SolidInput size="sm" value={proxyJump} onValueChange={setProxyJump} placeholder="如：jumpuser@bastion.edu.cn:22" />
+        </div>
+        <SolidSelect
+          label="认证方式"
+          value={authKind}
+          onValueChange={(next) => {
+            if (next) setAuthKind(next as 'key_path' | 'secret_key' | 'secret_password' | 'ssh_agent');
+          }}
+          options={AUTH_KIND_OPTIONS}
+        />
       </div>
 
       {authKind === 'key_path' && (
-        <label className="bt-field">
+        <div className="bt-field">
           <span className="bt-field-label">本机私钥路径</span>
-          <input
-            className="bt-input"
-            value={authRef}
-            onChange={(e) => setAuthRef(e.target.value)}
-            placeholder="~/.ssh/id_ed25519"
-          />
-        </label>
+          <SolidInput size="sm" value={authRef} onValueChange={setAuthRef} placeholder="~/.ssh/id_ed25519" />
+        </div>
       )}
       {authKind === 'secret_key' && (
         <label className="bt-field">
-          <span className="bt-field-label">私钥内容（PEM，仅内存解密，不进提示词）</span>
+          <span className="bt-field-label">私钥内容（PEM，仅内存解密）</span>
           <textarea
-            className="bt-input bt-input-area"
+            className="dsb-knoll-textarea"
             rows={2}
             value={secretValue}
             onChange={(e) => setSecretValue(e.target.value)}
@@ -216,37 +462,37 @@ export function ComputeNodeEditorDrawer({
         </label>
       )}
       {authKind === 'secret_password' && (
-        <label className="bt-field">
-          <span className="bt-field-label">SSH 密码（加密存储，导出 reader.db 不泄露）</span>
-          <input
+        <div className="bt-field">
+          <span className="bt-field-label">SSH 密码（AES-256-GCM 加密存储）</span>
+          <SolidInput
+            size="sm"
             type="password"
-            className="bt-input"
             value={secretValue}
-            onChange={(e) => setSecretValue(e.target.value)}
+            onValueChange={setSecretValue}
             placeholder={initialNode?.hasSecret ? '已保存加密密码，留空保持不变…' : '输入 SSH 登录密码'}
           />
-        </label>
+        </div>
       )}
 
-      <label className="bt-field">
+      <div className="bt-field">
         <span className="bt-field-label">远端运行环境前缀（选填）</span>
-        <input
-          className="bt-input"
+        <SolidInput
+          size="sm"
           value={envInitCmd}
-          onChange={(e) => setEnvInitCmd(e.target.value)}
+          onValueChange={setEnvInitCmd}
           placeholder="如：source ~/miniconda3/etc/profile.d/conda.sh && conda activate torch24"
         />
-      </label>
+      </div>
 
       {error && <div className="bt-error">{error}</div>}
 
       <div className="dsb-inc-server-drawer-foot">
-        <button type="button" className="bt-soft bt-soft-sm" disabled={saving} onClick={() => void handleSave(false)}>
+        <SolidButton size="sm" disabled={saving} onClick={() => void handleSave(false)}>
           仅保存
-        </button>
-        <LabTactileButton variant="primary" size="sm" disabled={saving} onClick={() => void handleSave(true)}>
+        </SolidButton>
+        <SolidButton variant="primary" size="sm" disabled={saving} onClick={() => void handleSave(true)}>
           {saving ? '连接探测中…' : '保存并探测 GPU'}
-        </LabTactileButton>
+        </SolidButton>
       </div>
     </div>
   );
@@ -284,22 +530,19 @@ export function ComputeNodesSettingsPanel({
   return (
     <div className="dsb-inc-settings-wrap">
       <div className="dsb-inc-cosmic-banner">
-        <CosmicPanels className="dsb-inc-cosmic-host" options={{ height: 112 }} />
         <div className="dsb-inc-cosmic-overlay">
-          <div>
-            <strong>算力节点池（Compute Nodes）</strong>
-            <p>配一次远程 GPU 服务器，后续建群下拉即选；SSH 私钥与密码经 AES-256-GCM 独立加密，与 Agent 提示词绝对隔离。</p>
-          </div>
-          <LabTactileButton
+          <strong>算力节点池（Compute Nodes）</strong>
+          <SolidButton
             variant="primary"
             size="sm"
+            icon={<Icon name="plus" size={14} />}
             onClick={() => {
               setEditing(null);
               setCreating(true);
             }}
           >
-            + 新增服务器
-          </LabTactileButton>
+            新增服务器
+          </SolidButton>
         </div>
       </div>
 
@@ -324,7 +567,7 @@ export function ComputeNodesSettingsPanel({
         {nodes.map((node) => {
           const isProbing = probingId === node.id;
           return (
-            <LabBorderBeam key={node.id} active={isProbing} size="sm" colorVariant="forest" borderRadius={14}>
+            <LabBorderBeam key={node.id} active={isProbing} size="sm" borderRadius={14}>
               <div className="dsb-inc-node-card">
                 <div className="dsb-inc-node-head">
                   <div>
@@ -336,36 +579,30 @@ export function ComputeNodesSettingsPanel({
                     </span>
                   </div>
                   <div className="dsb-inc-node-acts">
-                    <button
-                      type="button"
-                      className="bt-more"
-                      disabled={isProbing}
-                      onClick={() => void handleProbe(node.id)}
-                    >
+                    <SolidButton size="sm" disabled={isProbing} onClick={() => void handleProbe(node.id)}>
                       {isProbing ? '探测中…' : '探测算力'}
-                    </button>
+                    </SolidButton>
                     {node.kind !== 'local' && (
                       <>
-                        <button
-                          type="button"
-                          className="bt-more"
+                        <SolidButton
+                          size="sm"
                           onClick={() => {
                             setCreating(false);
                             setEditing(node);
                           }}
                         >
                           编辑
-                        </button>
-                        <button
-                          type="button"
-                          className="bt-more dsb-btn-danger"
+                        </SolidButton>
+                        <SolidButton
+                          variant="danger"
+                          size="sm"
                           onClick={async () => {
                             await api.dsbotDeleteComputeNode(node.id);
                             onRefresh();
                           }}
                         >
                           删除
-                        </button>
+                        </SolidButton>
                       </>
                     )}
                   </div>
@@ -401,8 +638,7 @@ export function ComputeNodesSettingsPanel({
 }
 
 /**
- * LeiBox 3-Section Group Inception Modal:
- * Locks ① Research Topic + ② Compute Resource / GPU Pinning + ③ Project Path + Preflight in one flow.
+ * GroupInceptionModal built as a crisp white solid Knoll 形变菜单 (no glass blur / no WebGL glass).
  */
 export function GroupInceptionModal({
   snapshot,
@@ -416,9 +652,14 @@ export function GroupInceptionModal({
   onCreated: (groupId: string) => void;
 }) {
   const [groupKind, setGroupKind] = useState<'research' | 'general'>('research');
-  const [activeBlock, setActiveBlock] = useState<1 | 2 | 3>(1);
+  const [activeStep, setActiveStep] = useState<InceptionStepKey>('topic');
+  const [generalStep, setGeneralStep] = useState<GeneralStepKey>('members');
 
-  // Block 1: Research Topic & Team
+  const [morphState, setMorphState] = useState<MorphState>('open');
+  const [hoveredKey, setHoveredKey] = useState<AnyStepKey | null>(null);
+  const [touchPreviewKey, setTouchPreviewKey] = useState<AnyStepKey | null>(null);
+  const [cardZMap, setCardZMap] = useState<Record<string, number>>({ topic: 2 });
+
   const [topicGoal, setTopicGoal] = useState('');
   const [name, setName] = useState('');
   const [notice, setNotice] = useState('');
@@ -433,7 +674,6 @@ export function GroupInceptionModal({
   );
   const [adminBotId, setAdminBotId] = useState(snapshot.mainBotIds?.[0] ?? snapshot.bots[0]?.id ?? 'chief');
 
-  // Block 2: Compute Resource / Remote GPU Server
   const [nodes, setNodes] = useState<DSComputeNode[]>(() =>
     snapshot.computeNodes?.length
       ? snapshot.computeNodes
@@ -444,7 +684,6 @@ export function GroupInceptionModal({
   const [addServerOpen, setAddServerOpen] = useState(false);
   const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
 
-  // Block 3: Project Path & Commands
   const [pathMode, setPathMode] = useState<DSPathMode>('local_only');
   const [repoPath, setRepoPath] = useState('');
   const [remoteRepoPath, setRemoteRepoPath] = useState('');
@@ -454,23 +693,255 @@ export function GroupInceptionModal({
   const [frozenPathsText, setFrozenPathsText] = useState('eval/, eval.py, metrics.py, splits/');
   const [autoStart, setAutoStart] = useState(true);
 
-  // Preflight & Submission
   const [preflighting, setPreflighting] = useState(false);
   const [preflight, setPreflight] = useState<DSGroupPreflightResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const navSurfaceRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const iconWrapRef = useRef<HTMLSpanElement>(null);
+  const iconRef = useRef<HTMLSpanElement>(null);
+  const navBodyRef = useRef<HTMLDivElement>(null);
+  const rightPanelRef = useRef<HTMLDivElement>(null);
+
+  const stageTimerRef = useRef<number | null>(null);
+  const frameRef = useRef<number | null>(null);
+  const lastTimeRef = useRef<number>(0);
+  const overToggleRef = useRef(false);
+  const stateRef = useRef<MorphState>('open');
+  const zCounterRef = useRef(2);
+  const layoutRef = useRef({
+    brand: 124,
+    navWidth: 232,
+    navHeight: 516,
+    panelWidth: 560,
+    panelHeight: 516,
+    stacked: false,
+  });
+
+  const springsRef = useRef({
+    navWidth: makeSpring(232, 320, 36),
+    navHeight: makeSpring(516, 320, 36),
+    panelProgress: makeSpring(1, 320, 36),
+    labelProgress: makeSpring(1, 340, 36),
+    bodyProgress: makeSpring(1, 280, 32),
+    iconX: makeSpring(180, 320, 36),
+    iconAngle: makeSpring(45, 300, 32),
+  });
+
+  const isReducedMotion = useCallback(
+    () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    [],
+  );
+
+  const paintShell = useCallback(() => {
+    const shell = shellRef.current;
+    const navSurface = navSurfaceRef.current;
+    const labelEl = labelRef.current;
+    const iconWrap = iconWrapRef.current;
+    const iconEl = iconRef.current;
+    const bodyEl = navBodyRef.current;
+    const panelEl = rightPanelRef.current;
+    if (!shell || !navSurface || !labelEl || !iconWrap || !iconEl || !bodyEl || !panelEl) return;
+
+    const L = layoutRef.current;
+    const S = springsRef.current;
+    const w = Math.max(50, S.navWidth.value);
+    const h = Math.max(50, S.navHeight.value);
+    const p = Math.max(0, Math.min(1, S.panelProgress.value));
+    const sideWidth = L.panelWidth * p;
+    const gap = 9 * Math.min(1, sideWidth / 24);
+
+    shell.style.width = `${Math.round(L.brand + w + 20 + (L.stacked ? 0 : sideWidth + gap))}px`;
+    shell.style.height = `${Math.round(h + 20 + (L.stacked ? (L.panelHeight + 9) * p : 0))}px`;
+    navSurface.style.width = `${w}px`;
+    navSurface.style.height = `${h}px`;
+    panelEl.style.width = `${L.stacked ? L.panelWidth : sideWidth}px`;
+    panelEl.style.height = L.stacked ? `${L.panelHeight}px` : '';
+    panelEl.style.top = L.stacked ? `${h + 18}px` : '';
+    panelEl.style.marginLeft = L.stacked ? '0px' : `${gap}px`;
+    panelEl.style.opacity = String(Math.min(1, p * 1.6));
+    panelEl.style.setProperty('--knoll-panel-w', `${L.panelWidth}px`);
+
+    labelEl.style.opacity = String(S.labelProgress.value);
+    labelEl.style.transform = `translate3d(${-8 * (1 - S.labelProgress.value)}px, -50%, 0)`;
+    iconWrap.style.transform = `translate3d(${S.iconX.value}px, 0, 0)`;
+    iconEl.style.transform = `rotate(${S.iconAngle.value}deg)`;
+    bodyEl.style.opacity = String(S.bodyProgress.value);
+    bodyEl.style.transform = `translate3d(0, ${10 * (1 - S.bodyProgress.value)}px, 0)`;
+  }, []);
+
+  const animateSprings = useCallback(
+    (immediate = false) => {
+      const S = springsRef.current;
+      const all = [S.navWidth, S.navHeight, S.panelProgress, S.labelProgress, S.bodyProgress, S.iconX, S.iconAngle];
+      if (immediate || isReducedMotion()) {
+        if (frameRef.current !== null) {
+          cancelAnimationFrame(frameRef.current);
+          frameRef.current = null;
+        }
+        for (const item of all) {
+          item.value = item.target;
+          item.velocity = 0;
+        }
+        paintShell();
+        return;
+      }
+      if (frameRef.current !== null) return;
+      lastTimeRef.current = performance.now();
+      const tick = (now: number) => {
+        frameRef.current = null;
+        if (isReducedMotion()) {
+          animateSprings(true);
+          return;
+        }
+        const elapsed = Math.min(0.05, Math.max(0.001, (now - lastTimeRef.current) / 1000));
+        const substeps = Math.ceil(elapsed / 0.008);
+        const dt = elapsed / substeps;
+        lastTimeRef.current = now;
+        let moving = false;
+        for (const item of all) {
+          for (let i = 0; i < substeps; i++) {
+            const force = item.stiffness * (item.target - item.value) - item.damping * item.velocity;
+            item.velocity += force * dt;
+            item.value += item.velocity * dt;
+          }
+          if (Math.abs(item.target - item.value) < 0.04 && Math.abs(item.velocity) < 0.08) {
+            item.value = item.target;
+            item.velocity = 0;
+          } else {
+            moving = true;
+          }
+        }
+        paintShell();
+        if (moving) frameRef.current = requestAnimationFrame(tick);
+      };
+      frameRef.current = requestAnimationFrame(tick);
+    },
+    [isReducedMotion, paintShell],
+  );
+
+  const syncTargets = useCallback(
+    (nextState: MorphState, immediate = false) => {
+      const L = layoutRef.current;
+      const S = springsRef.current;
+      const expanded = nextState !== 'collapsed';
+      const focusedToggle = typeof document !== 'undefined' && document.activeElement === toggleRef.current;
+      const hint = !expanded && (overToggleRef.current || focusedToggle);
+
+      if (navSurfaceRef.current) {
+        navSurfaceRef.current.classList.toggle('is-hover-bg', hint);
+      }
+
+      S.navWidth.target = expanded ? L.navWidth : hint ? 142 : 50;
+      S.navHeight.target = expanded ? L.navHeight : 50;
+      S.panelProgress.target = nextState === 'open' ? 1 : 0;
+      S.labelProgress.target = expanded || hint ? 1 : 0;
+      S.bodyProgress.target = expanded ? 1 : 0;
+      S.iconX.target = expanded ? Math.max(76, L.navWidth - 52) : hint ? 92 : 0;
+      S.iconAngle.target = expanded ? 45 : 0;
+      animateSprings(immediate);
+    },
+    [animateSprings],
+  );
+
+  const measureLayout = useCallback(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const availW = Math.max(320, Math.min(920, stage.clientWidth - 24));
+    const stacked = availW < 670;
+    const brand = stacked ? 96 : 124;
+    const navWidth = stacked ? Math.min(270, availW - brand - 20) : 232;
+    const navHeight = stacked ? 250 : Math.min(548, Math.max(460, window.innerHeight - 96));
+    const panelWidth = stacked ? Math.max(260, availW - 20) : Math.max(340, Math.min(580, availW - brand - navWidth - 29));
+    const panelHeight = stacked ? Math.min(460, Math.max(360, window.innerHeight - navHeight - 86)) : navHeight;
+
+    layoutRef.current = { brand, navWidth, navHeight, panelWidth, panelHeight, stacked };
+    syncTargets(stateRef.current, true);
+  }, [syncTargets]);
+
+  const openMenu = useCallback(() => {
+    if (stageTimerRef.current !== null) window.clearTimeout(stageTimerRef.current);
+    stateRef.current = 'opening-v';
+    setMorphState('opening-v');
+    syncTargets('opening-v');
+    const showPanel = () => {
+      stateRef.current = 'open';
+      setMorphState('open');
+      syncTargets('open');
+    };
+    if (isReducedMotion()) {
+      showPanel();
+    } else {
+      stageTimerRef.current = window.setTimeout(showPanel, 460);
+    }
+  }, [isReducedMotion, syncTargets]);
+
+  const closeMenu = useCallback(() => {
+    if (stateRef.current === 'collapsed' || stateRef.current === 'closing-h') return;
+    if (stageTimerRef.current !== null) window.clearTimeout(stageTimerRef.current);
+    if (navBodyRef.current?.contains(document.activeElement)) {
+      toggleRef.current?.focus();
+    }
+    const finish = () => {
+      stateRef.current = 'collapsed';
+      setMorphState('collapsed');
+      syncTargets('collapsed');
+    };
+    if (stateRef.current === 'open' && !isReducedMotion()) {
+      stateRef.current = 'closing-h';
+      setMorphState('closing-h');
+      syncTargets('closing-h');
+      stageTimerRef.current = window.setTimeout(finish, 360);
+    } else {
+      finish();
+    }
+  }, [isReducedMotion, syncTargets]);
+
+  useEffect(() => {
+    measureLayout();
+    const ro = new ResizeObserver(measureLayout);
+    if (stageRef.current) ro.observe(stageRef.current);
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onMq = () => {
+      if (mq.matches) animateSprings(true);
+    };
+    mq.addEventListener('change', onMq);
+    return () => {
+      ro.disconnect();
+      mq.removeEventListener('change', onMq);
+      if (stageTimerRef.current !== null) window.clearTimeout(stageTimerRef.current);
+      if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+    };
+  }, [animateSprings, measureLayout]);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (stateRef.current !== 'collapsed') {
+        ev.stopPropagation();
+        closeMenu();
+        toggleRef.current?.focus();
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [closeMenu, onClose]);
 
   useEffect(() => {
     let alive = true;
     void api
       .dsbotComputeNodes()
       .then((res) => {
-        if (alive && res.nodes?.length) {
-          setNodes(res.nodes);
-        }
+        if (alive && res.nodes?.length) setNodes(res.nodes);
       })
       .catch(() => {});
-    // Probe local hardware silently on open if not yet cached
     const localNode = nodes.find((n) => n.id === 'local');
     if (localNode && !localNode.lastHardware) {
       void api
@@ -495,12 +966,10 @@ export function GroupInceptionModal({
 
   const handleSelectNode = (nextId: string) => {
     setComputeNodeId(nextId);
-    setActiveBlock(2);
     setPreflight(null);
     const nextNode = nodes.find((n) => n.id === nextId);
     const gpus = nextNode?.lastHardware?.gpus ?? [];
     if (gpus.length > 0) {
-      // Auto-pick the GPU with the most free VRAM
       const best = [...gpus].sort((a, b) => b.memoryFreeMb - a.memoryFreeMb)[0];
       setSelectedGpuIds(best ? [best.index] : []);
     } else {
@@ -566,14 +1035,33 @@ export function GroupInceptionModal({
     }
   };
 
+  const activateStep = (key: AnyStepKey) => {
+    const nextZ = ++zCounterRef.current;
+    setCardZMap((prev) => ({ ...prev, [key]: nextZ }));
+    if (groupKind === 'research') {
+      setActiveStep(key as InceptionStepKey);
+    } else {
+      setGeneralStep(key as GeneralStepKey);
+    }
+  };
+
+  const previewStep = (key: AnyStepKey | null) => {
+    setHoveredKey(key);
+    if (key) {
+      const nextZ = ++zCounterRef.current;
+      setCardZMap((prev) => ({ ...prev, [key]: nextZ }));
+    }
+  };
+
   const handleCreate = async () => {
     if (busy) return;
     if (groupKind === 'research' && !topicGoal.trim()) {
-      setActiveBlock(1);
+      activateStep('topic');
       setError('请先填写研究课题与核心目标');
       return;
     }
     if (groupKind === 'general' && selectedIds.length === 0) {
+      activateStep('members');
       setError('请至少选择 1 位群成员');
       return;
     }
@@ -585,6 +1073,7 @@ export function GroupInceptionModal({
       if (groupKind === 'research' && !pf) {
         pf = await runPreflight();
         if (pf && !pf.ok) {
+          activateStep('launch');
           setBusy(false);
           return;
         }
@@ -608,6 +1097,7 @@ export function GroupInceptionModal({
               assignedGpuIds: selectedGpuIds.join(','),
               computeTier: pf?.computeTier || currentNode?.lastHardware?.tier || '',
               pathMode,
+              workDir: pathMode === 'local_only' || pathMode === 'local_sync_remote' ? repoPath.trim() : '',
               repoPath: pathMode === 'local_only' || pathMode === 'local_sync_remote' ? repoPath.trim() : '',
               remoteRepoPath: pathMode === 'remote_direct' || pathMode === 'local_sync_remote' ? remoteRepoPath.trim() : '',
               remoteDataMount: pathMode === 'local_sync_remote' ? remoteDataMount.trim() : '',
@@ -631,15 +1121,20 @@ export function GroupInceptionModal({
 
   const filteredDocs = useMemo(() => {
     const q = paperFilter.trim().toLowerCase();
-    return documents
-      .filter((d) => !q || (d.title || d.key).toLowerCase().includes(q))
-      .slice(0, 14);
+    return documents.filter((d) => !q || (d.title || d.key).toLowerCase().includes(q)).slice(0, 14);
   }, [documents, paperFilter]);
 
+  const memberAdminOptions = useMemo(
+    () =>
+      selectedIds.map((id) => {
+        const b = snapshot.bots.find((x) => x.id === id);
+        return { value: id, label: b?.name ?? id };
+      }),
+    [selectedIds, snapshot.bots],
+  );
+
   const toggleMember = (id: string) => {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const toggleGpu = (idx: number) => {
@@ -652,557 +1147,732 @@ export function GroupInceptionModal({
     (m) => m.forKind === 'both' || (isRemoteNode ? m.forKind === 'remote' : m.forKind === 'local'),
   );
 
+  const steps = groupKind === 'research' ? RESEARCH_STEPS : GENERAL_STEPS;
+  const currentStepKey: AnyStepKey = groupKind === 'research' ? activeStep : generalStep;
+  const highlightedKey: AnyStepKey = hoveredKey ?? currentStepKey;
+  const isCollapsed = morphState === 'collapsed';
+  const currentIdx = steps.findIndex((s) => s.key === currentStepKey);
+
+  const stepSummary = (key: AnyStepKey): string => {
+    switch (key) {
+      case 'topic':
+        return topicGoal.trim() ? '已填写' : '待填';
+      case 'compute':
+        return selectedGpuIds.length ? `GPU ${selectedGpuIds.join(',')}` : currentNode?.kind === 'local' ? 'Local' : currentNode?.name || 'Local';
+      case 'path':
+        return pathMode === 'none' ? '纯调研' : repoPath.trim() || remoteRepoPath.trim() ? '已绑定' : '默认';
+      case 'launch':
+        return preflight?.ok ? '就绪' : '待检';
+      case 'members':
+        return `${selectedIds.length} 人`;
+      case 'mode':
+        return mode === 'admin' ? '统筹' : '全员';
+    }
+  };
+
   return (
-    <div className="bt-ui-dialog-mask" onMouseDown={onClose}>
+    <div
+      className="bt-ui-dialog-mask dsb-knoll-mask"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
-        className="bt-create-dialog dsb-inc-dialog"
+        ref={stageRef}
+        className="dsb-knoll-stage"
         onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label="创建科研课题群"
+        aria-label="新建课题群"
       >
-        {/* Top LeiBox Cosmic Banner Header */}
-        <div className="dsb-inc-hero">
-          <CosmicPanels className="dsb-inc-hero-cosmic" options={{ height: 84 }} />
-          <div className="dsb-inc-hero-content">
-            <div className="dsb-inc-hero-title-row">
-              <LabThinkingOrb state={preflighting || busy ? 'solving' : 'working'} size={20} />
-              <div>
-                <span className="dsb-inc-hero-title">新建课题群 · 建群即锁定环境</span>
-                <span className="dsb-inc-hero-sub">一次敲定 ① 研究课题 + ② 算力服务器与显卡 + ③ 项目路径，进群零表单直跑</span>
-              </div>
+        <div
+          ref={shellRef}
+          className={`dsb-knoll-shell ${morphState !== 'collapsed' ? 'is-expanded-ui' : ''}`}
+          data-state={morphState}
+        >
+          {/* Fixed White Knoll Brand Column */}
+          <div className="dsb-knoll-brand-col">
+            <div className="dsb-knoll-brand-top">
+              <LabThinkingOrb state={preflighting || busy ? 'solving' : 'working'} size={20} color="#059669" />
+              <span className="dsb-knoll-brand-link">ReadX Lab®</span>
             </div>
-            <div className="dsb-inc-hero-right">
-              <div className="dsb-inc-mode-tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={groupKind === 'research'}
-                  onClick={() => setGroupKind('research')}
-                >
-                  科研课题群
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={groupKind === 'general'}
-                  onClick={() => setGroupKind('general')}
-                >
-                  普通协作群
-                </button>
+            {morphState !== 'collapsed' && (
+              <div className="dsb-knoll-brand-meta">
+                <span>新建课题群</span>
+                <div className="dsb-knoll-kind-switch" role="tablist" aria-label="群类型">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={groupKind === 'research'}
+                    onClick={() => {
+                      setGroupKind('research');
+                      setHoveredKey(null);
+                    }}
+                  >
+                    科研课题群
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={groupKind === 'general'}
+                    onClick={() => {
+                      setGroupKind('general');
+                      setHoveredKey(null);
+                    }}
+                  >
+                    普通协作群
+                  </button>
+                </div>
               </div>
-              <button type="button" className="bt-icon-btn" onClick={onClose} aria-label="关闭">
-                ×
-              </button>
-            </div>
+            )}
           </div>
-        </div>
 
-        <div className="dsb-inc-body">
-          {groupKind === 'research' ? (
-            <>
-              {/* 区块 1：研究课题 */}
-              <LabBorderBeam active={activeBlock === 1} size="sm" colorVariant="forest" borderRadius={16}>
-                <section
-                  className={`dsb-inc-section ${activeBlock === 1 ? 'is-focused' : ''}`}
-                  onFocusCapture={() => setActiveBlock(1)}
-                  onClick={() => setActiveBlock(1)}
-                >
-                  <div className="dsb-inc-sec-head">
-                    <span className="dsb-inc-step-num">01</span>
-                    <div>
-                      <strong>锁定研究课题（Topic）</strong>
-                      <span>定死本群研究目标、种子文献与推进终点</span>
-                    </div>
-                  </div>
+          {/* Knoll Morphing Navigation Surface (+ -> Menu & Step Links) */}
+          <div
+            ref={navSurfaceRef}
+            className="dsb-knoll-nav-surface"
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'touch') return;
+              overToggleRef.current = true;
+              if (stateRef.current === 'collapsed') syncTargets('collapsed');
+            }}
+            onPointerLeave={() => {
+              overToggleRef.current = false;
+              if (stateRef.current === 'collapsed') syncTargets('collapsed');
+            }}
+          >
+            <button
+              ref={toggleRef}
+              type="button"
+              className="dsb-knoll-toggle"
+              aria-expanded={morphState !== 'collapsed'}
+              aria-controls="dsb-knoll-nav-body"
+              aria-label="切换配置步骤菜单"
+              onFocus={() => {
+                if (stateRef.current === 'collapsed') syncTargets('collapsed');
+              }}
+              onBlur={() => {
+                if (stateRef.current === 'collapsed') syncTargets('collapsed');
+              }}
+              onClick={() => {
+                if (stateRef.current === 'collapsed' || stateRef.current === 'closing-h') openMenu();
+                else closeMenu();
+              }}
+            >
+              <span ref={labelRef} className="dsb-knoll-toggle-label">Menu</span>
+              <span ref={iconWrapRef} className="dsb-knoll-toggle-icon-wrap" aria-hidden="true">
+                <span ref={iconRef} className="dsb-knoll-toggle-icon" />
+              </span>
+            </button>
 
-                  <label className="bt-field">
-                    <span className="bt-field-label">研究课题 / 核心目标 *</span>
-                    <textarea
-                      className="bt-input bt-input-area"
-                      rows={2}
-                      autoFocus
-                      value={topicGoal}
-                      onChange={(e) => setTopicGoal(e.target.value)}
-                      placeholder="例如：针对低剂量 CBCT 金属伪影去除，设计轻量频域解耦模块，在基线上跑 2 组消融实验并产出英文顶会初稿"
-                    />
-                  </label>
-
-                  <div className="dsb-inc-grid-3">
-                    <label className="bt-field">
-                      <span className="bt-field-label">课题群名称（留空自动提炼）</span>
-                      <input
-                        className="bt-input"
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="留空按研究课题首句生成"
-                      />
-                    </label>
-                    <label className="bt-field">
-                      <span className="bt-field-label">目标终点</span>
-                      <RxSelect
-                        className="bt-input"
-                        value={goalStage}
-                        onChange={(e) => setGoalStage(e.target.value as 'manuscript_draft' | 'full' | 'survey')}
-                      >
-                        <option value="manuscript_draft">直达论文初稿 (5 阶段)</option>
-                        <option value="full">止步于实验结果汇总</option>
-                        <option value="survey">仅文献调研与方案设计</option>
-                      </RxSelect>
-                    </label>
-                    <label className="bt-field">
-                      <span className="bt-field-label">推进方式</span>
-                      <RxSelect
-                        className="bt-input"
-                        value={autoPilot}
-                        onChange={(e) => setAutoPilot(e.target.value as 'full_auto' | 'milestone_gate')}
-                      >
-                        <option value="full_auto">全自动巡航 (Full Auto)</option>
-                        <option value="milestone_gate">关键节点审批确认</option>
-                      </RxSelect>
-                    </label>
-                  </div>
-
-                  {documents.length > 0 && (
-                    <div className="bt-field">
-                      <div className="dsb-sec-between">
-                        <span className="bt-field-label">关联参考论文（选填，已选 {seedPapers.length} 篇）</span>
-                        <input
-                          className="bt-input dsb-inc-mini-search"
-                          value={paperFilter}
-                          onChange={(e) => setPaperFilter(e.target.value)}
-                          placeholder="筛选书库论文…"
-                        />
-                      </div>
-                      <div className="dsb-inc-paper-chips">
-                        {filteredDocs.map((doc) => {
-                          const on = seedPapers.includes(doc.key);
-                          return (
-                            <button
-                              key={doc.key}
-                              type="button"
-                              className={`dsb-inc-paper-chip ${on ? 'is-on' : ''}`}
-                              onClick={() =>
-                                setSeedPapers((prev) =>
-                                  prev.includes(doc.key) ? prev.filter((k) => k !== doc.key) : [...prev, doc.key],
-                                )
-                              }
-                            >
-                              <span>{on ? '✓ ' : '+ '}{doc.title || doc.key}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <label className="dsb-inc-team-toggle">
-                    <input
-                      type="checkbox"
-                      checked={ensureResearchTeam}
-                      onChange={(e) => setEnsureResearchTeam(e.target.checked)}
-                    />
-                    <span>自动编组完整 7-Bot 科研团队（Chief · Scout · Architect · Engineer · Runner 0-TOK · Critic · Writer）</span>
-                  </label>
-                </section>
-              </LabBorderBeam>
-
-              {/* 区块 2：资源算力 / 远程 GPU 服务器 */}
-              <LabBorderBeam active={activeBlock === 2 || Boolean(probingNodeId)} size="sm" colorVariant="forest" borderRadius={16}>
-                <section
-                  className={`dsb-inc-section ${activeBlock === 2 ? 'is-focused' : ''}`}
-                  onFocusCapture={() => setActiveBlock(2)}
-                  onClick={() => setActiveBlock(2)}
-                >
-                  <div className="dsb-inc-sec-head">
-                    <span className="dsb-inc-step-num">02</span>
-                    <div>
-                      <strong>选定资源算力与显卡（Compute Resource）</strong>
-                      <span>支持本机算力或复用已加密保存的实验室/云端远程 GPU 服务器，按卡号隔离多群并行</span>
-                    </div>
-                    <button
-                      type="button"
-                      className="dsb-bouncy-quick-add"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setAddServerOpen((v) => !v);
-                      }}
-                    >
-                      {addServerOpen ? '收起新增' : '+ 新增服务器'}
-                    </button>
-                  </div>
-
-                  <div className="dsb-inc-node-cards">
-                    {nodes.map((node) => {
-                      const selected = computeNodeId === node.id;
-                      const isProbing = probingNodeId === node.id;
-                      return (
-                        <div
-                          key={node.id}
-                          className={`dsb-inc-node-pick ${selected ? 'is-selected' : ''}`}
-                          onClick={() => handleSelectNode(node.id)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') handleSelectNode(node.id);
-                          }}
-                        >
-                          <div className="dsb-inc-node-pick-top">
-                            <span className={`dsb-inc-node-kind-dot is-${node.kind}`} />
-                            <strong>{node.name}</strong>
-                            <button
-                              type="button"
-                              className="bt-more"
-                              disabled={isProbing}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleProbeNode(node.id);
-                              }}
-                            >
-                              {isProbing ? '探测中…' : '探测'}
-                            </button>
-                          </div>
-                          <div className="dsb-inc-node-pick-meta">
-                            {node.kind === 'local'
-                              ? node.lastHardware?.summary || '本机算力（点击探测硬件）'
-                              : `${node.sshUser}@${node.host}:${node.port || 22} · ${node.lastHardware?.summary || '待探测 GPU'}`}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {addServerOpen && (
-                    <ComputeNodeEditorDrawer
-                      onSaved={(saved) => {
-                        setNodes((prev) => {
-                          const exists = prev.some((n) => n.id === saved.id);
-                          return exists ? prev.map((n) => (n.id === saved.id ? saved : n)) : [...prev, saved];
-                        });
-                        setAddServerOpen(false);
-                        handleSelectNode(saved.id);
-                      }}
-                      onCancel={() => setAddServerOpen(false)}
-                    />
-                  )}
-
-                  {/* GPU Pinning Multi-Select Pills */}
-                  {currentNode?.lastHardware?.gpus && currentNode.lastHardware.gpus.length > 0 && (
-                    <div className="dsb-inc-gpu-block">
-                      <span className="bt-field-label">
-                        本课题分配显卡（CUDA_VISIBLE_DEVICES={selectedGpuIds.length ? selectedGpuIds.join(',') : '自动'}）
-                      </span>
-                      <div className="dsb-inc-gpu-grid">
-                        {currentNode.lastHardware.gpus.map((g) => {
-                          const checked = selectedGpuIds.includes(g.index);
-                          const freeRatio = g.memoryTotalMb > 0 ? Math.round((g.memoryFreeMb / g.memoryTotalMb) * 100) : 0;
-                          const freeGB = (g.memoryFreeMb / 1024).toFixed(1);
-                          const totalGB = (g.memoryTotalMb / 1024).toFixed(0);
-                          return (
-                            <button
-                              key={g.index}
-                              type="button"
-                              className={`dsb-inc-gpu-chip ${checked ? 'is-checked' : ''} ${freeRatio < 25 ? 'is-busy' : ''}`}
-                              onClick={() => toggleGpu(g.index)}
-                            >
-                              <div className="dsb-inc-gpu-chip-top">
-                                <strong>{checked ? '☑' : '☐'} GPU {g.index}</strong>
-                                <span>{g.name}</span>
-                              </div>
-                              <div className="dsb-inc-gpu-bar">
-                                <span style={{ width: `${Math.max(4, 100 - freeRatio)}%` }} />
-                              </div>
-                              <em>空闲 {freeGB}/{totalGB} GB · 利用率 {g.utilizationPct}%</em>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </section>
-              </LabBorderBeam>
-
-              {/* 区块 3：项目路径与运行脚本 */}
-              <LabBorderBeam active={activeBlock === 3} size="sm" colorVariant="forest" borderRadius={16}>
-                <section
-                  className={`dsb-inc-section ${activeBlock === 3 ? 'is-focused' : ''}`}
-                  onFocusCapture={() => setActiveBlock(3)}
-                  onClick={() => setActiveBlock(3)}
-                >
-                  <div className="dsb-inc-sec-head">
-                    <span className="dsb-inc-step-num">03</span>
-                    <div>
-                      <strong>绑定项目路径与运行环境（Project Path）</strong>
-                      <span>按所选算力自动适配路径模式，支持预检自动扫描 train/eval 与冻结评测区</span>
-                    </div>
-                  </div>
-
-                  <div className="dsb-inc-path-modes">
-                    {visiblePathModes.map((pm) => (
+            <div
+              ref={navBodyRef}
+              id="dsb-knoll-nav-body"
+              className={`dsb-knoll-nav-body ${morphState !== 'collapsed' ? 'is-interactive' : ''}`}
+              aria-hidden={isCollapsed}
+              inert={isCollapsed}
+            >
+              <ul
+                className={`dsb-knoll-nav-list ${hoveredKey ? 'has-hover' : ''}`}
+                role="list"
+                onPointerLeave={(e) => {
+                  if (e.pointerType === 'touch') return;
+                  previewStep(null);
+                }}
+              >
+                {steps.map((st) => {
+                  const isActive = st.key === currentStepKey;
+                  const isHovered = st.key === hoveredKey;
+                  return (
+                    <li key={st.key}>
                       <button
-                        key={pm.id}
                         type="button"
-                        className={`dsb-inc-path-mode ${pathMode === pm.id ? 'is-selected' : ''}`}
-                        onClick={() => {
-                          setPathMode(pm.id);
-                          setPreflight(null);
+                        className={`dsb-knoll-nav-item ${isActive ? 'is-active' : ''} ${isHovered ? 'is-hovered' : ''}`}
+                        aria-current={isActive ? 'step' : undefined}
+                        aria-description={st.desc}
+                        onPointerEnter={(e) => {
+                          if (e.pointerType === 'touch') return;
+                          previewStep(st.key);
+                        }}
+                        onFocus={() => previewStep(st.key)}
+                        onBlur={() => previewStep(null)}
+                        onClick={(e) => {
+                          if (e.nativeEvent instanceof PointerEvent && e.nativeEvent.pointerType === 'touch' && touchPreviewKey !== st.key) {
+                            setTouchPreviewKey(st.key);
+                            previewStep(st.key);
+                            return;
+                          }
+                          setTouchPreviewKey(null);
+                          activateStep(st.key);
                         }}
                       >
-                        <div className="dsb-inc-path-mode-top">
-                          <strong>{pm.title}</strong>
-                          <span>{pm.tag}</span>
-                        </div>
-                        <p>{pm.desc}</p>
+                        <span className="dsb-knoll-nav-idx">{st.indexLabel}</span>
+                        <span className="dsb-knoll-nav-lbl">{st.label}</span>
+                        <span className="dsb-knoll-nav-badge">{stepSummary(st.key)}</span>
                       </button>
-                    ))}
-                  </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </div>
 
-                  {(pathMode === 'local_only' || pathMode === 'local_sync_remote') && (
-                    <div className="bt-field">
-                      <span className="bt-field-label">本机项目目录 (localRepoPath)</span>
-                      <div className="dsb-inline-row">
-                        <input
-                          className="bt-input"
-                          value={repoPath}
-                          onChange={(e) => {
-                            setRepoPath(e.target.value);
-                            setPreflight(null);
-                          }}
-                          placeholder="例如：/Users/you/projects/cbct-mar"
-                        />
-                        <button
-                          type="button"
-                          className="bt-soft bt-soft-sm"
-                          onClick={async () => {
-                            const bridge = (window as Window & { __READX_SYNC__?: { chooseFolder?: () => Promise<string | null> } }).__READX_SYNC__;
-                            const picked = await bridge?.chooseFolder?.();
-                            if (picked) {
-                              setRepoPath(picked);
-                              setPreflight(null);
-                            }
-                          }}
-                        >
-                          选择目录
-                        </button>
+          {/* Right Panel: Crisp White Solid Workspace (No Glass) */}
+          <div
+            ref={rightPanelRef}
+            className="dsb-knoll-right-panel"
+            aria-hidden={morphState !== 'open'}
+          >
+            <div className="dsb-knoll-right-inner">
+              <div className="dsb-knoll-preview-header">
+                <div className="dsb-knoll-preview-default">
+                  <span className="dsb-knoll-watermark">ReadX Lab©</span>
+                  <SolidButton variant="icon" size="sm" aria-label="关闭弹窗" onClick={onClose}>
+                    <Icon name="close" size={14} />
+                  </SolidButton>
+                </div>
+                {steps.map((st) => {
+                  const isOn = highlightedKey === st.key;
+                  const z = cardZMap[st.key] ?? 1;
+                  return (
+                    <div
+                      key={st.key}
+                      className={`dsb-knoll-preview-card ${isOn ? 'is-on is-text-on' : ''}`}
+                      style={{ zIndex: z }}
+                    >
+                      <div
+                        className="dsb-knoll-preview-art"
+                        dangerouslySetInnerHTML={{ __html: STEP_ARTWORK[st.art] }}
+                      />
+                      <div className="dsb-knoll-card-caption">
+                        <div className="dsb-knoll-card-kicker">{st.kicker}</div>
+                        <div className="dsb-knoll-card-desc">
+                          {st.words.map((w, idx) => (
+                            <span
+                              key={`${st.key}-${idx}`}
+                              className="word"
+                              style={{ transitionDelay: `${95 + idx * 52}ms` }}
+                            >
+                              {w}
+                            </span>
+                          ))}
+                        </div>
                       </div>
+                      <SolidButton
+                        variant="icon"
+                        size="sm"
+                        className="dsb-knoll-close-btn"
+                        aria-label="关闭弹窗"
+                        onClick={onClose}
+                      >
+                        <Icon name="close" size={14} />
+                      </SolidButton>
                     </div>
-                  )}
+                  );
+                })}
+              </div>
 
-                  {(pathMode === 'remote_direct' || pathMode === 'local_sync_remote') && (
-                    <div className="dsb-inc-grid-2">
-                      <label className="bt-field">
-                        <span className="bt-field-label">
-                          {pathMode === 'remote_direct' ? '远端服务器项目绝对路径 *' : '远端运行同步目录 (remoteSyncRoot) *'}
-                        </span>
-                        <input
-                          className="bt-input"
-                          value={remoteRepoPath}
-                          onChange={(e) => {
-                            setRemoteRepoPath(e.target.value);
-                            setPreflight(null);
-                          }}
-                          placeholder="/data/lab/cbct-mar"
-                        />
-                      </label>
-                      {pathMode === 'local_sync_remote' && (
-                        <label className="bt-field">
-                          <span className="bt-field-label">远端数据集软链映射（免传大文件）</span>
-                          <input
-                            className="bt-input"
-                            value={remoteDataMount}
-                            onChange={(e) => setRemoteDataMount(e.target.value)}
-                            placeholder="data:/mnt/nas/cbct_dataset"
-                          />
-                        </label>
-                      )}
-                    </div>
-                  )}
-
-                  {pathMode !== 'none' && (
-                    <div className="dsb-inc-grid-2">
-                      <label className="bt-field">
-                        <span className="bt-field-label">训练命令（预检可自动推断）</span>
-                        <input
-                          className="bt-input"
-                          value={trainCmd}
-                          onChange={(e) => setTrainCmd(e.target.value)}
-                          placeholder="如：python train.py --batch_size 16"
-                        />
-                      </label>
-                      <label className="bt-field">
-                        <span className="bt-field-label">评测命令（预检可自动推断）</span>
-                        <input
-                          className="bt-input"
-                          value={evalCmd}
-                          onChange={(e) => setEvalCmd(e.target.value)}
-                          placeholder="如：python eval.py"
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  {pathMode !== 'none' && (
+              <div className="dsb-knoll-form-scroll">
+                {groupKind === 'research' && activeStep === 'topic' && (
+                  <div className="dsb-knoll-step-pane">
                     <label className="bt-field">
-                      <span className="bt-field-label">冻结评测保护区（Frozen Zone，物理只读 + SHA-256 校验）</span>
-                      <input
-                        className="bt-input"
-                        value={frozenPathsText}
-                        onChange={(e) => setFrozenPathsText(e.target.value)}
-                        placeholder="eval/, eval.py, metrics.py, splits/"
+                      <span className="bt-field-label">研究课题 / 核心目标 *</span>
+                      <textarea
+                        className="dsb-knoll-textarea"
+                        rows={3}
+                        autoFocus
+                        value={topicGoal}
+                        onChange={(e) => setTopicGoal(e.target.value)}
+                        placeholder="例如：针对低剂量 CBCT 金属伪影去除，设计轻量频域解耦模块，在基线上跑 2 组消融实验并产出英文顶会初稿"
                       />
                     </label>
-                  )}
-                </section>
-              </LabBorderBeam>
 
-              {/* Preflight Live Panel */}
-              {(preflighting || preflight) && (
-                <div className={`dsb-inc-preflight ${preflight?.ok ? 'is-ok' : preflight ? 'is-err' : ''}`}>
-                  {preflighting ? (
-                    <div className="dsb-inc-preflight-busy">
-                      <LabMatrixPulse size={44} active />
-                      <div>
-                        <strong>正在执行建群前连通性与路径预检…</strong>
-                        <span>探测算力显存、校验目录权限、扫描训练/评测脚本并采集冻结区初始哈希</span>
+                    <div className="dsb-inc-grid-3">
+                      <div className="bt-field">
+                        <span className="bt-field-label">课题群名称</span>
+                        <SolidInput
+                          size="md"
+                          value={name}
+                          onValueChange={setName}
+                          placeholder="留空自动生成"
+                        />
+                      </div>
+                      <SolidSelect
+                        label="目标终点"
+                        value={goalStage}
+                        onValueChange={(v) => {
+                          if (v) setGoalStage(v as 'manuscript_draft' | 'full' | 'survey');
+                        }}
+                        options={GOAL_STAGE_OPTIONS}
+                      />
+                      <SolidSelect
+                        label="推进方式"
+                        value={autoPilot}
+                        onValueChange={(v) => {
+                          if (v) setAutoPilot(v as 'full_auto' | 'milestone_gate');
+                        }}
+                        options={AUTOPILOT_OPTIONS}
+                      />
+                    </div>
+
+                    {documents.length > 0 && (
+                      <div className="bt-field">
+                        <div className="dsb-sec-between">
+                          <span className="bt-field-label whitespace-nowrap">关联参考论文（选填，已选 {seedPapers.length} 篇）</span>
+                          <SolidInput
+                            size="sm"
+                            className="w-48"
+                            start={<Icon name="search" size={13} />}
+                            value={paperFilter}
+                            onValueChange={setPaperFilter}
+                            placeholder="筛选书库论文…"
+                          />
+                        </div>
+                        <div className="dsb-inc-paper-chips">
+                          {filteredDocs.map((doc) => {
+                            const on = seedPapers.includes(doc.key);
+                            return (
+                              <button
+                                key={doc.key}
+                                type="button"
+                                className={`dsb-inc-paper-chip ${on ? 'is-on' : ''}`}
+                                onClick={() =>
+                                  setSeedPapers((prev) =>
+                                    prev.includes(doc.key) ? prev.filter((k) => k !== doc.key) : [...prev, doc.key],
+                                  )
+                                }
+                              >
+                                <span className={`dsb-inc-paper-badge ${on ? 'is-on' : ''}`} aria-hidden="true">
+                                  <Icon name={on ? 'check' : 'plus'} size={11} strokeWidth={2.4} />
+                                </span>
+                                <span className="dsb-inc-paper-title">{doc.title || doc.key}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className={`dsb-knoll-team-card ${ensureResearchTeam ? 'is-on' : ''}`}>
+                      <div className="dsb-knoll-team-card-head">
+                        <span className="dsb-knoll-team-card-title">自动编组完整 7-Bot 科研团队</span>
+                        <SolidSwitch
+                          checked={ensureResearchTeam}
+                          onChange={setEnsureResearchTeam}
+                          label=""
+                        />
+                      </div>
+                      <div className="dsb-knoll-squad-grid">
+                        {RESEARCH_SQUAD_ROLES.map((item) => {
+                          const matchedBot = snapshot.bots.find(
+                            (b) =>
+                              b.name.trim().toLowerCase() === item.key ||
+                              b.id.trim().toLowerCase().includes(item.key),
+                          );
+                          return (
+                            <div key={item.key} className="dsb-knoll-squad-card">
+                              {matchedBot ? (
+                                <BotMark bot={matchedBot} size={22} badge={false} />
+                              ) : (
+                                <span className="dsb-knoll-squad-dot" aria-hidden="true" />
+                              )}
+                              <div className="dsb-knoll-squad-meta">
+                                <span className="dsb-knoll-squad-name">{item.name}</span>
+                                <span className="dsb-knoll-squad-role">{item.role}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
-                  ) : preflight ? (
-                    <div className="dsb-inc-preflight-list">
-                      <div className="dsb-inc-preflight-head">
-                        <strong>{preflight.ok ? '✓ 预检通过 · 三要素环境已就绪' : '⚠ 预检未通过'}</strong>
-                        {preflight.computeTier && <span className="dsb-inc-hw-pill">{preflight.computeTier}</span>}
-                      </div>
-                      {preflight.checks.map((ck) => (
-                        <div key={ck.key} className={`dsb-inc-check-row is-${ck.status}`}>
-                          <span className="dsb-inc-check-dot" />
-                          <strong>{ck.label}</strong>
-                          <span>{ck.message}</span>
-                        </div>
-                      ))}
-                      {preflight.warnings?.map((w, i) => (
-                        <div key={i} className="dsb-inc-check-row is-warn">
-                          <span className="dsb-inc-check-dot" />
-                          <strong>提醒</strong>
-                          <span>{w}</span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              )}
-            </>
-          ) : (
-            /* General Group Mode */
-            <div className="dsb-inc-section">
-              <label className="bt-field">
-                <span className="bt-field-label">群名称</span>
-                <input
-                  className="bt-input"
-                  autoFocus
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="留空则按成员名自动生成"
-                />
-              </label>
+                  </div>
+                )}
 
-              <label className="bt-field">
-                <span className="bt-field-label">群公告（可选）</span>
-                <textarea
-                  className="bt-input bt-input-area"
-                  value={notice}
-                  onChange={(e) => setNotice(e.target.value)}
-                  placeholder="协作背景与约定…"
-                />
-              </label>
-
-              <div className="bt-field">
-                <span className="bt-field-label">选择成员（已选 {selectedIds.length}）</span>
-                <div className="dsb-member-picker">
-                  {snapshot.bots.map((b) => {
-                    const checked = selectedIds.includes(b.id);
-                    return (
-                      <button
-                        key={b.id}
-                        type="button"
-                        className={`dsb-member-pick ${checked ? 'is-checked' : ''}`}
-                        onClick={() => toggleMember(b.id)}
+                {groupKind === 'research' && activeStep === 'compute' && (
+                  <div className="dsb-knoll-step-pane">
+                    <div className="dsb-sec-between">
+                      <span className="bt-field-label">算力节点</span>
+                      <SolidButton
+                        size="sm"
+                        icon={<Icon name={addServerOpen ? 'minus' : 'plus'} size={13} />}
+                        onClick={() => setAddServerOpen((v) => !v)}
                       >
-                        <BotMark bot={b} size={24} badge={false} />
-                        <span>{b.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                        {addServerOpen ? '收起新增' : '新增服务器'}
+                      </SolidButton>
+                    </div>
 
-              <div className="dsb-inc-grid-2">
-                <label className="bt-field">
-                  <span className="bt-field-label">谁来回复</span>
-                  <RxSelect className="bt-input" value={mode} onChange={(e) => setMode(e.target.value as 'admin' | 'everyone')}>
-                    <option value="admin">由管理员统筹</option>
-                    <option value="everyone">全员依次回应</option>
-                  </RxSelect>
-                </label>
-                {mode === 'admin' && selectedIds.length > 0 && (
-                  <label className="bt-field">
-                    <span className="bt-field-label">群管理员</span>
-                    <RxSelect className="bt-input" value={adminBotId} onChange={(e) => setAdminBotId(e.target.value)}>
-                      {selectedIds.map((id) => {
-                        const b = snapshot.bots.find((x) => x.id === id);
+                    <div className="dsb-inc-node-cards">
+                      {nodes.map((node) => {
+                        const selected = computeNodeId === node.id;
+                        const isProbing = probingNodeId === node.id;
                         return (
-                          <option key={id} value={id}>
-                            {b?.name ?? id}
-                          </option>
+                          <div
+                            key={node.id}
+                            className={`dsb-inc-node-pick ${selected ? 'is-selected' : ''}`}
+                            onClick={() => handleSelectNode(node.id)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') handleSelectNode(node.id);
+                            }}
+                          >
+                            <div className="dsb-inc-node-pick-top">
+                              <span className={`dsb-inc-node-kind-dot is-${node.kind}`} />
+                              <strong>{node.name}</strong>
+                              <SolidButton
+                                size="sm"
+                                disabled={isProbing}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleProbeNode(node.id);
+                                }}
+                              >
+                                {isProbing ? '探测中…' : '探测'}
+                              </SolidButton>
+                            </div>
+                            <div className="dsb-inc-node-pick-meta">
+                              {node.kind === 'local'
+                                ? node.lastHardware?.summary || '本机算力（点击探测硬件）'
+                                : `${node.sshUser}@${node.host}:${node.port || 22} · ${node.lastHardware?.summary || '待探测 GPU'}`}
+                            </div>
+                          </div>
                         );
                       })}
-                    </RxSelect>
-                  </label>
+                    </div>
+
+                    {addServerOpen && (
+                      <ComputeNodeEditorDrawer
+                        onSaved={(saved) => {
+                          setNodes((prev) => {
+                            const exists = prev.some((n) => n.id === saved.id);
+                            return exists ? prev.map((n) => (n.id === saved.id ? saved : n)) : [...prev, saved];
+                          });
+                          setAddServerOpen(false);
+                          handleSelectNode(saved.id);
+                        }}
+                        onCancel={() => setAddServerOpen(false)}
+                      />
+                    )}
+
+                    {currentNode?.lastHardware?.gpus && currentNode.lastHardware.gpus.length > 0 && (
+                      <div className="dsb-inc-gpu-block">
+                        <span className="bt-field-label">
+                          分配显卡（CUDA_VISIBLE_DEVICES={selectedGpuIds.length ? selectedGpuIds.join(',') : '自动'}）
+                        </span>
+                        <div className="dsb-inc-gpu-grid">
+                          {currentNode.lastHardware.gpus.map((g) => {
+                            const checked = selectedGpuIds.includes(g.index);
+                            const freeRatio = g.memoryTotalMb > 0 ? Math.round((g.memoryFreeMb / g.memoryTotalMb) * 100) : 0;
+                            const freeGB = (g.memoryFreeMb / 1024).toFixed(1);
+                            const totalGB = (g.memoryTotalMb / 1024).toFixed(0);
+                            return (
+                              <div
+                                key={g.index}
+                                role="button"
+                                tabIndex={0}
+                                className={`dsb-inc-gpu-chip ${checked ? 'is-checked' : ''} ${freeRatio < 25 ? 'is-busy' : ''}`}
+                                onClick={() => toggleGpu(g.index)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    toggleGpu(g.index);
+                                  }
+                                }}
+                              >
+                                <div className="dsb-inc-gpu-chip-top">
+                                  <span className="inline-flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                                    <SolidCheckbox circle checked={checked} onChange={() => toggleGpu(g.index)} />
+                                    <strong>GPU {g.index}</strong>
+                                  </span>
+                                  <span>{g.name}</span>
+                                </div>
+                                <div className="dsb-inc-gpu-bar">
+                                  <span style={{ width: `${Math.max(4, 100 - freeRatio)}%` }} />
+                                </div>
+                                <em>空闲 {freeGB}/{totalGB} GB · 利用率 {g.utilizationPct}%</em>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
+
+                {groupKind === 'research' && activeStep === 'path' && (
+                  <div className="dsb-knoll-step-pane">
+                    <div className="dsb-inc-path-modes">
+                      {visiblePathModes.map((pm) => (
+                        <button
+                          key={pm.id}
+                          type="button"
+                          className={`dsb-inc-path-mode ${pathMode === pm.id ? 'is-selected' : ''}`}
+                          onClick={() => {
+                            setPathMode(pm.id);
+                            setPreflight(null);
+                          }}
+                        >
+                          <div className="dsb-inc-path-mode-top">
+                            <strong>{pm.title}</strong>
+                            <span>{pm.tag}</span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+
+                    {(pathMode === 'local_only' || pathMode === 'local_sync_remote') && (
+                      <div className="bt-field">
+                        <span className="bt-field-label">工作目录</span>
+                        <div className="dsb-inline-row">
+                          <SolidInput
+                            size="md"
+                            className="flex-1"
+                            value={repoPath}
+                            onValueChange={(next) => {
+                              setRepoPath(next);
+                              setPreflight(null);
+                            }}
+                            placeholder="留空则使用默认工作目录"
+                          />
+                          <SolidButton
+                            size="md"
+                            onClick={async () => {
+                              const bridge = (window as Window & { __READX_SYNC__?: { chooseFolder?: () => Promise<string | null> } }).__READX_SYNC__;
+                              const picked = await bridge?.chooseFolder?.();
+                              if (picked) {
+                                setRepoPath(picked);
+                                setPreflight(null);
+                              }
+                            }}
+                          >
+                            选择目录
+                          </SolidButton>
+                        </div>
+                      </div>
+                    )}
+
+                    {(pathMode === 'remote_direct' || pathMode === 'local_sync_remote') && (
+                      <div className="dsb-inc-grid-2">
+                        <div className="bt-field">
+                          <span className="bt-field-label">
+                            {pathMode === 'remote_direct' ? '远端服务器项目绝对路径 *' : '远端运行同步目录 (remoteSyncRoot) *'}
+                          </span>
+                          <SolidInput
+                            size="md"
+                            value={remoteRepoPath}
+                            onValueChange={(next) => {
+                              setRemoteRepoPath(next);
+                              setPreflight(null);
+                            }}
+                            placeholder="/data/lab/cbct-mar"
+                          />
+                        </div>
+                        {pathMode === 'local_sync_remote' && (
+                          <div className="bt-field">
+                            <span className="bt-field-label">远端数据集软链映射</span>
+                            <SolidInput
+                              size="md"
+                              value={remoteDataMount}
+                              onValueChange={setRemoteDataMount}
+                              placeholder="data:/mnt/nas/cbct_dataset"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                  </div>
+                )}
+
+                {groupKind === 'research' && activeStep === 'launch' && (
+                  <div className="dsb-knoll-step-pane">
+                    <div className="dsb-knoll-summary-grid">
+                      <div className="dsb-knoll-summary-card" onClick={() => activateStep('topic')}>
+                        <span>01 · 课题目标</span>
+                        <strong>{topicGoal.trim() || '未填写课题目标'}</strong>
+                      </div>
+                      <div className="dsb-knoll-summary-card" onClick={() => activateStep('compute')}>
+                        <span>02 · 算力显卡</span>
+                        <strong>{currentNode?.name || 'Local'} · {selectedGpuIds.length ? `GPU ${selectedGpuIds.join(',')}` : '自动分配'}</strong>
+                      </div>
+                      <div className="dsb-knoll-summary-card" onClick={() => activateStep('path')}>
+                        <span>03 · 项目环境</span>
+                        <strong>{pathMode === 'none' ? '纯调研模式' : repoPath.trim() || remoteRepoPath.trim() || '待绑定或默认目录'}</strong>
+                      </div>
+                    </div>
+
+                    <div className="dsb-knoll-switch-row">
+                      <SolidCheckbox
+                        checked={autoStart}
+                        onChange={setAutoStart}
+                        label="建群后立即跳过表单、自动启动首阶段推进"
+                      />
+                    </div>
+
+                    {(preflighting || preflight) && (
+                      <div className={`dsb-inc-preflight ${preflight?.ok ? 'is-ok' : preflight ? 'is-err' : ''}`}>
+                        {preflighting ? (
+                          <div className="dsb-inc-preflight-busy">
+                            <LabMatrixPulse size={44} active />
+                            <div>
+                              <strong>正在执行建群前连通性与路径预检…</strong>
+                            </div>
+                          </div>
+                        ) : preflight ? (
+                          <div className="dsb-inc-preflight-list">
+                            <div className="dsb-inc-preflight-head">
+                              <strong>{preflight.ok ? '✓ 预检通过 · 三要素环境已就绪' : '⚠ 预检未通过'}</strong>
+                              {preflight.computeTier && <span className="dsb-inc-hw-pill">{preflight.computeTier}</span>}
+                            </div>
+                            {preflight.checks.map((ck) => (
+                              <div key={ck.key} className={`dsb-inc-check-row is-${ck.status}`}>
+                                <span className="dsb-inc-check-dot" />
+                                <strong>{ck.label}</strong>
+                                <span>{ck.message}</span>
+                              </div>
+                            ))}
+                            {preflight.warnings?.map((w, i) => (
+                              <div key={i} className="dsb-inc-check-row is-warn">
+                                <span className="dsb-inc-check-dot" />
+                                <strong>提醒</strong>
+                                <span>{w}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {groupKind === 'general' && generalStep === 'members' && (
+                  <div className="dsb-knoll-step-pane">
+                    <div className="bt-field">
+                      <span className="bt-field-label">群名称</span>
+                      <SolidInput
+                        size="md"
+                        autoFocus
+                        value={name}
+                        onValueChange={setName}
+                        placeholder="留空则按成员名自动生成"
+                      />
+                    </div>
+                    <label className="bt-field">
+                      <span className="bt-field-label">群公告（可选）</span>
+                      <textarea
+                        className="dsb-knoll-textarea"
+                        rows={2}
+                        value={notice}
+                        onChange={(e) => setNotice(e.target.value)}
+                        placeholder="协作背景与约定…"
+                      />
+                    </label>
+                    <div className="bt-field">
+                      <span className="bt-field-label">选择成员（已选 {selectedIds.length}）</span>
+                      <div className="dsb-member-picker">
+                        {snapshot.bots.map((b) => {
+                          const checked = selectedIds.includes(b.id);
+                          return (
+                            <button
+                              key={b.id}
+                              type="button"
+                              className={`dsb-member-pick ${checked ? 'is-checked' : ''}`}
+                              onClick={() => toggleMember(b.id)}
+                            >
+                              <BotMark bot={b} size={26} badge={false} />
+                              <span className="dsb-member-pick-name">{b.name}</span>
+                              <span className={`dsb-member-pick-check ${checked ? 'is-checked' : ''}`} aria-hidden="true">
+                                {checked && <Icon name="check" size={10} strokeWidth={2.8} />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {groupKind === 'general' && generalStep === 'mode' && (
+                  <div className="dsb-knoll-step-pane">
+                    <div className="dsb-inc-grid-2">
+                      <SolidSelect
+                        label="谁来回复"
+                        value={mode}
+                        onValueChange={(v) => {
+                          if (v) setMode(v as 'admin' | 'everyone');
+                        }}
+                        options={REPLY_MODE_OPTIONS}
+                      />
+                      {mode === 'admin' && selectedIds.length > 0 && (
+                        <SolidSelect
+                          label="群管理员"
+                          value={adminBotId}
+                          onValueChange={(v) => {
+                            if (v) setAdminBotId(v);
+                          }}
+                          options={memberAdminOptions}
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {error && <div className="bt-error mt-2">{error}</div>}
+              </div>
+
+              <div className="dsb-knoll-foot">
+                <div className="dsb-knoll-foot-left">
+                  <span className="dsb-knoll-step-indicator">
+                    步骤 {Math.max(1, currentIdx + 1)} / {steps.length}
+                  </span>
+                </div>
+                <div className="dsb-knoll-foot-btns">
+                  {currentIdx > 0 && (
+                    <SolidButton
+                      size="sm"
+                      onClick={() => {
+                        const prev = steps[currentIdx - 1];
+                        if (prev) activateStep(prev.key);
+                      }}
+                    >
+                      上一步
+                    </SolidButton>
+                  )}
+                  {groupKind === 'research' && activeStep === 'launch' && (
+                    <SolidButton size="sm" disabled={preflighting || busy} onClick={() => void runPreflight()}>
+                      {preflighting ? '预检中…' : '预检连通性'}
+                    </SolidButton>
+                  )}
+                  {currentIdx < steps.length - 1 ? (
+                    <SolidButton
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        const next = steps[currentIdx + 1];
+                        if (next) activateStep(next.key);
+                      }}
+                    >
+                      下一步 →
+                    </SolidButton>
+                  ) : (
+                    <SolidButton
+                      variant="primary"
+                      size="sm"
+                      disabled={busy || preflighting || (groupKind === 'research' ? !topicGoal.trim() : selectedIds.length === 0)}
+                      onClick={() => void handleCreate()}
+                    >
+                      {busy
+                        ? '创建中…'
+                        : groupKind === 'research'
+                          ? preflight?.ok
+                            ? '锁定环境并创建课题群'
+                            : '预检并创建课题群'
+                          : '创建群聊'}
+                    </SolidButton>
+                  )}
+                </div>
               </div>
             </div>
-          )}
-
-          {error && <div className="bt-error">{error}</div>}
-        </div>
-
-        {/* Sticky Bottom Action Bar */}
-        <div className="dsb-inc-foot">
-          {groupKind === 'research' ? (
-            <label className="dsb-inc-autostart">
-              <input type="checkbox" checked={autoStart} onChange={(e) => setAutoStart(e.target.checked)} />
-              <span>建群后立即跳过表单、自动启动首阶段推进</span>
-            </label>
-          ) : (
-            <span />
-          )}
-          <div className="dsb-inc-foot-btns">
-            <button type="button" className="bt-soft" onClick={onClose}>
-              取消
-            </button>
-            {groupKind === 'research' && (
-              <LabTactileButton
-                variant="neutral"
-                size="sm"
-                disabled={preflighting || busy}
-                onClick={() => void runPreflight()}
-              >
-                {preflighting ? '预检中…' : '预检连通性'}
-              </LabTactileButton>
-            )}
-            <LabTactileButton
-              variant="primary"
-              size="sm"
-              disabled={busy || preflighting || (groupKind === 'research' ? !topicGoal.trim() : selectedIds.length === 0)}
-              onClick={() => void handleCreate()}
-            >
-              {busy
-                ? '创建中…'
-                : groupKind === 'research'
-                  ? preflight?.ok
-                    ? '锁定环境并创建课题群'
-                    : '预检并创建课题群'
-                  : '创建群聊'}
-            </LabTactileButton>
           </div>
         </div>
       </div>

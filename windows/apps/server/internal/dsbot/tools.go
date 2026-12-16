@@ -40,6 +40,16 @@ func BuildSystemPrompt(bot Bot, room *Group) string {
 }
 
 func BuildSystemPromptWithSkills(bot Bot, room *Group, skills []InstalledSkill) string {
+	return buildSystemPromptCore(bot, room, skills) + ToolCallProtocolPrompt()
+}
+
+// BuildNativeSystemPromptWithSkills builds the system prompt for native
+// function-calling models so tool instructions do not induce raw JSON/XML text calls.
+func BuildNativeSystemPromptWithSkills(bot Bot, room *Group, skills []InstalledSkill) string {
+	return buildSystemPromptCore(bot, room, skills) + NativeToolGuidancePrompt()
+}
+
+func buildSystemPromptCore(bot Bot, room *Group, skills []InstalledSkill) string {
 	var sb strings.Builder
 	sb.WriteString(StaticSystemRules)
 	sb.WriteString("\n\n# Your identity\n")
@@ -49,6 +59,9 @@ func BuildSystemPromptWithSkills(bot Bot, room *Group, skills []InstalledSkill) 
 	}
 	if bot.Instructions != "" {
 		sb.WriteString("\n" + bot.Instructions)
+	}
+	if rolePrompt := RoleSystemPrompt(bot, room); rolePrompt != "" {
+		sb.WriteString(rolePrompt)
 	}
 	if bot.IsMain {
 		sb.WriteString("\n\n" + MainBotRules)
@@ -126,8 +139,14 @@ func BuildSystemPromptWithSkills(bot Bot, room *Group, skills []InstalledSkill) 
 			sb.WriteString("\n- **7-Bot 角色权限隔离**：Chief 负责配置/阶段推进/聚合；Scout 仅可写 survey/ 并登记真实引用；Architect 仅可写 plan/ 与 results/；Engineer 仅可写可变代码区（Frozen Zone SHA-256 双锁）；Runner 强制零 Token 写不可变实验账本；Critic 只读并独占 veto_branch；Writer 仅可写 manuscript/ 并必须过 verify_manuscript_grounding 双闸门。")
 		}
 	}
-	sb.WriteString(ToolCallProtocolPrompt())
 	return sb.String()
+}
+
+func NativeToolGuidancePrompt() string {
+	return `
+
+## Tool Execution Protocol
+Invoke the declared function tools via native tool calling whenever you need to inspect team roster, read skills, coordinate teammates, read/edit files, or run commands. Do NOT emit raw JSON tool payloads or <tool_call> XML tags in text output. When all needed tools are finished, reply to the user directly in natural prose.`
 }
 
 func ToolCallProtocolPrompt() string {
@@ -178,6 +197,9 @@ Available tools:
 - verify_manuscript_grounding({})  [Writer/Critic/Chief: checks citation whitelist + metric ledger alignment]
 - readx_search_papers({"query": "...", "limit"?: 8})
 - readx_read_paper({"key": "...", "page"?: 1, "query"?: ""})
+- academic_search({"query": "...", "source"?: "all|arxiv|openalex|crossref", "limit"?: 8, "yearFrom"?: 2022})
+- web_search({"query": "...", "limit"?: 8})
+- web_fetch({"url": "https://...", "maxChars"?: 12000})
 - read_skill({"skill": "<name or id>", "file"?: "<relative path e.g. references/...>"})
 
 When you are ready to answer the user (or after all tools finished), write your natural conversational reply directly (do NOT wrap a normal reply in tool JSON).`
@@ -246,6 +268,35 @@ func botWorkspaceRoots(e *Engine, bot Bot, room *Group) []string {
 	for _, d := range bot.ExtraDirs {
 		add(d)
 	}
+	if len(roots) == 0 && e != nil && e.store != nil {
+		if groups, err := e.store.ListGroups(context.Background()); err == nil {
+			for _, g := range groups {
+				if g.Hidden {
+					continue
+				}
+				isMember := g.AdminBotID == bot.ID
+				for _, mid := range g.Members {
+					if mid == bot.ID {
+						isMember = true
+						break
+					}
+				}
+				if !isMember {
+					continue
+				}
+				if strings.TrimSpace(g.RepoPath) != "" {
+					add(g.RepoPath)
+					add(e.GroupWorktreeBaseDir(g.ID))
+					break
+				}
+				defDir := filepath.Clean(DefaultWorkspaceDir(e.dataRoot, g.ID))
+				if wd := strings.TrimSpace(g.WorkDir); wd != "" && !strings.EqualFold(filepath.Clean(wd), defDir) {
+					add(wd)
+					break
+				}
+			}
+		}
+	}
 	if len(roots) == 0 {
 		defaultDir := DefaultWorkspaceDir(e.dataRoot, bot.ID)
 		_ = os.MkdirAll(defaultDir, 0o755)
@@ -261,19 +312,42 @@ func parseToolJSON(raw string) (tool string, args map[string]any, ok bool) {
 			return "", nil, false
 		}
 		var payload struct {
-			Tool string         `json:"tool"`
-			Args map[string]any `json:"args"`
+			Tool      string         `json:"tool"`
+			Args      map[string]any `json:"args"`
+			Name      string         `json:"name"`
+			Arguments any            `json:"arguments"`
 		}
-		if err := json.Unmarshal([]byte(c), &payload); err != nil || strings.TrimSpace(payload.Tool) == "" {
+		if err := json.Unmarshal([]byte(c), &payload); err != nil {
 			return "", nil, false
 		}
-		if payload.Args == nil {
-			payload.Args = map[string]any{}
+		if t := strings.TrimSpace(payload.Tool); t != "" {
+			if payload.Args == nil {
+				payload.Args = map[string]any{}
+			}
+			return t, payload.Args, true
 		}
-		return strings.TrimSpace(payload.Tool), payload.Args, true
+		if n := strings.TrimSpace(payload.Name); n != "" {
+			parsedArgs := map[string]any{}
+			switch v := payload.Arguments.(type) {
+			case map[string]any:
+				parsedArgs = v
+			case string:
+				if strings.TrimSpace(v) != "" {
+					_ = json.Unmarshal([]byte(v), &parsedArgs)
+				}
+			}
+			return n, parsedArgs, true
+		}
+		return "", nil, false
 	}
 
 	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "<tool_call>") && strings.HasSuffix(trimmed, "</tool_call>") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, "<tool_call>"), "</tool_call>")
+		if t, a, hit := tryDecode(inner); hit {
+			return t, a, true
+		}
+	}
 	if t, a, hit := tryDecode(trimmed); hit {
 		return t, a, true
 	}
@@ -422,6 +496,12 @@ func toolHumanLabel(tool string, args map[string]any) string {
 		return "检索 ReadX 文献库"
 	case "readx_read_paper":
 		return "精读 ReadX 论文"
+	case "academic_search":
+		return "全网学术检索 " + asString(args, "query")
+	case "web_search":
+		return "全网搜索 " + asString(args, "query")
+	case "web_fetch":
+		return "抓取网页 " + asString(args, "url")
 	case "create_worktree":
 		return "创建隔离分支 " + asString(args, "branch")
 	case "read_branch_diff":
@@ -788,58 +868,95 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			return "", nil, false, err
 		}
 		e.publishRoster(ctx)
-		// 三轨物理隔离：所有 delegate_work 子任务严格在独立工单轨道 (ChatKindWork, workId, "main") 中执行与落库，
-		// 严禁写入目标 Bot 的 1v1 私聊表 (ChatKindBot) 或修改其私聊 current_part_id。
-		workPrompt := fmt.Sprintf("[Work #%s from %s]\n%s", childWork.WorkRef, bot.Name, childWork.Goal)
+		targetPartID := emptyOr(targetBot.CurrentPartID, "part_1")
+		roomLabel := ""
+		memberChatID := targetBot.ID
+		if room != nil {
+			roomLabel = fmt.Sprintf("（课题群：%s）", room.Name)
+			memberChatID = ScopedBotChatID(room.ID, targetBot.ID)
+		}
+		workPrompt := fmt.Sprintf("【任务目标 #%s · 来自 %s%s】\n%s", childWork.WorkRef, bot.Name, roomLabel, childWork.Goal)
+		// 将任务目标与实时执行过程直接展示在目标成员所属课题组的独立会话（ChatKindBot + groupID::botID）中，方便用户随时查看进度并单独对话纠偏，且不同课题组严格隔离。
+		taskBanner := Message{
+			ID:         newID("msg"),
+			ChatKind:   ChatKindBot,
+			ChatID:     memberChatID,
+			PartID:     targetPartID,
+			SenderKind: "user",
+			SenderID:   bot.ID,
+			SenderName: bot.Name,
+			WorkID:     childWork.WorkID,
+			Content:    workPrompt,
+			Status:     "done",
+			CreatedAt:  nowISO(),
+		}
+		if e.store.InsertMessage(ctx, &taskBanner) == nil {
+			e.bus.Publish(SSEEvent{
+				Type:       "message",
+				ChatKind:   string(ChatKindBot),
+				ChatID:     memberChatID,
+				PartID:     targetPartID,
+				SessionKey: BuildSessionKey(ChatKindBot, memberChatID, targetPartID),
+				BotID:      targetBot.ID,
+				MessageID:  taskBanner.ID,
+				Payload:    taskBanner,
+			})
+		}
+		postResultToGroup := func(postCtx context.Context, bw Bot, cw Work, rm *Group, replyText string) {
+			if rm == nil || strings.TrimSpace(replyText) == "" {
+				return
+			}
+			deliverMsg := Message{
+				ID:         newID("msg"),
+				ChatKind:   ChatKindGroup,
+				ChatID:     rm.ID,
+				PartID:     emptyOr(rm.CurrentPartID, "part_1"),
+				SenderKind: "bot",
+				SenderID:   bw.ID,
+				SenderName: bw.Name,
+				WorkID:     cw.WorkID,
+				Content:    replyText,
+				Status:     "done",
+				CreatedAt:  nowISO(),
+			}
+			if e.store.InsertMessage(postCtx, &deliverMsg) == nil {
+				e.bus.Publish(SSEEvent{
+					Type:       "message",
+					ChatKind:   string(ChatKindGroup),
+					ChatID:     rm.ID,
+					PartID:     deliverMsg.PartID,
+					SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, deliverMsg.PartID),
+					BotID:      bw.ID,
+					MessageID:  deliverMsg.ID,
+					Payload:    deliverMsg,
+				})
+			}
+		}
 		if deliverTo == "user" {
-			go func(bw Bot, cw Work, rm *Group, callerName string) {
-				reply, runErr := e.runBotTurn(context.Background(), ChatKindWork, cw.WorkID, "main", bw, rm, &cw, workPrompt)
+			go func(bw Bot, cw Work, rm *Group, partID, scopedCID string) {
+				reply, runErr := e.runBotTurn(context.Background(), ChatKindBot, scopedCID, partID, bw, rm, &cw, workPrompt)
 				if runErr != nil {
 					_, _, _ = e.coord.SettleWork(context.Background(), cw.WorkID, "failed", "", runErr.Error())
 					e.publishRoster(context.Background())
 					return
 				}
 				_, _, _ = e.coord.SettleWork(context.Background(), cw.WorkID, "done", reply, "")
-				// 若起源于群聊，只把干净的结果摘要投递到群主舞台，绝不污染私聊表
-				if rm != nil && strings.TrimSpace(reply) != "" {
-					deliverMsg := Message{
-						ID:         newID("msg"),
-						ChatKind:   ChatKindGroup,
-						ChatID:     rm.ID,
-						PartID:     rm.CurrentPartID,
-						SenderKind: "bot",
-						SenderID:   bw.ID,
-						SenderName: bw.Name,
-						WorkID:     cw.WorkID,
-						Content:    reply,
-						Status:     "done",
-						CreatedAt:  nowISO(),
-					}
-					if e.store.InsertMessage(context.Background(), &deliverMsg) == nil {
-						e.bus.Publish(SSEEvent{
-							Type:       "message",
-							ChatKind:   string(ChatKindGroup),
-							ChatID:     rm.ID,
-							PartID:     rm.CurrentPartID,
-							SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, rm.CurrentPartID),
-							BotID:      bw.ID,
-							MessageID:  deliverMsg.ID,
-							Payload:    deliverMsg,
-						})
-					}
-				}
+				postResultToGroup(context.Background(), bw, cw, rm, reply)
 				e.publishRoster(context.Background())
-			}(*targetBot, childWork, room, bot.Name)
-			return fmt.Sprintf("已委派后台工单 #%s 给 %s（独立工单轨运行，不污染私聊历史）", childWork.WorkRef, targetBot.Name), nil, false, nil
+				if rm != nil && strings.TrimSpace(reply) != "" {
+					e.dispatchGroupRelay(context.Background(), rm, bw, reply, 1)
+				}
+			}(*targetBot, childWork, room, targetPartID, memberChatID)
+			return fmt.Sprintf("已交给 %s 处理（实时进度可在 %s 的会话中查看，完成后同步汇报群聊）", targetBot.Name, targetBot.Name), nil, false, nil
 		}
-		// Run delegated work synchronously inside isolated work channel (ChatKindWork, childWork.WorkID, "main")
-		reply, runErr := e.runBotTurn(ctx, ChatKindWork, childWork.WorkID, "main", *targetBot, room, &childWork, workPrompt)
+		reply, runErr := e.runBotTurn(ctx, ChatKindBot, memberChatID, targetPartID, *targetBot, room, &childWork, workPrompt)
 		if runErr != nil {
 			_, _, _ = e.coord.SettleWork(ctx, childWork.WorkID, "failed", "", runErr.Error())
 			e.publishRoster(ctx)
-			return fmt.Sprintf("委派 #%s 执行失败：%s", childWork.WorkRef, runErr.Error()), nil, false, nil
+			return fmt.Sprintf("任务 #%s 执行失败：%s", childWork.WorkRef, runErr.Error()), nil, false, nil
 		}
 		_, _, _ = e.coord.SettleWork(ctx, childWork.WorkID, "done", reply, "")
+		postResultToGroup(ctx, *targetBot, childWork, room, reply)
 		e.publishRoster(ctx)
 		return fmt.Sprintf("[Work #%s (%s) 返回结果]\n%s", childWork.WorkRef, targetBot.Name, reply), nil, false, nil
 
@@ -1047,7 +1164,11 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		return "已删除记忆 " + id, nil, false, nil
 
 	case "read_own_chat":
-		msgs, err := e.store.ListMessages(ctx, ChatKindBot, bot.ID, "", asInt(args, "limit", 20))
+		targetCID := bot.ID
+		if room != nil {
+			targetCID = ScopedBotChatID(room.ID, bot.ID)
+		}
+		msgs, err := e.store.ListMessages(ctx, ChatKindBot, targetCID, "", asInt(args, "limit", 20))
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -1539,6 +1660,21 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			return "", nil, false, err
 		}
 		return text, nil, false, nil
+
+	case "academic_search":
+		hits, errs := SearchAcademicPapers(ctx, asString(args, "query"), asString(args, "source"), asInt(args, "limit", 8), asInt(args, "yearFrom", 0))
+		return marshalJSON(map[string]any{"count": len(hits), "papers": hits, "warnings": errs}, "{}"), nil, false, nil
+
+	case "web_search":
+		hits, errs := SearchWeb(ctx, asString(args, "query"), asInt(args, "limit", 8))
+		return marshalJSON(map[string]any{"count": len(hits), "results": hits, "warnings": errs}, "{}"), nil, false, nil
+
+	case "web_fetch":
+		content, err := FetchWebPage(ctx, asString(args, "url"), asInt(args, "maxChars", 12000))
+		if err != nil {
+			return "", nil, false, err
+		}
+		return content, nil, false, nil
 
 	case "read_skill":
 		ref := asString(args, "skill")

@@ -11,6 +11,7 @@ import type {
 } from '@cbct/shared';
 import { api } from '../../../../api/client';
 import { BotMark } from '../CharacterMark';
+import { scopedBotChatId } from '../useDSBotStore';
 import {
   LabBorderBeam,
   LabTactileButton,
@@ -188,7 +189,7 @@ export function WorkTraceStream({
             <button
               type="button"
               className="bt-more"
-              onClick={() => onSelectChat('bot', bot.id)}
+              onClick={() => onSelectChat('bot', scopedBotChatId(work.roomId, bot.id))}
               title={`切换到 ${bot.name} 1v1 私聊（与工单轨道完全隔离）`}
             >
               私聊 ›
@@ -585,7 +586,9 @@ export function WorkDispatchBoard({
         </div>
       ) : (
         <div className="dsb-stacked-stage">
-          <StackedMetadata className="dsb-stacked-host" options={stackedOptions} />
+          <div className="dsb-stacked-scroll">
+            <StackedMetadata className="dsb-stacked-host" options={stackedOptions} />
+          </div>
           <div className="dsb-dispatch-quick-pills" role="tablist" aria-label="快速切换工单轨迹">
             {filteredWorks.map((w) => {
               const b = botsById[w.botId];
@@ -645,6 +648,29 @@ export function DispatchCommandIsland({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [openCreate, setOpenCreate] = useState(false);
+  const islandRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onDown = (e: MouseEvent) => {
+      if (islandRef.current && !islandRef.current.contains(e.target as Node)) {
+        setExpanded(false);
+        setOpenCreate(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setExpanded(false);
+        setOpenCreate(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [expanded]);
 
   const scopedWorks = useMemo(() => {
     const all = snapshot.works ?? [];
@@ -689,11 +715,10 @@ export function DispatchCommandIsland({
     : null;
 
   return (
-    <div className={`dsb-bouncy-dispatch ${expanded ? 'is-open' : ''}`}>
+    <div ref={islandRef} className={`dsb-bouncy-dispatch ${expanded ? 'is-open' : ''}`}>
       <LabBorderBeam
         active={activeWorks.length > 0}
         size="sm"
-        colorVariant="forest"
         borderRadius={expanded ? 18 : 999}
       >
         <div className="dsb-bouncy-shell">
@@ -868,7 +893,6 @@ export function WorkDispatchCard({
     <LabBorderBeam
       active={isLive}
       size="sm"
-      colorVariant="forest"
       borderRadius={14}
       className="dsb-dispatch-card-beam"
     >

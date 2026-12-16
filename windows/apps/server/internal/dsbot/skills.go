@@ -664,7 +664,7 @@ func RoleKeyForSkill(sk InstalledSkill) string {
 
 func matchBotForRoleKey(bots []Bot, roleKey string) string {
 	aliases := map[string][]string{
-		"scholar":   {"scholar", "scout"},
+		"scholar":   {"scout", "scholar"},
 		"architect": {"architect"},
 		"engineer":  {"engineer"},
 		"critic":    {"critic"},
@@ -723,6 +723,14 @@ func BuildRoleSkillAssignments(bots []Bot, skills []InstalledSkill) map[string][
 			continue
 		}
 		out[targetBotID] = appendUniqueString(out[targetBotID], sk.ID)
+		// Ensure both Scout and Scholar receive literature/search skills when both exist.
+		if roleKey == "scholar" {
+			for _, b := range bots {
+				if (strings.EqualFold(b.ID, "scout") || strings.EqualFold(b.ID, "scholar")) && b.ID != targetBotID {
+					out[b.ID] = appendUniqueString(out[b.ID], sk.ID)
+				}
+			}
+		}
 	}
 	return out
 }

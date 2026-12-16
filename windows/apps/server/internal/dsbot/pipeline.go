@@ -57,12 +57,46 @@ func groupWorkspaceRoot(e *Engine, g *Group) string {
 	if g == nil {
 		return DefaultWorkspaceDir(e.dataRoot, "default")
 	}
-	if strings.TrimSpace(g.WorkDir) != "" {
-		return filepath.Clean(g.WorkDir)
+	defDir := filepath.Clean(DefaultWorkspaceDir(e.dataRoot, g.ID))
+	workDir := strings.TrimSpace(g.WorkDir)
+	repoPath := strings.TrimSpace(g.RepoPath)
+	if workDir != "" && !strings.EqualFold(filepath.Clean(workDir), defDir) {
+		return filepath.Clean(workDir)
 	}
-	dir := DefaultWorkspaceDir(e.dataRoot, g.ID)
-	_ = os.MkdirAll(dir, 0o755)
-	return dir
+	if repoPath != "" {
+		return filepath.Clean(repoPath)
+	}
+	if workDir != "" {
+		return filepath.Clean(workDir)
+	}
+	_ = os.MkdirAll(defDir, 0o755)
+	return defDir
+}
+
+func pipelineStageGoal(stage string, g *Group) string {
+	topic := ""
+	if g != nil {
+		topic = strings.TrimSpace(g.TopicGoal)
+		if topic == "" {
+			topic = g.Name
+		}
+	}
+	switch stage {
+	case "topic_scoping":
+		return fmt.Sprintf("明确课题「%s」的核心科学问题与评测指标，立刻 @Scout 启动文献调研并产出 survey/literature_review.md。", topic)
+	case "literature_survey":
+		return fmt.Sprintf("目标：由 @Scout 检索 ReadX 文献库与 SOTA 基线，写出 survey/literature_review.md 并登记真实引用白名单，完成后 @Architect 与 @Chief 推进方案设计。", )
+	case "experiment_plan":
+		return "目标：由 @Architect 基于文献结论设计可证伪假说、方法改动与消融矩阵，写入 plan/experiment_plan.md，并 @Critic 完成方案预审。"
+	case "experiment_exec":
+		return "目标：由 @Engineer 在绑定工作区代码仓实现方案并自检，再交 @Runner 实测指标与 @Critic 核查代码 Diff。"
+	case "result_synthesis":
+		return "目标：由 Chief 调用 aggregate_experiment_results 汇总有效实验账本并生成对比表格，确认无误后推进至初稿编写并 @Writer。"
+	case "manuscript_draft":
+		return "目标：由 @Writer 基于真实文献白名单与实验账本撰写 manuscript/manuscript.md 与 LaTeX 初稿，调用 verify_manuscript_grounding 核验通过后 @Critic 终审与 @Chief 交付。"
+	default:
+		return "请继续推进当前阶段目标并明确下一步负责人。"
+	}
 }
 
 // inferRepoCommands scans a local repository root (README / Makefile / train.py / eval.py) to infer default commands.
@@ -220,10 +254,7 @@ func (e *Engine) AdvancePipelineStage(ctx context.Context, groupID, nextStage, s
 			target = "completed"
 		}
 	}
-	// Track B auto-skips experiment_exec when no repoPath is configured
-	if target == "experiment_exec" && strings.TrimSpace(g.RepoPath) == "" {
-		target = "result_synthesis"
-	}
+	// Keep experiment_exec active: workspace directory serves as the project repository root.
 
 	isMilestoneBoundary := target == "literature_survey" || target == "experiment_exec"
 	if !force && g.AutoPilot == "milestone_gate" && isMilestoneBoundary {
@@ -280,18 +311,19 @@ func (e *Engine) AdvancePipelineStage(ctx context.Context, groupID, nextStage, s
 	_ = e.store.InsertMessage(ctx, &sys)
 	e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(ChatKindGroup), ChatID: g.ID, Payload: sys})
 
-	// Stage Continuation: launch fresh async continuation turn for Chief with a clean 8-step budget
-	if target != "completed" {
+	// Stage transitions in research groups are driven deterministically by the single-baton relay chain;
+	// only trigger an extra continuation when force-resumed from a milestone gate.
+	if force && target != "completed" {
 		continuationPrompt := fmt.Sprintf(
-			"[阶段接力工单 · 自动续跑]\n已正式进入「%s」。请基于工作区已落盘的结构化产物继续派单协同推进本阶段任务，完成后调用 advance_pipeline_stage 推进下一阶段。\n上阶段交接说明：%s",
-			pipelineStageLabel(target), emptyOr(summaryNote, "无"),
+			"[阶段接力 · 自动推进]\n已正式进入「%s」。\n本阶段明确目标：%s\n上阶段交接说明：%s",
+			pipelineStageLabel(target), pipelineStageGoal(target, g), emptyOr(summaryNote, "无"),
 		)
 		go func(gid, prompt string) {
-			_ = e.DispatchGroupMessage(context.Background(), gid, prompt, "流水线接力")
+			_ = e.DispatchGroupMessage(context.Background(), gid, prompt, "流水线调度")
 		}(g.ID, continuationPrompt)
 	}
 
-	return fmt.Sprintf("已推进至 %s，并已派发全新阶段接力工单。", pipelineStageLabel(target)), nil, true, nil
+	return fmt.Sprintf("已推进至 %s。", pipelineStageLabel(target)), nil, false, nil
 }
 
 // AggregateExperimentResults performs deterministic Go-level aggregation over immutable dsbot_experiment_runs.

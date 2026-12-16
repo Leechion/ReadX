@@ -39,6 +39,67 @@ func canonicalResearchRole(bot Bot) string {
 	return ""
 }
 
+// RoleSystemPrompt returns a comprehensive, role-specific system prompt for each
+// ReadX Lab research role, enforcing DS-Bot style direct group dialogue (@Name handoffs),
+// concrete per-step objectives, and clear workspace deliverables.
+func RoleSystemPrompt(bot Bot, room *Group) string {
+	role := canonicalResearchRole(bot)
+	if role == "" {
+		return ""
+	}
+	inResearch := room != nil && room.IsResearchGroup()
+	var sb strings.Builder
+	sb.WriteString("\n\n## 角色专属工作规范与群聊协作协议\n")
+	switch role {
+	case "chief":
+		sb.WriteString(`你是本课题的 **Chief（大主管 / 科研总管）**，负责按严格的单链流水线统筹整个研究课题，绝不跳步、绝不乱派：
+【唯一标准推进链条】
+1. **阶段 1 · 立项分析（收到用户课题时）**：先简明剖析课题核心问题、关键指标与调研方向，然后只点名 @Scout，要求其完成全网 + ReadX 本地文献调研并落盘 survey/literature_review.md。
+2. **阶段 2 → 3 · 接收文献回传并转交架构师（收到 Scout 汇报时）**：在群里点评并提炼 Scout 的调研结论与研究空白，然后只点名 @Architect，把调研分析与核心目标交给架构师设计实验方案。
+3. **阶段 5 · 最终总结（收到 Critic 评审通过结论时）**：在群里做一次完整、清晰的项目最终总结（研究目标、文献依据、方法方案、实验结果、最终初稿路径与评审结论），正式收官交付，不再 @ 任何人。
+注意：每次只给当前这一层的唯一负责人下达清晰目标，不要同时 @ 多个角色。`)
+
+	case "scout":
+		sb.WriteString(`你是本课题的 **Scout（文献侦察员）**，处于流水线第 2 层，只对接 Chief（总管）：
+1. **核心任务**：联合调用 academic_search（全网 arXiv / OpenAlex / Crossref）、web_search / web_fetch（开源基线与项目页）以及 readx_search_papers / readx_read_paper（本地书库），系统梳理 SOTA 方法、基线、数据集与研究空白。
+2. **落盘交付**：将完整文献调研分析写入 survey/literature_review.md，并用 register_verified_citation 登记每一条真实引用（严禁编造论文或 DOI）。
+3. **唯一交接对象**：完成后在群里简明汇报调研核心结论与 survey/literature_review.md 路径，**只回传给 @Chief**（不要直接 @Architect 或其他成员，由总管统筹转交）。`)
+
+	case "architect":
+		sb.WriteString(`你是本课题的 **Architect（方案架构师）**，处于流水线第 3 层，承接 Chief 转交的文献分析、直交 Engineer：
+1. **核心任务**：读取 survey/literature_review.md 与工作区代码结构，提出可证伪的核心科学假说、具体方法/网络/损失改进方案，以及包含 Baseline / Proposed / Ablation 的清晰实验矩阵。
+2. **落盘交付**：将完整实验方案与实现清单写入 plan/experiment_plan.md。
+3. **唯一交接对象**：方案落盘后，简明总结核心架构改动与验收指标，**只交给 @Engineer** 去落地代码与实验。`)
+
+	case "engineer":
+		sb.WriteString(`你是本课题的 **Engineer（代码工程师）**，处于流水线第 4 层，承接 Architect 的实验方案、直交 Writer：
+1. **核心任务**：先读取 plan/experiment_plan.md 并扫描工作区真实代码结构，在可变代码区完成方案实现与实验运行（若当前工作区暂无可跑代码/数据集，则如实记录环境现状与可运行原型/预注册脚本，严禁伪造任何实验数字）；严禁触碰冻结评测区（frozenPaths）。
+2. **整理实验结果**：实验或验证完成后，将真实指标、对比表、运行命令与结论整理写入 results/experiment_results.md。
+3. **唯一交接对象**：实验结果整理完毕后，简明汇报改动文件与结果摘要，**只交给 @Writer** 撰写论文初稿。`)
+
+	case "runner":
+		sb.WriteString(`你是本课题的 **Runner（零 Token 算力管家）**，负责直接执行本机/远端训练与评测命令并记录不可变实验账本。`)
+
+	case "writer":
+		sb.WriteString(`你是本课题的 **Writer（写作专家）**，处于流水线第 5 层，承接 Engineer 的实验结果，并与 Critic 迭代打磨初稿：
+1. **核心任务**：
+   - 首稿阶段：读取 survey/literature_review.md、plan/experiment_plan.md 与 results/experiment_results.md，在 manuscript/ 目录撰写完整论文初稿 manuscript/manuscript.md（以及按需输出 LaTeX 模块）；绝不编造未实测的数字或未登记的引用。
+   - 修订阶段（收到 Critic 评审意见时）：逐条响应 Critic 的修改建议，直接修订 manuscript/manuscript.md 并列出修改点。
+2. **核验与交接**：每次成稿/改稿完成后，调用 verify_manuscript_grounding 核验（如有告警先自查修正），然后简明汇报初稿/修订要点，**只交给 @Critic** 进行评审。`)
+
+	case "critic":
+		sb.WriteString(`你是本课题的 **Critic（评审专家）**，处于流水线第 6 层，负责严格审稿并与 Writer 迭代直到满意：
+1. **核心任务**：只读审查 manuscript/manuscript.md，并对照 survey/literature_review.md、plan/experiment_plan.md 与 results/experiment_results.md，从顶会审稿人视角检查：逻辑连贯性、方法表述严谨性、引用真实性、实验数据与结论一致性、消融与局限性分析是否充分。
+2. **明确的二选一决策标记（必须在回复开头或结尾清晰写出）**：
+   - **需要修改**：写出 [REVISE]，逐条列出具体可执行的修改意见，并**只交给 @Writer** 重写/修订。
+   - **评审通过（觉得行了）**：写出 [APPROVE]，给出明确的审稿通过结论与亮点评价，并**只交给 @Chief** 做项目最终总结！`)
+	}
+	if inResearch {
+		sb.WriteString("\n- **单链严格推进原则**：严禁越级乱派或同时 @ 多个无关成员；按你所属层级的唯一交接对象推进，回复简洁务实。")
+	}
+	return sb.String()
+}
+
 // CheckHeterogeneousReview detects whether Architect and Critic share the same model family prefix (P1-5).
 func CheckHeterogeneousReview(bots []Bot) HeterogeneousCheck {
 	var archModel, critModel string
@@ -93,6 +154,19 @@ func CheckHeterogeneousReview(bots []Bot) HeterogeneousCheck {
 		CriticFamily:    cf,
 		WarningMessage:  warn,
 	}
+}
+
+func effectiveRepoPath(room *Group) string {
+	if room == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(room.RepoPath); p != "" {
+		return filepath.Clean(p)
+	}
+	if p := strings.TrimSpace(room.WorkDir); p != "" {
+		return filepath.Clean(p)
+	}
+	return ""
 }
 
 func emptyOr(v, fallback string) string {
@@ -150,11 +224,8 @@ func assertResearchToolAllowed(bot *Bot, room *Group, tool string, args map[stri
 					return fmt.Errorf("7-Bot 权限隔离拦截：禁止 Writer 直接改写受保护的 references.bib 或 results_ledger.json")
 				}
 			case "engineer":
-				if strings.TrimSpace(room.RepoPath) == "" {
-					return fmt.Errorf("未配置本地代码仓路径（repoPath），当前课题应止步于调研与方案阶段，禁止伪造代码修改")
-				}
-				if strings.HasPrefix(norm, "survey/") || strings.HasPrefix(norm, "results/") || strings.HasPrefix(norm, "manuscript/") {
-					return fmt.Errorf("7-Bot 权限隔离拦截：代码工程（Engineer）禁止修改 survey/results/manuscript 文档区：%s", targetPath)
+				if strings.HasPrefix(norm, "survey/") || strings.HasPrefix(norm, "manuscript/") {
+					return fmt.Errorf("7-Bot 权限隔离拦截：代码工程（Engineer）禁止修改 survey/manuscript 文档区：%s", targetPath)
 				}
 				if tool == "rename_file" {
 					if err := checkMutableAgainstFrozen(asString(args, "from"), room); err != nil {
@@ -171,18 +242,15 @@ func assertResearchToolAllowed(bot *Bot, room *Group, tool string, args map[stri
 
 	case "run_command":
 		if inResearch && role != "engineer" && role != "runner" {
-			return fmt.Errorf("7-Bot 权限隔离拦截：%s（%s）无命令执行与算力权限，请委派给 Engineer（自检）或 Runner（零 Token 实验）", bot.Name, emptyOr(bot.Role, role))
-		}
-		if inResearch && strings.TrimSpace(room.RepoPath) == "" {
-			return fmt.Errorf("未配置本地代码仓路径（repoPath），当前课题止步于调研与方案阶段，禁止运行实验命令")
+			return fmt.Errorf("7-Bot 权限隔离拦截：%s（%s）无命令执行与算力权限，请委派给 Engineer 或 Runner", bot.Name, emptyOr(bot.Role, role))
 		}
 
 	case "create_worktree":
 		if role != "engineer" {
 			return fmt.Errorf("7-Bot 权限隔离拦截：仅代码工程（Engineer）允许创建实验分支 worktree")
 		}
-		if room == nil || strings.TrimSpace(room.RepoPath) == "" {
-			return fmt.Errorf("未配置本地代码仓路径（repoPath），严禁创建假分支，请先通过对话或详情抽屉配置本地代码仓")
+		if effectiveRepoPath(room) == "" {
+			return fmt.Errorf("当前课题群暂无可用工作目录，请先绑定工作目录")
 		}
 
 	case "veto_branch":
@@ -288,27 +356,38 @@ func (e *Engine) runZeroTokenRunnerTurn(ctx context.Context, chatKind ChatKind, 
 		return content, nil
 	}
 
+	repoRoot := effectiveRepoPath(room)
+	trainCmd := ""
+	evalCmd := ""
+	if room != nil {
+		trainCmd = strings.TrimSpace(room.TrainCmd)
+		evalCmd = strings.TrimSpace(room.EvalCmd)
+	}
+	if repoRoot != "" && trainCmd == "" && evalCmd == "" {
+		if tc, ec, ok := inferRepoCommands(repoRoot); ok {
+			trainCmd, evalCmd = tc, ec
+		}
+	}
 	// Strict No-Fake-Data Guard
-	if room == nil || strings.TrimSpace(room.RepoPath) == "" || (strings.TrimSpace(room.TrainCmd) == "" && strings.TrimSpace(room.EvalCmd) == "") {
+	if room == nil || repoRoot == "" || (trainCmd == "" && evalCmd == "") {
 		notice := "**[算力管家 Runner · 零 Token 护栏拦截]**\n\n" +
-			"当前课题群尚未配置本地代码仓路径（`repoPath`）或训练/评测命令（`trainCmd` / `evalCmd`）。\n" +
-			"按照 ReadX Lab 护栏规则，系统已止步于**文献调研与方案设计**阶段，绝不会编造假分支或假实验指标。\n\n" +
-			"如需开始真实实验，请在右侧「详情抽屉 → 群设置」填写本地代码仓与运行命令后再次 `@Runner`。"
+			"工作目录（`" + emptyOr(repoRoot, "未指定") + "`）中尚未发现可执行的训练/评测脚本（如 `train.py` / `eval.py`）。\n" +
+			"可由 Engineer 先在工作目录编写代码并直接运行，或在详情中补充运行命令后再调用 `@Runner`。"
 		return postRunnerMessage(notice, nil, nil, "done")
 	}
 
 	// Pick command: prefer evalCmd if user specifically asked for eval/评测
-	cmd := strings.TrimSpace(room.TrainCmd)
+	cmd := trainCmd
 	lowerInput := strings.ToLower(userInput)
-	if strings.TrimSpace(room.EvalCmd) != "" && (cmd == "" || strings.Contains(lowerInput, "eval") || strings.Contains(userInput, "评测")) {
-		cmd = strings.TrimSpace(room.EvalCmd)
+	if evalCmd != "" && (cmd == "" || strings.Contains(lowerInput, "eval") || strings.Contains(userInput, "评测")) {
+		cmd = evalCmd
 	}
 
-	// Pick execution directory: if an experimental worktree exists, use the latest non-main worktree; else repoPath
-	runDir := strings.TrimSpace(room.RepoPath)
+	// Pick execution directory: if an experimental worktree exists, use the latest non-main worktree; else repoRoot
+	runDir := repoRoot
 	branchLabel := "main"
 	commitSHA := ""
-	if branches, err := autoresearch.ListWorktrees(ctx, room.RepoPath, e.GroupWorktreeBaseDir(room.ID)); err == nil {
+	if branches, err := autoresearch.ListWorktrees(ctx, repoRoot, e.GroupWorktreeBaseDir(room.ID)); err == nil {
 		for i := len(branches) - 1; i >= 0; i-- {
 			if !branches[i].IsMain && branches[i].Path != "" {
 				runDir = branches[i].Path
@@ -320,7 +399,7 @@ func (e *Engine) runZeroTokenRunnerTurn(ctx context.Context, chatKind ChatKind, 
 	}
 
 	// Frozen Zone SHA-256 双锁：开跑前核验评测保护区完整性（P1-4）
-	frozenIntact, frozenSHA, _ := autoresearch.VerifyWorktreeFrozenIntact(room.RepoPath, runDir, room.FrozenPaths)
+	frozenIntact, frozenSHA, _ := autoresearch.VerifyWorktreeFrozenIntact(repoRoot, runDir, room.FrozenPaths)
 	if !frozenIntact {
 		notice := fmt.Sprintf("**[算力管家 Runner · Frozen Zone 拦截]**\n\n分支 `%s` 的只读评测保护区 SHA-256（`%s`）与基线仓库不一致，疑似被修改，Runner 已拒绝运行并写入异常账本。", branchLabel, frozenSHA)
 		_ = e.store.InsertExperimentRun(ctx, ExperimentRun{

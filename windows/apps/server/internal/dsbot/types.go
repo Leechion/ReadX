@@ -2,9 +2,30 @@ package dsbot
 
 import (
 	"context"
+	"strings"
 
 	"cbctv2/server/internal/ai"
 )
+
+// ScopedBotChatID returns a group-isolated member DM chat ID ("<groupID>::<botID>")
+// when groupID is non-empty, or the bare botID for standalone DMs.
+func ScopedBotChatID(groupID, botID string) string {
+	gid := strings.TrimSpace(groupID)
+	bid := strings.TrimSpace(botID)
+	if gid != "" && bid != "" {
+		return gid + "::" + bid
+	}
+	return bid
+}
+
+// ParseScopedBotChatID splits "<groupID>::<botID>" into (groupID, botID).
+// Bare "<botID>" returns ("", botID).
+func ParseScopedBotChatID(chatID string) (string, string) {
+	if idx := strings.Index(chatID, "::"); idx > 0 {
+		return strings.TrimSpace(chatID[:idx]), strings.TrimSpace(chatID[idx+2:])
+	}
+	return "", strings.TrimSpace(chatID)
+}
 
 // ChatKind identifies which surface a message belongs to.
 type ChatKind string
@@ -623,8 +644,9 @@ type TeamPrefs struct {
 	BackgroundAfterSec     int             `json:"backgroundAfterSec"`
 	SkillsAssignedInit     bool            `json:"skillsAssignedInit,omitempty"`
 	ResearchTeamV7Upgraded bool            `json:"researchTeamV7Upgraded,omitempty"`
-	DisabledSkillIDs       []string        `json:"disabledSkillIds,omitempty"`
-	PinnedSkillIDs     []string        `json:"pinnedSkillIds,omitempty"`
+	DisabledSkillIDs       []string            `json:"disabledSkillIds,omitempty"`
+	PinnedSkillIDs         []string            `json:"pinnedSkillIds,omitempty"`
+	SelectedModelsByProvider map[string][]string `json:"selectedModelsByProvider,omitempty"`
 }
 
 type BotRuntimeActivity struct {

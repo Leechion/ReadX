@@ -18,6 +18,20 @@ export interface ActiveChatRef {
   id: string;
 }
 
+export function scopedBotChatId(groupId: string | null | undefined, botId: string): string {
+  const gid = (groupId ?? '').trim();
+  const bid = (botId ?? '').trim();
+  return gid && bid ? `${gid}::${bid}` : bid;
+}
+
+export function parseScopedBotChatId(chatId: string): { groupId: string; botId: string } {
+  const idx = chatId.indexOf('::');
+  if (idx > 0) {
+    return { groupId: chatId.slice(0, idx), botId: chatId.slice(idx + 2) };
+  }
+  return { groupId: '', botId: chatId };
+}
+
 export interface DSStreamBuffer {
   runId: string;
   sessionKey: string;
@@ -69,7 +83,8 @@ function resolvePartIdFromSnapshot(snap: DSRosterSnapshot | null, kind: DSChatKi
       const g = snap.groups.find((x) => x.id === id);
       if (g?.currentPartId) return g.currentPartId;
     } else {
-      const b = snap.bots.find((x) => x.id === id);
+      const { botId } = parseScopedBotChatId(id);
+      const b = snap.bots.find((x) => x.id === botId);
       if (b?.currentPartId) return b.currentPartId;
     }
   }
@@ -95,6 +110,9 @@ export function useDSBotStore() {
   const snapshotRef = useRef<DSRosterSnapshot | null>(null);
   snapshotRef.current = snapshot;
   const fetchGenerationRef = useRef<Record<string, number>>({});
+  const streamCacheRef = useRef<Record<string, DSStreamBuffer>>({});
+  const pendingFlushRef = useRef<number | null>(null);
+  const usageTimerRef = useRef<number | null>(null);
 
   const previewKey = (kind: DSChatKind, id: string) => `${kind}:${id}`;
 
@@ -109,9 +127,19 @@ export function useDSBotStore() {
       setLoading(false);
       // Ensure active chat still exists
       const cur = activeChatRef.current;
-      if (cur.kind === 'bot' && !snap.bots.some((b) => b.id === cur.id)) {
-        const first = snap.bots[0];
-        if (first) setActiveChatState({ kind: 'bot', id: first.id });
+      if (cur.kind === 'bot') {
+        const { groupId, botId } = parseScopedBotChatId(cur.id);
+        const botMissing = !snap.bots.some((b) => b.id === botId);
+        const groupMissing = Boolean(groupId) && !snap.groups.some((g) => g.id === groupId);
+        if (botMissing || groupMissing) {
+          const firstGroup = snap.groups.find((g) => !g.hidden);
+          if (firstGroup) {
+            setActiveChatState({ kind: 'group', id: firstGroup.id });
+          } else {
+            const first = snap.bots[0];
+            if (first) setActiveChatState({ kind: 'bot', id: first.id });
+          }
+        }
       } else if (cur.kind === 'group' && !snap.groups.some((g) => g.id === cur.id)) {
         const first = snap.bots[0];
         if (first) setActiveChatState({ kind: 'bot', id: first.id });
@@ -167,6 +195,17 @@ export function useDSBotStore() {
   const selectChat = useCallback(
     (kind: DSChatKind, id: string) => {
       setActiveChatState({ kind, id });
+      // Hydrate any live background stream buffers for the newly selected chat immediately.
+      const nextPart = resolvePartIdFromSnapshot(snapshotRef.current, kind, id);
+      const nextSk = buildSessionKey(kind, id, nextPart);
+      const cached = streamCacheRef.current;
+      const matching: Record<string, DSStreamBuffer> = {};
+      for (const [k, v] of Object.entries(cached)) {
+        if (v.sessionKey === nextSk) matching[k] = v;
+      }
+      if (Object.keys(matching).length > 0) {
+        setStreamsByRunId((prev) => ({ ...prev, ...matching }));
+      }
       setUnreadByKey((prev) => {
         const key = previewKey(kind, id);
         if (!prev[key]) return prev;
@@ -261,19 +300,39 @@ export function useDSBotStore() {
                     ev.sessionKey ||
                     (p.chatKind && p.chatId ? buildSessionKey(p.chatKind, p.chatId, p.partId) : '');
                   const rKey = p.runId || ev.runId || p.messageId;
-                  setStreamsByRunId((prev) => {
-                    const existing = prev[rKey];
-                    return {
-                      ...prev,
-                      [rKey]: {
-                        runId: rKey,
-                        sessionKey: sk || existing?.sessionKey || '',
-                        messageId: p.messageId!,
-                        botId: p.botId || ev.botId || existing?.botId,
-                        content: (existing?.content ?? '') + p.delta,
-                      },
-                    };
-                  });
+                  const existing = streamCacheRef.current[rKey];
+                  const updated: DSStreamBuffer = {
+                    runId: rKey,
+                    sessionKey: sk || existing?.sessionKey || '',
+                    messageId: p.messageId,
+                    botId: p.botId || ev.botId || existing?.botId,
+                    content: (existing?.content ?? '') + p.delta,
+                  };
+                  streamCacheRef.current[rKey] = updated;
+
+                  // Only schedule a React state flush when this delta belongs to the currently visible chat.
+                  const cur = activeChatRef.current;
+                  const curSk = buildSessionKey(
+                    cur.kind,
+                    cur.id,
+                    resolvePartIdFromSnapshot(snapshotRef.current, cur.kind, cur.id),
+                  );
+                  if (updated.sessionKey === curSk && pendingFlushRef.current === null) {
+                    pendingFlushRef.current = window.setTimeout(() => {
+                      pendingFlushRef.current = null;
+                      const active = activeChatRef.current;
+                      const activeSk = buildSessionKey(
+                        active.kind,
+                        active.id,
+                        resolvePartIdFromSnapshot(snapshotRef.current, active.kind, active.id),
+                      );
+                      const visible: Record<string, DSStreamBuffer> = {};
+                      for (const [k, v] of Object.entries(streamCacheRef.current)) {
+                        if (v.sessionKey === activeSk) visible[k] = v;
+                      }
+                      setStreamsByRunId(visible);
+                    }, 50);
+                  }
                 }
                 return;
               }
@@ -281,6 +340,11 @@ export function useDSBotStore() {
                 const msg = ev.payload as DSMessage;
                 const sk = buildSessionKey(msg.chatKind, msg.chatId, msg.partId);
                 if (msg.status !== 'streaming') {
+                  for (const [k, v] of Object.entries(streamCacheRef.current)) {
+                    if (v.messageId === msg.id || (ev.runId && v.runId === ev.runId)) {
+                      delete streamCacheRef.current[k];
+                    }
+                  }
                   setStreamsByRunId((prev) => {
                     let changed = false;
                     const next: Record<string, DSStreamBuffer> = {};
@@ -327,7 +391,11 @@ export function useDSBotStore() {
                 return;
               }
               if (ev.type === 'usage') {
-                void loadUsage();
+                if (usageTimerRef.current !== null) window.clearTimeout(usageTimerRef.current);
+                usageTimerRef.current = window.setTimeout(() => {
+                  usageTimerRef.current = null;
+                  void loadUsage();
+                }, 1500);
               }
             },
             ac.signal,
@@ -348,6 +416,14 @@ export function useDSBotStore() {
     return () => {
       disposed = true;
       ac.abort();
+      if (pendingFlushRef.current !== null) {
+        window.clearTimeout(pendingFlushRef.current);
+        pendingFlushRef.current = null;
+      }
+      if (usageTimerRef.current !== null) {
+        window.clearTimeout(usageTimerRef.current);
+        usageTimerRef.current = null;
+      }
     };
   }, [loadSnapshot, loadMessages, loadUsage]);
 
@@ -363,7 +439,10 @@ export function useDSBotStore() {
     return map;
   }, [snapshot?.groups]);
 
-  const activeBot = activeChat.kind === 'bot' || activeChat.kind === 'side' ? botsById[activeChat.id] ?? null : null;
+  const activeBot =
+    activeChat.kind === 'bot' || activeChat.kind === 'side'
+      ? botsById[parseScopedBotChatId(activeChat.id).botId] ?? null
+      : null;
   const activeGroup = activeChat.kind === 'group' ? groupsById[activeChat.id] ?? null : null;
   const activePartId = useMemo(
     () => resolvePartIdFromSnapshot(snapshot, activeChat.kind, activeChat.id),

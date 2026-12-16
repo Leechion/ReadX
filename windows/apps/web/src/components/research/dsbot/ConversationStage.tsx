@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   isDSResearchGroup,
   type DSBot,
@@ -11,12 +11,11 @@ import {
 } from '@cbct/shared';
 import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 import { BotMark } from './CharacterMark';
-import { DeepViewCard, ToolActivityRow } from './DeepViewRenderer';
-import { WorkDispatchCard } from './autoresearch-ui/WorkDispatchHub';
+import { DeepViewCard, ToolActivityGroup } from './DeepViewRenderer';
 import { api } from '../../../api/client';
 import { MathText } from '../../FormulaContent';
 import { inkCssText } from './tokens';
-import type { ActiveChatRef } from './useDSBotStore';
+import { type ActiveChatRef, parseScopedBotChatId, scopedBotChatId } from './useDSBotStore';
 import {
   LabBorderBeam,
   LabMatrixPulse,
@@ -24,6 +23,8 @@ import {
   LabThinkingOrb,
 } from './leibox/LabLeiBoxKit';
 import { resolveProviderModel } from '../../../modelCatalog';
+import { getEffectiveProviderModels } from './modelSelection';
+import { modelRefContextLength } from './modelEfforts';
 import { DEFAULT_MODELS, DeepAgentComposer } from './deep-agent/DeepAgentComposer';
 import type {
   ComposerExtraAction,
@@ -96,7 +97,7 @@ function ArtifactImage({ groupId, att }: { groupId?: string; att: DSMessageAttac
   );
 }
 
-function RichMarkdownBody({
+const RichMarkdownBody = memo(function RichMarkdownBody({
   content,
   botsByName,
 }: {
@@ -212,7 +213,7 @@ function RichMarkdownBody({
       })}
     </div>
   );
-}
+});
 
 
 const QUICK_EMOJIS = ['👍', '❤️', '🎉', '🔥', '👀'];
@@ -305,10 +306,12 @@ export function ConversationStage({
   const activeSessionActivities = useMemo(() => {
     const acts = (snapshot.activities ?? []).filter((a) => a.state === 'work');
     if (activeBot) {
+      const { groupId: scopedGroupId } = parseScopedBotChatId(activeChat.id);
       return acts.filter((a) => {
         if (a.botId !== activeBot.id) return false;
         if (activeSessionKey && a.sessionKey) return a.sessionKey === activeSessionKey;
-        if (a.chatKind) return a.chatKind === 'bot' && a.chatId === activeBot.id;
+        if (a.chatKind) return a.chatKind === 'bot' && a.chatId === activeChat.id;
+        if (scopedGroupId) return a.roomId === scopedGroupId;
         return !a.roomId && !a.workId;
       });
     }
@@ -320,15 +323,52 @@ export function ConversationStage({
       });
     }
     return [];
-  }, [snapshot.activities, activeBot, activeGroup, activeSessionKey]);
+  }, [snapshot.activities, activeBot, activeGroup, activeChat.id, activeSessionKey]);
 
   const isAnyWorking = activeSessionActivities.length > 0;
 
+  const lastMsg = messages[messages.length - 1];
+  const lastMsgId = lastMsg?.id ?? '';
+  const lastMsgStreamSig = lastMsg
+    ? `${lastMsg.id}:${lastMsg.content?.length ?? 0}:${lastMsg.toolCalls?.length ?? 0}:${lastMsg.widgets?.length ?? 0}:${lastMsg.status ?? ''}`
+    : '';
+  const prevMsgCountRef = useRef(0);
+  const prevLastMsgIdRef = useRef('');
+  const prevSessionKeyRef = useRef(activeSessionKey);
+  const autoScrollingRef = useRef(false);
+
+  const scrollFeedToBottom = () => {
+    const el = feedRef.current;
+    if (!el) return;
+    autoScrollingRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    requestAnimationFrame(() => {
+      if (feedRef.current) {
+        feedRef.current.scrollTop = feedRef.current.scrollHeight;
+      }
+      autoScrollingRef.current = false;
+    });
+  };
+
   useEffect(() => {
-    if (!showScrollBottom) {
-      endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const sessionChanged = prevSessionKeyRef.current !== activeSessionKey;
+    const hasNewMessage =
+      messages.length > prevMsgCountRef.current ||
+      (lastMsgId !== '' && lastMsgId !== prevLastMsgIdRef.current);
+
+    prevSessionKeyRef.current = activeSessionKey;
+    prevMsgCountRef.current = messages.length;
+    prevLastMsgIdRef.current = lastMsgId;
+
+    if (sessionChanged || hasNewMessage) {
+      setShowScrollBottom(false);
+      scrollFeedToBottom();
+      return;
     }
-  }, [messages.length, showScrollBottom]);
+    if (!showScrollBottom) {
+      scrollFeedToBottom();
+    }
+  }, [activeSessionKey, messages.length, lastMsgId, lastMsgStreamSig, showScrollBottom]);
 
   useEffect(() => {
     return () => {
@@ -337,6 +377,7 @@ export function ConversationStage({
   }, []);
 
   const handleScroll = () => {
+    if (autoScrollingRef.current) return;
     const el = feedRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -476,7 +517,7 @@ export function ConversationStage({
     const list: ComposerModel[] = [];
     for (const provider of snapshot.providers ?? []) {
       if (!provider.enabled) continue;
-      for (const model of provider.models ?? []) {
+      for (const model of getEffectiveProviderModels(provider, snapshot.prefs, snapshot.providers)) {
         const resolved = resolveProviderModel(model);
         list.push({
           id: `${provider.id}/${model.id}`,
@@ -594,26 +635,12 @@ export function ConversationStage({
                   </div>
                 ) : null}
 
-                {/* Compact Tool Activity Rows & LeiBox Dispatch Cards */}
+                {/* Compact Tool Activity Group (Antigravity-style embedded) */}
                 {msg.toolCalls?.length ? (
-                  <div className="dsb-tools-stack">
-                    {msg.toolCalls.map((tc) =>
-                      tc.tool === 'delegate_work' ? (
-                        <WorkDispatchCard
-                          key={tc.id}
-                          trace={tc}
-                          callerBot={sender}
-                          botsById={botsById}
-                          works={snapshot.works ?? []}
-                          activities={snapshot.activities ?? []}
-                          onSelectChat={onSelectChat}
-                          onRefresh={onRefresh}
-                        />
-                      ) : (
-                        <ToolActivityRow key={tc.id} trace={tc} />
-                      ),
-                    )}
-                  </div>
+                  <ToolActivityGroup
+                    traces={msg.toolCalls}
+                    streaming={msg.status === 'streaming'}
+                  />
                 ) : null}
 
                 {/* Group speaker header */}
@@ -622,7 +649,7 @@ export function ConversationStage({
                     <button
                       type="button"
                       className="bt-lead"
-                      onClick={() => onSelectChat('bot', sender.id)}
+                      onClick={() => onSelectChat('bot', scopedBotChatId(activeGroup?.id, sender.id))}
                       title={`打开 ${sender.name} 的私聊`}
                     >
                       <BotMark bot={sender} size={22} badge={false} />
@@ -640,7 +667,6 @@ export function ConversationStage({
                     <LabBorderBeam
                       active={msg.status === 'streaming'}
                       size="sm"
-                      colorVariant="forest"
                       borderRadius={16}
                       className="dsb-bubble-beam"
                     >
@@ -827,7 +853,6 @@ export function ConversationStage({
         <LabBorderBeam
           active={isAnyWorking || sending}
           size="sm"
-          colorVariant="forest"
           borderRadius={24}
           className="dsb-composer-beam"
         >
@@ -848,10 +873,28 @@ export function ConversationStage({
             }}
             documents={composerDocuments}
             extraActions={composerActions}
-            contextUsed={Math.round(
-              messages.reduce((sum, m) => sum + (m.content?.length ?? 0), 0) / 4,
+            contextUsed={(() => {
+              for (let i = messages.length - 1; i >= 0; i--) {
+                const u = messages[i]?.usage;
+                if (u && (u.inputTokens > 0 || u.cacheReadTokens > 0 || u.outputTokens > 0)) {
+                  return u.inputTokens + u.cacheReadTokens + u.outputTokens;
+                }
+              }
+              return Math.round(
+                messages.reduce(
+                  (sum, m) =>
+                    sum +
+                    (m.content?.length ?? 0) +
+                    (m.toolCalls ?? []).reduce((ts, tc) => ts + (tc.args?.length ?? 0) + (tc.summary?.length ?? 0), 0),
+                  0,
+                ) / 3,
+              );
+            })()}
+            contextLimit={modelRefContextLength(
+              snapshot,
+              composerSelectedModel || composerTargetBot?.modelRef,
+              snapshot.prefs?.defaultBotModel,
             )}
-            contextLimit={128000}
             placeholder={
               activeBot?.presenceStatus === 'dnd'
                 ? `${targetName} 处于勿扰模式（消息将存入静默收件箱，切回 Online 后自动处理）`

@@ -2,6 +2,7 @@ package dsbot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,7 +10,7 @@ import (
 	"cbctv2/server/internal/ai"
 )
 
-const maxAgentLoopSteps = 8
+const maxAgentLoopSteps = 99
 
 type LLMCaller func(ctx context.Context, bot Bot, messages []ai.Message, onDelta func(string)) (reply string, providerName string, modelName string, err error)
 
@@ -144,6 +145,120 @@ func (e *Engine) callBotLLM(ctx context.Context, bot Bot, messages []ai.Message,
 	return out, cfg.ProviderName(), cfg.ModelName(), err
 }
 
+func toolMessagesToPlain(msgs []ai.ToolMessage) []ai.Message {
+	out := make([]ai.Message, 0, len(msgs))
+	for _, m := range msgs {
+		switch m.Role {
+		case "assistant":
+			content := m.Content
+			if content == "" && len(m.ToolCalls) > 0 {
+				var parts []string
+				for _, tc := range m.ToolCalls {
+					args := strings.TrimSpace(tc.Arguments)
+					if args == "" {
+						args = "{}"
+					}
+					parts = append(parts, fmt.Sprintf(`{"tool":%q,"args":%s}`, tc.Name, args))
+				}
+				content = strings.Join(parts, "\n")
+			}
+			out = append(out, ai.Message{Role: "assistant", Content: content})
+		case "tool":
+			out = append(out, ai.Message{
+				Role:    "user",
+				Content: fmt.Sprintf("[Tool %s Result]\n%s", m.ToolName, m.Content),
+			})
+		default:
+			out = append(out, ai.Message{
+				Role:    m.Role,
+				Content: m.Content,
+				Images:  m.Images,
+			})
+		}
+	}
+	return out
+}
+
+func isTransientToolCallTextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "tool call, written as text") ||
+		strings.Contains(msg, "written as text, was cut short") ||
+		strings.Contains(msg, "written as text, can't be read")
+}
+
+func isToolsUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	hasToolWord := strings.Contains(msg, "tools") || strings.Contains(msg, "tool_choice") || strings.Contains(msg, "function calling")
+	if !hasToolWord {
+		return false
+	}
+	return strings.Contains(msg, "unsupported") ||
+		strings.Contains(msg, "not supported") ||
+		strings.Contains(msg, "unknown field") ||
+		strings.Contains(msg, "unrecognized") ||
+		strings.Contains(msg, "additional properties") ||
+		strings.Contains(msg, "invalid parameter")
+}
+
+func decodeToolArgs(raw string) map[string]any {
+	args := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &args)
+	}
+	return args
+}
+
+func (e *Engine) callBotTurnLLM(
+	ctx context.Context,
+	bot Bot,
+	useNativeTools bool,
+	messages []ai.ToolMessage,
+	specs []ai.ToolSpec,
+	onDelta func(string),
+) (ai.ToolTurnResult, string, string, error) {
+	if e.testLLM != nil {
+		out, prv, mdl, err := e.testLLM(ctx, bot, toolMessagesToPlain(messages), onDelta)
+		return ai.ToolTurnResult{Content: out}, prv, mdl, err
+	}
+	cfg, err := e.resolveBotAIConfig(ctx, bot)
+	if err != nil {
+		return ai.ToolTurnResult{}, "", "", err
+	}
+	client := ai.NewClient(cfg)
+	if useNativeTools && !cfg.IsCLI() && len(specs) > 0 {
+		res, callErr := client.StreamWithTools(ctx, messages, specs, 0.35, 180*time.Second, onDelta)
+		if callErr != nil && isTransientToolCallTextError(callErr) && res.Content == "" {
+			retryMsgs := append(append([]ai.ToolMessage(nil), messages...), ai.ToolMessage{
+				Role:    "user",
+				Content: "请勿在正文里输出 XML 或半截文本工具调用，请直接通过已声明的函数工具（function tool_calls）发起调用，或直接回复自然语言正文。",
+			})
+			res, callErr = client.StreamWithTools(ctx, retryMsgs, specs, 0.35, 180*time.Second, onDelta)
+		}
+		if callErr != nil && isToolsUnsupportedError(callErr) {
+			out, fallbackErr := client.StreamWithTimeout(ctx, toolMessagesToPlain(messages), 0.35, onDelta, 180*time.Second)
+			return ai.ToolTurnResult{Content: out}, cfg.ProviderName(), cfg.ModelName(), fallbackErr
+		}
+		return res, cfg.ProviderName(), cfg.ModelName(), callErr
+	}
+
+	plain := toolMessagesToPlain(messages)
+	out, callErr := client.StreamWithTimeout(ctx, plain, 0.35, onDelta, 180*time.Second)
+	if callErr != nil && isTransientToolCallTextError(callErr) && out == "" {
+		retryPlain := append(append([]ai.Message(nil), plain...), ai.Message{
+			Role:    "user",
+			Content: "请勿使用 <tool_call> 等 XML 标签，如需调用工具请仅输出单行完整 JSON {\"tool\":\"...\",\"args\":{...}}，否则直接用自然语言回答。",
+		})
+		out, callErr = client.StreamWithTimeout(ctx, retryPlain, 0.35, onDelta, 180*time.Second)
+	}
+	return ai.ToolTurnResult{Content: out}, cfg.ProviderName(), cfg.ModelName(), callErr
+}
+
 func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot, room *Group) string {
 	var parts []string
 	if mems, err := e.store.ListMemories(ctx, "team", ""); err == nil {
@@ -187,7 +302,7 @@ func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot
 		if works, err := e.coord.ListWorks(ctx); err == nil {
 			var activeLines []string
 			for _, w := range works {
-				if w.BotID == bot.ID && w.RoomID != "" && (w.Status == "working" || w.Status == "queued" || w.Status == "paused") {
+				if w.BotID == bot.ID && w.RoomID != "" && (room == nil || w.RoomID == room.ID) && (w.Status == "working" || w.Status == "queued" || w.Status == "paused") {
 					goalSnippet := firstLineClip(w.Goal, 80)
 					activeLines = append(activeLines, fmt.Sprintf("- #%s [%s]: %s", w.WorkRef, w.Status, goalSnippet))
 				}
@@ -271,12 +386,25 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 
 	installedSkills := e.ListInstalledSkills(turnCtx)
 	botSkills := SkillsForBot(bot, installedSkills)
-	sysPrompt := BuildSystemPromptWithSkills(bot, room, botSkills)
+	useNativeTools := false
+	var toolSpecs []ai.ToolSpec
+	if e.testLLM == nil {
+		if cfg, cfgErr := e.resolveBotAIConfig(turnCtx, bot); cfgErr == nil && !cfg.IsCLI() {
+			useNativeTools = true
+			toolSpecs = DSBotToolSpecs(bot, room)
+		}
+	}
+	var sysPrompt string
+	if useNativeTools {
+		sysPrompt = BuildNativeSystemPromptWithSkills(bot, room, botSkills)
+	} else {
+		sysPrompt = BuildSystemPromptWithSkills(bot, room, botSkills)
+	}
 	memTail := e.buildMemoryTail(turnCtx, chatKind, bot, room)
 
 	// Build conversation history inside the current part (prefix stays clean).
 	historyRows, _ := e.store.ListMessages(turnCtx, chatKind, chatID, partID, 24)
-	llmMsgs := []ai.Message{
+	toolMsgs := []ai.ToolMessage{
 		{Role: "system", Content: sysPrompt},
 	}
 	for _, h := range historyRows {
@@ -284,7 +412,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			continue
 		}
 		if h.SenderKind == "user" {
-			llmMsgs = append(llmMsgs, ai.Message{Role: "user", Content: h.Content})
+			toolMsgs = append(toolMsgs, ai.ToolMessage{Role: "user", Content: h.Content})
 		} else {
 			prefix := ""
 			if chatKind == ChatKindGroup && h.SenderName != "" && h.SenderID != bot.ID {
@@ -294,7 +422,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			if chatKind == ChatKindGroup && h.SenderID != bot.ID {
 				role = "user"
 			}
-			llmMsgs = append(llmMsgs, ai.Message{Role: role, Content: prefix + h.Content})
+			toolMsgs = append(toolMsgs, ai.ToolMessage{Role: role, Content: prefix + h.Content})
 		}
 	}
 	turnPrompt := strings.TrimSpace(userInput)
@@ -308,7 +436,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			break
 		}
 	}
-	llmMsgs = append(llmMsgs, ai.Message{Role: "user", Content: turnPrompt, Images: turnImages})
+	toolMsgs = append(toolMsgs, ai.ToolMessage{Role: "user", Content: turnPrompt, Images: turnImages})
 
 	// Create streaming placeholder message in DB + announce via SSE.
 	msg := Message{
@@ -364,38 +492,55 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		totalCacheTok += approxTokens(sysPrompt)
 
 		var streamBuf strings.Builder
+		var pendingDelta strings.Builder
+		lastFlush := time.Now()
+		flushDelta := func(force bool) {
+			if pendingDelta.Len() == 0 {
+				return
+			}
+			if !force && time.Since(lastFlush) < 55*time.Millisecond {
+				return
+			}
+			chunk := pendingDelta.String()
+			pendingDelta.Reset()
+			lastFlush = time.Now()
+			e.bus.Publish(SSEEvent{
+				Type:       "stream_delta",
+				ChatKind:   string(chatKind),
+				ChatID:     chatID,
+				PartID:     partID,
+				SessionKey: sessionKey,
+				RunID:      runID,
+				BotID:      bot.ID,
+				MessageID:  msg.ID,
+				Payload: map[string]any{
+					"delta":      chunk,
+					"messageId":  msg.ID,
+					"sessionKey": sessionKey,
+					"chatKind":   string(chatKind),
+					"chatId":     chatID,
+					"partId":     partID,
+					"runId":      runID,
+					"botId":      bot.ID,
+				},
+			})
+		}
 		suppressStream := false
-		rawOut, prv, mdl, err := e.callBotLLM(turnCtx, bot, llmMsgs, func(delta string) {
+		res, prv, mdl, err := e.callBotTurnLLM(turnCtx, bot, useNativeTools, toolMsgs, toolSpecs, func(delta string) {
 			streamBuf.WriteString(delta)
 			cur := strings.TrimSpace(streamBuf.String())
-			// Suppress raw tool-JSON streaming until we know it's natural prose
-			if strings.HasPrefix(cur, "{") || strings.HasPrefix(cur, "```json\n{") {
+			// Suppress raw tool-JSON/XML streaming until we know it's natural prose
+			if strings.HasPrefix(cur, "{") || strings.HasPrefix(cur, "```json\n{") || strings.HasPrefix(cur, "<tool_call>") {
 				suppressStream = true
+				pendingDelta.Reset()
 				return
 			}
 			if !suppressStream {
-				e.bus.Publish(SSEEvent{
-					Type:       "stream_delta",
-					ChatKind:   string(chatKind),
-					ChatID:     chatID,
-					PartID:     partID,
-					SessionKey: sessionKey,
-					RunID:      runID,
-					BotID:      bot.ID,
-					MessageID:  msg.ID,
-					Payload: map[string]any{
-						"delta":      delta,
-						"messageId":  msg.ID,
-						"sessionKey": sessionKey,
-						"chatKind":   string(chatKind),
-						"chatId":     chatID,
-						"partId":     partID,
-						"runId":      runID,
-						"botId":      bot.ID,
-					},
-				})
+				pendingDelta.WriteString(delta)
+				flushDelta(false)
 			}
 		})
+		flushDelta(true)
 		lastProvider, lastModel = prv, mdl
 		if err != nil {
 			msg.Status = "error"
@@ -405,15 +550,19 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 			return "", err
 		}
+		rawOut := res.Content
 		totalOutTok += approxTokens(rawOut)
+		for _, tc := range res.ToolCalls {
+			totalOutTok += approxTokens(tc.Name + tc.Arguments)
+		}
 
-		if toolName, args, isTool := parseToolJSON(rawOut); isTool {
+		runSingleTool := func(toolName string, args map[string]any) (string, bool, bool, error) {
 			if work != nil {
 				stageKey := ""
 				if room != nil {
 					stageKey = room.PipelineStage
 				}
-				progressKey := stageKey + "|" + asString(args, "branch") + "|" + toolName + ":" + asString(args, "path") + asString(args, "to") + asString(args, "stage")
+				progressKey := stageKey + "|" + toolName + ":" + marshalJSON(args, "{}")
 				stagnated, _ := e.coord.RecordProgress(turnCtx, work.WorkID, progressKey)
 				if stagnated {
 					msg.Status = "done"
@@ -422,7 +571,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 					_ = e.store.UpdateMessage(turnCtx, &msg)
 					e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 					e.publishRoster(turnCtx)
-					return msg.Content, nil
+					return msg.Content, false, true, nil
 				}
 			}
 
@@ -431,14 +580,14 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 				e.publishActivity(updatedAct)
 			}
 			thinkingLines = append(thinkingLines, "调用工具："+label)
-			tc := ToolCallTrace{
+			tcTrace := ToolCallTrace{
 				ID:     newID("tc"),
 				Tool:   toolName,
 				Label:  label,
 				Args:   marshalJSON(args, "{}"),
 				Status: "running",
 			}
-			msg.ToolCalls = append(msg.ToolCalls, tc)
+			msg.ToolCalls = append(msg.ToolCalls, tcTrace)
 			msg.Thinking = strings.Join(thinkingLines, "\n")
 			_ = e.store.UpdateMessage(turnCtx, &msg)
 			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
@@ -461,14 +610,53 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			}
 			_ = e.store.UpdateMessage(turnCtx, &msg)
 			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			return toolOut, stopTurn, false, toolErr
+		}
 
+		if len(res.ToolCalls) > 0 {
+			toolMsgs = append(toolMsgs, ai.ToolMessage{
+				Role:      "assistant",
+				Content:   rawOut,
+				ToolCalls: res.ToolCalls,
+			})
+			stopLoop := false
+			for _, tc := range res.ToolCalls {
+				args := decodeToolArgs(tc.Arguments)
+				toolOut, stopTurn, stagnated, toolErr := runSingleTool(tc.Name, args)
+				if stagnated {
+					return toolOut, nil
+				}
+				toolMsgs = append(toolMsgs, ai.ToolMessage{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Name,
+					Content:    toolOut,
+					IsError:    toolErr != nil,
+				})
+				if stopTurn {
+					finalReply = toolOut
+					stopLoop = true
+					break
+				}
+			}
+			if stopLoop {
+				break
+			}
+			continue
+		}
+
+		if toolName, args, isTool := parseToolJSON(rawOut); isTool {
+			toolOut, stopTurn, stagnated, _ := runSingleTool(toolName, args)
+			if stagnated {
+				return toolOut, nil
+			}
 			if stopTurn {
 				finalReply = toolOut
 				break
 			}
-			llmMsgs = append(llmMsgs,
-				ai.Message{Role: "assistant", Content: rawOut},
-				ai.Message{Role: "user", Content: fmt.Sprintf("[Tool %s Result]\n%s", toolName, toolOut)},
+			toolMsgs = append(toolMsgs,
+				ai.ToolMessage{Role: "assistant", Content: rawOut},
+				ai.ToolMessage{Role: "user", Content: fmt.Sprintf("[Tool %s Result]\n%s", toolName, toolOut)},
 			)
 			continue
 		}
@@ -478,7 +666,51 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 	}
 
 	if finalReply == "" && len(msg.ToolCalls) > 0 {
-		finalReply = "已完成操作。"
+		// Step budget reached right after tool calls: force one final tool-free wrap-up turn
+		// so the bot summarizes its completed deliverables and hands off with @Name instead of stopping silently.
+		wrapPrompt := "你的工具操作已完成。请不要再调用任何工具，直接用简明中文汇报你刚刚完成的成果、生成或修改的文件路径与关键结论，并在结尾明确给出下一步目标以及 @下一位负责人（或 @Chief）继续推进。"
+		wrapMsgs := append(append([]ai.ToolMessage(nil), toolMsgs...), ai.ToolMessage{
+			Role:    "user",
+			Content: wrapPrompt,
+		})
+		if wrapRes, prv, mdl, wrapErr := e.callBotTurnLLM(turnCtx, bot, false, wrapMsgs, nil, func(delta string) {
+			e.bus.Publish(SSEEvent{
+				Type:       "stream_delta",
+				ChatKind:   string(chatKind),
+				ChatID:     chatID,
+				PartID:     partID,
+				SessionKey: sessionKey,
+				RunID:      runID,
+				BotID:      bot.ID,
+				MessageID:  msg.ID,
+				Payload: map[string]any{
+					"delta":      delta,
+					"messageId":  msg.ID,
+					"sessionKey": sessionKey,
+					"chatKind":   string(chatKind),
+					"chatId":     chatID,
+					"partId":     partID,
+					"runId":      runID,
+					"botId":      bot.ID,
+				},
+			})
+		}); wrapErr == nil && strings.TrimSpace(wrapRes.Content) != "" {
+			lastProvider, lastModel = prv, mdl
+			finalReply = strings.TrimSpace(wrapRes.Content)
+			totalOutTok += approxTokens(finalReply)
+		} else {
+			var doneItems []string
+			for _, tc := range msg.ToolCalls {
+				if tc.Label != "" {
+					doneItems = append(doneItems, tc.Label)
+				}
+			}
+			if len(doneItems) > 0 {
+				finalReply = fmt.Sprintf("已完成以下操作：%s。@Chief 请核查产物并推进下一步。", strings.Join(doneItems, "、"))
+			} else {
+				finalReply = "已完成当前步骤。@Chief 请核查产物并推进下一步。"
+			}
+		}
 	}
 	msg.Content = finalReply
 	msg.Thinking = strings.Join(thinkingLines, "\n")

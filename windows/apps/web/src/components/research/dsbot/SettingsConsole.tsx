@@ -16,10 +16,16 @@ import { api } from '../../../api/client';
 import { ProviderLogo } from '../../providerLogos';
 import { ModelBrandIcon } from '../../ModelBrandIcon';
 import { resolveModel, resolveProviderModel, type ModelCatalogEntry } from '../../../modelCatalog';
+import {
+  getCuratedBatchModelGroups,
+  getEffectiveProviderModels,
+  GroupedVendorModelPicker,
+  hasUserCuratedModels,
+} from './modelSelection';
 import { DropdownPresence } from '../../ui/DropdownMotion';
 import { RxSelect } from '../../ui/Primitives';
 import { ModelSelect } from '../../ui/ModelSelect';
-import { defaultEffortForLevels, modelRefEfforts } from './modelEfforts';
+import { defaultEffortForLevels, modelRefEfforts, pickEffortForLevels } from './modelEfforts';
 import {
   LabEffortSlider,
   LabStackedTags,
@@ -130,6 +136,11 @@ export function SettingsConsole({
   const [prvModelsLoading, setPrvModelsLoading] = useState(false);
   const [prvSyncing, setPrvSyncing] = useState(false);
   const [prvRowBusyId, setPrvRowBusyId] = useState('');
+  const [editingPrvId, setEditingPrvId] = useState('');
+  const [editingPrvDraftIds, setEditingPrvDraftIds] = useState<string[]>([]);
+  const [prvFetchedById, setPrvFetchedById] = useState<
+    Record<string, { models: string[]; catalog: ModelCatalogEntry[] }>
+  >({});
 
   // Batch bot models state
   const [batchSelected, setBatchSelected] = useState<string[]>([]);
@@ -186,9 +197,11 @@ export function SettingsConsole({
     providerLabel: string;
     label: string;
   };
+  const curatedModelsActive = hasUserCuratedModels(snapshot.providers, prefs);
   const modelChoices: ModelChoice[] = [];
   for (const p of snapshot.providers) {
-    for (const m of p.models ?? []) {
+    if (!p.enabled) continue;
+    for (const m of getEffectiveProviderModels(p, prefs, snapshot.providers)) {
       const resolvedModel = resolveProviderModel(m);
       modelChoices.push({
         ref: `${p.id}/${m.id}`,
@@ -201,30 +214,24 @@ export function SettingsConsole({
       });
     }
   }
-  for (const la of snapshot.localAgents) {
-    if (!la.available) continue;
-    for (const m of la.models ?? []) {
-      const resolvedModel = resolveModel(m, null);
-      modelChoices.push({
-        ref: m,
-        modelId: m,
-        name: resolvedModel.name,
-        contextLabel: resolvedModel.contextLabel,
-        badge: resolvedModel.free ? 'FREE' : undefined,
-        providerLabel: la.name,
-        label: `${resolvedModel.name} (${la.name})`,
-      });
+  if (!curatedModelsActive && modelChoices.length === 0) {
+    for (const la of snapshot.localAgents) {
+      if (!la.available) continue;
+      for (const m of la.models ?? []) {
+        const resolvedModel = resolveModel(m, null);
+        modelChoices.push({
+          ref: m,
+          modelId: m,
+          name: resolvedModel.name,
+          contextLabel: resolvedModel.contextLabel,
+          badge: resolvedModel.free ? 'FREE' : undefined,
+          providerLabel: la.name,
+          label: `${resolvedModel.name} (${la.name})`,
+        });
+      }
     }
   }
-  const modelChoiceEntries = modelChoices.map((c) => ({
-    value: c.ref,
-    modelId: c.modelId,
-    name: c.name,
-    contextLabel: c.contextLabel,
-    badge: c.badge,
-    provider: c.providerLabel,
-    keywords: `${c.modelId} ${c.ref}`,
-  }));
+  const batchModelGroups = getCuratedBatchModelGroups(snapshot.providers, prefs);
   const defaultModelChoice = (() => {
     const explicitRef = (prefs.defaultBotModel || '').trim();
     if (explicitRef) return modelChoices.find((c) => c.ref === explicitRef);
@@ -425,7 +432,7 @@ export function SettingsConsole({
                           value={prefs.defaultBotModel || ''}
                           onChange={(e) => void onSavePrefs({ defaultBotModel: e.target.value })}
                           emptyLabel="跟随 ReadX 全局 AI"
-                          entries={modelChoiceEntries}
+                          groups={batchModelGroups}
                         />
                       </div>
                       <div className="bt-set-row">
@@ -1180,106 +1187,221 @@ export function SettingsConsole({
                       {snapshot.providers.map((p) => {
                         const logoId = inferLogoId(p.kind, p.baseUrl);
                         const models = p.models ?? [];
+                        const cachedFetched = prvFetchedById[p.id];
+                        const pickerModels: Array<DSProviderModel | string> =
+                          cachedFetched && cachedFetched.models.length > 0 ? cachedFetched.models : models;
+                        const activeModels = getEffectiveProviderModels(p, prefs, snapshot.providers);
+                        const isFiltered = Array.isArray(prefs.selectedModelsByProvider?.[p.id]);
+                        const isPicking = editingPrvId === p.id;
                         const busyRow = prvRowBusyId === p.id;
                         return (
-                          <div key={p.id} className="bt-set-row dsb-prv-row">
-                            <span className="dsb-prv-icon">
-                              <ProviderLogo id={logoId} size={18} />
-                            </span>
-                            <span className="bt-set-copy">
-                              <span className="dsb-prv-title-line">
-                                <strong>{p.name}</strong>
-                                <span className="bt-tag">{p.kind}</span>
-                                {p.readOnly && <span className="dsb-skill-tag">ReadX 桥接</span>}
-                                {p.apiKeyMasked && <span className="dsb-skill-tag">{p.apiKeyMasked}</span>}
+                          <div key={p.id} className="dsb-prv-card-block">
+                            <div className="bt-set-row dsb-prv-row">
+                              <span className="dsb-prv-icon">
+                                <ProviderLogo id={logoId} size={18} />
                               </span>
-                              <span className="bt-set-hint">
-                                {p.baseUrl || (p.kind === 'workbuddy' ? 'WorkBuddy 国内版' : '默认地址')}
-                                {models.length > 0 ? (
-                                  <>
-                                    {' · '}
-                                    <span className="dsb-prv-model-inline">
-                                      {models.slice(0, 4).map((m) => {
-                                        const r = resolveProviderModel(m);
-                                        return (
-                                          <span key={m.id} className="dsb-prv-model-inline-item" title={m.id}>
-                                            <ModelBrandIcon modelId={m.id} displayName={r.name} size={13} />
-                                            <span>{r.name}</span>
-                                            {r.contextLabel ? <small>{r.contextLabel}</small> : null}
-                                          </span>
-                                        );
-                                      })}
-                                      {models.length > 4 ? <span>等 {models.length} 个</span> : null}
+                              <span className="bt-set-copy">
+                                <span className="dsb-prv-title-line">
+                                  <strong>{p.name}</strong>
+                                  <span className="bt-tag">{p.kind}</span>
+                                  {p.readOnly && <span className="dsb-skill-tag">ReadX 桥接</span>}
+                                  {p.apiKeyMasked && <span className="dsb-skill-tag">{p.apiKeyMasked}</span>}
+                                  {isFiltered && (
+                                    <span className="dsb-skill-tag is-picked">
+                                      已选 {activeModels.length}/{models.length}
                                     </span>
-                                  </>
-                                ) : ' · 点击获取模型'}
+                                  )}
+                                </span>
+                                <span className="bt-set-hint">
+                                  {p.baseUrl || (p.kind === 'workbuddy' ? 'WorkBuddy 国内版' : '默认地址')}
+                                  {models.length > 0 ? (
+                                    <>
+                                      {' · '}
+                                      <span className="dsb-prv-model-inline">
+                                        {activeModels.slice(0, 4).map((m) => {
+                                          const r = resolveProviderModel(m);
+                                          return (
+                                            <span key={m.id} className="dsb-prv-model-inline-item" title={m.id}>
+                                              <ModelBrandIcon modelId={m.id} displayName={r.name} size={13} />
+                                              <span>{r.name}</span>
+                                              {r.contextLabel ? <small>{r.contextLabel}</small> : null}
+                                            </span>
+                                          );
+                                        })}
+                                        {activeModels.length > 4 ? <span>等 {activeModels.length} 个</span> : null}
+                                        {activeModels.length === 0 ? <span>未启用任何模型</span> : null}
+                                      </span>
+                                    </>
+                                  ) : ' · 点击获取模型'}
+                                </span>
                               </span>
-                            </span>
-                            <div className="dsb-skill-actions">
-                              {(p.kind === 'openai' || p.kind === 'anthropic' || p.kind === 'deepseek' || p.kind === 'gemini' || p.kind === 'ollama' || p.kind === 'workbuddy' || p.kind === 'codex') && (
+                              <div className="dsb-skill-actions">
+                                {models.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="bt-more"
+                                    aria-pressed={isPicking}
+                                    onClick={() => {
+                                      if (isPicking) {
+                                        setEditingPrvId('');
+                                      } else {
+                                        setEditingPrvId(p.id);
+                                        setEditingPrvDraftIds(activeModels.map((m) => m.id));
+                                      }
+                                    }}
+                                  >
+                                    {isPicking ? '收起' : '挑选模型'}
+                                  </button>
+                                )}
+                                {(p.kind === 'openai' || p.kind === 'anthropic' || p.kind === 'deepseek' || p.kind === 'gemini' || p.kind === 'ollama' || p.kind === 'workbuddy' || p.kind === 'codex') && (
+                                  <button
+                                    type="button"
+                                    className="bt-more"
+                                    disabled={busyRow}
+                                    onClick={async () => {
+                                      setPrvRowBusyId(p.id);
+                                      setPrvTestStatus('');
+                                      try {
+                                        const res = await api.dsbotFetchProviderModels({
+                                          providerId: p.id,
+                                          kind: p.kind,
+                                          baseUrl: p.baseUrl,
+                                          refresh: true,
+                                          saveModels: false,
+                                        });
+                                        const fetchedList = res.models ?? [];
+                                        setPrvFetchedById((prev) => ({
+                                          ...prev,
+                                          [p.id]: {
+                                            models: fetchedList,
+                                            catalog: res.modelCatalog ?? [],
+                                          },
+                                        }));
+                                        setEditingPrvId(p.id);
+                                        setEditingPrvDraftIds(activeModels.map((m) => m.id));
+                                        setPrvTestStatus(`${p.name} 已拉取 ${fetchedList.length} 个模型，请勾选并保存`);
+                                      } catch (err) {
+                                        setPrvTestStatus(err instanceof Error ? err.message : '获取模型失败');
+                                      } finally {
+                                        setPrvRowBusyId('');
+                                      }
+                                    }}
+                                  >
+                                    {busyRow ? '获取中…' : '获取模型'}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="bt-more"
                                   disabled={busyRow}
                                   onClick={async () => {
                                     setPrvRowBusyId(p.id);
-                                    setPrvTestStatus('');
+                                    setPrvTestStatus(`${p.name} 测试中…`);
                                     try {
-                                      const res = await api.dsbotFetchProviderModels({
+                                      const firstModel = activeModels[0]?.id || models[0]?.id || 'gpt-4o';
+                                      const res = await api.dsbotTestProvider({
                                         providerId: p.id,
                                         kind: p.kind,
                                         baseUrl: p.baseUrl,
-                                        refresh: true,
-                                        saveModels: !p.readOnly,
+                                        model: firstModel,
                                       });
-                                      setPrvTestStatus(`${p.name} 已拉取 ${res.models.length} 个可用模型`);
-                                      onRefresh();
-                                    } catch (err) {
-                                      setPrvTestStatus(err instanceof Error ? err.message : '获取模型失败');
+                                      setPrvTestStatus(res.ok ? `${p.name} 连接成功 (${res.reply})` : `${p.name} 失败：${res.error}`);
                                     } finally {
                                       setPrvRowBusyId('');
                                     }
                                   }}
                                 >
-                                  {busyRow ? '获取中…' : '获取模型'}
+                                  测试
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                className="bt-more"
-                                disabled={busyRow}
-                                onClick={async () => {
-                                  setPrvRowBusyId(p.id);
-                                  setPrvTestStatus(`${p.name} 测试中…`);
-                                  try {
-                                    const firstModel = models[0]?.id || 'gpt-4o';
-                                    const res = await api.dsbotTestProvider({
-                                      providerId: p.id,
-                                      kind: p.kind,
-                                      baseUrl: p.baseUrl,
-                                      model: firstModel,
-                                    });
-                                    setPrvTestStatus(res.ok ? `${p.name} 连接成功 (${res.reply})` : `${p.name} 失败：${res.error}`);
-                                  } finally {
-                                    setPrvRowBusyId('');
-                                  }
-                                }}
-                              >
-                                测试
-                              </button>
-                              {!p.readOnly && (
-                                <button
-                                  type="button"
-                                  className="bt-more dsb-btn-danger"
-                                  onClick={async () => {
-                                    await api.dsbotDeleteProvider(p.id);
-                                    onRefresh();
-                                  }}
-                                >
-                                  移除
-                                </button>
-                              )}
+                                {!p.readOnly && (
+                                  <button
+                                    type="button"
+                                    className="bt-more dsb-btn-danger"
+                                    onClick={async () => {
+                                      await api.dsbotDeleteProvider(p.id);
+                                      onRefresh();
+                                    }}
+                                  >
+                                    移除
+                                  </button>
+                                )}
+                              </div>
                             </div>
+                            {isPicking && pickerModels.length > 0 && (
+                              <div className="dsb-prv-edit-drawer">
+                                <GroupedVendorModelPicker
+                                  models={pickerModels}
+                                  catalog={cachedFetched?.catalog}
+                                  selectedIds={editingPrvDraftIds}
+                                  onChangeSelectedIds={setEditingPrvDraftIds}
+                                  actions={
+                                    <>
+                                      {isFiltered && (
+                                        <button
+                                          type="button"
+                                          className="bt-more"
+                                          onClick={async () => {
+                                            const nextMap = { ...(prefs.selectedModelsByProvider ?? {}) };
+                                            delete nextMap[p.id];
+                                            await onSavePrefs({ selectedModelsByProvider: nextMap });
+                                            setEditingPrvDraftIds(models.map((m) => m.id));
+                                            setEditingPrvId('');
+                                          }}
+                                        >
+                                          恢复全部
+                                        </button>
+                                      )}
+                                      <LabTactileButton
+                                        variant="primary"
+                                        size="sm"
+                                        disabled={editingPrvDraftIds.length === 0}
+                                        onClick={async () => {
+                                          try {
+                                            if (!p.readOnly) {
+                                              const chosenModels: DSProviderModel[] = editingPrvDraftIds.map((id) => {
+                                                const existing = models.find((m) => m.id === id);
+                                                if (existing) return existing;
+                                                const resolved = resolveModel(id, cachedFetched?.catalog);
+                                                const entry = cachedFetched?.catalog?.find((c) => c.id === id);
+                                                return {
+                                                  id,
+                                                  name: resolved.name,
+                                                  efforts: entry?.reasoningLevels?.length ? entry.reasoningLevels : ['low', 'medium', 'high'],
+                                                  ...(resolved.contextLength ? { contextLength: resolved.contextLength } : {}),
+                                                  ...(resolved.free ? { free: true } : {}),
+                                                  ...(resolved.reasoning ? { reasoning: true } : {}),
+                                                  ...(entry?.ownedBy ? { ownedBy: entry.ownedBy } : {}),
+                                                };
+                                              });
+                                              await api.dsbotSaveProvider({
+                                                id: p.id,
+                                                name: p.name,
+                                                kind: p.kind,
+                                                baseUrl: p.baseUrl,
+                                                models: chosenModels,
+                                                enabled: p.enabled,
+                                              });
+                                            }
+                                            const nextMap = {
+                                              ...(prefs.selectedModelsByProvider ?? {}),
+                                              [p.id]: editingPrvDraftIds,
+                                            };
+                                            await onSavePrefs({ selectedModelsByProvider: nextMap });
+                                            setEditingPrvId('');
+                                            setPrvTestStatus(`${p.name} 已保存 ${editingPrvDraftIds.length} 个常用模型`);
+                                            onRefresh();
+                                          } catch (err) {
+                                            setPrvTestStatus(err instanceof Error ? `保存失败：${err.message}` : '保存失败');
+                                          }
+                                        }}
+                                      >
+                                        保存选用 ({editingPrvDraftIds.length})
+                                      </LabTactileButton>
+                                    </>
+                                  }
+                                />
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -1374,12 +1496,18 @@ export function SettingsConsole({
                                   apiKey: prvKey,
                                   refresh: true,
                                 });
-                                setPrvFetchedModels(res.models ?? []);
+                                const fetched = res.models ?? [];
+                                setPrvFetchedModels(fetched);
                                 setPrvFetchedCatalog(res.modelCatalog ?? []);
-                                if ((res.models ?? []).length > 0 && !prvModelsText.trim()) {
-                                  setPrvModelsText(res.models.slice(0, 8).join(', '));
+                                if (fetched.length > 0) {
+                                  const fetchedSet = new Set(fetched);
+                                  const kept = prvModelsText
+                                    .split(',')
+                                    .map((x) => x.trim())
+                                    .filter((id) => fetchedSet.has(id));
+                                  setPrvModelsText(kept.join(', '));
                                 }
-                                setPrvTestStatus(`已读取 ${res.models.length} 个模型`);
+                                setPrvTestStatus(`已读取 ${fetched.length} 个模型，请按服务商勾选要保存的模型`);
                               } catch (err) {
                                 setPrvTestStatus(err instanceof Error ? err.message : '读取模型失败');
                               } finally {
@@ -1392,43 +1520,15 @@ export function SettingsConsole({
                         </div>
                       </label>
                       {prvFetchedModels.length > 0 && (
-                        <div className="dsb-prv-model-picker">
-                          <button
-                            type="button"
-                            className="bt-more"
-                            onClick={() => setPrvModelsText(prvFetchedModels.join(', '))}
-                          >
-                            全部填入 ({prvFetchedModels.length})
-                          </button>
-                          {prvFetchedModels.slice(0, 24).map((m) => {
-                            const selected = prvModelsText
-                              .split(',')
-                              .map((x) => x.trim())
-                              .includes(m);
-                            const resolved = resolveModel(m, prvFetchedCatalog);
-                            return (
-                              <button
-                                key={m}
-                                type="button"
-                                className="bt-main-pill dsb-prv-model-pill"
-                                aria-pressed={selected}
-                                title={m}
-                                onClick={() => {
-                                  const list = prvModelsText
-                                    .split(',')
-                                    .map((x) => x.trim())
-                                    .filter(Boolean);
-                                  const next = selected ? list.filter((x) => x !== m) : [...list, m];
-                                  setPrvModelsText(next.join(', '));
-                                }}
-                              >
-                                <ModelBrandIcon modelId={m} displayName={resolved.name} size={15} />
-                                <span>{resolved.name}</span>
-                                {resolved.contextLabel ? <small>{resolved.contextLabel}</small> : null}
-                              </button>
-                            );
-                          })}
-                        </div>
+                        <GroupedVendorModelPicker
+                          models={prvFetchedModels}
+                          catalog={prvFetchedCatalog}
+                          selectedIds={prvModelsText
+                            .split(',')
+                            .map((x) => x.trim())
+                            .filter(Boolean)}
+                          onChangeSelectedIds={(nextIds) => setPrvModelsText(nextIds.join(', '))}
+                        />
                       )}
                       <div className="bt-actions">
                         <button
@@ -1452,39 +1552,60 @@ export function SettingsConsole({
                           variant="primary"
                           size="sm"
                           onClick={async () => {
-                            const models: DSProviderModel[] = prvModelsText
-                              .split(',')
-                              .map((s) => s.trim())
-                              .filter(Boolean)
-                              .map((id) => {
-                                const resolved = resolveModel(id, prvFetchedCatalog);
-                                const catalogEntry = prvFetchedCatalog.find((entry) => entry.id === id);
-                                return {
-                                  id,
-                                  name: resolved.name,
-                                  efforts: catalogEntry?.reasoningLevels?.length ? catalogEntry.reasoningLevels : ['low', 'medium', 'high'],
-                                  ...(resolved.contextLength ? { contextLength: resolved.contextLength } : {}),
-                                  ...(resolved.free ? { free: true } : {}),
-                                  ...(resolved.reasoning ? { reasoning: true } : {}),
-                                  ...(catalogEntry?.ownedBy ? { ownedBy: catalogEntry.ownedBy } : {}),
-                                };
+                            try {
+                              const models: DSProviderModel[] = prvModelsText
+                                .split(',')
+                                .map((s) => s.trim())
+                                .filter(Boolean)
+                                .map((id) => {
+                                  const resolved = resolveModel(id, prvFetchedCatalog);
+                                  const catalogEntry = prvFetchedCatalog.find((entry) => entry.id === id);
+                                  return {
+                                    id,
+                                    name: resolved.name,
+                                    efforts: catalogEntry?.reasoningLevels?.length ? catalogEntry.reasoningLevels : ['low', 'medium', 'high'],
+                                    ...(resolved.contextLength ? { contextLength: resolved.contextLength } : {}),
+                                    ...(resolved.free ? { free: true } : {}),
+                                    ...(resolved.reasoning ? { reasoning: true } : {}),
+                                    ...(catalogEntry?.ownedBy ? { ownedBy: catalogEntry.ownedBy } : {}),
+                                  };
+                                });
+                              if (models.length === 0) {
+                                setPrvTestStatus('请先勾选至少 1 个模型后再保存服务商');
+                                return;
+                              }
+                              const saved = await api.dsbotSaveProvider({
+                                name: prvName.trim() || prvKind,
+                                kind: prvKind,
+                                baseUrl: prvBaseUrl.trim(),
+                                apiKey: prvKey.trim(),
+                                models,
+                                enabled: true,
                               });
-                            await api.dsbotSaveProvider({
-                              name: prvName.trim() || prvKind,
-                              kind: prvKind,
-                              baseUrl: prvBaseUrl.trim(),
-                              apiKey: prvKey.trim(),
-                              models,
-                              enabled: true,
-                            });
-                            setPrvName('');
-                            setPrvKey('');
-                            setPrvFetchedModels([]);
-                            setPrvFetchedCatalog([]);
-                            onRefresh();
+                              if (saved?.provider?.id) {
+                                await onSavePrefs({
+                                  selectedModelsByProvider: {
+                                    ...(prefs.selectedModelsByProvider ?? {}),
+                                    [saved.provider.id]: models.map((m) => m.id),
+                                  },
+                                });
+                              }
+                              setPrvName('');
+                              setPrvKey('');
+                              setPrvModelsText('');
+                              setPrvFetchedModels([]);
+                              setPrvFetchedCatalog([]);
+                              setPrvTestStatus(`已保存服务商（仅保存 ${models.length} 个所选模型）`);
+                              onRefresh();
+                            } catch (err) {
+                              setPrvTestStatus(err instanceof Error ? `保存失败：${err.message}` : '保存服务商失败');
+                            }
                           }}
                         >
                           保存服务商
+                          {prvFetchedModels.length > 0
+                            ? `（${prvModelsText.split(',').map((s) => s.trim()).filter(Boolean).length} 个）`
+                            : ''}
                         </LabTactileButton>
                         {prvTestStatus && <span className="bt-note">{prvTestStatus}</span>}
                       </div>
@@ -1515,7 +1636,7 @@ export function SettingsConsole({
                           value={batchTargetModel}
                           onChange={(e) => setBatchTargetModel(e.target.value)}
                           emptyLabel="选择目标模型…"
-                          entries={modelChoiceEntries}
+                          groups={batchModelGroups}
                         />
                         <LabTactileButton
                           variant="primary"
@@ -1643,6 +1764,26 @@ export function SettingsConsole({
                           </button>
                         </div>
                       </div>
+                      <label className="bt-field">
+                        <span className="bt-field-label">使用模型</span>
+                        <ModelSelect
+                          className="bt-input"
+                          value={editingBot.modelRef || ''}
+                          onChange={async (e) => {
+                            const nextRef = e.target.value;
+                            const nextEfforts = modelRefEfforts(snapshot, nextRef, prefs.defaultBotModel);
+                            const patch: { modelRef: string; effort?: string } = { modelRef: nextRef };
+                            if (nextEfforts?.length) {
+                              const nextEffort = pickEffortForLevels(editingBot.effort, nextEfforts);
+                              if (nextEffort && nextEffort !== (editingBot.effort || '')) patch.effort = nextEffort;
+                            }
+                            await api.dsbotUpdateBot(editingBot.id, patch);
+                            onRefresh();
+                          }}
+                          emptyLabel="跟随团队默认模型"
+                          groups={batchModelGroups}
+                        />
+                      </label>
                       <div className="bt-field">
                         <span className="bt-field-label">推理深度</span>
                         <LabEffortSlider

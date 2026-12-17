@@ -8,19 +8,26 @@ import {
   type DSUsageSummary,
 } from '@cbct/shared';
 import { BotMark } from './CharacterMark';
+import { scopedBotChatId } from './useResearchBotStore';
+import {
+  BOT_PERMISSION_OPTIONS,
+  permissionDescForPreset,
+  permissionPresetForValue,
+  permissionValueForPreset,
+} from './permission-presets';
 import { api } from '../../../api/client';
 import { RxSelect } from '../../ui/Primitives';
 import { ModelSelect } from '../../ui/ModelSelect';
 import { resolveModel, resolveProviderModel } from '../../../modelCatalog';
+import { getCuratedBatchModelGroups, getEffectiveProviderModels, hasUserCuratedModels } from './modelSelection';
 import type { SettingsPageId } from './ResearchBotSidebar';
 import { LabEffortSlider, LabElasticResizer, LabTactileButton } from './leibox/LabLeiBoxKit';
 import { LabCodeTab } from '../autoresearch/LabCodeTab';
 import { ExperimentLedgerPanel } from './autoresearch-ui/ExperimentLedgerPanel';
 import { ManuscriptReaderTab } from './autoresearch-ui/ManuscriptReaderTab';
-import { WorkDispatchBoard } from './autoresearch-ui/WorkDispatchHub';
 import { defaultEffortForLevels, modelRefEfforts, pickEffortForLevels } from './modelEfforts';
 
-export type DrawerTabId = 'details' | 'dispatch' | 'workspace' | 'ledger' | 'code' | 'manuscript';
+export type DrawerTabId = 'details' | 'workspace' | 'ledger' | 'code' | 'manuscript';
 
 export function DetailsDrawer({
   snapshot,
@@ -33,12 +40,15 @@ export function DetailsDrawer({
   width = 420,
   onResizeWidth,
   manuscriptInitialFile = '',
+  workspaceInitialFile = null,
   onPrefillChat,
   onOpenLatexProject,
   onClose,
   onSelectChat,
   onOpenSettings,
   onOpenMemoryModal,
+  onUpdateBotPermission,
+  onDeleteGroup,
   onRefresh,
 }: {
   snapshot: DSRosterSnapshot;
@@ -51,12 +61,15 @@ export function DetailsDrawer({
   width?: number;
   onResizeWidth?: (w: number) => void;
   manuscriptInitialFile?: string;
+  workspaceInitialFile?: { path: string; seq: number } | null;
   onPrefillChat?: (text: string) => void;
   onOpenLatexProject?: (projectId: string) => void;
   onClose: () => void;
   onSelectChat: (kind: DSChatKind, id: string) => void;
   onOpenSettings: (page?: SettingsPageId, targetId?: string) => void;
   onOpenMemoryModal: (scope: 'team' | 'group' | 'bot', ownerId: string, title: string) => void;
+  onUpdateBotPermission?: (botId: string, permissionPreset: string) => void | Promise<void>;
+  onDeleteGroup?: (group: DSGroup) => Promise<void> | void;
   onRefresh: () => void;
 }) {
   const isResearchGroup = isDSResearchGroup(activeGroup, botsById);
@@ -96,23 +109,8 @@ export function DetailsDrawer({
   const [draftGoalStage, setDraftGoalStage] = useState('full');
   const [savingResearchCfg, setSavingResearchCfg] = useState(false);
   const [researchCfgMsg, setResearchCfgMsg] = useState('');
-
-  const relatedWorks = (snapshot.works ?? []).filter((w) => {
-    if (activeGroup) {
-      const members = new Set(activeGroup.members ?? []);
-      return w.roomId === activeGroup.id || (!w.roomId && members.has(w.botId));
-    }
-    if (activeBot) {
-      if (activeBot.isMain || activeBot.id === 'chief') return true;
-      return w.botId === activeBot.id;
-    }
-    return true;
-  });
-  const drawerDispatchBots = activeGroup
-    ? (activeGroup.members ?? []).map((id) => botsById[id]).filter((b): b is ResearchBot => Boolean(b))
-    : activeBot && !(activeBot.isMain || activeBot.id === 'chief')
-      ? [activeBot]
-      : snapshot.bots ?? [];
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [deletingGroup, setDeletingGroup] = useState(false);
 
   const ownerId = activeGroup?.id ?? activeBot?.id ?? 'chief';
   const ownerScope = activeGroup ? 'group' : 'bot';
@@ -156,7 +154,16 @@ export function DetailsDrawer({
     setDraftFrozenPaths((activeGroup?.frozenPaths ?? []).join(', '));
     setDraftTrainCmd(activeGroup?.trainCmd ?? '');
     setDraftEvalCmd(activeGroup?.evalCmd ?? '');
-    setDraftGoalStage(activeGroup?.goalStage || 'full');
+    const rawGoal = (activeGroup?.goalStage || 'manuscript_draft').toLowerCase();
+    const normGoal =
+      rawGoal === 'ideation' || rawGoal === 'idea'
+        ? 'ideation'
+        : rawGoal === 'survey' || rawGoal === 'survey_and_plan' || rawGoal === 'plan'
+          ? 'survey_and_plan'
+          : rawGoal === 'experiment_only' || rawGoal === 'full' || rawGoal === 'code'
+            ? 'experiment_only'
+            : 'manuscript_draft';
+    setDraftGoalStage(normGoal);
     setResearchCfgMsg('');
   }, [activeGroup?.id, activeGroup?.repoPath, activeGroup?.trainCmd, activeGroup?.evalCmd, activeGroup?.goalStage, activeGroup?.frozenPaths]);
 
@@ -169,6 +176,8 @@ export function DetailsDrawer({
     setWsCreateKind(null);
     setWsRenameFrom('');
     setWsStatus('');
+    setConfirmDeleteGroup(false);
+    setDeletingGroup(false);
     let alive = true;
     void api
       .researchbotMemories(ownerScope, ownerId)
@@ -184,8 +193,10 @@ export function DetailsDrawer({
   useEffect(() => {
     if (tab !== 'workspace') return;
     let alive = true;
+    const requestedPath = workspaceInitialFile?.path?.trim() || '';
+    const dirPart = requestedPath.includes('/') ? requestedPath.slice(0, requestedPath.lastIndexOf('/')) : '.';
     void api
-      .researchbotListFiles(ownerId, '.')
+      .researchbotListFiles(ownerId, dirPart || '.')
       .then((res) => {
         if (alive) {
           setWorkRoot(res.root);
@@ -194,10 +205,20 @@ export function DetailsDrawer({
         }
       })
       .catch(() => {});
+    if (requestedPath) {
+      void api
+        .researchbotReadFile(ownerId, requestedPath)
+        .then((res) => {
+          if (alive) {
+            setEditingFile({ path: res.path, content: res.content, savedContent: res.content });
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
     };
-  }, [tab, ownerId]);
+  }, [tab, ownerId, workspaceInitialFile?.seq]);
 
   const modelOptions: Array<{
     ref: string;
@@ -207,9 +228,10 @@ export function DetailsDrawer({
     badge?: string;
     providerLabel: string;
   }> = [];
+  const curatedModels = hasUserCuratedModels(snapshot.providers ?? [], snapshot.prefs);
   for (const prv of snapshot.providers ?? []) {
     if (!prv.enabled) continue;
-    for (const mdl of prv.models ?? []) {
+    for (const mdl of getEffectiveProviderModels(prv, snapshot.prefs, snapshot.providers)) {
       const resolved = resolveProviderModel(mdl);
       modelOptions.push({
         ref: `${prv.id}/${mdl.id}`,
@@ -221,20 +243,23 @@ export function DetailsDrawer({
       });
     }
   }
-  for (const la of snapshot.localAgents ?? []) {
-    if (!la.available) continue;
-    for (const mdl of la.models ?? []) {
-      const resolved = resolveModel(mdl, null);
-      modelOptions.push({
-        ref: mdl,
-        modelId: mdl,
-        label: resolved.name,
-        contextLabel: resolved.contextLabel,
-        badge: resolved.free ? 'FREE' : undefined,
-        providerLabel: la.name,
-      });
+  if (!curatedModels && modelOptions.length === 0) {
+    for (const la of snapshot.localAgents ?? []) {
+      if (!la.available) continue;
+      for (const mdl of la.models ?? []) {
+        const resolved = resolveModel(mdl, null);
+        modelOptions.push({
+          ref: mdl,
+          modelId: mdl,
+          label: resolved.name,
+          contextLabel: resolved.contextLabel,
+          badge: resolved.free ? 'FREE' : undefined,
+          providerLabel: la.name,
+        });
+      }
     }
   }
+  const modelGroups = getCuratedBatchModelGroups(snapshot.providers ?? [], snapshot.prefs);
   const modelOptionEntries = modelOptions.map((opt) => ({
     value: opt.ref,
     modelId: opt.modelId,
@@ -290,7 +315,7 @@ export function DetailsDrawer({
   };
 
   return (
-    <aside className="dsb-details" style={isResearchGroup || tab === 'dispatch' ? { width: `${width}px` } : undefined}>
+    <aside className="dsb-details" style={isResearchGroup ? { width: `${width}px` } : undefined}>
       {onResizeWidth && (
         <div className="dsb-details-resizer">
           <LabElasticResizer
@@ -302,6 +327,20 @@ export function DetailsDrawer({
       )}
       {/* Top Action Strip */}
       <div className="bt-drawer-top">
+        {activeGroup && onDeleteGroup && (
+          <button
+            type="button"
+            className={`bt-round dsb-drawer-del-icon ${confirmDeleteGroup ? 'is-active' : ''}`}
+            onClick={() => setConfirmDeleteGroup((v) => !v)}
+            title="删除当前课题群"
+            aria-label="删除课题群"
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45">
+              <path d="M2.8 4.2h10.4M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3M4.3 4.2l.6 8.6c.04.6.54 1 1.14 1h3.92c.6 0 1.1-.4 1.14-1l.6-8.6" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M6.7 7v4.2M9.3 7v4.2" strokeLinecap="round" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           className="bt-round"
@@ -407,7 +446,42 @@ export function DetailsDrawer({
         ) : null}
       </div>
 
-      {/* Tabs: 详情 / 派单 / (科研课题群) 实验账本 / 代码 / 初稿 / 工作区 */}
+      {activeGroup && onDeleteGroup && confirmDeleteGroup && (
+        <div className="dsb-drawer-del-banner" role="alertdialog" aria-label="确认删除课题群">
+          <div className="dsb-group-del-inline-text">
+            确认永久删除课题群「{activeGroup.name}」？
+            <small>将清空该课题群的对话记录、实验账本与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
+          </div>
+          <div className="dsb-group-del-inline-actions">
+            <button
+              type="button"
+              className="dsb-del-cancel-btn"
+              disabled={deletingGroup}
+              onClick={() => setConfirmDeleteGroup(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="dsb-del-confirm-btn"
+              disabled={deletingGroup}
+              onClick={async () => {
+                if (deletingGroup) return;
+                setDeletingGroup(true);
+                try {
+                  await onDeleteGroup(activeGroup);
+                } finally {
+                  setDeletingGroup(false);
+                }
+              }}
+            >
+              {deletingGroup ? '删除中…' : '确认删除'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Tabs: 详情 / (科研课题群) 实验账本 / 代码 / 初稿 / 工作区 */}
       <div className="bt-tabs" role="tablist">
         <button
           type="button"
@@ -417,15 +491,6 @@ export function DetailsDrawer({
           onClick={() => setTab('details')}
         >
           详情
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="bt-tab"
-          aria-selected={tab === 'dispatch'}
-          onClick={() => setTab('dispatch')}
-        >
-          派单{relatedWorks.length > 0 ? ` (${relatedWorks.length})` : ''}
         </button>
         {isResearchGroup && activeGroup && (
           <>
@@ -470,19 +535,7 @@ export function DetailsDrawer({
       </div>
 
       <div className="bt-drawer-body">
-        {tab === 'dispatch' ? (
-          <WorkDispatchBoard
-            works={relatedWorks}
-            bots={drawerDispatchBots}
-            botsById={botsById}
-            activities={snapshot.activities ?? []}
-            roomId={activeGroup?.id}
-            defaultBotId={activeBot && !activeBot.isMain ? activeBot.id : undefined}
-            heading={activeGroup ? `${activeGroup.name} · 派单` : activeBot?.isMain ? '全队派单中枢' : `${activeBot?.name ?? 'Bot'} · 派单`}
-            onSelectChat={onSelectChat}
-            onRefresh={onRefresh}
-          />
-        ) : tab === 'ledger' && activeGroup ? (
+        {tab === 'ledger' && activeGroup ? (
           <ExperimentLedgerPanel
             group={activeGroup}
             onOpenCodeBranch={() => setTab('code')}
@@ -786,9 +839,9 @@ export function DetailsDrawer({
                   onRefresh();
                 }}
               >
-                <option value="online">Online · 在线协同（正常响应私聊 / 群广播 / 定时）</option>
-                <option value="focus">Focus · 专注模式（高深度推理 · 屏蔽群泛广播与定时）</option>
-                <option value="dnd">Do Not Disturb · 勿扰（消息入收件箱 · 切回 Online 自动处理）</option>
+                <option value="online">空闲 · 在线协同（正常响应私聊 / 群广播 / 定时）</option>
+                <option value="focus">工作 / 专注模式（执行中自动亮黄 · 屏蔽群泛广播与定时）</option>
+                <option value="dnd">下线 · 勿扰模式（消息入收件箱 · 切回空闲后自动处理）</option>
               </RxSelect>
             </div>
 
@@ -810,7 +863,8 @@ export function DetailsDrawer({
                   onRefresh();
                 }}
                 emptyLabel="跟随团队 / ReadX 默认模型"
-                entries={modelOptionEntries}
+                groups={modelGroups.length > 0 ? modelGroups : undefined}
+                entries={modelGroups.length > 0 ? undefined : modelOptionEntries}
               />
             </div>
 
@@ -909,37 +963,33 @@ export function DetailsDrawer({
               </button>
             </div>
 
-            {/* 后台派单与独立 work 轨道审计（LeiBox StackedMetadata + BlisterDropdown） */}
-            <div>
-              <div className="bt-section-title">后台派单流 ({relatedWorks.length})</div>
-              <WorkDispatchBoard
-                works={relatedWorks}
-                bots={drawerDispatchBots}
-                botsById={botsById}
-                activities={snapshot.activities ?? []}
-                defaultBotId={activeBot.id}
-                heading={`${activeBot.name} · 派单`}
-                onSelectChat={onSelectChat}
-                onRefresh={onRefresh}
-              />
-            </div>
-
             {/* 权限与定时任务 */}
             <div>
               <div className="bt-section-title">权限预设</div>
               <RxSelect
                 className="bt-input"
-                value={activeBot.permissionPreset || 'workspace'}
+                value={permissionValueForPreset(activeBot.permissionPreset)}
                 onChange={async (e) => {
-                  await api.researchbotUpdateBot(activeBot.id, { permissionPreset: e.target.value });
-                  onRefresh();
+                  const permissionPreset = permissionPresetForValue(
+                    e.target.value as 'ask' | 'auto' | 'full',
+                  );
+                  if (onUpdateBotPermission) {
+                    await onUpdateBotPermission(activeBot.id, permissionPreset);
+                  } else {
+                    await api.researchbotUpdateBot(activeBot.id, { permissionPreset });
+                    onRefresh();
+                  }
                 }}
               >
-                <option value="readonly">只读 (ReadOnly)</option>
-                <option value="workspace">工作区读写 (Workspace)</option>
-                <option value="standard">标准沙盒 (Standard)</option>
-                <option value="full">完全信任 (Full)</option>
+                {BOT_PERMISSION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </RxSelect>
+              <div className="bt-note" style={{ marginTop: 6 }}>
+                {permissionDescForPreset(activeBot.permissionPreset)}
+              </div>
             </div>
 
             <div>
@@ -967,27 +1017,30 @@ export function DetailsDrawer({
                     value={schedPrompt}
                     onChange={(e) => setSchedPrompt(e.target.value)}
                   />
-                  <LabTactileButton
-                    variant="primary"
-                    size="sm"
-                    onClick={async () => {
-                      if (!schedTitle.trim() || !schedPrompt.trim()) return;
-                      await api.researchbotSaveSchedule({
-                        targetKind: 'bot',
-                        targetId: activeBot.id,
-                        title: schedTitle.trim(),
-                        prompt: schedPrompt.trim(),
-                        intervalSec: 3600,
-                        active: true,
-                      });
-                      setSchedTitle('');
-                      setSchedPrompt('');
-                      setNewSchedOpen(false);
-                      onRefresh();
-                    }}
-                  >
-                    保存定时任务
-                  </LabTactileButton>
+                  <div className="dsb-card-actions">
+                    <LabTactileButton
+                      variant="primary"
+                      size="sm"
+                      disabled={!schedTitle.trim() || !schedPrompt.trim()}
+                      onClick={async () => {
+                        if (!schedTitle.trim() || !schedPrompt.trim()) return;
+                        await api.researchbotSaveSchedule({
+                          targetKind: 'bot',
+                          targetId: activeBot.id,
+                          title: schedTitle.trim(),
+                          prompt: schedPrompt.trim(),
+                          intervalSec: 3600,
+                          active: true,
+                        });
+                        setSchedTitle('');
+                        setSchedPrompt('');
+                        setNewSchedOpen(false);
+                        onRefresh();
+                      }}
+                    >
+                      保存定时任务
+                    </LabTactileButton>
+                  </div>
                 </div>
               )}
               {schedules.length === 0 ? (
@@ -1067,23 +1120,11 @@ export function DetailsDrawer({
                     value={draftGoalStage}
                     onChange={(e) => setDraftGoalStage(e.target.value)}
                   >
-                    <option value="survey">仅文献调研与方案设计 (survey)</option>
-                    <option value="code">代码实现与理智自检 (code)</option>
-                    <option value="full">完整实验闭环与验收战报 (full)</option>
-                    <option value="manuscript_draft">全自动五阶段直至论文初稿 (manuscript_draft)</option>
+                    <option value="ideation">仅构思高价值创新点（含查重与审稿预审）</option>
+                    <option value="survey_and_plan">文献调研 + 创新点 + 完整实验方案</option>
+                    <option value="experiment_only">直达实测结果与三线表汇总</option>
+                    <option value="manuscript_draft">全流程直达论文初稿</option>
                   </RxSelect>
-                  {snapshot.heterogeneousCheck?.sameFamily && (
-                    <div className="dsb-het-drawer-banner">
-                      <span>⚠ {snapshot.heterogeneousCheck.warningMessage}</span>
-                      <button
-                        type="button"
-                        className="bt-more"
-                        onClick={() => onOpenSettings('bots', 'critic')}
-                      >
-                        切换 Critic 模型
-                      </button>
-                    </div>
-                  )}
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <LabTactileButton
@@ -1189,19 +1230,37 @@ export function DetailsDrawer({
                   const act = (snapshot.activities ?? []).find(
                     (a) => a.botId === m.id && a.roomId === activeGroup.id && a.state === 'work',
                   );
+                  const memberWorking =
+                    Boolean(act) ||
+                    (snapshot.works ?? []).some(
+                      (w) => w.botId === m.id && w.roomId === activeGroup.id && w.status === 'working',
+                    );
+                  const memberDotColor =
+                    m.presenceStatus === 'dnd'
+                      ? '#ef4444'
+                      : memberWorking || m.presenceStatus === 'focus'
+                        ? '#f7c508'
+                        : '#22d44a';
                   return (
                     <div key={m.id} className="dsb-member-row">
                       <button
                         type="button"
                         className="dsb-member-btn"
-                        onClick={() => onSelectChat('bot', m.id)}
+                        onClick={() => onSelectChat('bot', scopedBotChatId(activeGroup.id, m.id))}
                       >
-                        <BotMark
-                          bot={m}
-                          size={30}
-                          badge
-                          state={act?.state === 'work' ? 'work' : 'idle'}
-                        />
+                        <span className="dsb-member-avatar-wrap">
+                          <BotMark
+                            bot={m}
+                            size={30}
+                            badge
+                            state={memberWorking ? 'work' : 'idle'}
+                          />
+                          <span
+                            className="dsb-member-status-dot"
+                            style={{ background: memberDotColor }}
+                            aria-hidden="true"
+                          />
+                        </span>
                         <span className="dsb-member-info">
                           <strong>
                             {m.name}{' '}
@@ -1233,21 +1292,6 @@ export function DetailsDrawer({
                   );
                 })}
               </div>
-            </div>
-
-            {/* 后台委派派单流（LeiBox StackedMetadata + BlisterDropdown + 手动派单） */}
-            <div>
-              <div className="bt-section-title">群派单中枢 ({relatedWorks.length})</div>
-              <WorkDispatchBoard
-                works={relatedWorks}
-                bots={drawerDispatchBots}
-                botsById={botsById}
-                activities={snapshot.activities ?? []}
-                roomId={activeGroup.id}
-                heading={`${activeGroup.name} · 派单`}
-                onSelectChat={onSelectChat}
-                onRefresh={onRefresh}
-              />
             </div>
 
             {/* 群目标 */}
@@ -1283,24 +1327,27 @@ export function DetailsDrawer({
                     value={goalObjective}
                     onChange={(e) => setGoalObjective(e.target.value)}
                   />
-                  <LabTactileButton
-                    variant="primary"
-                    size="sm"
-                    onClick={async () => {
-                      if (!goalTitle.trim()) return;
-                      await api.researchbotGroupGoal(activeGroup.id, {
-                        action: 'start',
-                        title: goalTitle.trim(),
-                        objective: goalObjective.trim(),
-                      });
-                      setGoalTitle('');
-                      setGoalObjective('');
-                      setGoalFormOpen(false);
-                      onRefresh();
-                    }}
-                  >
-                    启动目标
-                  </LabTactileButton>
+                  <div className="dsb-card-actions">
+                    <LabTactileButton
+                      variant="primary"
+                      size="sm"
+                      disabled={!goalTitle.trim()}
+                      onClick={async () => {
+                        if (!goalTitle.trim()) return;
+                        await api.researchbotGroupGoal(activeGroup.id, {
+                          action: 'start',
+                          title: goalTitle.trim(),
+                          objective: goalObjective.trim(),
+                        });
+                        setGoalTitle('');
+                        setGoalObjective('');
+                        setGoalFormOpen(false);
+                        onRefresh();
+                      }}
+                    >
+                      启动目标
+                    </LabTactileButton>
+                  </div>
                 </div>
               ) : (
                 <div className="bt-note">未设置群目标</div>
@@ -1339,6 +1386,58 @@ export function DetailsDrawer({
                 <span className="bt-muted">管理 ›</span>
               </button>
             </div>
+
+            {onDeleteGroup && (
+              <div className="dsb-drawer-danger-zone">
+                <div className="bt-section-title">危险操作</div>
+                {confirmDeleteGroup ? (
+                  <div className="dsb-group-del-inline" role="alertdialog" aria-label="确认删除当前课题群">
+                    <div className="dsb-group-del-inline-text">
+                      确认永久删除课题群「{activeGroup.name}」？
+                      <small>将清空该群对话记录、实验账本与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
+                    </div>
+                    <div className="dsb-group-del-inline-actions">
+                      <button
+                        type="button"
+                        className="dsb-del-cancel-btn"
+                        disabled={deletingGroup}
+                        onClick={() => setConfirmDeleteGroup(false)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="dsb-del-confirm-btn"
+                        disabled={deletingGroup}
+                        onClick={async () => {
+                          if (deletingGroup) return;
+                          setDeletingGroup(true);
+                          try {
+                            await onDeleteGroup(activeGroup);
+                          } finally {
+                            setDeletingGroup(false);
+                          }
+                        }}
+                      >
+                        {deletingGroup ? '删除中…' : '确认删除'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="dsb-drawer-danger-btn"
+                    onClick={() => setConfirmDeleteGroup(true)}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+                      <path d="M2.8 4.2h10.4M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3M4.3 4.2l.6 8.6c.04.6.54 1 1.14 1h3.92c.6 0 1.1-.4 1.14-1l.6-8.6" strokeLinecap="round" strokeLinejoin="round" />
+                      <path d="M6.7 7v4.2M9.3 7v4.2" strokeLinecap="round" />
+                    </svg>
+                    <span>删除当前课题群</span>
+                  </button>
+                )}
+              </div>
+            )}
           </>
         ) : null}
       </div>

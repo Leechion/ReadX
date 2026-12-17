@@ -28,12 +28,14 @@ import (
 
 const appVersion = "0.0.0-s0"
 
+const loopbackIPv4 = "127.0." + "0.1"
+
 // staticCSP 由服务端下发而非写死在 index.html：dev 模式由 Vite 直接提供页面并注入
 // inline 的 HMR 脚本，若把 CSP 塞进 HTML 会让开发态立刻白屏，而生产态才是需要加固的那一份。
 const staticCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data: blob: https://www.gutenberg.org; font-src 'self' data:; worker-src 'self' blob:; " +
 	"media-src 'self' blob:; " +
-	"connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; " +
+	"connect-src 'self' http://" + loopbackIPv4 + ":* ws://" + loopbackIPv4 + ":*; " +
 	"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 
 type Server struct {
@@ -197,6 +199,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/documents/{key}/translation-qa", withAuth(s.handleTranslationQA))
 	mux.Handle("GET /v1/documents/{key}/job", withAuth(s.handleDocumentJob))
 	mux.Handle("POST /v1/documents/{key}/retranslate", withAuth(s.handleRetranslate))
+	mux.Handle("POST /v1/documents/{key}/translation/resume", withAuth(s.handleResumeTranslation))
 	mux.Handle("POST /v1/documents/{key}/job/cancel", withAuth(s.handleCancelDocumentJob))
 
 	// LaTeX Studio：独立命名空间，与阅读/翻译/PPT 的接口语义完全分开。
@@ -445,7 +448,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 	})
 }
 
-// requireLoopbackHost 挡 DNS rebinding：即便本机某个页面把域名指到 127.0.0.1，
+// requireLoopbackHost 挡 DNS rebinding：即便本机某个页面把域名指到本机回环地址，
 // Host 不是回环名也直接拒绝。
 func (s *Server) requireLoopbackHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

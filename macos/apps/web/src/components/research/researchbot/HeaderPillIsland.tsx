@@ -10,7 +10,6 @@ import { BotMark, RoomCluster } from './CharacterMark';
 import { api } from '../../../api/client';
 import { LabBorderBeam, LabStackedTags, LabThinkingOrb } from './leibox/LabLeiBoxKit';
 import { PipelineStageBar } from './autoresearch-ui/PipelineStageBar';
-import { DispatchCommandIsland } from './autoresearch-ui/WorkDispatchHub';
 import type { DrawerTabId } from './DetailsDrawer';
 
 export function HeaderPillIsland({
@@ -24,7 +23,6 @@ export function HeaderPillIsland({
   onToggleDrawer,
   onOpenDrawerTab,
   onOpenSettings,
-  onSelectChat,
   onReconnect,
   onRefresh,
 }: {
@@ -54,7 +52,12 @@ export function HeaderPillIsland({
       (activeGroup && activeGroup.members.includes(memoryBannerBotId)));
 
   const title = activeGroup ? activeGroup.name : activeBot?.name ?? 'Chief';
-  const showPod = true;
+  const showPod = Boolean(
+    connectionState === 'reconnecting' ||
+      connectionState === 'error' ||
+      goal ||
+      openWaits.length > 0,
+  );
 
   const handleWorkAction = async (workId: string, action: 'resume' | 'cancel' | 'drop_wait', waitId = '') => {
     try {
@@ -101,25 +104,6 @@ export function HeaderPillIsland({
             </svg>
           </span>
         </button>
-
-        {onOpenDrawerTab && (
-          <button
-            type="button"
-            className={`dsb-head-dispatch-pill ${activeWorks.length > 0 ? 'is-live' : ''}`}
-            onClick={() => onOpenDrawerTab('dispatch')}
-            title="打开 LeiBox 派单控制台与独立工单流"
-          >
-            {activeWorks.length > 0 ? (
-              <LabThinkingOrb state="working" size={20} />
-            ) : (
-              <span className="dsb-head-dispatch-dot" aria-hidden="true" />
-            )}
-            <span>派单</span>
-            <span className="dsb-head-dispatch-cnt">
-              {activeWorks.length > 0 ? `${activeWorks.length} 运行中` : `${snapshot.works.length}`}
-            </span>
-          </button>
-        )}
       </div>
 
       {/* Locked Three-Element Group Inception Strip (Topic + Compute/GPU + Project Path) */}
@@ -180,7 +164,7 @@ export function HeaderPillIsland({
 
           {goal && (
             <div className="bt-island-pod-wrap">
-              <LabBorderBeam active={goal.status !== 'paused'} size="sm" colorVariant="forest" borderRadius={999}>
+              <LabBorderBeam active={goal.status !== 'paused'} size="sm" borderRadius={999}>
                 <button
                   type="button"
                   className="bt-island-pod-bar"
@@ -235,15 +219,6 @@ export function HeaderPillIsland({
               )}
             </div>
           )}
-
-          <DispatchCommandIsland
-            snapshot={snapshot}
-            botsById={botsById}
-            activeBot={activeBot}
-            activeGroup={activeGroup}
-            onSelectChat={onSelectChat}
-            onRefresh={onRefresh}
-          />
 
           {openWaits.slice(0, 2).map((wt) => (
             <div key={wt.waitId} className="bt-island-pod-bar is-warn">

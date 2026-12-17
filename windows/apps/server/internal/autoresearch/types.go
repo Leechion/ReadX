@@ -147,6 +147,7 @@ type PaperCard struct {
 	DOI        string   `json:"doi,omitempty"`
 	URL        string   `json:"url,omitempty"`
 	Source     string   `json:"source,omitempty"`
+	Summary    string   `json:"summary,omitempty"`
 	Method     string   `json:"method,omitempty"`
 	Limitation string   `json:"limitation,omitempty"`
 }

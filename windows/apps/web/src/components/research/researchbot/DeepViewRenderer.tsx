@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import type { ResearchBot, DSToolCallTrace, DSWidgetCard } from '@cbct/shared';
-import { LabBorderBeam, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import { LabBorderBeam, LabTactileButton, LabThinkingOrb } from './leibox/LabLeiBoxKit';
 import { ChatConfigReceiptCard } from './autoresearch-ui/ChatConfigReceiptCard';
 import { MilestoneGateCard } from './autoresearch-ui/MilestoneGateCard';
 import { ManuscriptDeliveryCard } from './autoresearch-ui/ManuscriptDeliveryCard';
+import { IdeaPitchCard } from './autoresearch-ui/IdeaPitchCard';
+import { ExecutionPlanCard, ExperimentSpecCard } from './autoresearch-ui/ExecutionPlanCard';
 import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 
 export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
@@ -96,6 +98,7 @@ export function ToolActivityGroup({
 
 export function DeepViewCard({
   messageId,
+  messageStatus,
   widget,
   groupId,
   botsById,
@@ -106,6 +109,7 @@ export function DeepViewCard({
   onRefresh,
 }: {
   messageId: string;
+  messageStatus?: string;
   widget: DSWidgetCard;
   groupId?: string;
   botsById?: Record<string, ResearchBot>;
@@ -148,6 +152,26 @@ export function DeepViewCard({
     };
   });
 
+  if (widget.kind === 'execution_plan') {
+    return (
+      <ExecutionPlanCard
+        widget={widget}
+        paused={messageStatus === 'stopped' || messageStatus === 'error'}
+        onOpenWorkspaceFile={onOpenDrawerTab ? (fp) => onOpenDrawerTab('workspace', fp) : undefined}
+      />
+    );
+  }
+
+  if (widget.kind === 'experiment_spec') {
+    return (
+      <ExperimentSpecCard
+        widget={widget}
+        groupId={groupId}
+        onOpenWorkspaceFile={onOpenDrawerTab ? (fp) => onOpenDrawerTab('workspace', fp) : undefined}
+      />
+    );
+  }
+
   if (widget.kind === 'config_receipt') {
     return (
       <ChatConfigReceiptCard
@@ -165,6 +189,19 @@ export function DeepViewCard({
         botsById={botsById ?? {}}
         onAnswer={onAnswer}
         onRequestRevise={onPrefillDraft}
+      />
+    );
+  }
+
+  if (widget.kind === 'idea_pitch') {
+    return (
+      <IdeaPitchCard
+        messageId={messageId}
+        groupId={groupId}
+        widget={widget}
+        onAnswer={onAnswer}
+        onPrefillDraft={onPrefillDraft}
+        onRefresh={onRefresh}
       />
     );
   }
@@ -279,6 +316,98 @@ export function DeepViewCard({
                   {busy ? '提交中…' : '确认并开始派单'}
                 </button>
               </div>
+            </div>
+          )}
+        </div>
+      </LabBorderBeam>
+    );
+  }
+
+  if (widget.kind === 'approval') {
+    const settled = widget.status !== 'pending';
+    const cancelled = widget.status === 'cancelled';
+    const rejected = settled && !cancelled && (widget.answer || '').includes('拒绝');
+    let parsed: {
+      tool?: string;
+      category?: string;
+      categoryLabel?: string;
+      risk?: string;
+      path?: string;
+      command?: string;
+      preview?: string;
+      botName?: string;
+    } = {};
+    try {
+      if (widget.rawJson) parsed = JSON.parse(widget.rawJson);
+    } catch {
+      parsed = {};
+    }
+    const isHighRisk = parsed.risk === 'high';
+    return (
+      <LabBorderBeam active={!settled} size="sm" borderRadius={14}>
+        <div className={`bt-q dsb-apr-card ${settled ? 'is-settled' : 'is-pending'} ${isHighRisk ? 'is-high-risk' : ''}`}>
+          <div className="bt-q-head">
+            {settled ? (
+              <span className={`bt-q-dot ${rejected || cancelled ? 'is-danger' : 'is-done'}`} />
+            ) : (
+              <LabThinkingOrb state="listening" size={20} color={isHighRisk ? '#ef4444' : '#f59e0b'} />
+            )}
+            <span className="bt-q-title">{widget.title || '操作审批'}</span>
+            {isHighRisk ? (
+              <span className="dsb-apr-risk is-high">高危操作</span>
+            ) : (
+              <span className="dsb-apr-risk is-med">写入审批</span>
+            )}
+            <span className="bt-tag">{cancelled ? '已中断' : settled ? '已处理' : '待批准'}</span>
+          </div>
+          {widget.prompt && <p className="bt-q-prompt">{widget.prompt}</p>}
+          {(parsed.command || parsed.path) && (
+            <div className="dsb-apr-detail">
+              {parsed.command ? (
+                <pre className="dsb-apr-code">$ {parsed.command}</pre>
+              ) : null}
+              {parsed.path ? (
+                <div className="dsb-apr-path">
+                  <span className="dsb-apr-path-lbl">目标路径</span>
+                  <code>{parsed.path}</code>
+                </div>
+              ) : null}
+              {parsed.preview ? (
+                <pre className="dsb-apr-preview">{parsed.preview}</pre>
+              ) : null}
+            </div>
+          )}
+          {settled ? (
+            <div className={`bt-q-settled-ans ${rejected || cancelled ? 'is-rejected' : ''}`}>
+              {widget.answer || (cancelled ? '已中断' : '已处理')}
+            </div>
+          ) : (
+            <div className="dsb-apr-actions">
+              <LabTactileButton
+                variant="primary"
+                size="sm"
+                disabled={busy}
+                onClick={() => void submit('approve_once')}
+              >
+                {busy ? '提交中…' : '批准本次'}
+              </LabTactileButton>
+              <LabTactileButton
+                variant="neutral"
+                size="sm"
+                disabled={busy}
+                title="本次对话中同类操作不再重复询问"
+                onClick={() => void submit('approve_session')}
+              >
+                本会话同类免批
+              </LabTactileButton>
+              <LabTactileButton
+                variant="danger"
+                size="sm"
+                disabled={busy}
+                onClick={() => void submit('reject')}
+              >
+                拒绝
+              </LabTactileButton>
             </div>
           )}
         </div>

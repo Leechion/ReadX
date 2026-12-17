@@ -15,11 +15,12 @@ import (
 )
 
 type Store struct {
-	mu        sync.RWMutex
-	db        *sql.DB
-	dataRoot  string
-	msgSeq    int64
-	secretKey []byte // researchbot_secrets 静态加密主密钥（独立文件，不进 reader.db）
+	mu                  sync.RWMutex
+	db                  *sql.DB
+	dataRoot            string
+	msgSeq              int64
+	secretKey           []byte // researchbot_secrets 静态加密主密钥（独立文件，不进 reader.db）
+	onBeforeDeleteGroup func(ctx context.Context, groupID string)
 }
 
 func NewStore(db *sql.DB, dataRoot string) (*Store, error) {
@@ -59,7 +60,7 @@ func defaultPrefs() TeamPrefs {
 		},
 		EnterToSend:        true,
 		DefaultBotModel:    "",
-		DefaultPermission:  "workspace",
+		DefaultPermission:  "full",
 		MemorySizeTeam:     4000,
 		MemorySizeGroup:    12000,
 		MemorySizeBot:      8000,
@@ -86,7 +87,7 @@ func (s *Store) ensureDefaultTeam(ctx context.Context) error {
 		Effort:           "medium",
 		PresenceStatus:   "online",
 		Instructions:     "你是用户 Bot 团队的 Chief of Staff（总管）。你负责帮用户搭建并协调专职 Bot（如写手、程序员、文献研究员、审稿Critic等）和群聊，用 delegate_work 派发具体任务，也可以随时创建或调整 Bot 与群聊。",
-		PermissionPreset: "workspace",
+		PermissionPreset: "full",
 		Pinned:           true,
 		PinOrder:         0,
 		CurrentPartID:    "part_1",
@@ -211,8 +212,10 @@ func (s *Store) SaveBot(ctx context.Context, b Bot) error {
 	if len(b.Parts) == 0 {
 		b.Parts = []ChatPart{{ID: b.CurrentPartID, CreatedAt: b.CreatedAt}}
 	}
-	if b.PermissionPreset == "" {
-		b.PermissionPreset = "workspace"
+	if norm := NormalizePermissionPreset(b.PermissionPreset); norm != "" {
+		b.PermissionPreset = norm
+	} else {
+		b.PermissionPreset = "full"
 	}
 	if b.Effort == "" {
 		b.Effort = "medium"
@@ -430,8 +433,10 @@ func (s *Store) SaveGroup(ctx context.Context, g Group) error {
 	if len(g.Parts) == 0 {
 		g.Parts = []ChatPart{{ID: g.CurrentPartID, CreatedAt: g.CreatedAt}}
 	}
-	if g.PermissionPreset == "" {
-		g.PermissionPreset = "workspace"
+	if norm := NormalizePermissionPreset(g.PermissionPreset); norm != "" {
+		g.PermissionPreset = norm
+	} else {
+		g.PermissionPreset = "full"
 	}
 	goalJSON := "null"
 	if g.Goal != nil {
@@ -678,8 +683,21 @@ func (s *Store) ListChatPreviews(ctx context.Context) map[string]string {
 }
 
 func (s *Store) DeleteGroup(ctx context.Context, groupID string) error {
+	if s.onBeforeDeleteGroup != nil {
+		s.onBeforeDeleteGroup(ctx, groupID)
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_messages WHERE chat_kind = 'work' AND work_id IN (SELECT work_id FROM researchbot_works WHERE room_id = ?)`, groupID)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_messages WHERE chat_kind = 'group' AND chat_id = ?`, groupID)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_messages WHERE chat_kind = 'bot' AND chat_id LIKE ?`, groupID+"::%")
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_experiment_runs WHERE group_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_verified_citations WHERE group_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_waits WHERE room_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_calls WHERE room_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_works WHERE room_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_inbox WHERE room_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_memories WHERE scope = 'group' AND owner_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_memory_snapshots WHERE scope = 'group' AND owner_id = ?`, groupID)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM researchbot_schedules WHERE target_kind = 'group' AND target_id = ?`, groupID)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM researchbot_groups WHERE id = ?`, groupID)
 	return err
 }

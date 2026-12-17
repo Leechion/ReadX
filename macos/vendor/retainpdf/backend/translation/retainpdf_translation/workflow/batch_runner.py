@@ -118,6 +118,12 @@ def run_translation_batches_sequential(
     flush_state.final_flush()
 
 
+def _cancel_requested() -> bool:
+    import os
+    marker = str(os.environ.get("RETAIN_TRANSLATION_CANCEL_MARKER", "") or "").strip()
+    return bool(marker) and os.path.exists(marker)
+
+
 def _run_translation_queue_worker(
     *,
     task_queue: Queue[TranslationTask],
@@ -132,6 +138,8 @@ def _run_translation_queue_worker(
     metrics: SchedulerMetrics | None = None,
 ) -> None:
     while True:
+        if _cancel_requested():
+            return
         try:
             queue_name, index, queue_total, batch = task_queue.get_nowait()
         except Empty:
@@ -251,11 +259,10 @@ def run_translation_batches_parallel(
     flush_stats_callback: Callable[..., None] | None = None,
     use_shared_queue: bool | None = None,
 ) -> None:
-    # Direct callers retain environment-selected scheduling; production passes
-    # the choice already made by its dispatch plan. Runtime failure gates remain
-    # independent of this pool-layout choice.
+    import os
     if use_shared_queue is None:
-        use_shared_queue = execution_enabled()
+        shared_env = str(os.environ.get("RETAIN_TRANSLATION_SHARED_QUEUE", "") or "").strip().lower()
+        use_shared_queue = execution_enabled() or shared_env not in {"0", "false", "no", "off"}
     executors: list[ThreadPoolExecutor] = []
     worker_futures = []
     result_queue: Queue[TranslationResult] = Queue()
@@ -266,7 +273,7 @@ def run_translation_batches_parallel(
     }
     total_batches = sum(len(batches) for batches in batches_by_queue.values())
     metrics = SchedulerMetrics(total_batches, min(total_batches, max(1, sum(queue_workers.values())))) if use_shared_queue else None
-    tail_retry_workers = _transport_tail_retry_workers(queue_workers)
+    tail_retry_workers = max(_transport_tail_retry_workers(queue_workers), max(1, sum(queue_workers.values())))
     pool_specs = build_pool_specs(
         batched_fast_batches=batched_fast_batches,
         single_fast_batches=single_fast_batches,
@@ -299,19 +306,35 @@ def run_translation_batches_parallel(
     apply_elapsed_s = 0.0
     max_result_drain_batch = 0
     tail_retry_stats = _empty_tail_retry_stats()
+    cancelled = False
     try:
         while completed < total_batches:
+            if _cancel_requested():
+                cancelled = True
+                while True:
+                    try:
+                        extra = result_queue.get_nowait()
+                    except Empty:
+                        break
+                    drained = [_normalize_translation_result(extra)]
+                    result_applier.apply_batches(drained)
+                    completed += 1
+                flush_translation_memory(memory_store)
+                flush_state.final_flush()
+                raise InterruptedError("translation cancelled gracefully after flushing checkpoint")
             try:
                 _queue_name, _batch_index, batch, translated, exc = result_queue.get(timeout=0.5)
             except Empty:
-                # A slow in-flight request must not hold already-applied pages
-                # in memory until another result arrives. Keep all page writes
-                # on this consumer thread, including the idle heartbeat.
                 flush_state.flush_if_due(
                     completed,
                     label=f"flushed while waiting after completed batch {completed}/{total_batches}",
                 )
                 if worker_futures and all(future.done() for future in worker_futures):
+                    if _cancel_requested():
+                        cancelled = True
+                        flush_translation_memory(memory_store)
+                        flush_state.final_flush()
+                        raise InterruptedError("translation cancelled gracefully after flushing checkpoint")
                     failed_workers = [future for future in worker_futures if future.exception() is not None]
                     if failed_workers:
                         raise failed_workers[0].exception()
@@ -337,17 +360,6 @@ def run_translation_batches_parallel(
             flush_state.flush_if_due(completed, label=f"flushed after completed batch {completed}/{total_batches}")
             flush_state.record_progress(completed, touched_pages)
             print(f"book: completed batch {completed}/{total_batches} (+{len(drained)})", flush=True)
-            if _should_drain_translation_tail_early(completed, total_batches):
-                tail_stats = _drain_translation_tail_queue(
-                    allow_tail_retry=not execution_enabled(),
-                    translation_context=translation_context,
-                    result_applier=result_applier,
-                    flush_state=flush_state,
-                    tail_workers=tail_retry_workers,
-                    update_total_batches=False,
-                    label_prefix="early translation tail retry",
-                )
-                _merge_tail_retry_stats(tail_retry_stats, tail_stats, early=True)
         if execution_enabled():
             flush_translation_memory(memory_store)
             flush_state.final_flush()
@@ -366,7 +378,7 @@ def run_translation_batches_parallel(
         flush_state.final_flush()
     finally:
         for executor in executors:
-            executor.shutdown(wait=True, cancel_futures=False)
+            executor.shutdown(wait=not cancelled, cancel_futures=cancelled)
         if metrics is not None:
             from retainpdf_translation.artifacts.aggregator import get_active_translation_run_diagnostics
             diagnostics = get_active_translation_run_diagnostics()

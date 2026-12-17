@@ -410,14 +410,23 @@
   height: 36px;
   margin-left: auto;
   padding: 0 12px;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
-  background: var(--color-surface);
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
+  background: var(--rx-input-bg);
   color: var(--color-ink-faint);
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.slack-search:hover:not(:focus-within) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
 }
 
 .slack-search:focus-within {
-  border-color: var(--color-accent);
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  box-shadow: var(--rx-input-shadow-focus);
 }
 
 .slack-search input {
@@ -824,13 +833,29 @@
 }
 
 .slack-edit-modal input {
-  padding: 8px 10px;
-  border: 1px solid var(--color-line);
-  border-radius: 8px;
-  background: var(--color-canvas);
+  padding: 9px 12px;
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
+  background: var(--rx-input-bg);
   color: var(--color-ink);
   font: inherit;
   font-size: var(--text-sm);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.slack-edit-modal input:hover:not(:focus) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+
+.slack-edit-modal input:focus,
+.slack-edit-modal input:focus-visible {
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 
 .slack-primary {
@@ -1342,13 +1367,29 @@
 }
 
 .slack-countdown__panel input {
-  padding: 5px 8px;
-  border: 1px solid var(--color-line);
-  border-radius: 7px;
-  background: var(--color-canvas);
+  padding: 6px 10px;
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
+  background: var(--rx-input-bg);
   color: var(--color-ink);
   font: inherit;
   font-size: var(--text-sm);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.slack-countdown__panel input:hover:not(:focus) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+
+.slack-countdown__panel input:focus,
+.slack-countdown__panel input:focus-visible {
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 
 .slack-toolbar__heading {

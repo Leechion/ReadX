@@ -40,8 +40,14 @@ def run_translation_execution_plan(
 
     glossary_entries = plan.glossary_entries
 
+    resume_policy = str(getattr(request, "resume_policy", "strict") or "strict").strip().lower()
     try:
-        checkpoint_session = TranslationCheckpointSession.acquire(request, plan, store=checkpoint_store)
+        checkpoint_session = TranslationCheckpointSession.acquire(
+            request,
+            plan,
+            store=checkpoint_store,
+            resume_policy=resume_policy,
+        )
     except ResumeCandidateFingerprintMismatch as mismatch:
         discard_copied_resume_candidate(
             request.output_dir,
@@ -52,7 +58,12 @@ def run_translation_execution_plan(
             "book: copied translation checkpoint fingerprint mismatch; starting a fresh attempt",
             flush=True,
         )
-        checkpoint_session = TranslationCheckpointSession.acquire(request, plan, store=checkpoint_store)
+        checkpoint_session = TranslationCheckpointSession.acquire(
+            request,
+            plan,
+            store=checkpoint_store,
+            resume_policy=resume_policy,
+        )
     except CurrentAttemptFingerprintMismatch as mismatch:
         discard_copied_resume_candidate(
             request.output_dir,
@@ -64,7 +75,12 @@ def run_translation_execution_plan(
             "book: translation checkpoint fingerprint changed; starting a fresh attempt",
             flush=True,
         )
-        checkpoint_session = TranslationCheckpointSession.acquire(request, plan, store=checkpoint_store)
+        checkpoint_session = TranslationCheckpointSession.acquire(
+            request,
+            plan,
+            store=checkpoint_store,
+            resume_policy=resume_policy,
+        )
 
     plan.run_diagnostics.set_checkpoint_metrics_provider(checkpoint_session.metrics)
     with checkpoint_session as checkpoint:

@@ -9,7 +9,7 @@ import type {
 import { api } from '../../../../api/client';
 import { LabBorderBeam, LabThinkingOrb } from '../leibox/LabLeiBoxKit';
 
-export type DrawerTargetTab = 'details' | 'ledger' | 'code' | 'manuscript';
+export type DrawerTargetTab = 'details' | 'workspace' | 'ledger' | 'code' | 'manuscript';
 
 interface StageDef {
   id: string;
@@ -22,25 +22,42 @@ interface StageDef {
 const STAGES: StageDef[] = [
   { id: 'topic_scoping', num: '1', label: '确立选题', matches: ['topic_scoping'], drawerTab: 'details' },
   { id: 'literature_survey', num: '2', label: '调研文献', matches: ['literature_survey'], drawerTab: 'details' },
-  { id: 'experiment', num: '3', label: '方案与实测', matches: ['experiment_plan', 'experiment_exec'], drawerTab: 'code' },
-  { id: 'result_synthesis', num: '4', label: '结果汇总', matches: ['result_synthesis'], drawerTab: 'ledger' },
-  { id: 'manuscript_draft', num: '5', label: '初稿编写', matches: ['manuscript_draft', 'completed'], drawerTab: 'manuscript' },
+  { id: 'hypothesis_ideation', num: '3', label: '构思查重', matches: ['hypothesis_ideation'], drawerTab: 'details' },
+  { id: 'experiment', num: '4', label: '方案实测', matches: ['experiment_plan', 'experiment_exec'], drawerTab: 'code' },
+  { id: 'result_synthesis', num: '5', label: '结果汇总', matches: ['result_synthesis'], drawerTab: 'ledger' },
+  { id: 'manuscript_draft', num: '6', label: '初稿编写', matches: ['manuscript_draft', 'completed'], drawerTab: 'manuscript' },
 ];
 
 function resolveStageIndex(stage?: string): number {
   const s = (stage || 'topic_scoping').trim();
-  if (s === 'completed') return 5;
+  if (s === 'completed') return STAGES.length;
   const idx = STAGES.findIndex((st) => st.matches.includes(s));
   return idx >= 0 ? idx : 0;
+}
+
+function goalStageBadgeText(goalStage?: string): string {
+  switch ((goalStage || '').toLowerCase()) {
+    case 'ideation':
+    case 'idea':
+      return '目标：创新点构思';
+    case 'survey':
+    case 'survey_and_plan':
+    case 'plan':
+      return '目标：调研与方案';
+    case 'experiment_only':
+    case 'full':
+    case 'code':
+      return '目标：实测与汇总';
+    default:
+      return '';
+  }
 }
 
 export function PipelineStageBar({
   group,
   botsById,
   activeWorks,
-  heterogeneousCheck,
   onOpenDrawerTab,
-  onOpenSettings,
   onRefresh,
 }: {
   group: DSGroup;
@@ -60,9 +77,16 @@ export function PipelineStageBar({
   const autoPilot: DSAutoPilotMode = group.autoPilot === 'milestone_gate' ? 'milestone_gate' : 'full_auto';
   const meta = group.pipelineMeta;
   const pendingGate = Boolean(meta?.pendingMilestone);
+  const waitingIdeaPick =
+    curStage === 'hypothesis_ideation' &&
+    meta?.ideationPhase === 'pitch_ready' &&
+    !meta?.selectedIdeaId &&
+    (group.goalStage === 'ideation' || autoPilot === 'milestone_gate');
+  const goalBadge = goalStageBadgeText(group.goalStage);
   const groupWork = activeWorks.find((w) => w.roomId === group.id);
   const workingBot = groupWork ? botsById[groupWork.botId] : undefined;
-  const isTrackA = meta?.track === 'track_a_code' || Boolean(group.repoPath?.trim());
+
+  const [stoppingGroup, setStoppingGroup] = useState(false);
 
   const setAutoPilot = async (mode: 'full_auto' | 'milestone_gate') => {
     if (switching || mode === autoPilot) return;
@@ -77,20 +101,32 @@ export function PipelineStageBar({
     }
   };
 
+  const handleStopGroup = async () => {
+    if (stoppingGroup) return;
+    setStoppingGroup(true);
+    try {
+      await api.researchbotStopBot('__group__', { chatKind: 'group', chatId: group.id });
+      setToast('已中断当前任务，可在群聊直接发消息调整方向');
+      window.setTimeout(() => setToast(''), 2800);
+      onRefresh();
+    } finally {
+      setStoppingGroup(false);
+    }
+  };
+
   return (
     <div className="dsb-pipeline-wrap">
       <LabBorderBeam
         active={Boolean(groupWork) && !pendingGate}
         size="sm"
-        colorVariant="forest"
         borderRadius={16}
       >
         <div className="dsb-pipeline-bar">
-          <ol className="dsb-pipeline-steps" aria-label="五阶段全自动科研流水线">
+          <ol className="dsb-pipeline-steps" aria-label="六阶段科研流水线">
             {STAGES.map((st, idx) => {
               const isDone = completed || idx < curIdx;
               const isCurrent = !completed && idx === curIdx;
-              const isWaiting = isCurrent && pendingGate;
+              const isWaiting = isCurrent && (pendingGate || waitingIdeaPick);
               return (
                 <li
                   key={st.id}
@@ -123,61 +159,76 @@ export function PipelineStageBar({
             })}
           </ol>
 
-          <div className="dsb-autopilot-seg" role="group" aria-label="科研巡航模式">
-            <button
-              type="button"
-              className={`dsb-autopilot-btn${autoPilot === 'full_auto' ? ' is-on' : ''}`}
-              disabled={switching}
-              onClick={() => void setAutoPilot('full_auto')}
-              title="全自动巡航：五阶段接力自动推进至初稿，零表单打断"
-            >
-              ⚡ 全自动
-            </button>
-            <button
-              type="button"
-              className={`dsb-autopilot-btn${autoPilot === 'milestone_gate' ? ' is-on' : ''}`}
-              disabled={switching}
-              onClick={() => void setAutoPilot('milestone_gate')}
-              title="里程碑伴航：在选题确立后与烧 GPU 实验前弹出确认气泡"
-            >
-              🧭 伴航
-            </button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            {groupWork && (
+              <button
+                type="button"
+                className="dsb-pipe-stop-btn"
+                disabled={stoppingGroup}
+                onClick={() => void handleStopGroup()}
+                title="立即中断当前课题群正在执行的任务"
+              >
+                <span className="dsb-pipe-stop-sq" aria-hidden="true" />
+                <span>{stoppingGroup ? '中断中…' : '中断'}</span>
+              </button>
+            )}
+
+            <div className="dsb-autopilot-seg" role="group" aria-label="科研巡航模式">
+              <button
+                type="button"
+                className={`dsb-autopilot-btn${autoPilot === 'full_auto' ? ' is-on' : ''}`}
+                disabled={switching}
+                onClick={() => void setAutoPilot('full_auto')}
+                title="全自动巡航：五阶段接力自动推进至初稿，零表单打断"
+              >
+                ⚡ 全自动
+              </button>
+              <button
+                type="button"
+                className={`dsb-autopilot-btn${autoPilot === 'milestone_gate' ? ' is-on' : ''}`}
+                disabled={switching}
+                onClick={() => void setAutoPilot('milestone_gate')}
+                title="里程碑伴航：在选题确立后与烧 GPU 实验前弹出确认气泡"
+              >
+                🧭 伴航
+              </button>
+            </div>
           </div>
         </div>
       </LabBorderBeam>
 
-      <div className="dsb-pipeline-sub">
-        <span className={`dsb-track-pill ${isTrackA ? 'is-track-a' : 'is-track-b'}`}>
-          {isTrackA ? '轨道 A · 真实代码实测' : '轨道 B · 预注册协议（严禁假数据）'}
-        </span>
-        {meta?.hardwareSummary && (
-          <span className="dsb-hw-pill" title={`推荐算力档位：${meta.hardwareTier || 'auto'}`}>
-            {meta.hardwareSummary}
-          </span>
-        )}
-        {groupWork && (
-          <span className="dsb-work-pill">
-            #{groupWork.workRef} {workingBot?.name ?? groupWork.botId}
-            {meta?.activeBranch ? ` · ${meta.activeBranch}` : ''}
-          </span>
-        )}
-        {pendingGate && (
-          <span className="dsb-gate-pill">
-            等待确认进入下一步
-          </span>
-        )}
-        {heterogeneousCheck?.sameFamily && (
-          <button
-            type="button"
-            className="dsb-het-warn-pill"
-            onClick={() => onOpenSettings?.('bots', 'critic')}
-            title={heterogeneousCheck.warningMessage}
-          >
-            ⚠ Critic 与 Architect 同源模型，建议异构
-          </button>
-        )}
-        {toast && <span className="dsb-pipe-toast">{toast}</span>}
-      </div>
+      {(groupWork || pendingGate || waitingIdeaPick || meta?.selectedIdeaTitle || (meta?.pivotCount ?? 0) > 0 || goalBadge || toast) && (
+        <div className="dsb-pipeline-sub">
+          {groupWork && (
+            <span className="dsb-work-pill">
+              #{groupWork.workRef} {workingBot?.name ?? groupWork.botId}
+              {meta?.activeBranch ? ` · ${meta.activeBranch}` : ''}
+            </span>
+          )}
+          {goalBadge && <span className="dsb-pipe-meta-pill">{goalBadge}</span>}
+          {meta?.selectedIdeaTitle && (
+            <span className="dsb-pipe-meta-pill is-idea" title={`当前主选创新点：${meta.selectedIdeaTitle}`}>
+              💡 {meta.selectedIdeaTitle}
+            </span>
+          )}
+          {(meta?.pivotCount ?? 0) > 0 && (
+            <span className="dsb-pipe-meta-pill is-pivot" title="原假设实测证伪后触发的备选转向次数">
+              ↺ 转向 ×{meta?.pivotCount}
+            </span>
+          )}
+          {waitingIdeaPick && (
+            <span className="dsb-gate-pill">
+              创新点已查重预审，等你拍板
+            </span>
+          )}
+          {pendingGate && (
+            <span className="dsb-gate-pill">
+              等待确认进入下一步
+            </span>
+          )}
+          {toast && <span className="dsb-pipe-toast">{toast}</span>}
+        </div>
+      )}
     </div>
   );
 }

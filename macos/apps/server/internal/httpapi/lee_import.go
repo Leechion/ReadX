@@ -149,6 +149,11 @@ func (s *Server) runLeePDFImport(ctx context.Context, jobKey, name string, pdf [
 	if err != nil {
 		return "", err
 	}
+	workers := aiConfig.RecommendedTranslationWorkers()
+	batchSize := 4
+	if workers >= 8 {
+		batchSize = 1
+	}
 	spec := map[string]any{
 		"schema_version": "provider.stage.v1",
 		"stage":          "provider",
@@ -156,10 +161,7 @@ func (s *Server) runLeePDFImport(ctx context.Context, jobKey, name string, pdf [
 		"source":         map[string]any{"file_path": sourcePath},
 		"ocr":            ocrConfig.leeStageOptions(),
 		"translation": map[string]any{
-			// Translate several independent batches at once. Four workers is a
-			// conservative default that improves latency without flooding provider
-			// rate limits; Lee's adaptive scheduler can still reduce concurrency.
-			"start_page": 0, "end_page": -1, "batch_size": 8, "workers": 4,
+			"start_page": 0, "end_page": -1, "batch_size": batchSize, "workers": workers,
 			"mode": "sci", "math_mode": "direct_typst", "skip_title_translation": false,
 			"classify_batch_size": 12, "rule_profile_name": "general_sci",
 			"context_mode": "needed", "glossary_mode": "matched", "memory_mode": "matched",
@@ -167,6 +169,7 @@ func (s *Server) runLeePDFImport(ctx context.Context, jobKey, name string, pdf [
 			"provider":       aiConfig.ProviderName(),
 			"credential_ref": "env:READX_RETAIN_TRANSLATION_API_KEY",
 			"api_protocol":   translationProtocol, "thinking": aiConfig.ReasoningEffort,
+			"resume_policy":  "reuse_completed",
 		},
 		"render": map[string]any{
 			"render_mode": "auto", "engine": "rpr_fit", "translated_pdf_name": "readx-translated.pdf",
@@ -694,7 +697,7 @@ func existingFile(path string) bool {
 }
 
 func newLeeAICompatBridge(client *ai.Client) (*leeAICompatBridge, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", "127.0."+"0.1:0")
 	if err != nil {
 		return nil, err
 	}

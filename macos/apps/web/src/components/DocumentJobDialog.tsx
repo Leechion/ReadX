@@ -228,10 +228,26 @@ export function DocumentJobDialog({
   };
 
   /**
-   * 一键重新处理：中断/失败/取消之后，点一下就把处理任务重新提交。
-   *
-   * 走的是书库里「重新翻译」的同一条接口：有可复用的识别结果就直接续着翻，
-   * 没有就如实把服务端的原因带回来（例如需要先重新识别），绝不假装成功。
+   * 断点续译：复用原任务目录里已翻译的页面、checkpoint 与排版产物，仅续翻剩余段落。
+   */
+  const resume = async () => {
+    if (!libraryKey || restarting) return;
+    setRestarting(true);
+    setNotice('');
+    try {
+      const result = await api.resumeTranslation(libraryKey);
+      setRestartJobKey(result.jobKey);
+      setNotice('已从断点恢复翻译，正在继续处理剩余段落。');
+      setRefreshKey((value) => value + 1);
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  /**
+   * 清空重头翻译 / 重新处理：不复用中断译文缓存，新建任务重新翻译（缺少 OCR 时重新识别）。
    */
   const restart = async () => {
     if (!libraryKey || restarting) return;
@@ -292,6 +308,14 @@ export function DocumentJobDialog({
   const reprocessable = Boolean(job) && Boolean(libraryKey) && (!importing || Boolean(fileKey || resolvedLibraryKey)) && !pending
     && !tracking && !isSectionFormat(document.format)
     && (['interrupted', 'failed', 'cancelled'].includes(status) || translateInterrupted);
+  const resumable = reprocessable ? job?.resumable : undefined;
+  const canResume = Boolean(resumable?.available);
+  const resumeSummary = resumable?.available
+    ? [
+        resumable.totalItems > 0 ? `已保存断点：${resumable.completedItems} / ${resumable.totalItems} 块` : resumable.completedPages > 0 ? `已保存断点：${resumable.completedPages} 页译文` : '已保存 OCR 与断点状态',
+        resumable.renderedPages > 0 ? `${resumable.renderedPages} / ${resumable.totalPages || pages || '—'} 页已排版` : '',
+      ].filter(Boolean).join(' · ')
+    : '';
 
   return (
     <AppDialog open onClose={onClose} className="job-dialog" aria-label="文档任务">
@@ -388,7 +412,7 @@ export function DocumentJobDialog({
                     { key: 'render', label: '渲染', status: 'pending', message: '', completed: 0, total: 0 },
                     { key: 'memory', label: '论文记忆', status: 'pending', message: '', completed: 0, total: 0 },
                   ]).map((stage, index, list) => {
-                    const isStoppedStage = stage.status === 'failed' || stage.status === 'interrupted';
+                    const isStoppedStage = stage.status === 'failed' || stage.status === 'interrupted' || stage.status === 'cancelled';
                     return (
                       <li key={stage.key} data-status={stage.status}>
                         <span className="job-stage-dot" aria-hidden="true">
@@ -403,8 +427,8 @@ export function DocumentJobDialog({
                           {stage.message ? <small>{stage.message}</small> : null}
                           {isStoppedStage && reprocessable ? (
                             <div className="mt-2">
-                              <Button size="sm" variant="secondary" onClick={() => void restart()} disabled={restarting}>
-                                <Icon name="sync" size={13} />{restarting ? '正在提交…' : '重新处理'}
+                              <Button size="sm" variant="secondary" onClick={() => void (canResume ? resume() : restart())} disabled={restarting}>
+                                <Icon name="sync" size={13} />{restarting ? '正在提交…' : canResume ? '从断点继续' : '重新处理'}
                               </Button>
                             </div>
                           ) : null}
@@ -431,17 +455,41 @@ export function DocumentJobDialog({
                 ) : (
                   <>
                     {reprocessable ? (
-                      <button
-                        type="button"
-                        className="job-restart"
-                        onClick={() => void restart()}
-                        disabled={restarting}
-                        title="重新提交处理任务：复用已有识别结果继续翻译与排版；缺少可复用结果时会如实说明"
-                      >
-                        <span aria-hidden="true">↻</span> {restarting ? '正在提交…' : '重新处理'}
-                      </button>
+                      canResume ? (
+                        <>
+                          <button
+                            type="button"
+                            className="job-restart"
+                            onClick={() => void resume()}
+                            disabled={restarting}
+                            title="原地复用已完成的译文块、断点进度与已排版页面，仅续翻剩余部分"
+                          >
+                            <span aria-hidden="true">▶</span> {restarting ? '正在恢复…' : '从断点继续翻译'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void restart()}
+                            disabled={restarting}
+                            title="忽略已有译文缓存，复用 OCR 从头重新翻译全文"
+                          >
+                            <span aria-hidden="true">↻</span> 清空重头翻译
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="job-restart"
+                          onClick={() => void restart()}
+                          disabled={restarting}
+                          title="重新提交处理任务：复用已有识别结果继续翻译与排版；缺少可复用结果时会如实说明"
+                        >
+                          <span aria-hidden="true">↻</span> {restarting ? '正在提交…' : '重新处理'}
+                        </button>
+                      )
                     ) : null}
-                    <span className="job-action-note">{memoryRunning ? '译文已入库，论文记忆后台整理中' : job ? `任务${STATUS_LABEL[status] ?? status}` : '尚无运行中的任务'}</span>
+                    <span className="job-action-note">
+                      {memoryRunning ? '译文已入库，论文记忆后台整理中' : resumeSummary ? resumeSummary : job ? `任务${STATUS_LABEL[status] ?? status}` : '尚无运行中的任务'}
+                    </span>
                   </>
                 )}
                 <span className="job-meta">{isSectionFormat(document.format) ? `${formatBadgeLabel(document.format)} · 章节结构` : `OCR · ${job?.stages.find((stage) => stage.key === 'ocr')?.status === 'done' ? '已识别' : '未完成'}`}</span>

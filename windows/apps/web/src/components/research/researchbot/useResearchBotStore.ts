@@ -116,6 +116,36 @@ export function useResearchBotStore() {
 
   const previewKey = (kind: DSChatKind, id: string) => `${kind}:${id}`;
 
+  const reconcileActiveChat = useCallback((snap: DSRosterSnapshot): ActiveChatRef | null => {
+    const cur = activeChatRef.current;
+    let nextChat: ActiveChatRef | null = null;
+    if (cur.kind === 'bot') {
+      const { groupId, botId } = parseScopedBotChatId(cur.id);
+      const botMissing = !snap.bots.some((b) => b.id === botId);
+      const groupMissing = Boolean(groupId) && !snap.groups.some((g) => g.id === groupId);
+      if (botMissing || groupMissing) {
+        const firstGroup = snap.groups.find((g) => !g.hidden);
+        if (firstGroup) {
+          nextChat = { kind: 'group', id: firstGroup.id };
+        } else if (snap.bots[0]) {
+          nextChat = { kind: 'bot', id: snap.bots[0].id };
+        }
+      }
+    } else if (cur.kind === 'group' && !snap.groups.some((g) => g.id === cur.id)) {
+      const firstGroup = snap.groups.find((g) => !g.hidden);
+      if (firstGroup) {
+        nextChat = { kind: 'group', id: firstGroup.id };
+      } else if (snap.bots[0]) {
+        nextChat = { kind: 'bot', id: snap.bots[0].id };
+      }
+    }
+    if (nextChat) {
+      activeChatRef.current = nextChat;
+      setActiveChatState(nextChat);
+    }
+    return nextChat;
+  }, []);
+
   const loadSnapshot = useCallback(async () => {
     try {
       const snap = await api.researchbotState();
@@ -125,32 +155,14 @@ export function useResearchBotStore() {
       }
       setError('');
       setLoading(false);
-      // Ensure active chat still exists
-      const cur = activeChatRef.current;
-      if (cur.kind === 'bot') {
-        const { groupId, botId } = parseScopedBotChatId(cur.id);
-        const botMissing = !snap.bots.some((b) => b.id === botId);
-        const groupMissing = Boolean(groupId) && !snap.groups.some((g) => g.id === groupId);
-        if (botMissing || groupMissing) {
-          const firstGroup = snap.groups.find((g) => !g.hidden);
-          if (firstGroup) {
-            setActiveChatState({ kind: 'group', id: firstGroup.id });
-          } else {
-            const first = snap.bots[0];
-            if (first) setActiveChatState({ kind: 'bot', id: first.id });
-          }
-        }
-      } else if (cur.kind === 'group' && !snap.groups.some((g) => g.id === cur.id)) {
-        const first = snap.bots[0];
-        if (first) setActiveChatState({ kind: 'bot', id: first.id });
-      }
+      reconcileActiveChat(snap);
       return snap;
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载 ReadX Lab 状态失败');
       setLoading(false);
       return null;
     }
-  }, []);
+  }, [reconcileActiveChat]);
 
   const loadMessages = useCallback(async (kind: DSChatKind, id: string, explicitPartId = '') => {
     const partId = resolvePartIdFromSnapshot(snapshotRef.current, kind, id, explicitPartId);
@@ -259,9 +271,18 @@ export function useResearchBotStore() {
               }
               if (ev.type === 'roster' && ev.payload) {
                 const nextSnap = ev.payload as DSRosterSnapshot;
+                snapshotRef.current = nextSnap;
                 setSnapshot(nextSnap);
                 if (nextSnap.previews) {
                   setPreviewsByKey((prev) => ({ ...nextSnap.previews, ...prev }));
+                }
+                const switched = reconcileActiveChat(nextSnap);
+                if (switched) {
+                  void loadMessages(
+                    switched.kind,
+                    switched.id,
+                    resolvePartIdFromSnapshot(nextSnap, switched.kind, switched.id),
+                  );
                 }
                 return;
               }
@@ -544,6 +565,25 @@ export function useResearchBotStore() {
     [loadSnapshot],
   );
 
+  const updateBotPermission = useCallback(
+    async (botId: string, permissionPreset: string) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          bots: prev.bots.map((b) => (b.id === botId ? { ...b, permissionPreset } : b)),
+        };
+      });
+      try {
+        await api.researchbotUpdateBot(botId, { permissionPreset });
+        void loadSnapshot();
+      } catch {
+        void loadSnapshot();
+      }
+    },
+    [loadSnapshot],
+  );
+
   const updateBotStatus = useCallback(
     async (botId: string, nextStatus: 'online' | 'focus' | 'dnd') => {
       setSnapshot((prev) => {
@@ -591,6 +631,7 @@ export function useResearchBotStore() {
     stopBotScoped,
     savePrefs,
     updateBotModel,
+    updateBotPermission,
     updateBotStatus,
   };
 }

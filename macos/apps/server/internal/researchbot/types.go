@@ -2,9 +2,30 @@ package researchbot
 
 import (
 	"context"
+	"strings"
 
 	"cbctv2/server/internal/ai"
 )
+
+// ScopedBotChatID returns a group-isolated member DM chat ID ("<groupID>::<botID>")
+// when groupID is non-empty, or the bare botID for standalone DMs.
+func ScopedBotChatID(groupID, botID string) string {
+	gid := strings.TrimSpace(groupID)
+	bid := strings.TrimSpace(botID)
+	if gid != "" && bid != "" {
+		return gid + "::" + bid
+	}
+	return bid
+}
+
+// ParseScopedBotChatID splits "<groupID>::<botID>" into (groupID, botID).
+// Bare "<botID>" returns ("", botID).
+func ParseScopedBotChatID(chatID string) (string, string) {
+	if idx := strings.Index(chatID, "::"); idx > 0 {
+		return strings.TrimSpace(chatID[:idx]), strings.TrimSpace(chatID[idx+2:])
+	}
+	return "", strings.TrimSpace(chatID)
+}
 
 // ChatKind identifies which surface a message belongs to.
 type ChatKind string
@@ -196,23 +217,86 @@ func (g Group) IsResearchGroup() bool {
 	return researchMembers >= 2
 }
 
+type InnovationCandidate struct {
+	ID                 string             `json:"id"`
+	Title              string             `json:"title"`
+	Axis               string             `json:"axis,omitempty"` // representation | optimization | inference
+	TargetFailure      string             `json:"targetFailure,omitempty"`
+	BrokenAssumption   string             `json:"brokenAssumption,omitempty"`
+	CoreMechanism      string             `json:"coreMechanism"`
+	ComputeFootprint   string             `json:"computeFootprint,omitempty"`
+	MinimalProbe       string             `json:"minimalProbe,omitempty"`
+	CollisionQueries   []string           `json:"collisionQueries,omitempty"`
+	NoveltyStatus      string             `json:"noveltyStatus,omitempty"` // green | yellow | red | unchecked
+	ClosestCompetitors []string           `json:"closestCompetitors,omitempty"`
+	NoveltySummary     string             `json:"noveltySummary,omitempty"`
+	CriticScore        float64            `json:"criticScore,omitempty"`
+	CriticScores       map[string]float64 `json:"criticScores,omitempty"`
+	CriticVerdict      string             `json:"criticVerdict,omitempty"` // primary | fallback | rejected | falsified
+	CriticComment      string             `json:"criticComment,omitempty"`
+	RejectionRisk      string             `json:"rejectionRisk,omitempty"`
+	SupportingCiteKeys []string           `json:"supportingCiteKeys,omitempty"`
+}
+
 type ResearchPipelineMeta struct {
-	TopicTitle           string   `json:"topicTitle,omitempty"`
-	Track                string   `json:"track,omitempty"` // track_a_code | track_b_protocol
-	HardwareTier         string   `json:"hardwareTier,omitempty"`
-	HardwareSummary      string   `json:"hardwareSummary,omitempty"`
-	InferredCommands     bool     `json:"inferredCommands,omitempty"`
-	PendingMilestone     string   `json:"pendingMilestone,omitempty"`
-	PendingMilestoneDesc string   `json:"pendingMilestoneDesc,omitempty"`
-	GroundingPassed      bool     `json:"groundingPassed,omitempty"`
-	GroundingCheckedAt   string   `json:"groundingCheckedAt,omitempty"`
-	GroundingErrors      []string `json:"groundingErrors,omitempty"`
-	VerifiedCitations    int      `json:"verifiedCitations,omitempty"`
-	ManuscriptReady      bool     `json:"manuscriptReady,omitempty"`
-	LatexProjectID       string   `json:"latexProjectId,omitempty"`
-	ActiveBranch         string   `json:"activeBranch,omitempty"`
-	VetoCount            int      `json:"vetoCount,omitempty"`
-	LastStageNote        string   `json:"lastStageNote,omitempty"`
+	TopicTitle           string                `json:"topicTitle,omitempty"`
+	Track                string                `json:"track,omitempty"` // track_a_code | track_b_protocol
+	HardwareTier         string                `json:"hardwareTier,omitempty"`
+	HardwareSummary      string                `json:"hardwareSummary,omitempty"`
+	InferredCommands     bool                  `json:"inferredCommands,omitempty"`
+	PendingMilestone     string                `json:"pendingMilestone,omitempty"`
+	PendingMilestoneDesc string                `json:"pendingMilestoneDesc,omitempty"`
+	GroundingPassed      bool                  `json:"groundingPassed,omitempty"`
+	GroundingCheckedAt   string                `json:"groundingCheckedAt,omitempty"`
+	GroundingErrors      []string              `json:"groundingErrors,omitempty"`
+	VerifiedCitations    int                   `json:"verifiedCitations,omitempty"`
+	ManuscriptReady      bool                  `json:"manuscriptReady,omitempty"`
+	LatexProjectID       string                `json:"latexProjectId,omitempty"`
+	ActiveBranch         string                `json:"activeBranch,omitempty"`
+	VetoCount            int                   `json:"vetoCount,omitempty"`
+	LastStageNote        string                `json:"lastStageNote,omitempty"`
+	SelectedIdeaID       string                `json:"selectedIdeaId,omitempty"`
+	SelectedIdeaTitle    string                `json:"selectedIdeaTitle,omitempty"`
+	TriedIdeaIDs         []string              `json:"triedIdeaIds,omitempty"`
+	CandidateIdeas       []InnovationCandidate `json:"candidateIdeas,omitempty"`
+	IdeationPhase        string                `json:"ideationPhase,omitempty"` // candidates | novelty_check | critic_review | pitch_ready | selected
+	IdeationRound        int                   `json:"ideationRound,omitempty"`
+	PivotCount           int                   `json:"pivotCount,omitempty"`
+	MaxPivots            int                   `json:"maxPivots,omitempty"`
+	ProbeCmd             string                `json:"probeCmd,omitempty"`
+	ProbePassed          bool                  `json:"probePassed,omitempty"`
+	LastRunKind          string                `json:"lastRunKind,omitempty"` // probe | full
+	SeedIdeaID           string                `json:"seedIdeaId,omitempty"`
+	SeedIdeaContext      string                `json:"seedIdeaContext,omitempty"`
+	ExecutionPlan        *ExecutionPlan        `json:"executionPlan,omitempty"`
+}
+
+type ExecutionPlanStep struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"` // pending | in_progress | completed | error
+	Detail string `json:"detail,omitempty"`
+}
+
+type ExecutionPlan struct {
+	PlanID     string              `json:"planId"`
+	WorkID     string              `json:"workId,omitempty"`
+	Title      string              `json:"title,omitempty"`
+	SourcePath string              `json:"sourcePath,omitempty"`
+	UpdatedBy  string              `json:"updatedBy,omitempty"`
+	UpdatedAt  string              `json:"updatedAt,omitempty"`
+	Steps      []ExecutionPlanStep `json:"steps"`
+}
+
+type ExperimentSpecSummary struct {
+	Path        string   `json:"path"`
+	Title       string   `json:"title"`
+	Positioning string   `json:"positioning,omitempty"`
+	Hypothesis  string   `json:"hypothesis,omitempty"`
+	Sections    []string `json:"sections,omitempty"`
+	StepPreview []string `json:"stepPreview,omitempty"`
+	CharCount   int      `json:"charCount"`
+	UpdatedAt   string   `json:"updatedAt"`
 }
 
 type ExperimentRun struct {
@@ -349,7 +433,7 @@ type WidgetChartPoint struct {
 
 type WidgetCard struct {
 	ID          string             `json:"id"`
-	Kind        string             `json:"kind"` // ask_user | secret | deepview | confirm
+	Kind        string             `json:"kind"` // ask_user | secret | deepview | confirm | approval | execution_plan | experiment_spec
 	Title       string             `json:"title,omitempty"`
 	Prompt      string             `json:"prompt,omitempty"`
 	ViewType    string             `json:"viewType,omitempty"` // bar | line | donut | table | metrics | steps | form
@@ -621,10 +705,12 @@ type TeamPrefs struct {
 	MemorySizeGroup    int             `json:"memorySizeGroup"`
 	MemorySizeBot      int             `json:"memorySizeBot"`
 	BackgroundAfterSec     int             `json:"backgroundAfterSec"`
-	SkillsAssignedInit     bool            `json:"skillsAssignedInit,omitempty"`
-	ResearchTeamV7Upgraded bool            `json:"researchTeamV7Upgraded,omitempty"`
-	DisabledSkillIDs       []string        `json:"disabledSkillIds,omitempty"`
-	PinnedSkillIDs     []string        `json:"pinnedSkillIds,omitempty"`
+	SkillsAssignedInit       bool                `json:"skillsAssignedInit,omitempty"`
+	ResearchTeamV7Upgraded   bool                `json:"researchTeamV7Upgraded,omitempty"`
+	DefaultPermFullUpgraded  bool                `json:"defaultPermFullUpgraded,omitempty"`
+	DisabledSkillIDs       []string            `json:"disabledSkillIds,omitempty"`
+	PinnedSkillIDs         []string            `json:"pinnedSkillIds,omitempty"`
+	SelectedModelsByProvider map[string][]string `json:"selectedModelsByProvider,omitempty"`
 }
 
 type BotRuntimeActivity struct {
@@ -765,6 +851,23 @@ type SSEEvent struct {
 	Timestamp  string `json:"timestamp"`
 }
 
+type ResearchIdeaEvidenceInput struct {
+	PaperKey   string `json:"paperKey,omitempty"`
+	PaperTitle string `json:"paperTitle,omitempty"`
+	Origin     string `json:"origin,omitempty"`
+	Excerpt    string `json:"excerpt"`
+}
+
+type ResearchIdeaSaveInput struct {
+	Question    string                      `json:"question"`
+	Observation string                      `json:"observation"`
+	Hypothesis  string                      `json:"hypothesis"`
+	Method      string                      `json:"method"`
+	Experiment  string                      `json:"experiment"`
+	Status      string                      `json:"status,omitempty"`
+	Evidence    []ResearchIdeaEvidenceInput `json:"evidence,omitempty"`
+}
+
 // ExternalHooks connects ResearchBot Engine to ReadX's server capabilities.
 type ExternalHooks struct {
 	ResolveDefaultAI   func() (providerName, baseURL, model, apiKey, effort string, ready bool)
@@ -772,4 +875,6 @@ type ExternalHooks struct {
 	ResolveAIClient    func(kind, baseURL, model, apiKey, effort string) (ai.Config, error)
 	SearchPapers       func(ctx context.Context, query string, limit int) []map[string]any
 	ReadPaper          func(ctx context.Context, key string, page int, query string) (string, error)
+	SaveResearchIdea   func(ctx context.Context, input ResearchIdeaSaveInput) (map[string]any, error)
+	ListResearchIdeas  func(ctx context.Context) ([]map[string]any, error)
 }

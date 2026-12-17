@@ -73,58 +73,68 @@ def translate_book_with_global_continuations(
         page_indices=page_indices,
         math_mode=(policy_config.math_mode if policy_config is not None else "direct_typst"),
     )
-    if checkpoint is not None:
-        checkpoint.update("preparing", page_payloads, translation_paths)
-    run_initial_continuation_pass(
-        page_payloads=page_payloads,
-        translation_paths=translation_paths,
-    )
-    # The initial continuation pass rewrites every page with deterministic
-    # layout/continuation metadata. Commit that state before any provider call
-    # so an upstream failure cannot leave all working pages ahead of the last
-    # durable checkpoint.
-    if checkpoint is not None:
-        refresh_translation_units_by_page(page_payloads)
-        save_pages(page_payloads, translation_paths)
-        checkpoint.update("preparing", page_payloads, translation_paths)
-    if policy_config is None or policy_config.enable_candidate_continuation_review:
-        run_continuation_review(
+    resumed_phase = str(getattr(checkpoint, "resumed_phase", "") or "") if checkpoint is not None else ""
+    skip_prep_and_policy = resumed_phase in {"policy_ready", "translating", "repairing", "validating"} and bool(page_payloads)
+    if skip_prep_and_policy:
+        print(
+            f"book: resuming from checkpoint phase={resumed_phase}; skipping completed continuation/policy stages",
+            flush=True,
+        )
+        checkpoint.update("policy_ready", page_payloads, translation_paths)
+    else:
+        if checkpoint is not None:
+            checkpoint.update("preparing", page_payloads, translation_paths)
+        run_initial_continuation_pass(
             page_payloads=page_payloads,
             translation_paths=translation_paths,
+        )
+        # The initial continuation pass rewrites every page with deterministic
+        # layout/continuation metadata. Commit that state before any provider call
+        # so an upstream failure cannot leave all working pages ahead of the last
+        # durable checkpoint.
+        if checkpoint is not None:
+            refresh_translation_units_by_page(page_payloads)
+            save_pages(page_payloads, translation_paths)
+            checkpoint.update("preparing", page_payloads, translation_paths)
+        if policy_config is None or policy_config.enable_candidate_continuation_review:
+            run_continuation_review(
+                page_payloads=page_payloads,
+                translation_paths=translation_paths,
+                api_key=api_key,
+                model=model,
+                base_url=base_url,
+                workers=workers,
+                run_diagnostics=run_diagnostics,
+            )
+            if checkpoint is not None:
+                save_pages(page_payloads, translation_paths)
+                checkpoint.update("preparing", page_payloads, translation_paths)
+
+        run_page_policy_stage(
+            page_payloads=page_payloads,
+            mode=mode,
+            classify_batch_size=max(1, classify_batch_size),
+            workers=max(1, workers),
             api_key=api_key,
             model=model,
             base_url=base_url,
-            workers=workers,
+            skip_title_translation=skip_title_translation,
+            sci_cutoff_page_idx=sci_cutoff_page_idx,
+            sci_cutoff_block_idx=sci_cutoff_block_idx,
+            policy_config=policy_config,
             run_diagnostics=run_diagnostics,
         )
+        finalize_orchestration_metadata_by_page(page_payloads)
+        context_window_updates = annotate_translation_context_windows(
+            page_payloads,
+            mode=str(getattr(translation_context, "context_mode", "needed") if translation_context is not None else "needed"),
+        )
+        if context_window_updates:
+            print(f"book: translation context windows updated={context_window_updates}", flush=True)
+        save_pages(page_payloads, translation_paths)
         if checkpoint is not None:
-            save_pages(page_payloads, translation_paths)
-            checkpoint.update("preparing", page_payloads, translation_paths)
+            checkpoint.update("policy_ready", page_payloads, translation_paths)
 
-    run_page_policy_stage(
-        page_payloads=page_payloads,
-        mode=mode,
-        classify_batch_size=max(1, classify_batch_size),
-        workers=max(1, workers),
-        api_key=api_key,
-        model=model,
-        base_url=base_url,
-        skip_title_translation=skip_title_translation,
-        sci_cutoff_page_idx=sci_cutoff_page_idx,
-        sci_cutoff_block_idx=sci_cutoff_block_idx,
-        policy_config=policy_config,
-        run_diagnostics=run_diagnostics,
-    )
-    finalize_orchestration_metadata_by_page(page_payloads)
-    context_window_updates = annotate_translation_context_windows(
-        page_payloads,
-        mode=str(getattr(translation_context, "context_mode", "needed") if translation_context is not None else "needed"),
-    )
-    if context_window_updates:
-        print(f"book: translation context windows updated={context_window_updates}", flush=True)
-    save_pages(page_payloads, translation_paths)
-    if checkpoint is not None:
-        checkpoint.update("policy_ready", page_payloads, translation_paths)
     run_translation_batch_stage(
         page_payloads=page_payloads,
         translation_paths=translation_paths,
@@ -138,11 +148,12 @@ def translate_book_with_global_continuations(
         translation_context=translation_context,
         run_diagnostics=run_diagnostics,
         flush_callback=(
-            lambda _pages, changed_item_ids_by_page: checkpoint.update(
+            lambda flushed_pages, changed_item_ids_by_page: checkpoint.update(
                 "translating",
                 page_payloads,
                 translation_paths,
                 changed_item_ids_by_page,
+                dirty_pages=flushed_pages,
             )
             if checkpoint is not None
             else None

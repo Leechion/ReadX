@@ -160,23 +160,26 @@ def should_trust_env_proxy() -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+_SHARED_SESSION_LOCK = threading.Lock()
+_SHARED_SESSIONS: dict[str, requests.Session] = {}
+
+
 def build_session() -> requests.Session:
     session = requests.Session()
     session.trust_env = should_trust_env_proxy()
     if not session.trust_env:
         session.proxies.clear()
     diagnostics = get_active_translation_run_diagnostics()
-    pool_size = 10
+    pool_cap = env_int(HTTP_POOL_MAX_ENV, 1000, minimum=32)
+    pool_size = 64
     if diagnostics is not None:
-        pool_cap = env_int(HTTP_POOL_MAX_ENV, 1000, minimum=32)
-        per_thread_cap = env_int(HTTP_POOL_PER_THREAD_ENV, 2, minimum=1)
-        adaptive_limit = diagnostics.build_summary().get("adaptive_concurrency", {}).get("initial_limit", 1)
-        pool_size = min(pool_cap, max(1, min(int(adaptive_limit or 1), per_thread_cap)))
+        workers = max(1, int(getattr(diagnostics, "configured_workers", 16) or 16))
+        pool_size = min(pool_cap, max(64, workers * 2))
         diagnostics.set_http_pool_settings(pool_size=pool_size, pool_cap=pool_cap)
     adapter = HTTPAdapter(
-        pool_connections=pool_size,
+        pool_connections=min(pool_size, 64),
         pool_maxsize=pool_size,
-        pool_block=True,
+        pool_block=False,
         max_retries=Retry(
             total=0,
             connect=0,
@@ -197,21 +200,22 @@ def request_session_key() -> str:
 
 def get_session() -> requests.Session:
     session_key = request_session_key()
-    session = getattr(_THREAD_LOCAL, session_key, None)
-    if session is None:
-        session = build_session()
-        setattr(_THREAD_LOCAL, session_key, session)
-    return session
+    with _SHARED_SESSION_LOCK:
+        session = _SHARED_SESSIONS.get(session_key)
+        if session is None:
+            session = build_session()
+            _SHARED_SESSIONS[session_key] = session
+        return session
 
 
 def drop_session(session_key: str) -> None:
-    session = getattr(_THREAD_LOCAL, session_key, None)
+    with _SHARED_SESSION_LOCK:
+        session = _SHARED_SESSIONS.pop(session_key, None)
     if session is not None:
         try:
             session.close()
         except Exception:
             pass
-        setattr(_THREAD_LOCAL, session_key, None)
 
 
 def is_transport_error(exc: Exception) -> bool:

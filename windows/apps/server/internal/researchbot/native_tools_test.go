@@ -176,7 +176,7 @@ func TestLinearResearchChainWithWriterCriticLoop(t *testing.T) {
 
 	var mu sync.Mutex
 	var order []string
-	var criticRound int
+	var chiefTurn, scoutTurn, archTurn, criticDraftRound int
 	doneCh := make(chan struct{})
 	var closeOnce sync.Once
 
@@ -184,42 +184,66 @@ func TestLinearResearchChainWithWriterCriticLoop(t *testing.T) {
 		role := canonicalResearchRole(bot)
 		mu.Lock()
 		order = append(order, role)
-		stepCount := len(order)
-		curCriticRound := criticRound
-		if role == "critic" {
-			criticRound++
+		var cTurn, sTurn, aTurn, crDraft int
+		switch role {
+		case "chief":
+			chiefTurn++
+			cTurn = chiefTurn
+		case "scout":
+			scoutTurn++
+			sTurn = scoutTurn
+		case "architect":
+			archTurn++
+			aTurn = archTurn
+		case "critic":
+			if len(order) > 7 {
+				criticDraftRound++
+				crDraft = criticDraftRound
+			}
 		}
 		mu.Unlock()
 
 		switch role {
 		case "chief":
-			if stepCount == 1 {
-				return "已分析低剂量 CBCT 课题，@Scout 请开展文献调研。", "mock", "mock", nil
+			switch cTurn {
+			case 1:
+				return "先把低剂量 CBCT 稀疏视角重建的核心痛点理一下，@Scout 帮我把近两年代表作的局限性扒出来。", "mock", "mock", nil
+			case 2:
+				return "Scout 挖到的伪影瓶颈很清晰，@Architect 沿三个正交维度出几个不缝合的候选创新点。", "mock", "mock", nil
+			case 3:
+				return "查重和审稿预审都过了，全自动模式先按主推方案 1 往下走。", "mock", "mock", nil
+			default:
+				closeOnce.Do(func() { close(doneCh) })
+				return "收官总结：痛点梳理、查重筛选、预注册方案和初稿审稿都走完了，正式交付。", "mock", "mock", nil
 			}
-			if stepCount == 3 {
-				return "收到 Scout 文献综述，@Architect 请设计实验方案。", "mock", "mock", nil
-			}
-			closeOnce.Do(func() { close(doneCh) })
-			return "大主管最终总结：文献、方案、实验与评审全部完成，正式交付。", "mock", "mock", nil
 		case "scout":
-			return "文献调研完成，已写入 survey/literature_review.md，回传 @Chief。", "mock", "mock", nil
-		case "architect":
-			return "实验方案已落盘 plan/experiment_plan.md，交给 @Engineer 实现。", "mock", "mock", nil
-		case "engineer":
-			return "代码实现与实验结果已整理写入 results/experiment_results.md，交给 @Writer。", "mock", "mock", nil
-		case "writer":
-			return "论文初稿/修订稿已写入 manuscript/manuscript.md，提交 @Critic 评审。", "mock", "mock", nil
-		case "critic":
-			if curCriticRound == 0 {
-				return "[REVISE] 请 @Writer 补充消融分析与局限性讨论。", "mock", "mock", nil
+			if sTurn == 1 {
+				return "近两年代表作的失效边界写进 survey/literature_review.md 了，@Chief 你看下。", "mock", "mock", nil
 			}
-			return "[APPROVE] 修订后逻辑严谨、指标一致，评审通过，交 @Chief 做最终总结。", "mock", "mock", nil
+			return "3 个候选点我都去 arXiv 和 GitHub 反查了一遍，方案 1 绿灯、方案 2 黄灯、方案 3 撞车红灯，详情写进 survey/novelty_check.md，交 @Critic 把关。", "mock", "mock", nil
+		case "architect":
+			if aTurn == 1 {
+				return "出了 3 个正交候选点写进 plan/innovation_candidates.md，交给 @Scout 查重。", "mock", "mock", nil
+			}
+			return "围绕选定方案写好了探针和消融计划 plan/experiment_plan.md，交给 @Engineer。", "mock", "mock", nil
+		case "engineer":
+			return "当前未绑代码仓，已把预注册原型和环境现状如实写进 results/experiment_results.md，交给 @Writer。", "mock", "mock", nil
+		case "writer":
+			return "初稿/修订稿写好放在 manuscript/manuscript.md 了，交 @Critic 审一下。", "mock", "mock", nil
+		case "critic":
+			if crDraft == 0 {
+				return "方案 1 最扎实且不缝合，建议主推，方案 2 留作备选。\n[IDEA_READY]", "mock", "mock", nil
+			}
+			if crDraft == 1 {
+				return "消融分析和局限性还不够透，补一下再给我看。\n[REVISE]", "mock", "mock", nil
+			}
+			return "改完后逻辑和证据都站得住了，可以收官交付。\n[APPROVE]", "mock", "mock", nil
 		default:
 			return "ok", "mock", "mock", nil
 		}
 	}
 
-	if err := eng.DispatchGroupMessage(ctx, grp.ID, "请启动低剂量 CBCT 稀疏视角重建研究", "用户"); err != nil {
+	if err := eng.DispatchGroupMessage(ctx, grp.ID, "请帮我完成低剂量 CBCT 稀疏视角重建研究并写出论文初稿", "用户"); err != nil {
 		t.Fatalf("DispatchGroupMessage: %v", err)
 	}
 
@@ -233,7 +257,11 @@ func TestLinearResearchChainWithWriterCriticLoop(t *testing.T) {
 		t.Fatalf("timed out waiting for full chain completion; sequence so far=%v", got)
 	}
 
-	want := []string{"chief", "scout", "chief", "architect", "engineer", "writer", "critic", "writer", "critic", "chief"}
+	want := []string{
+		"chief", "scout", "chief",
+		"architect", "scout", "critic", "chief",
+		"architect", "engineer", "writer", "critic", "writer", "critic", "chief",
+	}
 	mu.Lock()
 	got := append([]string(nil), order...)
 	mu.Unlock()

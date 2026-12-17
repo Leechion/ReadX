@@ -149,7 +149,7 @@ export function SplitReaderPane({
             max={pageCount || 1}
             disabled={!pageCount}
             aria-label="对照论文页码"
-            className="w-12 px-1.5 py-0.5 text-center rounded border border-line bg-surface text-ink tabular-nums"
+            className="rx-field-control !h-6 !w-12 !rounded-lg !px-1.5 !py-0 text-center text-xs tabular-nums"
             value={pageDraft}
             onChange={(e) => setPageDraft(e.target.value)}
             onBlur={() => {

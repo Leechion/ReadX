@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"cbctv2/server/internal/legacy"
+	"cbctv2/server/internal/ocr"
 )
 
 type retranslationBackup struct {
@@ -35,8 +37,20 @@ type retranslationCacheEntry struct {
 // 不能像原先那样让用户「重新导入」：重新导入会丢掉这篇论文的批注、精读笔记与阅读进度，
 // 而用户要的只是重新翻译。
 //
+// 若请求体显式传入 {"mode":"resume"}，则转交给 handleResumeTranslation 进行原地断点续译。
 // 两条路径共用同一套任务机制，响应里的 ocr 字段如实说明走了哪条（reused / rerun）。
 func (s *Server) handleRetranslate(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil && r.Body != http.NoBody {
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if raw, err := io.ReadAll(io.LimitReader(r.Body, 4096)); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			if json.Unmarshal(raw, &body) == nil && strings.EqualFold(strings.TrimSpace(body.Mode), "resume") {
+				s.handleResumeTranslation(w, r)
+				return
+			}
+		}
+	}
 	key, ok := pathKey(w, r)
 	if !ok {
 		return
@@ -171,22 +185,133 @@ func (s *Server) handleRetranslate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"jobKey": jobKey, "status": "running", "ocr": "rerun"})
 }
 
+// handleResumeTranslation 原地从断点继续翻译：复用原 jobKey 目录中的 OCR、
+// 已翻译页面、checkpoint、术语/风格缓存、已排版单页 PDF 以及 SQLite 译文缓存，
+// 仅翻译剩余未完成块并补齐剩余页面排版。
+func (s *Server) handleResumeTranslation(w http.ResponseWriter, r *http.Request) {
+	key, ok := pathKey(w, r)
+	if !ok {
+		return
+	}
+	doc, err := s.loadDocument(r.Context(), key)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "书库中没有这篇论文")
+		} else {
+			writeError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	if doc.Format != "pdf" || !doc.HasPDF {
+		writeError(w, http.StatusConflict, "只有已入库的 PDF 可以继续翻译")
+		return
+	}
+	if prior, found := s.loadImportJobForDocument(r.Context(), key); found && prior.Status == "running" {
+		writeError(w, http.StatusConflict, "这篇论文已有处理任务正在运行")
+		return
+	}
+	priorJobKey, normalized := s.resumableJobKey(r.Context(), key)
+	if priorJobKey == "" || len(normalized) == 0 {
+		writeError(w, http.StatusConflict, "没有找到可继续的翻译断点或 OCR 产物，请点击重新处理")
+		return
+	}
+	paths := legacy.NewPaths(s.cfg.DataRoot)
+	jobRoot := filepath.Join(paths.DataDir(), "retain", "jobs", priorJobKey)
+	for _, dir := range []string{
+		filepath.Join(jobRoot, "source"),
+		filepath.Join(jobRoot, "translated"),
+		filepath.Join(jobRoot, "rendered", "pages"),
+		filepath.Join(jobRoot, "rendered", "typst"),
+		filepath.Join(jobRoot, "artifacts"),
+		filepath.Join(jobRoot, "logs"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			writeError(w, http.StatusInternalServerError, "准备续译任务目录失败: "+err.Error())
+			return
+		}
+	}
+	_ = os.Remove(filepath.Join(jobRoot, ".cancel-requested"))
+	sourceName := "source.pdf"
+	if base := filepath.Base(doc.Title + ".pdf"); base != ".pdf" && strings.EqualFold(filepath.Ext(base), ".pdf") {
+		sourceName = base
+	}
+	sourcePath := filepath.Join(jobRoot, "source", sourceName)
+	if !existingFile(sourcePath) && !existingFile(filepath.Join(jobRoot, "source", "source.pdf")) {
+		pdfPath, found := paths.PDFFile(key)
+		if !found {
+			writeError(w, http.StatusConflict, "书库里找不到这篇论文的 PDF 文件，无法继续翻译")
+			return
+		}
+		pdf, readErr := os.ReadFile(pdfPath)
+		if readErr != nil {
+			writeError(w, http.StatusInternalServerError, "读取书库 PDF 失败: "+readErr.Error())
+			return
+		}
+		if err := os.WriteFile(sourcePath, pdf, 0o600); err != nil {
+			writeError(w, http.StatusInternalServerError, "恢复续译输入 PDF 失败: "+err.Error())
+			return
+		}
+	}
+	var pages []ocr.Page
+	if layout, available, err := s.loadLayout(r.Context(), key); err == nil && available && len(layout.Pages) > 0 {
+		pages = layoutOCRPages(layout)
+	} else {
+		projected, projErr := ocr.ProjectNormalizedDocument(normalized)
+		if projErr != nil || len(projected) == 0 {
+			writeError(w, http.StatusInternalServerError, "读取已有 OCR 段落结构失败")
+			return
+		}
+		pages = projected
+	}
+	jobCtx, cancel := s.processingBackground(r.Context(), 24*time.Hour)
+	if s.beginImportJob(priorJobKey, doc.Title+"（断点续译）", len(pages), cancel) == nil {
+		cancel()
+		writeError(w, http.StatusConflict, "这篇论文已有处理任务正在运行")
+		return
+	}
+	s.jobStage(priorJobKey, "memory", "skipped", "复用书库中已有论文记忆", -1, -1)
+	s.jobStage(priorJobKey, "ocr", "done", "复用已有 Lee OCR 与断点进度", len(pages), len(pages))
+	s.jobStage(priorJobKey, "translate", "running", "正在从上次断点继续翻译剩余段落", 0, countLeeTranslationUnits(pages))
+	s.linkImportJobDocument(priorJobKey, key)
+	go func() {
+		defer cancel()
+		s.runLeeTranslationWithPolicy(jobCtx, priorJobKey, key, sourceName, pages, false, "reuse_completed")
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"jobKey":  priorJobKey,
+		"status":  "running",
+		"ocr":     "reused",
+		"resumed": true,
+	})
+}
+
+func (s *Server) resumableJobKey(ctx context.Context, key string) (string, []byte) {
+	candidates := []string{}
+	if prior, found := s.loadImportJobForDocument(ctx, key); found && prior.Key != "" {
+		candidates = append(candidates, prior.Key)
+	}
+	if key != "" {
+		candidates = append(candidates, key)
+	}
+	seen := map[string]bool{}
+	dataDir := legacy.NewPaths(s.cfg.DataRoot).DataDir()
+	for _, candidate := range candidates {
+		if seen[candidate] || candidate == "" || filepath.Base(candidate) != candidate {
+			continue
+		}
+		seen[candidate] = true
+		body, err := os.ReadFile(filepath.Join(dataDir, "retain", "jobs", candidate, "ocr", "normalized", "document.v1.json"))
+		if err == nil && len(body) > 0 {
+			return candidate, body
+		}
+	}
+	return "", nil
+}
+
 // reusableOCRDocument 找出这篇论文上一次识别留下的 document.v1.json。
 // 返回空表示没有可复用的识别产物，调用方据此转为重新识别。
 func (s *Server) reusableOCRDocument(ctx context.Context, key string) []byte {
-	priorJobKey := key
-	if prior, found := s.loadImportJobForDocument(ctx, key); found && prior.Key != "" {
-		priorJobKey = prior.Key
-	}
-	// 任务编号会直接拼进路径：拒绝任何带分隔符的值，避免越出 retain/jobs。
-	if priorJobKey == "" || filepath.Base(priorJobKey) != priorJobKey {
-		return nil
-	}
-	body, err := os.ReadFile(filepath.Join(
-		legacy.NewPaths(s.cfg.DataRoot).DataDir(), "retain", "jobs", priorJobKey, "ocr", "normalized", "document.v1.json"))
-	if err != nil {
-		return nil
-	}
+	_, body := s.resumableJobKey(ctx, key)
 	return body
 }
 

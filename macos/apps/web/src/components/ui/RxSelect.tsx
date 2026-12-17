@@ -151,9 +151,11 @@ export function RxSelect({
       setPillRect(null);
       return;
     }
+    const listRect = listEl.getBoundingClientRect();
+    const optRect = optEl.getBoundingClientRect();
     setPillRect({
-      top: optEl.offsetTop,
-      height: optEl.offsetHeight,
+      top: optRect.top - listRect.top,
+      height: optRect.height,
     });
   }, [open, activeIndex, present, options.length]);
 

@@ -64,10 +64,13 @@ class TranslationCheckpointSession:
         output_dir: Path,
         identity: dict[str, Any],
         attempt_id: str,
+        resume_policy: str = "strict",
     ) -> None:
         self.output_dir = Path(output_dir)
         self.identity = identity
         self.attempt_id = attempt_id
+        self.resume_policy = str(resume_policy or "strict").strip().lower()
+        self.resumed_phase: str = ""
         self.store = CheckpointStore(translation_checkpoint_path(self.output_dir))
         self._owns_store = True
         self.payload: dict[str, Any] | None = None
@@ -110,12 +113,14 @@ class TranslationCheckpointSession:
         plan: TranslationExecutionPlan,
         *,
         store: CheckpointStore | None = None,
+        resume_policy: str = "strict",
     ) -> "TranslationCheckpointSession":
         output_dir = Path(request.output_dir)
         session = cls(
             output_dir=output_dir,
             identity=build_translation_identity(request, plan),
             attempt_id=output_dir.parent.name or output_dir.name,
+            resume_policy=resume_policy,
         )
         if store is None:
             session.store.acquire()
@@ -130,6 +135,20 @@ class TranslationCheckpointSession:
             raise
         return session
 
+    def _can_reuse_completed(self, previous: dict[str, Any]) -> bool:
+        if self.resume_policy != "reuse_completed":
+            return False
+        if (
+            previous.get("normalized_document_sha256")
+            != self.identity.get("normalized_document_sha256")
+        ):
+            return False
+        prev_resume_fp = str(previous.get("document_resume_fingerprint", "") or "")
+        curr_resume_fp = str(self.identity.get("document_resume_fingerprint", "") or "")
+        if prev_resume_fp and curr_resume_fp and prev_resume_fp != curr_resume_fp:
+            return False
+        return True
+
     def _initialize(self) -> None:
         loaded = self.store.load()
         previous = (
@@ -140,11 +159,18 @@ class TranslationCheckpointSession:
         if previous is not None:
             self.store.restore_committed_pages(previous)
         if previous is not None and previous.get("fingerprint") != self.identity["fingerprint"]:
-            previous_attempt = str(previous.get("attempt_id", "") or "")
-            if previous_attempt and previous_attempt != self.attempt_id:
-                raise ResumeCandidateFingerprintMismatch(previous_attempt)
-            raise CurrentAttemptFingerprintMismatch(self.attempt_id)
+            if self._can_reuse_completed(previous):
+                print(
+                    "book: checkpoint parameters changed; preserving completed translations (resume_policy=reuse_completed)",
+                    flush=True,
+                )
+            else:
+                previous_attempt = str(previous.get("attempt_id", "") or "")
+                if previous_attempt and previous_attempt != self.attempt_id:
+                    raise ResumeCandidateFingerprintMismatch(previous_attempt)
+                raise CurrentAttemptFingerprintMismatch(self.attempt_id)
         if previous is not None:
+            self.resumed_phase = str(previous.get("phase", "") or "")
             self._replay_durable_checkpoint(previous)
         self.payload = new_checkpoint(
             identity=self.identity,
@@ -162,6 +188,7 @@ class TranslationCheckpointSession:
         changed_item_ids_by_page: dict[int, set[str]] | None = None,
         *,
         detect_item_changes: bool = False,
+        dirty_pages: set[int] | None = None,
     ) -> None:
         if self.payload is None:
             raise RuntimeError("Translation checkpoint session is not initialized")
@@ -174,6 +201,8 @@ class TranslationCheckpointSession:
             output_dir=self.output_dir,
             page_payloads=page_payloads,
             translation_paths=translation_paths,
+            previous_pages=previous_pages,
+            dirty_pages=dirty_pages,
         )
         committed_changes = self._measure(
             "change_validation", self._reconcile_changes,
@@ -197,7 +226,7 @@ class TranslationCheckpointSession:
             pages=pages,
             progress=progress,
         )
-        self._persist(committed_pages=committed_pages)
+        self._persist(committed_pages=committed_pages, dirty_pages=dirty_pages)
 
     def _reconcile_changes(self, previous_pages, pages, changed_item_ids_by_page, detect_item_changes):
         derived_changes = diff_changed_item_ids_by_page(previous_pages, pages)
@@ -292,7 +321,12 @@ class TranslationCheckpointSession:
         return reconciled
 
     @_timed("persist")
-    def _persist(self, *, committed_pages: list[dict[str, Any]]) -> None:
+    def _persist(
+        self,
+        *,
+        committed_pages: list[dict[str, Any]],
+        dirty_pages: set[int] | None = None,
+    ) -> None:
         if self.payload is None:
             raise RuntimeError("Translation checkpoint session is not initialized")
         self.payload["generation"] = int(self.payload.get("generation", 0) or 0) + 1
@@ -303,11 +337,21 @@ class TranslationCheckpointSession:
             producer_generation=int(self.payload["generation"]),
         )
         self.payload["committed_pages_event"] = event_payload
-        self._measure("snapshot", self.store.snapshot_pages, self.payload)
+        self._measure("snapshot", self.store.snapshot_pages, self.payload, dirty_pages=dirty_pages)
         self._measure("save", self.store.save, self.payload)
         if self.on_pages_committed is not None:
             self._measure("observer", self.on_pages_committed, committed_pages)
-        self._measure("prune", self.store.prune_snapshots, int(self.payload["generation"]))
+        active_snapshots = {
+            str(page.get("snapshot_path", "") or "")
+            for page in self.payload.get("pages", [])
+            if isinstance(page, dict) and page.get("snapshot_path")
+        }
+        self._measure(
+            "prune",
+            self.store.prune_snapshots,
+            int(self.payload["generation"]),
+            active_snapshot_paths=active_snapshots,
+        )
         self._measure("event", self._emit_pipeline_checkpoint, event_payload)
 
     @staticmethod

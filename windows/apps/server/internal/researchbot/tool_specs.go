@@ -71,7 +71,7 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 				"modelRef":         strProp("Model reference (<providerId>/<modelId>)"),
 				"effort":           strProp("Reasoning effort: low|medium|high"),
 				"presenceStatus":   strProp("Presence status: online|focus|dnd"),
-				"permissionPreset": strProp("Workspace permission: readonly|workspace|standard|full"),
+				"permissionPreset": strProp("Permission preset: ask|auto|full"),
 				"workDir":          strProp("Primary workspace directory"),
 				"extraDirs":        strArrayProp("Additional readable directories"),
 			}),
@@ -409,6 +409,27 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 		})
 	}
 
+	if !inResearch || role == "engineer" || role == "chief" || bot.IsMain {
+		specs = append(specs, ai.ToolSpec{
+			Name:        "update_experiment_plan",
+			Description: "Create or update the live step-by-step Experiment Plan checklist (rendered inline in chat with live spinner/pending/completed indicators). Call once before coding with Step 1 in_progress and remaining steps pending, then call again after each step completes to mark it completed and advance the next step to in_progress.",
+			Parameters: objSchema(map[string]any{
+				"title":      strProp("Optional plan title, e.g. PhysAgent-SSD 实验执行计划"),
+				"sourcePath": strProp("Optional source specification path, defaults to plan/experiment_plan.md"),
+				"steps": map[string]any{
+					"type":        "array",
+					"description": "Ordered list of 3-8 concrete implementation & verification steps",
+					"items": objSchema(map[string]any{
+						"id":     strProp("Stable step id, e.g. step-1"),
+						"title":  strProp("Concise actionable step label shown in the checklist"),
+						"status": strProp("pending|in_progress|completed|error"),
+						"detail": strProp("Optional brief note or error reason"),
+					}, "title", "status"),
+				},
+			}, "steps"),
+		})
+	}
+
 	if inResearch {
 		if role == "engineer" && hasRepo {
 			specs = append(specs, ai.ToolSpec{
@@ -443,21 +464,24 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 			specs = append(specs,
 				ai.ToolSpec{
 					Name:        "configure_research_pipeline",
-					Description: "Configure or update research pipeline fields for this group.",
+					Description: "Configure or update research pipeline fields for this group (including goalStage, probeCmd, and selectedIdeaId).",
 					Parameters: objSchema(map[string]any{
-						"topicTitle":  strProp("Research topic title"),
-						"repoPath":    strProp("Local git repo path"),
-						"trainCmd":    strProp("Training command"),
-						"evalCmd":     strProp("Evaluation command"),
-						"autoPilot":   strProp("full_auto|milestone_gate"),
-						"frozenPaths": strArrayProp("Read-only evaluation paths"),
+						"topicTitle":     strProp("Research topic title"),
+						"repoPath":       strProp("Local git repo path"),
+						"trainCmd":       strProp("Training command"),
+						"evalCmd":        strProp("Evaluation command"),
+						"probeCmd":       strProp("Fast minimal falsifiable probe command (5%-10% compute)"),
+						"goalStage":      strProp("ideation|survey_and_plan|experiment_only|manuscript_draft"),
+						"selectedIdeaId": strProp("Selected candidate idea id"),
+						"autoPilot":      strProp("full_auto|milestone_gate"),
+						"frozenPaths":    strArrayProp("Read-only evaluation paths"),
 					}),
 				},
 				ai.ToolSpec{
 					Name:        "advance_pipeline_stage",
-					Description: "Advance the 5-stage research pipeline to the next stage.",
+					Description: "Advance the research pipeline to the next stage.",
 					Parameters: objSchema(map[string]any{
-						"stage":   strProp("topic_scoping|literature_survey|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed"),
+						"stage":   strProp("topic_scoping|literature_survey|hypothesis_ideation|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed"),
 						"summary": strProp("Stage transition summary"),
 					}),
 				},
@@ -467,6 +491,60 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 					Parameters:  objSchema(nil),
 				},
 			)
+		} else if role == "architect" {
+			specs = append(specs, ai.ToolSpec{
+				Name:        "configure_research_pipeline",
+				Description: "Register the fast minimal falsifiable probe command (probeCmd, 5%-10% compute) designed in plan/experiment_plan.md so Runner executes the probe before full training.",
+				Parameters: objSchema(map[string]any{
+					"probeCmd": strProp("Fast minimal falsifiable probe command (5%-10% compute)"),
+				}, "probeCmd"),
+			})
+		}
+		if role == "architect" || role == "scout" || role == "critic" || role == "chief" || bot.IsMain {
+			specs = append(specs, ai.ToolSpec{
+				Name:        "propose_innovation_ideas",
+				Description: "Register or update structured candidate innovation ideas (orthogonal mechanisms, novelty collision check results, Critic 4D scores/verdicts) and optionally emit the interactive IdeaPitchCard.",
+				Parameters: objSchema(map[string]any{
+					"emitCard": boolProp("Set true (Chief) to attach the interactive IdeaPitchCard widget in chat"),
+					"candidates": map[string]any{
+						"type": "array",
+						"items": objSchema(map[string]any{
+							"id":                 strProp("Candidate id, e.g. idea-1"),
+							"title":              strProp("Short crisp idea title"),
+							"axis":               strProp("representation|optimization|inference"),
+							"targetFailure":      strProp("Concrete failure mode or tension in current SOTA"),
+							"brokenAssumption":   strProp("Implicit assumption broken by this idea"),
+							"coreMechanism":      strProp("One-sentence sharp core mechanism (no A+B Franken-model)"),
+							"computeFootprint":   strProp("Estimated VRAM/runtime and code footprint"),
+							"minimalProbe":       strProp("Fast 5%-10% falsifiable probe experiment"),
+							"collisionQueries":   strArrayProp("3 English queries for novelty collision check"),
+							"noveltyStatus":      strProp("green|yellow|red|unchecked"),
+							"closestCompetitors": strArrayProp("Top 1-2 closest prior papers/repos"),
+							"noveltySummary":     strProp("Plain novelty collision conclusion & differentiation"),
+							"criticScore":        map[string]any{"type": "number", "description": "Overall reviewer score 1-10"},
+							"criticVerdict":      strProp("primary|fallback|rejected"),
+							"criticComment":      strProp("Sharp reviewer comment in plain language"),
+							"rejectionRisk":      strProp("Biggest top-venue rejection risk"),
+							"supportingCiteKeys": strArrayProp("Verified citation keys backing this idea"),
+						}, "id"),
+					},
+				}, "candidates"),
+			})
+		}
+		if role == "chief" || role == "architect" || role == "scout" || bot.IsMain {
+			specs = append(specs, ai.ToolSpec{
+				Name:        "save_to_idea_canvas",
+				Description: "Save a high-potential innovation idea (by ideaId or explicit fields) with verified citations into ReadX's ResearchIdeas canvas.",
+				Parameters: objSchema(map[string]any{
+					"ideaId":      strProp("Candidate id from propose_innovation_ideas (recommended)"),
+					"question":    strProp("Optional manual research question / title"),
+					"observation": strProp("Optional observation / SOTA failure gap"),
+					"hypothesis":  strProp("Optional core hypothesis"),
+					"method":      strProp("Optional core mechanism"),
+					"experiment":  strProp("Optional probe & ablation design"),
+					"status":      strProp("Idea|Planned|Running|Rejected|Adopted"),
+				}),
+			})
 		}
 		if role == "scout" || role == "chief" || bot.IsMain {
 			specs = append(specs, ai.ToolSpec{

@@ -174,7 +174,19 @@ export interface DSWidgetChartPoint {
 
 export interface DSWidgetCard {
   id: string;
-  kind: 'ask_user' | 'secret' | 'deepview' | 'confirm' | 'config_receipt' | 'milestone_gate' | 'manuscript_delivery' | string;
+  kind:
+    | 'ask_user'
+    | 'secret'
+    | 'deepview'
+    | 'confirm'
+    | 'approval'
+    | 'config_receipt'
+    | 'milestone_gate'
+    | 'manuscript_delivery'
+    | 'idea_pitch'
+    | 'execution_plan'
+    | 'experiment_spec'
+    | string;
   title?: string;
   prompt?: string;
   viewType?: 'bar' | 'line' | 'donut' | 'table' | 'metrics' | 'steps' | 'form' | string;
@@ -446,6 +458,7 @@ export interface DSTeamPrefs {
   memorySizeBot: number;
   backgroundAfterSec: number;
   skillsAssignedInit?: boolean;
+  defaultPermFullUpgraded?: boolean;
   disabledSkillIds?: string[];
   pinnedSkillIds?: string[];
   selectedModelsByProvider?: Record<string, string[]>;
@@ -611,6 +624,7 @@ export interface DSBranchCodeDiff {
 export type DSResearchPipelineStage =
   | 'topic_scoping'
   | 'literature_survey'
+  | 'hypothesis_ideation'
   | 'experiment_plan'
   | 'experiment_exec'
   | 'result_synthesis'
@@ -618,7 +632,46 @@ export type DSResearchPipelineStage =
   | 'completed'
   | string;
 
+export type DSResearchGoalStage =
+  | 'ideation'
+  | 'survey_and_plan'
+  | 'experiment_only'
+  | 'manuscript_draft'
+  | string;
+
 export type DSAutoPilotMode = 'full_auto' | 'milestone_gate' | string;
+
+export interface DSInnovationCandidate {
+  id: string;
+  title: string;
+  axis?: 'representation' | 'optimization' | 'inference' | string;
+  targetFailure?: string;
+  brokenAssumption?: string;
+  coreMechanism: string;
+  computeFootprint?: string;
+  minimalProbe?: string;
+  collisionQueries?: string[];
+  noveltyStatus?: 'green' | 'yellow' | 'red' | 'unchecked' | string;
+  closestCompetitors?: string[];
+  noveltySummary?: string;
+  criticScore?: number;
+  criticScores?: Record<string, number>;
+  criticVerdict?: 'primary' | 'fallback' | 'rejected' | 'falsified' | string;
+  criticComment?: string;
+  rejectionRisk?: string;
+  supportingCiteKeys?: string[];
+}
+
+export interface DSIdeaPitchPayload {
+  groupId?: string;
+  topicTitle?: string;
+  candidates?: DSInnovationCandidate[];
+  selectedIdeaId?: string;
+  goalStage?: DSResearchGoalStage;
+  hardwareSummary?: string;
+  track?: string;
+  ideationRound?: number;
+}
 
 export interface DSResearchPipelineMeta {
   topicTitle?: string;
@@ -637,6 +690,48 @@ export interface DSResearchPipelineMeta {
   activeBranch?: string;
   vetoCount?: number;
   lastStageNote?: string;
+  selectedIdeaId?: string;
+  selectedIdeaTitle?: string;
+  triedIdeaIds?: string[];
+  candidateIdeas?: DSInnovationCandidate[];
+  ideationPhase?: 'candidates' | 'novelty_check' | 'critic_review' | 'pitch_ready' | 'selected' | string;
+  ideationRound?: number;
+  pivotCount?: number;
+  maxPivots?: number;
+  probeCmd?: string;
+  probePassed?: boolean;
+  lastRunKind?: 'probe' | 'full' | string;
+  seedIdeaId?: string;
+  seedIdeaContext?: string;
+  executionPlan?: DSExecutionPlan | null;
+}
+
+export interface DSExecutionPlanStep {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'error' | string;
+  detail?: string;
+}
+
+export interface DSExecutionPlan {
+  planId: string;
+  workId?: string;
+  title?: string;
+  sourcePath?: string;
+  updatedBy?: string;
+  updatedAt?: string;
+  steps: DSExecutionPlanStep[];
+}
+
+export interface DSExperimentSpecSummary {
+  path: string;
+  title: string;
+  positioning?: string;
+  hypothesis?: string;
+  sections?: string[];
+  stepPreview?: string[];
+  charCount?: number;
+  updatedAt?: string;
 }
 
 export interface DSExperimentRun {

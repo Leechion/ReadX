@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -24,14 +26,78 @@ from retainpdf_translation.llm.shared.provider_runtime import extract_single_ite
 from retainpdf_translation.llm.shared.provider_runtime import normalize_base_url
 from retainpdf_translation.llm.validation.english_residue import normalize_inline_whitespace
 from retainpdf_translation.llm.validation.placeholder_tokens import strip_placeholders
+from retainpdf_translation.workflow.checkpoint.identity import canonical_endpoint_identity
 
 
-# Cache writes need no process-wide lock: each writer uses a unique temporary
-# file and os.replace is atomic, so concurrent writers cannot corrupt an entry.
-# The file and shard directory are fsynced because this cache is also the
-# finest-grained recovery layer between page checkpoint flushes.
 UNESCAPED_INLINE_DOLLAR_RE = re.compile(r"(?<!\\)\$")
 UNIT_CACHE_KEY_VERSION = "translation-unit-cache-v2"
+
+_CACHE_PROVIDER_LOCK = threading.RLock()
+_ACTIVE_CACHE_PROVIDER = ""
+_SQLITE_LOCK = threading.RLock()
+_SQLITE_CONN: sqlite3.Connection | None = None
+_SQLITE_PATH: Path | None = None
+
+
+@contextmanager
+def translation_cache_provider_scope(provider: str):
+    """Bind the active logical translation provider for cache key normalization."""
+    global _ACTIVE_CACHE_PROVIDER
+    normalized = str(provider or "").strip().lower()
+    with _CACHE_PROVIDER_LOCK:
+        previous = _ACTIVE_CACHE_PROVIDER
+        _ACTIVE_CACHE_PROVIDER = normalized
+    try:
+        yield
+    finally:
+        with _CACHE_PROVIDER_LOCK:
+            _ACTIVE_CACHE_PROVIDER = previous
+
+
+def _current_cache_provider() -> str:
+    with _CACHE_PROVIDER_LOCK:
+        return _ACTIVE_CACHE_PROVIDER
+
+
+def _sqlite_cache_path() -> Path:
+    return paths.TRANSLATION_UNIT_CACHE_DIR / "unit-cache.sqlite"
+
+
+def _get_sqlite_conn() -> sqlite3.Connection | None:
+    global _SQLITE_CONN, _SQLITE_PATH
+    target = _sqlite_cache_path()
+    with _SQLITE_LOCK:
+        if _SQLITE_CONN is not None and _SQLITE_PATH == target and target.parent.exists():
+            return _SQLITE_CONN
+        if _SQLITE_CONN is not None:
+            try:
+                _SQLITE_CONN.close()
+            except Exception:
+                pass
+            _SQLITE_CONN = None
+            _SQLITE_PATH = None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(target), timeout=10.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS unit_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    decision TEXT NOT NULL,
+                    translated_text TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.commit()
+            _SQLITE_CONN = conn
+            _SQLITE_PATH = target
+            return conn
+        except Exception:
+            return None
 
 
 def _prompt_context_signature(item: dict) -> dict[str, str]:
@@ -67,27 +133,13 @@ def _has_balanced_inline_math_delimiters(text: str) -> bool:
     return len(UNESCAPED_INLINE_DOLLAR_RE.findall(text or "")) % 2 == 0
 
 
-# 两种形状都要认。模型把 token 当成数学符号时会把尖括号改写掉:实测译文里出现过
-# `\langle f5-4bb\rangle`——原文是 `<f5-4bb/>`。还原按原样匹配,匹配不上,于是那条
-# 公式的内容整个消失,而只认原样的护栏放它进了缓存。
 UNRESTORED_PROTECTED_TOKEN_RE = re.compile(
     r"(?:<|\\langle\s*|&lt;)\s*[futnvc]\d+-[0-9a-z]{3}\s*(?:/>|\\rangle|&gt;|>)"
 )
 
 
 def has_unrestored_protected_tokens(text: str) -> bool:
-    """译文里还留着 `<f1-e32/>` 这类保护 token。
-
-    保护 token 是给模型看的占位符,落盘前必须换回原文。留在译文里就是确定性的
-    垃圾——渲染出来是 `< 𝑓1 − 𝑒32/ >` 这种东西。
-
-    这条检查存在的原因是一次真实事故:公式保护加上了、统一还原点却只认 term,
-    于是 30% 的译文带着 token 写进了缓存。修好还原之后重跑并不会好转——缓存键
-    只包含提示词与源文,不包含"还原逻辑的版本",于是照旧命中那份坏数据。
-    一次写入,污染此后每一次运行。
-
-    所以两头都堵:坏结果不入缓存,已在缓存里的读到就作废重翻。
-    """
+    """译文里还留着 `<f1-e32/>` 这类保护 token。"""
     return bool(UNRESTORED_PROTECTED_TOKEN_RE.search(text or ""))
 
 
@@ -102,11 +154,15 @@ def cache_key_for_item(
     target_language_name: str = "简体中文",
 ) -> str:
     engine_identity = translation_engine_identity(mode=mode)
+    stable_base_url = canonical_endpoint_identity(
+        base_url=normalize_base_url(base_url),
+        translation_provider=_current_cache_provider(),
+    )
     payload = {
         # Deliberately invalidate pre-context keys, including context-free ones.
         "cache_key_version": UNIT_CACHE_KEY_VERSION,
         "model": model.strip(),
-        "base_url": normalize_base_url(base_url),
+        "base_url": stable_base_url,
         "domain_guidance": (domain_guidance or "").strip(),
         "mode": mode.strip() or "fast",
         "target_lang": (target_lang or "zh-CN").strip() or "zh-CN",
@@ -133,9 +189,6 @@ DEFAULT_UNIT_CACHE_TTL_DAYS = 90
 
 
 def _ensure_shard_dir(path: Path) -> None:
-    # The cache tree can be removed while this process is alive (for example,
-    # by cleanup/recovery code). Do not memoize directory existence: mkstemp
-    # must always see a currently existing parent directory.
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
@@ -152,16 +205,7 @@ def _atomic_write_cache_payload(path: Path, payload: dict[str, str]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False)
             handle.flush()
-            os.fsync(handle.fileno())
         os.replace(temp_path, path)
-        try:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
-        except OSError:
-            return
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
     except Exception:
         try:
             temp_path.unlink()
@@ -180,10 +224,6 @@ def _unit_cache_ttl_seconds() -> float:
 
 
 def _prune_expired_cache_entries_once() -> None:
-    # 缓存 key 含提示词指纹和协议版本,提示词一改旧代条目全部成为
-    # 永不命中的孤儿,此前无任何回收机制、无限增长。按 mtime TTL
-    # (默认 90 天,RETAIN_TRANSLATION_UNIT_CACHE_TTL_DAYS=0 关闭)
-    # 每进程最多清扫一次,失败静默——这是缓存卫生,不是正确性。
     global _PRUNE_DONE
     with _PRUNE_LOCK:
         if _PRUNE_DONE:
@@ -192,14 +232,24 @@ def _prune_expired_cache_entries_once() -> None:
     ttl = _unit_cache_ttl_seconds()
     if ttl <= 0:
         return
+    cutoff = time.time() - ttl
+    conn = _get_sqlite_conn()
+    if conn is not None:
+        try:
+            with _SQLITE_LOCK:
+                cur = conn.execute("DELETE FROM unit_cache WHERE updated_at < ?", (cutoff,))
+                conn.commit()
+                if cur.rowcount and cur.rowcount > 0:
+                    print(f"translation unit cache pruned (sqlite): {cur.rowcount} expired entries", flush=True)
+        except Exception:
+            pass
     root = paths.TRANSLATION_UNIT_CACHE_DIR
     try:
         if not root.exists():
             return
-        cutoff = time.time() - ttl
         removed = 0
         for shard in root.iterdir():
-            if not shard.is_dir():
+            if not shard.is_dir() or len(shard.name) != 2:
                 continue
             for entry in shard.iterdir():
                 try:
@@ -217,6 +267,54 @@ def _prune_expired_cache_entries_once() -> None:
 def _sanitize_cached_translation_text(text: str) -> tuple[str, bool]:
     sanitized, metadata = with_sanitized_translation(str(text or "").strip(), {})
     return sanitized, bool(metadata)
+
+
+def _load_raw_entry(cache_key: str) -> tuple[dict[str, str] | None, bool]:
+    """Return (payload, from_legacy_json)."""
+    conn = _get_sqlite_conn()
+    if conn is not None:
+        try:
+            with _SQLITE_LOCK:
+                row = conn.execute(
+                    "SELECT decision, translated_text FROM unit_cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+            if row is not None:
+                return {"decision": str(row[0] or "translate"), "translated_text": str(row[1] or "")}, False
+        except Exception:
+            pass
+    path = _cache_path(cache_key)
+    if not path.exists():
+        return None, False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            return payload, True
+    except Exception:
+        return None, False
+    return None, False
+
+
+def _save_sqlite_entries(entries: list[tuple[str, str, str]]) -> bool:
+    if not entries:
+        return True
+    conn = _get_sqlite_conn()
+    if conn is None:
+        return False
+    now = time.time()
+    try:
+        with _SQLITE_LOCK:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO unit_cache(cache_key, decision, translated_text, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(k, d, t, now) for k, d, t in entries],
+            )
+            conn.commit()
+        return True
+    except Exception:
+        return False
 
 
 def load_cached_translation(
@@ -238,12 +336,8 @@ def load_cached_translation(
         target_lang=target_lang,
         target_language_name=target_language_name,
     )
-    path = _cache_path(cache_key)
-    if not path.exists():
-        return {}
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    payload, from_legacy = _load_raw_entry(cache_key)
+    if payload is None:
         return {}
     decision = str(payload.get("decision", "translate") or "translate").strip() or "translate"
     raw_translated_text = str(payload.get("translated_text", "") or "").strip()
@@ -252,19 +346,50 @@ def load_cached_translation(
     if str(item.get("math_mode", "") or "").strip() == "direct_typst" and translated_text and not _has_balanced_inline_math_delimiters(translated_text):
         return {}
     if has_unrestored_protected_tokens(translated_text):
-        # 旧版本写进来的坏条目:当作未命中,重翻一次覆盖掉。
         return {}
-    if translated_text != raw_translated_text or sanitized:
-        healed_payload = {
-            "cache_key": cache_key,
-            "decision": decision,
-            "translated_text": translated_text,
-        }
-        _atomic_write_cache_payload(path, healed_payload)
+    if translated_text != raw_translated_text or sanitized or from_legacy:
+        if not _save_sqlite_entries([(cache_key, decision, translated_text)]):
+            healed_payload = {
+                "cache_key": cache_key,
+                "decision": decision,
+                "translated_text": translated_text,
+            }
+            _atomic_write_cache_payload(_cache_path(cache_key), healed_payload)
     return {
         "decision": decision,
         "translated_text": translated_text,
     }
+
+
+def _prepare_cache_row(
+    item: dict,
+    translation_result: dict[str, str],
+    *,
+    model: str,
+    base_url: str,
+    domain_guidance: str = "",
+    mode: str = "fast",
+    target_lang: str = "zh-CN",
+    target_language_name: str = "简体中文",
+) -> tuple[str, str, str] | None:
+    decision = str(translation_result.get("decision", "translate") or "translate").strip() or "translate"
+    translated_text = str(translation_result.get("translated_text", "") or "").strip()
+    translated_text = extract_single_item_translation_text(translated_text, str(item.get("item_id", "") or ""))
+    translated_text, _sanitized = _sanitize_cached_translation_text(translated_text)
+    if not translated_text and decision != "keep_origin":
+        return None
+    if has_unrestored_protected_tokens(translated_text):
+        return None
+    cache_key = cache_key_for_item(
+        item,
+        model=model,
+        base_url=base_url,
+        domain_guidance=domain_guidance,
+        mode=mode,
+        target_lang=target_lang,
+        target_language_name=target_language_name,
+    )
+    return cache_key, decision, translated_text
 
 
 def store_cached_translation(
@@ -278,17 +403,9 @@ def store_cached_translation(
     target_lang: str = "zh-CN",
     target_language_name: str = "简体中文",
 ) -> None:
-    decision = str(translation_result.get("decision", "translate") or "translate").strip() or "translate"
-    translated_text = str(translation_result.get("translated_text", "") or "").strip()
-    translated_text = extract_single_item_translation_text(translated_text, str(item.get("item_id", "") or ""))
-    translated_text, _sanitized = _sanitize_cached_translation_text(translated_text)
-    if not translated_text and decision != "keep_origin":
-        return
-    if has_unrestored_protected_tokens(translated_text):
-        # 宁可下次重翻,也不要把坏译文固化下来——缓存里的一条坏数据比一次失败贵得多。
-        return
-    cache_key = cache_key_for_item(
+    row = _prepare_cache_row(
         item,
+        translation_result,
         model=model,
         base_url=base_url,
         domain_guidance=domain_guidance,
@@ -296,14 +413,15 @@ def store_cached_translation(
         target_lang=target_lang,
         target_language_name=target_language_name,
     )
+    if row is None:
+        return
     _prune_expired_cache_entries_once()
-    path = _cache_path(cache_key)
-    payload = {
-        "cache_key": cache_key,
-        "decision": decision,
-        "translated_text": translated_text,
-    }
-    _atomic_write_cache_payload(path, payload)
+    if not _save_sqlite_entries([row]):
+        cache_key, decision, translated_text = row
+        _atomic_write_cache_payload(
+            _cache_path(cache_key),
+            {"cache_key": cache_key, "decision": decision, "translated_text": translated_text},
+        )
 
 
 def split_cached_batch(
@@ -346,12 +464,13 @@ def store_cached_batch(
     target_lang: str = "zh-CN",
     target_language_name: str = "简体中文",
 ) -> None:
+    rows: list[tuple[str, str, str]] = []
     for item in batch:
         item_id = item.get("item_id", "")
         translated_result = translated.get(item_id, {})
         if not translated_result:
             continue
-        store_cached_translation(
+        row = _prepare_cache_row(
             item,
             translated_result,
             model=model,
@@ -361,3 +480,14 @@ def store_cached_batch(
             target_lang=target_lang,
             target_language_name=target_language_name,
         )
+        if row is not None:
+            rows.append(row)
+    if not rows:
+        return
+    _prune_expired_cache_entries_once()
+    if not _save_sqlite_entries(rows):
+        for cache_key, decision, translated_text in rows:
+            _atomic_write_cache_payload(
+                _cache_path(cache_key),
+                {"cache_key": cache_key, "decision": decision, "translated_text": translated_text},
+            )

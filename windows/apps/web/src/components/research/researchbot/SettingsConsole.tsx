@@ -27,6 +27,13 @@ import { RxSelect } from '../../ui/Primitives';
 import { ModelSelect } from '../../ui/ModelSelect';
 import { defaultEffortForLevels, modelRefEfforts, pickEffortForLevels } from './modelEfforts';
 import {
+  BOT_PERMISSION_OPTIONS,
+  permissionDescForPreset,
+  permissionLabelForPreset,
+  permissionPresetForValue,
+  permissionValueForPreset,
+} from './permission-presets';
+import {
   LabEffortSlider,
   LabStackedTags,
   LabTactileButton,
@@ -100,6 +107,7 @@ export function SettingsConsole({
   initialTargetId = '',
   onClose,
   onSavePrefs,
+  onUpdateBotPermission,
   onOpenSearch,
   onSelectChat,
   onOpenMemoryModal,
@@ -113,6 +121,7 @@ export function SettingsConsole({
   initialTargetId?: string;
   onClose: () => void;
   onSavePrefs: (patch: Partial<DSTeamPrefs>) => Promise<void>;
+  onUpdateBotPermission?: (botId: string, permissionPreset: string) => void | Promise<void>;
   onOpenSearch: () => void;
   onSelectChat: (kind: DSChatKind, id: string) => void;
   onOpenMemoryModal: (scope: 'team' | 'group' | 'bot', ownerId: string, title: string) => void;
@@ -434,6 +443,28 @@ export function SettingsConsole({
                           emptyLabel="跟随 ReadX 全局 AI"
                           groups={batchModelGroups}
                         />
+                      </div>
+                      <div className="bt-set-row">
+                        <span className="bt-set-copy">
+                          <span>默认新 Bot 权限预设</span>
+                        </span>
+                        <RxSelect
+                          className="bt-input dsb-w260"
+                          value={permissionValueForPreset(prefs.defaultPermission)}
+                          onChange={(e) =>
+                            void onSavePrefs({
+                              defaultPermission: permissionPresetForValue(
+                                e.target.value as 'ask' | 'auto' | 'full',
+                              ),
+                            })
+                          }
+                        >
+                          {BOT_PERMISSION_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </RxSelect>
                       </div>
                       <div className="bt-set-row">
                         <span className="bt-set-copy">
@@ -1690,7 +1721,9 @@ export function SettingsConsole({
                         <BotMark bot={b} size={28} main={b.isMain} />
                         <span className="bt-set-copy">
                           <span>{b.name}</span>
-                          <span className="bt-set-hint">{b.role || 'Bot'}</span>
+                          <span className="bt-set-hint">
+                            {b.role || 'Bot'} · {permissionLabelForPreset(b.permissionPreset)}
+                          </span>
                         </span>
                       </button>
                     ))}
@@ -1796,6 +1829,33 @@ export function SettingsConsole({
                         />
                         {editingBotEfforts ? <small className="bt-set-hint">该模型支持：{editingBotEfforts.join(' / ')}</small> : null}
                       </div>
+                      <label className="bt-field">
+                        <span className="bt-field-label">权限预设</span>
+                        <RxSelect
+                          className="bt-input"
+                          value={permissionValueForPreset(editingBot.permissionPreset)}
+                          onChange={async (e) => {
+                            const permissionPreset = permissionPresetForValue(
+                              e.target.value as 'ask' | 'auto' | 'full',
+                            );
+                            if (onUpdateBotPermission) {
+                              await onUpdateBotPermission(editingBot.id, permissionPreset);
+                            } else {
+                              await api.researchbotUpdateBot(editingBot.id, { permissionPreset });
+                              onRefresh();
+                            }
+                          }}
+                        >
+                          {BOT_PERMISSION_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </RxSelect>
+                        <small className="bt-set-hint">
+                          {permissionDescForPreset(editingBot.permissionPreset)}
+                        </small>
+                      </label>
                       {(editingBot.skillIds ?? []).length > 0 && (
                         <div className="bt-field">
                           <span className="bt-field-label">已分配科研 Skill</span>
@@ -2024,19 +2084,22 @@ export function SettingsConsole({
                         onChange={(e) => setSecVal(e.target.value)}
                       />
                     </div>
-                    <LabTactileButton
-                      variant="primary"
-                      size="sm"
-                      onClick={async () => {
-                        if (!secName.trim() || !secVal.trim()) return;
-                        await api.researchbotSaveSecret(secName.trim(), secVal.trim(), 'env');
-                        setSecName('');
-                        setSecVal('');
-                        onRefresh();
-                      }}
-                    >
-                      保存密钥
-                    </LabTactileButton>
+                    <div className="dsb-card-actions">
+                      <LabTactileButton
+                        variant="primary"
+                        size="sm"
+                        disabled={!secName.trim() || !secVal.trim()}
+                        onClick={async () => {
+                          if (!secName.trim() || !secVal.trim()) return;
+                          await api.researchbotSaveSecret(secName.trim(), secVal.trim(), 'env');
+                          setSecName('');
+                          setSecVal('');
+                          onRefresh();
+                        }}
+                      >
+                        保存密钥
+                      </LabTactileButton>
+                    </div>
                   </div>
                   <div className="bt-set-card">
                     {snapshot.secrets.map((s) => (

@@ -50,17 +50,30 @@ type JobRun struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// JobResumeInfo 描述一个中断/失败/取消任务是否具备磁盘断点，可用于原地续译。
+type JobResumeInfo struct {
+	Available      bool   `json:"available"`
+	JobKey         string `json:"jobKey,omitempty"`
+	CompletedItems int    `json:"completedItems"`
+	TotalItems     int    `json:"totalItems"`
+	CompletedPages int    `json:"completedPages"`
+	TotalPages     int    `json:"totalPages"`
+	RenderedPages  int    `json:"renderedPages"`
+	Phase          string `json:"phase,omitempty"`
+}
+
 // DocumentJob 是一篇文档最近一次导入任务的状态。
 type DocumentJob struct {
-	Key       string     `json:"key"`
-	Name      string     `json:"name"`
-	Status    string     `json:"status"` // running / done / failed / cancelled
-	StartedAt string     `json:"startedAt"`
-	UpdatedAt string     `json:"updatedAt"`
-	Error     string     `json:"error,omitempty"`
-	Pages     int        `json:"pages"`
-	Stages    []JobStage `json:"stages"`
-	Runs      []JobRun   `json:"runs"`
+	Key       string         `json:"key"`
+	Name      string         `json:"name"`
+	Status    string         `json:"status"` // running / done / failed / cancelled
+	StartedAt string         `json:"startedAt"`
+	UpdatedAt string         `json:"updatedAt"`
+	Error     string         `json:"error,omitempty"`
+	Pages     int            `json:"pages"`
+	Stages    []JobStage     `json:"stages"`
+	Runs      []JobRun       `json:"runs"`
+	Resumable *JobResumeInfo `json:"resumable,omitempty"`
 }
 
 type jobRuntime struct {
@@ -73,6 +86,10 @@ func cloneDocumentJob(job *DocumentJob) DocumentJob {
 	copy := *job
 	copy.Stages = append([]JobStage(nil), job.Stages...)
 	copy.Runs = append([]JobRun(nil), job.Runs...)
+	if job.Resumable != nil {
+		resumableCopy := *job.Resumable
+		copy.Resumable = &resumableCopy
+	}
 	return copy
 }
 
@@ -268,6 +285,7 @@ func (s *Server) loadImportJob(ctx context.Context, key string) (*DocumentJob, b
 		copy := cloneDocumentJob(runtime.job)
 		s.jobsMu.Unlock()
 		s.reconcileCompletedLeeJob(&copy)
+		s.populateJobResumable(&copy)
 		return &copy, true
 	}
 	s.jobsMu.Unlock()
@@ -299,7 +317,68 @@ func (s *Server) loadImportJob(ctx context.Context, key string) (*DocumentJob, b
 	if interruptedStage || reconciled {
 		s.persistImportJob(&job)
 	}
+	s.populateJobResumable(&job)
 	return &job, true
+}
+
+func (s *Server) populateJobResumable(job *DocumentJob) {
+	if job == nil || job.Key == "" || filepath.Base(job.Key) != job.Key {
+		return
+	}
+	if job.Status != "failed" && job.Status != "interrupted" && job.Status != "cancelled" {
+		job.Resumable = nil
+		return
+	}
+	root := filepath.Join(legacy.NewPaths(s.cfg.DataRoot).DataDir(), "retain", "jobs", job.Key)
+	if !existingFile(filepath.Join(root, "ocr", "normalized", "document.v1.json")) {
+		job.Resumable = nil
+		return
+	}
+	info := &JobResumeInfo{
+		Available:  true,
+		JobKey:     job.Key,
+		TotalPages: job.Pages,
+	}
+	translatedDir := filepath.Join(root, "translated")
+	checkpointPath := filepath.Join(translatedDir, "translation-checkpoint.v1.json")
+	if raw, err := os.ReadFile(checkpointPath); err == nil {
+		var checkpoint struct {
+			Phase    string `json:"phase"`
+			Pages    []any  `json:"pages"`
+			Progress struct {
+				ItemCount          int `json:"item_count"`
+				CompletedItemCount int `json:"completed_item_count"`
+				CompletedPageCount int `json:"completed_page_count"`
+			} `json:"progress"`
+		}
+		if json.Unmarshal(raw, &checkpoint) == nil {
+			info.Phase = checkpoint.Phase
+			info.CompletedItems = checkpoint.Progress.CompletedItemCount
+			info.TotalItems = checkpoint.Progress.ItemCount
+			info.CompletedPages = checkpoint.Progress.CompletedPageCount
+			if info.TotalPages <= 0 && len(checkpoint.Pages) > 0 {
+				info.TotalPages = len(checkpoint.Pages)
+			}
+		}
+	} else if entries, err := os.ReadDir(translatedDir); err == nil {
+		pageFiles := 0
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasPrefix(entry.Name(), "page-") && filepath.Ext(entry.Name()) == ".json" {
+				pageFiles++
+			}
+		}
+		info.CompletedPages = pageFiles
+	}
+	if entries, err := os.ReadDir(filepath.Join(root, "rendered", "pages")); err == nil {
+		rendered := 0
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasPrefix(entry.Name(), "page-") && filepath.Ext(entry.Name()) == ".pdf" {
+				rendered++
+			}
+		}
+		info.RenderedPages = rendered
+	}
+	job.Resumable = info
 }
 
 // Older retranslation jobs saved the PDF but marked the document's render stage
@@ -388,8 +467,14 @@ func (s *Server) cancelImportJob(key string) bool {
 	copy.Stages = append([]JobStage(nil), job.Stages...)
 	copy.Runs = append([]JobRun(nil), job.Runs...)
 	s.jobsMu.Unlock()
-	// 先持久化终态，再中断运行中的网络或渲染请求，避免 worker 抢先写回 failed。
+	// 先持久化终态并写入优雅取消标记，再中断运行中的网络或渲染请求，避免 worker 抢先写回 failed 且让翻译进程先刷盘 checkpoint。
 	s.persistImportJob(&copy)
+	if key != "" && filepath.Base(key) == key {
+		jobRoot := filepath.Join(legacy.NewPaths(s.cfg.DataRoot).DataDir(), "retain", "jobs", key)
+		if info, err := os.Stat(jobRoot); err == nil && info.IsDir() {
+			_ = os.WriteFile(filepath.Join(jobRoot, ".cancel-requested"), []byte("cancelled\n"), 0o600)
+		}
+	}
 	cancel()
 	return true
 }

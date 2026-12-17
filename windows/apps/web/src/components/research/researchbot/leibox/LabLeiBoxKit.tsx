@@ -14,6 +14,7 @@ import {
   type BotAvatarType,
 } from 'bot-avatars';
 import { GRADIENTS, INKS } from '../tokens';
+import { GlassButton } from './liquid-glass/glass-button';
 
 /** Shared singleton dark-theme observer across all LeiBox widgets (1 MutationObserver total). */
 let sharedLabTheme: 'dark' | 'light' = 'light';
@@ -309,8 +310,25 @@ export function LabThinkingBadge({ active = true }: { active?: boolean }) {
   );
 }
 
+function normalizeGlassButtonChildren(children: React.ReactNode): React.ReactNode {
+  if (typeof children === 'string' || typeof children === 'number') return String(children);
+  if (
+    Array.isArray(children) &&
+    children.every(
+      (c) => c == null || typeof c === 'string' || typeof c === 'number' || typeof c === 'boolean',
+    )
+  ) {
+    return children
+      .filter((c): c is string | number => typeof c === 'string' || typeof c === 'number')
+      .join('');
+  }
+  return children;
+}
+
 /**
- * LeiBox `tactile-push-button` tactile multi-shadow metallic/obsidian pill button.
+ * LeiBox `liquid-glass-button` (GlassButton) — WebGL2 liquid-glass pill button
+ * with specular rim refraction, spring hover swell, press bounce, gel drag pull,
+ * and blur letter-by-letter text swap.
  */
 export function LabTactileButton({
   children,
@@ -319,24 +337,38 @@ export function LabTactileButton({
   className = '',
   disabled = false,
   type = 'button',
+  onClick,
   ...rest
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: 'primary' | 'neutral' | 'danger';
   size?: 'sm' | 'md';
 }) {
+  const material = variant === 'neutral' ? 'clear' : 'tinted';
+  const toneClass =
+    variant === 'danger'
+      ? 'leibox-glass-cta is-danger'
+      : variant === 'neutral'
+        ? 'leibox-glass-cta is-neutral'
+        : 'leibox-glass-cta is-primary';
+
   return (
-    <button
+    <GlassButton
       type={type}
+      material={material}
+      size={size}
       disabled={disabled}
-      className={`leibox-tactile-btn is-${variant} is-${size} ${className}`}
-      {...rest}
+      tint={variant === 'neutral' ? 0.58 : undefined}
+      tempo="quick"
+      className={`${toneClass} is-${size} ${className}`.trim()}
+      onClick={
+        onClick
+          ? (event) => onClick(event as React.MouseEvent<HTMLButtonElement>)
+          : undefined
+      }
+      {...(rest as Record<string, unknown>)}
     >
-      <span className="leibox-tactile-outer">
-        <span className="leibox-tactile-inner">
-          <span className="leibox-tactile-label">{children}</span>
-        </span>
-      </span>
-    </button>
+      {normalizeGlassButtonChildren(children)}
+    </GlassButton>
   );
 }
 

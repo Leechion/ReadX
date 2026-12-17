@@ -80,6 +80,19 @@
   --pendant-safe-right: 104px;
   --color-focus: color-mix(in oklab, var(--color-accent) 45%, transparent);
 
+  /* 统一输入框视觉 Token（对齐 Knoll 柔雾圆角风格，无双层外框线与右下角拖拽斜线） */
+  --rx-input-bg: #f6f9f7;
+  --rx-input-bg-hover: #eff6f2;
+  --rx-input-bg-focus: #ffffff;
+  --rx-input-border: #e6ece9;
+  --rx-input-border-hover: #bbf7d0;
+  --rx-input-border-focus: #10b981;
+  --rx-input-placeholder: #94a3b8;
+  --rx-input-shadow-inset: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+  --rx-input-shadow-focus: 0 0 0 3.5px rgba(16, 185, 129, 0.14), 0 2px 8px rgba(5, 150, 105, 0.06);
+  --rx-input-radius: 11px;
+  --rx-textarea-radius: 14px;
+
   --color-good: #2F7A4B;
   --color-good-soft: color-mix(in oklab, var(--color-good) 12%, var(--color-surface));
   --color-warn: #9A6A1F;
@@ -264,6 +277,16 @@
     --elev-1: 0 0 0 1px var(--color-line);
     --elev-2: 0 6px 20px -6px rgb(0 0 0 / .5), 0 0 0 1px var(--color-line-strong);
     --elev-3: 0 28px 56px -16px rgb(0 0 0 / .6), 0 0 0 1px var(--color-line-strong);
+
+    --rx-input-bg: rgba(255, 255, 255, 0.045);
+    --rx-input-bg-hover: rgba(255, 255, 255, 0.075);
+    --rx-input-bg-focus: #17211d;
+    --rx-input-border: #2a3932;
+    --rx-input-border-hover: #3b584b;
+    --rx-input-border-focus: #10b981;
+    --rx-input-placeholder: #73887d;
+    --rx-input-shadow-inset: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+    --rx-input-shadow-focus: 0 0 0 3.5px rgba(16, 185, 129, 0.22), 0 2px 8px rgba(0, 0, 0, 0.28);
   }
 
   :root[data-theme='paper'] {
@@ -292,6 +315,14 @@
     --color-warn: #946421;
     --color-bad: #A8412F;
     --color-info: #3C6283;
+
+    --rx-input-bg: #f6f2e7;
+    --rx-input-bg-hover: #efe9db;
+    --rx-input-bg-focus: #fffdf8;
+    --rx-input-border: #e2d8c5;
+    --rx-input-border-hover: #b8cfb9;
+    --rx-input-border-focus: #10b981;
+    --rx-input-placeholder: #8d806b;
 
     --color-entity-1: #4A6A4F;
     --color-entity-2: #3C6283;

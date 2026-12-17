@@ -137,55 +137,70 @@ class CheckpointStore:
                 )
             _replace_with_snapshot(snapshot, page_path)
 
-    def snapshot_pages(self, payload: dict[str, Any]) -> None:
-        generation = int(payload.get("generation", 0) or 0)
-        snapshot_dir = (
-            self.path.parent
-            / CHECKPOINT_SNAPSHOTS_DIR_NAME
-            / f"generation-{generation}"
-        )
+    def snapshot_pages(self, payload: dict[str, Any], *, dirty_pages: set[int] | None = None) -> None:
+        blobs_dir = self.path.parent / CHECKPOINT_SNAPSHOTS_DIR_NAME / "blobs"
         pages = [page for page in payload.get("pages", []) if isinstance(page, dict)]
         if not pages:
             return
-        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        linked_any = False
         for page in pages:
+            page_idx = int(page.get("page_index", -1))
+            expected_hash = str(page.get("page_hash", "") or "")
+            if not expected_hash:
+                raise RuntimeError(f"Translation checkpoint page lacks page_hash: {page.get('path')}")
+            existing_rel = str(page.get("snapshot_path", "") or "")
+            if (
+                dirty_pages is not None
+                and page_idx not in dirty_pages
+                and existing_rel == f"{CHECKPOINT_SNAPSHOTS_DIR_NAME}/blobs/{expected_hash}.json"
+                and (self.path.parent / existing_rel).is_file()
+            ):
+                continue
+            target = blobs_dir / f"{expected_hash}.json"
+            if target.is_file() and not target.is_symlink():
+                page["snapshot_path"] = target.relative_to(self.path.parent).as_posix()
+                continue
             page_name = _safe_page_name(str(page.get("path", "") or ""))
             source = self.path.parent / page_name
             if not source.is_file() or source.is_symlink():
                 raise RuntimeError(f"Translation checkpoint page is missing: {source}")
-            expected_hash = str(page.get("page_hash", "") or "")
-            if not expected_hash or _sha256(source) != expected_hash:
+            if _sha256(source) != expected_hash:
                 raise RuntimeError(f"Translation checkpoint page hash mismatch: {source}")
-            target = snapshot_dir / page_name
-            if target.exists() and (
-                target.is_symlink()
-                or not target.is_file()
-                or _sha256(target) != expected_hash
-            ):
+            if target.exists():
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target)
                 else:
                     target.unlink()
-            if not target.exists():
-                try:
-                    os.link(source, target)
-                except OSError:
-                    shutil.copy2(source, target)
-            if _sha256(target) != expected_hash:
-                raise RuntimeError(
-                    f"Translation checkpoint snapshot hash mismatch: {target}"
-                )
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+            linked_any = True
             page["snapshot_path"] = target.relative_to(self.path.parent).as_posix()
-        _fsync_parent_dir(snapshot_dir / ".sentinel")
+        if linked_any:
+            _fsync_parent_dir(blobs_dir / ".sentinel")
 
-    def prune_snapshots(self, generation: int) -> None:
+    def prune_snapshots(self, generation: int, *, active_snapshot_paths: set[str] | None = None) -> None:
         snapshots_root = self.path.parent / CHECKPOINT_SNAPSHOTS_DIR_NAME
         if not snapshots_root.is_dir():
             return
-        keep = f"generation-{int(generation)}"
+        keep_gen = f"generation-{int(generation)}"
         for candidate in snapshots_root.iterdir():
-            if candidate.name != keep and candidate.is_dir() and not candidate.is_symlink():
+            if candidate.name == "blobs":
+                continue
+            if candidate.name != keep_gen and candidate.is_dir() and not candidate.is_symlink():
                 shutil.rmtree(candidate)
+        if active_snapshot_paths is not None:
+            blobs_dir = snapshots_root / "blobs"
+            if blobs_dir.is_dir():
+                keep_names = {Path(rel).name for rel in active_snapshot_paths if rel}
+                for blob in blobs_dir.iterdir():
+                    if blob.name not in keep_names and blob.is_file() and not blob.is_symlink():
+                        try:
+                            blob.unlink()
+                        except OSError:
+                            pass
 
     def close(self) -> None:
         if self._lock_handle is None:
@@ -221,14 +236,12 @@ def _safe_page_name(relative: str) -> str:
 
 def _safe_snapshot_path(relative: str, *, page_name: str) -> Path:
     path = Path(relative)
-    if (
-        len(path.parts) != 3
-        or path.parts[0] != CHECKPOINT_SNAPSHOTS_DIR_NAME
-        or not path.parts[1].startswith("generation-")
-        or path.parts[2] != page_name
-    ):
-        raise RuntimeError(f"Unsafe translation checkpoint snapshot path: {relative}")
-    return path
+    if len(path.parts) == 3 and path.parts[0] == CHECKPOINT_SNAPSHOTS_DIR_NAME:
+        if path.parts[1] == "blobs" and path.parts[2].endswith(".json") and len(path.parts[2]) == 69:
+            return path
+        if path.parts[1].startswith("generation-") and path.parts[2] == page_name:
+            return path
+    raise RuntimeError(f"Unsafe translation checkpoint snapshot path: {relative}")
 
 
 def _sha256(path: Path) -> str:

@@ -20,6 +20,7 @@ import './researchbot-theme.css';
 interface ReadXLabWorkspaceProps {
   documents: DocumentSummary[];
   onOpenLatexProject?: (projectId: string) => void;
+  onReloadDocuments?: () => void;
 }
 
 function useSystemDarkMode(): boolean {
@@ -90,7 +91,11 @@ class ResearchBotDrawerErrorBoundary extends Component<
   }
 }
 
-export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWorkspaceProps) {
+export function ReadXLabWorkspace({
+  documents,
+  onOpenLatexProject,
+  onReloadDocuments,
+}: ReadXLabWorkspaceProps) {
   const store = useResearchBotStore();
   const systemDark = useSystemDarkMode();
 
@@ -100,12 +105,15 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
   const [drawerTab, setDrawerTab] = useState<DrawerTabId>('details');
   const [drawerWidth, setDrawerWidth] = useState(420);
   const [manuscriptInitialFile, setManuscriptInitialFile] = useState('');
+  const [workspaceInitialFile, setWorkspaceInitialFile] = useState<{ path: string; seq: number } | null>(null);
   const [quickPromptDraft, setQuickPromptDraft] = useState<{ text: string; seq: number } | null>(null);
 
   const openDrawerTab = (nextTab: DrawerTabId, filePath?: string) => {
     setDrawerTab(nextTab);
     if (nextTab === 'manuscript' && filePath) {
       setManuscriptInitialFile(filePath);
+    } else if (nextTab === 'workspace' && filePath) {
+      setWorkspaceInitialFile((prev) => ({ path: filePath, seq: (prev?.seq ?? 0) + 1 }));
     }
     setDrawerOpen(true);
   };
@@ -188,6 +196,33 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
     }
   };
 
+  const handleDeleteGroup = async (g: { id: string }) => {
+    if (
+      store.activeGroup?.id === g.id ||
+      (store.activeChat.kind === 'bot' && store.activeChat.id.startsWith(`${g.id}::`))
+    ) {
+      setDrawerOpen(false);
+    }
+    if (memoryModal?.scope === 'group' && memoryModal.ownerId === g.id) {
+      setMemoryModal(null);
+    }
+    await api.researchbotDeleteGroup(g.id);
+    const nextSnap = await store.loadSnapshot();
+    if (nextSnap) {
+      const stillCurrent =
+        (store.activeChat.kind === 'group' && store.activeChat.id === g.id) ||
+        (store.activeChat.kind === 'bot' && store.activeChat.id.startsWith(`${g.id}::`));
+      if (stillCurrent) {
+        const nextGroup = nextSnap.groups.find((x) => !x.hidden && x.id !== g.id);
+        if (nextGroup) {
+          store.selectChat('group', nextGroup.id);
+        } else if (nextSnap.bots[0]) {
+          store.selectChat('bot', nextSnap.bots[0].id);
+        }
+      }
+    }
+  };
+
   return (
     <div
       className="dsb-root"
@@ -229,8 +264,7 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
           void store.loadSnapshot();
         }}
         onDeleteGroup={async (g) => {
-          await api.researchbotDeleteGroup(g.id);
-          void store.loadSnapshot();
+          await handleDeleteGroup(g);
         }}
         onToggleSection={async (sec) => {
           await api.researchbotSaveSection({ ...sec, collapsed: !sec.collapsed });
@@ -272,6 +306,7 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
           externalDraft={quickPromptDraft}
           onSendMessage={(text, opts) => store.sendMessage(text, opts)}
           onUpdateBotModel={(botId, modelRef) => store.updateBotModel(botId, modelRef)}
+          onUpdateBotPermission={(botId, permissionPreset) => store.updateBotPermission(botId, permissionPreset)}
           onStopBot={(botId, scope) => store.stopBotScoped(botId, scope)}
           onAnswerWidget={async (msgId, widgetId, answer) => {
             await api.researchbotAnswerWidget(msgId, widgetId, answer);
@@ -307,12 +342,15 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
             width={drawerWidth}
             onResizeWidth={setDrawerWidth}
             manuscriptInitialFile={manuscriptInitialFile}
+            workspaceInitialFile={workspaceInitialFile}
             onPrefillChat={prefillChatDraft}
             onOpenLatexProject={onOpenLatexProject}
             onClose={() => setDrawerOpen(false)}
             onSelectChat={store.selectChat}
             onOpenSettings={(page = 'bots', targetId) => setSettingsState({ page, targetId })}
             onOpenMemoryModal={(scope, ownerId, title) => setMemoryModal({ scope, ownerId, title })}
+            onUpdateBotPermission={(botId, permissionPreset) => store.updateBotPermission(botId, permissionPreset)}
+            onDeleteGroup={handleDeleteGroup}
             onRefresh={() => void store.loadSnapshot()}
           />
         </ResearchBotDrawerErrorBoundary>
@@ -334,6 +372,7 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
         <GroupInceptionModal
           snapshot={snap}
           documents={documents}
+          onDocumentsChanged={onReloadDocuments}
           onClose={() => setCreateGroupOpen(false)}
           onCreated={(gid) => {
             setCreateGroupOpen(false);
@@ -352,6 +391,7 @@ export function ReadXLabWorkspace({ documents, onOpenLatexProject }: ReadXLabWor
           initialTargetId={settingsState.targetId}
           onClose={() => setSettingsState(null)}
           onSavePrefs={store.savePrefs}
+          onUpdateBotPermission={(botId, permissionPreset) => store.updateBotPermission(botId, permissionPreset)}
           onOpenSearch={() => setSearchOpen(true)}
           onSelectChat={store.selectChat}
           onOpenMemoryModal={(scope, ownerId, title) => setMemoryModal({ scope, ownerId, title })}

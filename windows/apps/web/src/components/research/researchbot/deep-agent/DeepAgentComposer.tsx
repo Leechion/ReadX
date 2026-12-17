@@ -116,6 +116,8 @@ export interface DeepAgentComposerProps {
   onThinkingChange?: (value: EffortValue) => void;
   permission?: PermissionValue;
   defaultPermission?: PermissionValue;
+  permissionScopeKey?: string;
+  showPermission?: boolean;
   onPermissionChange?: (permission: PermissionValue) => void;
   onSubmit: (payload: ComposerSubmitPayload) => void | Promise<void>;
   busy?: boolean;
@@ -142,10 +144,10 @@ export const DEFAULT_MODELS: ComposerModel[] = [
   { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', icon: 'lightbulb', brand: 'deepseek' },
 ];
 
-const PERMISSIONS: Array<{ value: PermissionValue; label: string; Icon: typeof ShieldCheck }> = [
-  { value: 'ask', label: '请求批准', Icon: ShieldCheck },
-  { value: 'auto', label: '自动审查', Icon: Eye },
-  { value: 'full', label: '完全访问', Icon: Unlock },
+const PERMISSIONS: Array<{ value: PermissionValue; label: string; desc: string; Icon: typeof ShieldCheck }> = [
+  { value: 'ask', label: '请求批准', desc: '改写/删除文件与执行命令前均需审批', Icon: ShieldCheck },
+  { value: 'auto', label: '自动审查', desc: '工作区内改写放行，删文件与执行命令需审批', Icon: Eye },
+  { value: 'full', label: '完全访问', desc: '全部工具自动放行', Icon: Unlock },
 ];
 
 const EFFORT_ICONS = [Feather, Lightbulb, Brain] as const;
@@ -956,7 +958,9 @@ export function DeepAgentComposer({
   defaultThinking = 'medium',
   onThinkingChange,
   permission,
-  defaultPermission = 'ask',
+  defaultPermission = 'full',
+  permissionScopeKey = '',
+  showPermission = true,
   onPermissionChange,
   onSubmit,
   busy = false,
@@ -1062,6 +1066,14 @@ export function DeepAgentComposer({
     ? rawThinking
     : (currentEffortLevels.includes('medium') ? 'medium' : (currentEffortLevels[0] ?? 'medium'));
   const currentPermission: PermissionValue = permission ?? internalPermission;
+
+  useEffect(() => {
+    if (permission === undefined) setInternalPermission(defaultPermission);
+  }, [defaultPermission, permissionScopeKey, permission]);
+
+  useEffect(() => {
+    if (!showPermission) setPermissionOpen(false);
+  }, [showPermission]);
 
   // Keep the selected model valid when the available model list changes.
   useEffect(() => {
@@ -1320,7 +1332,7 @@ export function DeepAgentComposer({
   };
 
   const handleSubmit = async () => {
-    if (disabled || submitting || (busy && !stopping)) return;
+    if (disabled || submitting) return;
     if (attachments.some((a) => a.uploadStatus === 'uploading')) return;
     const readyAttachments = attachments.filter(
       (a) => a.uploadStatus !== 'uploading' && a.uploadStatus !== 'error',
@@ -1673,52 +1685,55 @@ export function DeepAgentComposer({
               ) : null}
             </div>
 
-            <div ref={permissionAnchorRef} className="da-anchor">
-              <button
-                type="button"
-                className={`da-pill ${permissionOpen ? 'is-active' : ''}`}
-                aria-haspopup="menu"
-                aria-expanded={permissionOpen}
-                disabled={disabled}
-                onClick={() => {
-                  setPermissionOpen((v) => !v);
-                  setContextOpen(false);
-                  setModelMenuOpen(false);
-                }}
-              >
-                <PermissionIcon size={14} strokeWidth={1.9} aria-hidden="true" />
-                <span className="da-pill-label">{activePermission.label}</span>
-                <ChevronDown size={13} strokeWidth={2} className="da-chevron" aria-hidden="true" />
-              </button>
-              {permissionOpen ? (
-                <AnchoredPortal anchorRef={permissionAnchorRef} name="permission" zIndex={1001}>
-                  <div className="da-popover da-permission-menu is-left" role="menu" aria-label="权限">
-                    {PERMISSIONS.map((perm) => {
-                      const Icon = perm.Icon;
-                      const active = perm.value === currentPermission;
-                      return (
-                        <button
-                          key={perm.value}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={active}
-                          className="da-menu-item"
-                          onClick={() => selectPermission(perm.value)}
-                        >
-                          <Icon size={15} strokeWidth={1.8} aria-hidden="true" />
-                          <span>{perm.label}</span>
-                          {active ? (
-                            <span className="da-menu-check" aria-hidden="true">
-                              <Check size={14} strokeWidth={2} />
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </AnchoredPortal>
-              ) : null}
-            </div>
+            {showPermission ? (
+              <div ref={permissionAnchorRef} className="da-anchor">
+                <button
+                  type="button"
+                  className={`da-pill ${permissionOpen ? 'is-active' : ''}`}
+                  aria-haspopup="menu"
+                  aria-expanded={permissionOpen}
+                  disabled={disabled}
+                  onClick={() => {
+                    setPermissionOpen((v) => !v);
+                    setContextOpen(false);
+                    setModelMenuOpen(false);
+                  }}
+                >
+                  <PermissionIcon size={14} strokeWidth={1.9} aria-hidden="true" />
+                  <span className="da-pill-label">{activePermission.label}</span>
+                  <ChevronDown size={13} strokeWidth={2} className="da-chevron" aria-hidden="true" />
+                </button>
+                {permissionOpen ? (
+                  <AnchoredPortal anchorRef={permissionAnchorRef} name="permission" zIndex={1001}>
+                    <div className="da-popover da-permission-menu is-left" role="menu" aria-label="权限">
+                      {PERMISSIONS.map((perm) => {
+                        const Icon = perm.Icon;
+                        const active = perm.value === currentPermission;
+                        return (
+                          <button
+                            key={perm.value}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            title={perm.desc}
+                            className="da-menu-item"
+                            onClick={() => selectPermission(perm.value)}
+                          >
+                            <Icon size={15} strokeWidth={1.8} aria-hidden="true" />
+                            <span>{perm.label}</span>
+                            {active ? (
+                              <span className="da-menu-check" aria-hidden="true">
+                                <Check size={14} strokeWidth={2} />
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </AnchoredPortal>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           <div className="da-footer-side">
@@ -1817,12 +1832,12 @@ export function DeepAgentComposer({
               </AnchoredPortal>
             </div>
 
-            {busy ? (
+            {busy && (
               <button
                 type="button"
                 className="da-send-btn is-stop"
-                aria-label={stopping ? '正在停止' : '停止生成'}
-                title={stopping ? '正在停止' : '停止生成'}
+                aria-label={stopping ? '正在中断' : '立即中断当前任务'}
+                title={stopping ? '正在中断…' : '立即中断当前任务'}
                 disabled={stopping || !onStop}
                 onClick={() => onStop?.()}
               >
@@ -1832,12 +1847,14 @@ export function DeepAgentComposer({
                   <Square size={13} strokeWidth={2} fill="currentColor" />
                 )}
               </button>
-            ) : (
+            )}
+
+            {(!busy || !isEmpty) && (
               <button
                 type="submit"
                 className="da-send-btn"
-                aria-label="发送"
-                title="发送"
+                aria-label={busy ? '发送并插话转向' : '发送'}
+                title={busy ? '发送消息（自动中断旧轮次并按新指令推进）' : '发送'}
                 disabled={disabled || isEmpty || submitting || hasUploading}
               >
                 {submitting ? (

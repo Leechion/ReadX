@@ -126,14 +126,21 @@
   min-width: 0;
   height: 36px;
   padding: 0 13px;
-  border: 1px solid var(--color-line);
+  border: 1.5px solid var(--rx-input-border);
   border-radius: var(--radius-pill);
-  background: var(--color-surface-sunk);
+  background: var(--rx-input-bg);
   color: var(--color-ink-faint);
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.rx-quick-input:hover:not(:focus-within) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
 }
 .rx-quick-input:focus-within {
-  border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-accent) 18%, transparent);
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .rx-quick-input input {
   flex: 1;
@@ -734,10 +741,8 @@
   grid-template-columns: 1fr 1fr;
   gap: 14px;
 }
-.rw-dialog input,
 .rw-dialog select,
-.rw-dialog .rx-select-trigger,
-.rw-dialog textarea {
+.rw-dialog .rx-select-trigger {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--color-line);
@@ -745,6 +750,39 @@
   background: var(--color-surface);
   color: var(--color-ink);
   font-size: 13px;
+}
+.rw-dialog input:not([type=checkbox]):not([type=radio]):not([type=file]),
+.rw-dialog textarea {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
+  background: var(--rx-input-bg);
+  color: var(--color-ink);
+  font-size: 13px;
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.rw-dialog textarea {
+  padding: 11px 14px;
+  border-radius: var(--rx-textarea-radius);
+  line-height: 1.55;
+  resize: none;
+}
+.rw-dialog input:not([type=checkbox]):not([type=radio]):not([type=file]):hover:not(:focus),
+.rw-dialog textarea:hover:not(:focus) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+.rw-dialog input:not([type=checkbox]):not([type=radio]):not([type=file]):focus,
+.rw-dialog input:not([type=checkbox]):not([type=radio]):not([type=file]):focus-visible,
+.rw-dialog textarea:focus,
+.rw-dialog textarea:focus-visible {
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .rw-dialog footer {
   display: flex;
@@ -1258,10 +1296,8 @@
   grid-column: span 2;
 }
 
-.rx-dl-field input,
 .rx-dl-field select,
-.rx-dl-field .rx-select-trigger,
-.rx-dl-field textarea {
+.rx-dl-field .rx-select-trigger {
   padding: 7px 9px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
@@ -1269,6 +1305,39 @@
   color: var(--color-ink);
   font-size: 13px;
   font-family: inherit;
+}
+.rx-dl-field input:not([type=checkbox]):not([type=radio]):not([type=file]),
+.rx-dl-field textarea {
+  padding: 9px 12px;
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
+  background: var(--rx-input-bg);
+  color: var(--color-ink);
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.rx-dl-field textarea {
+  padding: 11px 14px;
+  border-radius: var(--rx-textarea-radius);
+  line-height: 1.55;
+  resize: none;
+}
+.rx-dl-field input:not([type=checkbox]):not([type=radio]):not([type=file]):hover:not(:focus),
+.rx-dl-field textarea:hover:not(:focus) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+.rx-dl-field input:not([type=checkbox]):not([type=radio]):not([type=file]):focus,
+.rx-dl-field input:not([type=checkbox]):not([type=radio]):not([type=file]):focus-visible,
+.rx-dl-field textarea:focus,
+.rx-dl-field textarea:focus-visible {
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 
 .rx-dl-form-error {

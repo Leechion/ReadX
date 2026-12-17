@@ -12,7 +12,14 @@ import { CHARACTER_COLORS, paintCss } from './tokens';
 import { api } from '../../../api/client';
 import { RxSelect } from '../../ui/Primitives';
 import { ModelSelect } from '../../ui/ModelSelect';
-import { resolveModel, resolveProviderModel } from '../../../modelCatalog';
+import { resolveModel } from '../../../modelCatalog';
+import { getCuratedBatchModelGroups, hasUserCuratedModels } from './modelSelection';
+import {
+  BOT_PERMISSION_OPTIONS,
+  permissionPresetForValue,
+  permissionValueForPreset,
+  type BotPermissionValue,
+} from './permission-presets';
 import { LabTactileButton } from './leibox/LabLeiBoxKit';
 
 export function CharacterLookGrid({
@@ -78,6 +85,9 @@ export function CreateBotModal({
   });
   const [instructions, setInstructions] = useState('');
   const [modelRef, setModelRef] = useState('');
+  const [permission, setPermission] = useState<BotPermissionValue>(() =>
+    permissionValueForPreset(snapshot.prefs.defaultPermission),
+  );
   const [workDir, setWorkDir] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -97,6 +107,7 @@ export function CreateBotModal({
         color,
         instructions: instructions.trim(),
         modelRef,
+        permissionPreset: permissionPresetForValue(permission),
         workDir: workDir.trim(),
       });
       onCreated(res.bot);
@@ -166,39 +177,43 @@ export function CreateBotModal({
                 value={modelRef}
                 onChange={(e) => setModelRef(e.target.value)}
                 emptyLabel="跟随团队 / ReadX 默认模型"
-                entries={[
-                  ...snapshot.providers.flatMap((p) =>
-                    (p.models ?? []).map((m) => {
-                      const resolved = resolveProviderModel(m);
-                      return {
-                        value: `${p.id}/${m.id}`,
-                        modelId: m.id,
-                        name: resolved.name,
-                        contextLabel: resolved.contextLabel,
-                        badge: resolved.free ? 'FREE' : undefined,
-                        provider: p.name,
-                        keywords: `${m.id} ${p.id}/${m.id}`,
-                      };
-                    }),
-                  ),
-                  ...snapshot.localAgents
-                    .filter((a) => a.available)
-                    .flatMap((a) =>
-                      (a.models ?? []).map((m) => {
-                        const resolved = resolveModel(m, null);
-                        return {
-                          value: m,
-                          modelId: m,
-                          name: resolved.name,
-                          contextLabel: resolved.contextLabel,
-                          badge: resolved.free ? 'FREE' : undefined,
-                          provider: a.name,
-                          keywords: m,
-                        };
-                      }),
-                    ),
-                ]}
+                groups={getCuratedBatchModelGroups(snapshot.providers, snapshot.prefs)}
+                entries={
+                  !hasUserCuratedModels(snapshot.providers, snapshot.prefs)
+                    ? snapshot.localAgents
+                        .filter((a) => a.available)
+                        .flatMap((a) =>
+                          (a.models ?? []).map((m) => {
+                            const resolved = resolveModel(m, null);
+                            return {
+                              value: m,
+                              modelId: m,
+                              name: resolved.name,
+                              contextLabel: resolved.contextLabel,
+                              badge: resolved.free ? 'FREE' : undefined,
+                              provider: a.name,
+                              keywords: m,
+                            };
+                          }),
+                        )
+                    : undefined
+                }
               />
+            </label>
+
+            <label className="bt-field">
+              <span className="bt-field-label">权限预设</span>
+              <RxSelect
+                className="bt-input"
+                value={permission}
+                onChange={(e) => setPermission(e.target.value as BotPermissionValue)}
+              >
+                {BOT_PERMISSION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </RxSelect>
             </label>
 
             <div className="bt-field">

@@ -94,10 +94,12 @@ def _args_from_spec(spec: TranslateStageSpec) -> SimpleNamespace:
         api_key=resolve_credential_ref(spec.params.credential_ref),
         model=spec.params.model,
         base_url=spec.params.base_url,
+        provider=spec.params.provider,
         preparation=spec.params.preparation,
         reviewer_model=spec.params.reviewer_model,
         reviewer_base_url=spec.params.reviewer_base_url,
         reviewer_api_key=resolve_credential_ref(spec.params.reviewer_credential_ref),
+        resume_policy=spec.params.resume_policy,
     )
 
 
@@ -108,11 +110,36 @@ def parse_glossary_json_json(entries: list[dict]) -> str:
 
 
 def main() -> None:
+    import os
+    import signal
+
     args = parse_args()
     spec = TranslateStageSpec.load(Path(args.spec))
     stage_spec_schema_version = spec.schema_version
     args = _args_from_spec(spec)
     job_dirs = job_dirs_from_explicit_args(args)
+    cancel_marker = job_dirs.root / ".cancel-requested"
+    try:
+        if cancel_marker.exists():
+            cancel_marker.unlink()
+    except OSError:
+        pass
+    os.environ["RETAIN_TRANSLATION_CANCEL_MARKER"] = str(cancel_marker)
+
+    def _request_graceful_cancel(_signum, _frame) -> None:
+        try:
+            cancel_marker.write_text("signal\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _request_graceful_cancel)
+            except (ValueError, OSError):
+                pass
+
     enable_job_log_capture(job_dirs.logs_dir, prefix="translate-only")
     event_writer = PipelineEventWriter(
         job_id=spec.job.job_id,
@@ -174,9 +201,11 @@ def main() -> None:
             reviewer_model=args.reviewer_model,
             reviewer_base_url=args.reviewer_base_url,
             reviewer_api_key=args.reviewer_api_key,
+            resume_policy=args.resume_policy,
             invocation=build_stage_invocation_metadata(
                 stage="translate",
                 stage_spec_schema_version=stage_spec_schema_version,
+                translation_provider=args.provider,
             ),
         )
         elapsed = time.perf_counter() - started

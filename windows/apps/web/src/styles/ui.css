@@ -505,19 +505,47 @@
   align-items: center;
   gap: 8px;
   height: var(--ctl-height);
-  padding: 0 10px;
-  background: var(--color-surface-sunk);
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  padding: 0 12px;
+  background: var(--rx-input-bg);
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
   color: var(--color-ink-faint);
-  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
-.rx-input:hover {
-  border-color: var(--color-line-strong);
+input.rx-input,
+textarea.rx-input {
+  width: 100%;
+  color: var(--color-ink);
+  font: inherit;
+  outline: none;
 }
-.rx-input:focus-within {
-  border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px var(--color-focus);
+textarea.rx-input {
+  display: block;
+  height: auto;
+  min-height: 76px;
+  padding: 10px 14px;
+  border-radius: var(--rx-textarea-radius);
+  line-height: 1.55;
+  resize: none;
+}
+input.rx-input::placeholder,
+textarea.rx-input::placeholder {
+  color: var(--rx-input-placeholder);
+}
+.rx-input:hover:not(:focus-within):not(:focus):not(:disabled) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+.rx-input:focus-within,
+input.rx-input:focus,
+input.rx-input:focus-visible,
+textarea.rx-input:focus,
+textarea.rx-input:focus-visible {
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .rx-input input,
 .rx-input select,
@@ -527,40 +555,53 @@
   border: 0;
   background: transparent;
   outline: 0;
+  box-shadow: none;
   font: inherit;
   color: var(--color-ink);
 }
+.rx-input input:focus,
+.rx-input input:focus-visible {
+  outline: 0;
+  box-shadow: none;
+  background: transparent;
+  border: 0;
+}
 .rx-input input::placeholder {
-  color: var(--color-ink-faint);
+  color: var(--rx-input-placeholder);
 }
 
 .rx-field-control {
   height: var(--ctl-height);
-  padding: 0 10px;
-  background: var(--color-surface-sunk);
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  padding: 0 12px;
+  background: var(--rx-input-bg);
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-input-radius);
   color: var(--color-ink);
   font: inherit;
-  line-height: 1.4;
-  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  line-height: 1.45;
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 textarea.rx-field-control {
   height: auto;
-  padding: 10px 12px;
-  background: var(--color-surface);
-  border-radius: var(--radius-md);
-  line-height: 1.6;
+  min-height: 82px;
+  padding: 11px 14px;
+  background: var(--rx-input-bg);
+  border-radius: var(--rx-textarea-radius);
+  line-height: 1.55;
   resize: none;
 }
-.rx-field-control:hover {
-  border-color: var(--color-line-strong);
+.rx-field-control:hover:not(:focus):not(:disabled) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
 }
 .rx-field-control:focus,
 .rx-field-control:focus-visible {
-  border-color: var(--color-accent);
-  outline: 0;
-  box-shadow: 0 0 0 3px var(--color-focus);
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .rx-field-control:disabled {
   opacity: .55;
@@ -708,18 +749,21 @@ textarea.rx-field-control {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-lg);
+  background: var(--rx-input-bg);
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-textarea-radius);
+  box-shadow: var(--rx-input-shadow-inset);
   overflow: hidden;
-  transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
-.rx-text-card:hover {
-  border-color: var(--color-line-strong);
+.rx-text-card:hover:not(:focus-within) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
 }
 .rx-text-card:focus-within {
-  border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-accent) 16%, transparent);
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .rx-text-card-head {
   display: flex;
@@ -808,17 +852,27 @@ textarea.rx-field-control {
   flex: 1 1 120px;
   min-width: 110px;
   max-width: 175px;
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
+  height: 30px;
+  padding: 0 10px;
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: 10px;
+  background: var(--rx-input-bg);
   color: var(--color-ink);
   font-size: 12px;
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
-.rx-ref-picker-search:focus {
-  outline: 0;
-  border-color: var(--color-accent);
+.rx-ref-picker-search:hover:not(:focus) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+.rx-ref-picker-search:focus,
+.rx-ref-picker-search:focus-visible {
+  outline: none;
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .rx-ref-picker-list {
   max-height: 136px;

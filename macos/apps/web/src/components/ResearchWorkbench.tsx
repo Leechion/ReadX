@@ -76,7 +76,11 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
       </header>
       <main className={tab === 'auto' ? 'rw-desk-scroll rw-desk-scroll--auto' : 'rw-desk-scroll'} ref={pageRef}>
         {tab === 'auto' ? (
-          <ReadXLabWorkspace documents={documents} onOpenLatexProject={onOpenLatexProject} />
+          <ReadXLabWorkspace
+            documents={documents}
+            onOpenLatexProject={onOpenLatexProject}
+            onReloadDocuments={onReload}
+          />
         ) : tab === 'daily' ? (
           <ResearchDaily
             data={data}

@@ -632,6 +632,7 @@ type paperCandidate struct {
 	Venue   string   `json:"venue,omitempty"`
 	Year    int      `json:"year,omitempty"`
 	Arxiv   string   `json:"arxiv,omitempty"`
+	Summary string   `json:"summary,omitempty"`
 }
 
 func lookupOpenAlex(ctx context.Context, q string) ([]paperCandidate, error) {

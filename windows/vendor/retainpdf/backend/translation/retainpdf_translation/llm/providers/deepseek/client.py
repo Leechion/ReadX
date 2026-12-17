@@ -179,8 +179,10 @@ def _thinking_policy(*, model: str, base_url: str) -> dict[str, Any]:
 
 
 def should_use_stream_responses() -> bool:
-    value = os.environ.get(STREAM_RESPONSES_ENV, "")
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    value = os.environ.get(STREAM_RESPONSES_ENV, "").strip().lower()
+    if not value:
+        return True
+    return value not in {"0", "false", "no", "off"}
 
 
 def should_trust_env_proxy() -> bool:
@@ -428,11 +430,12 @@ def request_chat_content(
                     f"{request_label}: http attempt {attempt}/{attempt_limit} -> {model} {endpoint} timeout={timeout}s stream={use_stream}",
                     flush=True,
                 )
+            request_timeout: Any = (min(15, timeout), min(timeout, 35)) if use_stream else timeout
             response = get_session().post(
                 endpoint,
                 headers=headers,
                 json=body,
-                timeout=timeout,
+                timeout=request_timeout,
                 stream=use_stream,
             )
             _raise_for_status_with_context(
@@ -511,6 +514,12 @@ def request_chat_content(
                 and exc.response is not None
                 and exc.response.status_code == 400
             )
+            if rejected_400 and use_stream and "stream" in str(exc).lower():
+                use_stream = False
+                body = build_body()
+                if request_label:
+                    print(f"{request_label}: stream rejected after 400, retrying non-streaming", flush=True)
+                continue
             if (
                 rejected_400
                 and (responses or anthropic)

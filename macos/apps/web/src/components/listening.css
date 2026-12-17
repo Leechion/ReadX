@@ -28,11 +28,27 @@
 .listening-record textarea {
   width: 100%;
   margin-top: 6px;
-  padding: 9px;
-  resize: vertical;
-  border: 1px solid var(--color-line);
-  border-radius: 8px;
-  background: var(--color-surface);
+  padding: 11px 14px;
+  resize: none;
+  border: 1.5px solid var(--rx-input-border);
+  border-radius: var(--rx-textarea-radius);
+  background: var(--rx-input-bg);
+  color: var(--color-ink);
+  line-height: 1.55;
+  outline: none;
+  box-shadow: var(--rx-input-shadow-inset);
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+.listening-record textarea:hover:not(:focus):not(:disabled) {
+  background: var(--rx-input-bg-hover);
+  border-color: var(--rx-input-border-hover);
+}
+.listening-record textarea:focus,
+.listening-record textarea:focus-visible {
+  background: var(--rx-input-bg-focus);
+  border-color: var(--rx-input-border-focus);
+  outline: none;
+  box-shadow: var(--rx-input-shadow-focus);
 }
 .listening-record audio { margin-top: 12px; width: 100%; }
 

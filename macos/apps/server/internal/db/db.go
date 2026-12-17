@@ -68,12 +68,12 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 			return nil, fmt.Errorf("%s 执行失败: %w", pragma, err)
 		}
 	}
-	if err := Migrate(ctx, handle); err != nil {
+	// dsbot → researchbot：老库表仍是 dsbot_*，这里幂等重命名保住历史数据。
+	if err := RenameLegacyResearchBotTables(ctx, handle); err != nil {
 		_ = handle.Close()
 		return nil, err
 	}
-	// dsbot → researchbot：老库表仍是 dsbot_*，这里幂等重命名保住历史数据。
-	if err := RenameLegacyResearchBotTables(ctx, handle); err != nil {
+	if err := Migrate(ctx, handle); err != nil {
 		_ = handle.Close()
 		return nil, err
 	}

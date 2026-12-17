@@ -14,6 +14,12 @@ import { RxSelect } from '../../ui/Primitives';
 import { ModelSelect } from '../../ui/ModelSelect';
 import { resolveModel } from '../../../modelCatalog';
 import { getCuratedBatchModelGroups, hasUserCuratedModels } from './modelSelection';
+import {
+  BOT_PERMISSION_OPTIONS,
+  permissionPresetForValue,
+  permissionValueForPreset,
+  type BotPermissionValue,
+} from './permission-presets';
 import { LabTactileButton } from './leibox/LabLeiBoxKit';
 
 export function CharacterLookGrid({
@@ -79,6 +85,9 @@ export function CreateBotModal({
   });
   const [instructions, setInstructions] = useState('');
   const [modelRef, setModelRef] = useState('');
+  const [permission, setPermission] = useState<BotPermissionValue>(() =>
+    permissionValueForPreset(snapshot.prefs.defaultPermission),
+  );
   const [workDir, setWorkDir] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -98,6 +107,7 @@ export function CreateBotModal({
         color,
         instructions: instructions.trim(),
         modelRef,
+        permissionPreset: permissionPresetForValue(permission),
         workDir: workDir.trim(),
       });
       onCreated(res.bot);
@@ -189,6 +199,21 @@ export function CreateBotModal({
                     : undefined
                 }
               />
+            </label>
+
+            <label className="bt-field">
+              <span className="bt-field-label">权限预设</span>
+              <RxSelect
+                className="bt-input"
+                value={permission}
+                onChange={(e) => setPermission(e.target.value as BotPermissionValue)}
+              >
+                {BOT_PERMISSION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </RxSelect>
             </label>
 
             <div className="bt-field">

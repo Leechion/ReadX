@@ -233,16 +233,20 @@ function createStackedMetadata(target, initial, css, markup, icons) {
     ...scope.controller,
     update(next) {
       if (dead) return;
+      const prevSig = JSON.stringify(options.items ?? null);
       options = { ...options, ...next };
       scope.controller.update(next);
       appearance();
-      if ("items" in next) buildRows();
+      if ("items" in next && JSON.stringify(next.items ?? null) !== prevSig) {
+        buildRows();
+      }
       if ("expanded" in next) {
         hovered = focused = -1;
         pinned = Number.isInteger(next.expanded) && next.expanded >= 0 && next.expanded < rows.length ? next.expanded : -1;
         paint();
       }
       measure();
+      scene.dataset.ready = "true";
     },
     destroy() {
       if (dead) return;

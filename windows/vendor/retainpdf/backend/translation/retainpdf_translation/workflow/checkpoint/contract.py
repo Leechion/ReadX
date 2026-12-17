@@ -121,6 +121,8 @@ def project_progress(
     output_dir: Path,
     page_payloads: dict[int, list[dict]],
     translation_paths: dict[int, Path],
+    previous_pages: list[dict[str, Any]] | None = None,
+    dirty_pages: set[int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     flat_payload = [
         item
@@ -159,6 +161,11 @@ def project_progress(
         pending_ids.update(unit_ids)
         if not _is_settled_non_blocking(unit, flat_payload):
             blocking_ids.update(unit_ids)
+    prev_by_page = {
+        int(page["page_index"]): page
+        for page in (previous_pages or [])
+        if isinstance(page, dict) and "page_index" in page
+    }
     pages: list[dict[str, Any]] = []
     completed_total = 0
     item_total = 0
@@ -180,8 +187,28 @@ def project_progress(
             .relative_to(resolved_output_dir)
             .as_posix()
         )
-        page_path = Path(translation_paths[page_idx])
-        page_hash = hashlib.sha256(page_path.read_bytes()).hexdigest()
+        prev_page = prev_by_page.get(page_idx)
+        reuse_cached = (
+            dirty_pages is not None
+            and page_idx not in dirty_pages
+            and isinstance(prev_page, dict)
+            and bool(prev_page.get("page_hash"))
+            and isinstance(prev_page.get("item_fingerprints"), dict)
+            and len(prev_page["item_fingerprints"]) == sum(1 for iid in item_ids if iid)
+        )
+        if reuse_cached:
+            page_hash = str(prev_page["page_hash"])
+            item_fingerprints = dict(prev_page["item_fingerprints"])
+            preserved_snapshot = str(prev_page.get("snapshot_path", "") or "")
+        else:
+            page_path = Path(translation_paths[page_idx])
+            page_hash = hashlib.sha256(page_path.read_bytes()).hexdigest()
+            item_fingerprints = {
+                item_id: translation_item_fingerprint(item)
+                for item_id, item in zip(item_ids, items)
+                if item_id
+            }
+            preserved_snapshot = ""
         completed_units: list[dict[str, Any]] = []
         for item_id in item_ids:
             current_order = unit_order
@@ -193,22 +220,19 @@ def project_progress(
                         "unit_order": current_order,
                     }
                 )
-        pages.append(
-            {
-                "page_index": page_idx,
-                "path": relative_path,
-                "item_count": len(item_ids),
-                "completed_item_count": completed,
-                "pending_item_ids": pending_page_ids,
-                "page_hash": page_hash,
-                "item_fingerprints": {
-                    item_id: translation_item_fingerprint(item)
-                    for item_id, item in zip(item_ids, items)
-                    if item_id
-                },
-                "last_committed_unit": completed_units[-1] if completed_units else None,
-            }
-        )
+        page_entry: dict[str, Any] = {
+            "page_index": page_idx,
+            "path": relative_path,
+            "item_count": len(item_ids),
+            "completed_item_count": completed,
+            "pending_item_ids": pending_page_ids,
+            "page_hash": page_hash,
+            "item_fingerprints": item_fingerprints,
+            "last_committed_unit": completed_units[-1] if completed_units else None,
+        }
+        if preserved_snapshot:
+            page_entry["snapshot_path"] = preserved_snapshot
+        pages.append(page_entry)
     translated_total = sum(
         1 for item in flat_payload if has_translation_artifact(item)
     )

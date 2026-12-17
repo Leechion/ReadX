@@ -21,6 +21,7 @@ type Config struct {
 	ReasoningEffort        string `json:"reasoningEffort,omitempty"`
 	CodexFastMode          bool   `json:"codexFastMode,omitempty"`
 	TranslationPreparation string `json:"translationPreparation,omitempty"`
+	TranslationWorkers     int    `json:"translationWorkers,omitempty"`
 	tempRoot               string
 	workBuddyAuthPath      string
 	WorkBuddyAuth          WorkBuddyCredential `json:"-"`
@@ -35,6 +36,30 @@ func (c Config) ProviderName() string {
 func (c Config) IsCLI() bool {
 	p := c.ProviderName()
 	return p == "codex" || p == "claude" || p == "kimi"
+}
+
+// RecommendedTranslationWorkers returns a fast, provider-aware translation
+// concurrency default, honoring an explicit user override clamped to [1, 48].
+func (c Config) RecommendedTranslationWorkers() int {
+	if c.TranslationWorkers > 0 {
+		if c.TranslationWorkers > 48 {
+			return 48
+		}
+		return c.TranslationWorkers
+	}
+	provider := c.ProviderName()
+	if c.IsCLI() || provider == "workbuddy" || provider == MagpieProvider {
+		return 6
+	}
+	lowerBase := strings.ToLower(strings.TrimSpace(c.BaseURL))
+	lowerModel := strings.ToLower(strings.TrimSpace(c.Model))
+	if strings.Contains(lowerBase, "api.deepseek.com") || strings.HasPrefix(lowerModel, "deepseek") {
+		return 24
+	}
+	if provider == "anthropic" || strings.Contains(lowerBase, "api.openai.com") || strings.Contains(lowerBase, "generativelanguage.googleapis.com") {
+		return 16
+	}
+	return 12
 }
 
 // PlaceholderMarker 与旧版一致：配置文件里留的中文占位符不算已配置。

@@ -52,6 +52,9 @@ func (s *Server) researchbotEngine() *researchbot.Engine {
 						"authors": c.Authors,
 						"year":    c.Year,
 						"venue":   c.Venue,
+						"doi":     c.DOI,
+						"url":     c.URL,
+						"summary": c.Summary,
 						"method":  c.Method,
 						"source":  c.Source,
 					})
@@ -83,6 +86,40 @@ func (s *Server) researchbotEngine() *researchbot.Engine {
 						sb.WriteString("Abstract: " + strings.TrimSpace(abs) + "\n")
 					}
 				}
+				// Include the user's own highlights and notes from ReadX reader (valuable pain points & observations).
+				if annRows, aErr := s.handle.QueryContext(ctx, `SELECT page, kind, quote, note, tags FROM annotations WHERE document_id = ? ORDER BY page ASC LIMIT 25`, docID); aErr == nil {
+					defer annRows.Close()
+					var annLines []string
+					for annRows.Next() {
+						var ap int
+						var kind, quote, note, tags string
+						if annRows.Scan(&ap, &kind, &quote, &note, &tags) == nil {
+							q := strings.TrimSpace(quote)
+							n := strings.TrimSpace(note)
+							if q == "" && n == "" {
+								continue
+							}
+							line := fmt.Sprintf("- [P.%d]", ap)
+							if q != "" {
+								if len([]rune(q)) > 260 {
+									q = string([]rune(q)[:260]) + "…"
+								}
+								line += " 高亮：" + q
+							}
+							if n != "" {
+								line += " | 批注：" + n
+							}
+							if t := strings.TrimSpace(tags); t != "" && t != "[]" {
+								line += " (" + t + ")"
+							}
+							annLines = append(annLines, line)
+						}
+					}
+					if len(annLines) > 0 {
+						sb.WriteString("\n[User Highlights & Pain-Point Notes in ReadX]\n")
+						sb.WriteString(strings.Join(annLines, "\n") + "\n")
+					}
+				}
 				rows, qErr := s.handle.QueryContext(ctx, `SELECT page, text FROM document_pages WHERE document_id = ? ORDER BY page ASC`, docID)
 				if qErr == nil {
 					defer rows.Close()
@@ -110,6 +147,72 @@ func (s *Server) researchbotEngine() *researchbot.Engine {
 					}
 				}
 				return sb.String(), nil
+			},
+			SaveResearchIdea: func(ctx context.Context, input researchbot.ResearchIdeaSaveInput) (map[string]any, error) {
+				status := strings.TrimSpace(input.Status)
+				if _, ok := IdeaStatuses[status]; !ok {
+					status = "Idea"
+				}
+				now := nowStamp()
+				evidences := make([]IdeaEvidence, 0, len(input.Evidence))
+				for idx, ev := range input.Evidence {
+					origin := strings.TrimSpace(ev.Origin)
+					if !EvidenceOrigins[origin] || origin == "论文原文" {
+						origin = "研究建议"
+					}
+					excerpt := strings.TrimSpace(ev.Excerpt)
+					if excerpt == "" {
+						continue
+					}
+					evidences = append(evidences, IdeaEvidence{
+						ID:         fmt.Sprintf("ev-%d-%d", time.Now().UnixNano(), idx),
+						PaperKey:   strings.TrimSpace(ev.PaperKey),
+						PaperTitle: strings.TrimSpace(ev.PaperTitle),
+						Origin:     origin,
+						Excerpt:    excerpt,
+					})
+				}
+				idea := ResearchIdea{
+					ID:          newIdeaID(),
+					Question:    strings.TrimSpace(input.Question),
+					Observation: strings.TrimSpace(input.Observation),
+					Hypothesis:  strings.TrimSpace(input.Hypothesis),
+					Method:      strings.TrimSpace(input.Method),
+					Experiment:  strings.TrimSpace(input.Experiment),
+					Status:      status,
+					Evidence:    evidences,
+					CreatedAt:   now,
+					UpdatedAt:   now,
+				}
+				if err := s.mutateIdeas(ctx, func(ideas []ResearchIdea) ([]ResearchIdea, error) {
+					return append(ideas, idea), nil
+				}); err != nil {
+					return nil, err
+				}
+				return map[string]any{
+					"id":       idea.ID,
+					"question": idea.Question,
+					"status":   idea.Status,
+				}, nil
+			},
+			ListResearchIdeas: func(ctx context.Context) ([]map[string]any, error) {
+				ideas, err := s.loadIdeas(ctx)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]map[string]any, 0, len(ideas))
+				for _, item := range ideas {
+					out = append(out, map[string]any{
+						"id":          item.ID,
+						"question":    item.Question,
+						"observation": item.Observation,
+						"hypothesis":  item.Hypothesis,
+						"method":      item.Method,
+						"experiment":  item.Experiment,
+						"status":      item.Status,
+					})
+				}
+				return out, nil
 			},
 		}
 		eng, err := researchbot.NewEngine(s.handle, s.cfg.DataRoot, hooks)
@@ -227,6 +330,12 @@ func (s *Server) handleResearchBotBots(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	id := "bot_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	permPreset := researchbot.NormalizePermissionPreset(body.PermissionPreset)
+	if permPreset == "" {
+		if prefs, err := eng.Store().GetPrefs(r.Context()); err == nil {
+			permPreset = researchbot.NormalizePermissionPreset(prefs.DefaultPermission)
+		}
+	}
 	bot := researchbot.Bot{
 		ID:               id,
 		Name:             strings.TrimSpace(body.Name),
@@ -240,7 +349,7 @@ func (s *Server) handleResearchBotBots(w http.ResponseWriter, r *http.Request) {
 		Effort:           body.Effort,
 		PresenceStatus:   researchbot.NormalizePresenceStatus(body.PresenceStatus),
 		Instructions:     body.Instructions,
-		PermissionPreset: body.PermissionPreset,
+		PermissionPreset: permPreset,
 		WorkDir:          body.WorkDir,
 		ExtraDirs:        body.ExtraDirs,
 		PrivateMode:      body.PrivateMode,
@@ -317,7 +426,9 @@ func (s *Server) handleResearchBotBotItem(w http.ResponseWriter, r *http.Request
 		bot.Instructions = v
 	}
 	if v, ok := patch["permissionPreset"].(string); ok && v != "" {
-		bot.PermissionPreset = v
+		if norm := researchbot.NormalizePermissionPreset(v); norm != "" {
+			bot.PermissionPreset = norm
+		}
 	}
 	if v, ok := patch["workDir"].(string); ok {
 		bot.WorkDir = v
@@ -489,6 +600,8 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 		SectionID            string   `json:"sectionId"`
 		TopicGoal            string   `json:"topicGoal"`
 		SeedPapers           []string `json:"seedPapers"`
+		SeedIdeaID           string   `json:"seedIdeaId"`
+		SeedIdeaContext      string   `json:"seedIdeaContext"`
 		ComputeNodeID        string   `json:"computeNodeId"`
 		AssignedGPUIDs       string   `json:"assignedGpuIds"`
 		ComputeTier          string   `json:"computeTier"`
@@ -537,16 +650,25 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 	if mode != "everyone" {
 		mode = "admin"
 	}
+	if strings.TrimSpace(body.WorkDir) != "" && strings.TrimSpace(body.RepoPath) == "" {
+		body.RepoPath = body.WorkDir
+	}
+	repoPath := strings.TrimSpace(body.RepoPath)
+	if repoPath != "" {
+		repoPath = filepath.Clean(repoPath)
+	}
 	workDir := strings.TrimSpace(body.WorkDir)
+	if workDir == "" && repoPath != "" {
+		workDir = repoPath
+	}
 	if workDir == "" {
 		workDir = researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, id)
 	} else {
 		workDir = filepath.Clean(workDir)
 	}
 	_ = os.MkdirAll(workDir, 0o755)
-	repoPath := strings.TrimSpace(body.RepoPath)
-	if repoPath != "" {
-		repoPath = filepath.Clean(repoPath)
+	if repoPath == "" {
+		repoPath = workDir
 	}
 	computeNodeID := strings.TrimSpace(body.ComputeNodeID)
 	if computeNodeID == "" {
@@ -571,7 +693,7 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 		Mode:                 mode,
 		AdminBotID:           adminID,
 		Members:              members,
-		PermissionPreset:     "workspace",
+		PermissionPreset:     "full",
 		WorkDir:              workDir,
 		SectionID:            body.SectionID,
 		TopicGoal:            topicGoal,
@@ -606,6 +728,8 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 		}
 		if g.GoalStage == "" {
 			g.GoalStage = "manuscript_draft"
+		} else {
+			g.GoalStage = researchbot.NormalizeGoalStage(g.GoalStage)
 		}
 		if g.AutoPilot == "" {
 			g.AutoPilot = "full_auto"
@@ -638,9 +762,12 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 			Track:           track,
 			HardwareTier:    hwTier,
 			HardwareSummary: hwSummary,
+			MaxPivots:       2,
+			SeedIdeaID:      strings.TrimSpace(body.SeedIdeaID),
+			SeedIdeaContext: strings.TrimSpace(body.SeedIdeaContext),
 		}
 		if g.Notice == "" {
-			g.Notice = fmt.Sprintf("已锁定研究课题 · 算力：%s · 路径模式：%s", hwSummary, g.PathMode)
+			g.Notice = fmt.Sprintf("课题：%s · 算力：%s · 目标：%s", g.TopicGoal, hwSummary, researchbot.GoalStageHumanLabel(g.GoalStage))
 		}
 	}
 	if err := eng.Store().SaveGroup(r.Context(), g); err != nil {
@@ -648,12 +775,12 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if g.TopicLocked && g.TopicGoal != "" {
-		pathDesc := "纯调研与预注册方案（未绑定代码仓）"
+		pathDesc := "暂不绑定代码仓（先调研与构思方案）"
 		switch g.PathMode {
 		case "local_only":
-			pathDesc = "本机路径 · " + g.RepoPath
+			pathDesc = "本机代码仓 · " + g.RepoPath
 		case "remote_direct":
-			pathDesc = "远端直连 · " + g.RemoteRepoPath
+			pathDesc = "远端代码仓 · " + g.RemoteRepoPath
 		case "local_sync_remote":
 			pathDesc = fmt.Sprintf("本机改码 (%s) → 远端跑卡 (%s)", g.RepoPath, g.RemoteRepoPath)
 		}
@@ -667,8 +794,8 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 			ChatID:     g.ID,
 			PartID:     g.CurrentPartID,
 			SenderKind: "system",
-			SenderName: "立项契约已锁定",
-			Content:    fmt.Sprintf("已锁定三要素契约（跳过二次表单）\n• 研究课题：%s\n• 资源算力：%s\n• 项目路径：%s", g.TopicGoal, computeDesc, pathDesc),
+			SenderName: "课题已就绪",
+			Content:    fmt.Sprintf("课题环境已备好，直接开干\n• 课题：%s\n• 目标：%s\n• 算力：%s\n• 代码：%s", g.TopicGoal, researchbot.GoalStageHumanLabel(g.GoalStage), computeDesc, pathDesc),
 			Status:     "done",
 			CreatedAt:  now,
 		}
@@ -679,9 +806,12 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 
 	// If requested, automatically kick off the locked topic inside the newly created group.
 	if body.AutoStart && g.TopicLocked && g.TopicGoal != "" {
-		kickoff := fmt.Sprintf("【建群契约已锁定 · 自动启动课题】\n研究课题：%s", g.TopicGoal)
+		kickoff := fmt.Sprintf("我们开始推进这个课题：%s\n本次目标做到：%s。", g.TopicGoal, researchbot.GoalStageHumanLabel(g.GoalStage))
 		if len(g.SeedPapers) > 0 {
-			kickoff += "\n优先精读种子论文：" + strings.Join(g.SeedPapers, ", ")
+			kickoff += "\n这几篇种子论文重点精读一下：" + strings.Join(g.SeedPapers, ", ")
+		}
+		if g.PipelineMeta != nil && g.PipelineMeta.SeedIdeaContext != "" {
+			kickoff += "\n我在灵感画布里已经有了一些初步想法，供大家参考：\n" + g.PipelineMeta.SeedIdeaContext
 		}
 		go func(groupID, text string) {
 			_, _ = eng.SendUserMessage(context.Background(), researchbot.ChatKindGroup, groupID, text, "", nil)
@@ -735,7 +865,9 @@ func (s *Server) handleResearchBotGroupItem(w http.ResponseWriter, r *http.Reque
 		g.AdminBotID = v
 	}
 	if v, ok := patch["permissionPreset"].(string); ok && v != "" {
-		g.PermissionPreset = v
+		if norm := researchbot.NormalizePermissionPreset(v); norm != "" {
+			g.PermissionPreset = norm
+		}
 	}
 	if v, ok := patch["workDir"].(string); ok {
 		cleaned := strings.TrimSpace(v)
@@ -767,6 +899,10 @@ func (s *Server) handleResearchBotGroupItem(w http.ResponseWriter, r *http.Reque
 		cleaned := strings.TrimSpace(v)
 		if cleaned != "" {
 			cleaned = filepath.Clean(cleaned)
+			defDir := filepath.Clean(researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID))
+			if strings.TrimSpace(g.WorkDir) == "" || strings.EqualFold(filepath.Clean(g.WorkDir), defDir) {
+				g.WorkDir = cleaned
+			}
 		}
 		g.RepoPath = cleaned
 	}
@@ -1703,7 +1839,7 @@ func (s *Server) handleResearchBotProvidersModels(w http.ResponseWriter, r *http
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if writableRec != nil && (body.SaveModels || len(details.Models) > 0) {
+	if writableRec != nil && body.SaveModels && len(details.Models) > 0 {
 		writableRec.Provider.Models = details.Models
 		_, _ = eng.Store().SaveProvider(r.Context(), writableRec.Provider, key)
 	}
@@ -1922,19 +2058,57 @@ func (s *Server) resolveResearchBotWorkspaceRoot(ctx context.Context, ownerID st
 			_ = os.MkdirAll(clean, 0o755)
 			return clean, nil
 		}
+		if groups, err := eng.Store().ListGroups(ctx); err == nil {
+			for _, g := range groups {
+				if g.Hidden {
+					continue
+				}
+				isMember := g.AdminBotID == b.ID
+				for _, mid := range g.Members {
+					if mid == b.ID {
+						isMember = true
+						break
+					}
+				}
+				if !isMember {
+					continue
+				}
+				if rp := strings.TrimSpace(g.RepoPath); rp != "" {
+					clean := filepath.Clean(rp)
+					_ = os.MkdirAll(clean, 0o755)
+					return clean, nil
+				}
+				defDir := filepath.Clean(researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID))
+				if wd := strings.TrimSpace(g.WorkDir); wd != "" && !strings.EqualFold(filepath.Clean(wd), defDir) {
+					clean := filepath.Clean(wd)
+					_ = os.MkdirAll(clean, 0o755)
+					return clean, nil
+				}
+			}
+		}
 		def := researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, b.ID)
 		_ = os.MkdirAll(def, 0o755)
 		return def, nil
 	}
 	if g, _ := eng.Store().GetGroup(ctx, ownerID); g != nil {
-		if strings.TrimSpace(g.WorkDir) != "" {
-			clean := filepath.Clean(g.WorkDir)
+		defDir := filepath.Clean(researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID))
+		if wd := strings.TrimSpace(g.WorkDir); wd != "" && !strings.EqualFold(filepath.Clean(wd), defDir) {
+			clean := filepath.Clean(wd)
 			_ = os.MkdirAll(clean, 0o755)
 			return clean, nil
 		}
-		def := researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, g.ID)
-		_ = os.MkdirAll(def, 0o755)
-		return def, nil
+		if rp := strings.TrimSpace(g.RepoPath); rp != "" {
+			clean := filepath.Clean(rp)
+			_ = os.MkdirAll(clean, 0o755)
+			return clean, nil
+		}
+		if wd := strings.TrimSpace(g.WorkDir); wd != "" {
+			clean := filepath.Clean(wd)
+			_ = os.MkdirAll(clean, 0o755)
+			return clean, nil
+		}
+		_ = os.MkdirAll(defDir, 0o755)
+		return defDir, nil
 	}
 	def := researchbot.DefaultWorkspaceDir(s.cfg.DataRoot, ownerID)
 	_ = os.MkdirAll(def, 0o755)
@@ -2489,11 +2663,15 @@ func (s *Server) handleResearchBotGroupPipeline(w http.ResponseWriter, r *http.R
 		return
 	}
 	var body struct {
-		Action    string         `json:"action"` // set_autopilot | advance_stage | confirm_milestone | configure | post_intake_form | verify_grounding | aggregate
-		AutoPilot string         `json:"autoPilot"`
-		Stage     string         `json:"stage"`
-		Summary   string         `json:"summary"`
-		Config    map[string]any `json:"config"`
+		Action        string                            `json:"action"` // set_autopilot | advance_stage | confirm_milestone | configure | post_intake_form | verify_grounding | aggregate | select_idea | save_idea_to_canvas
+		AutoPilot     string                            `json:"autoPilot"`
+		Stage         string                            `json:"stage"`
+		Summary       string                            `json:"summary"`
+		Config        map[string]any                    `json:"config"`
+		IdeaID        string                            `json:"ideaId"`
+		NextGoalStage string                            `json:"nextGoalStage"`
+		Note          string                            `json:"note"`
+		Idea          *researchbot.ResearchIdeaSaveInput `json:"idea"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "无效参数")
@@ -2556,6 +2734,21 @@ func (s *Server) handleResearchBotGroupPipeline(w http.ResponseWriter, r *http.R
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"aggregation": agg})
+	case "select_idea":
+		msg, err := eng.SelectInnovationIdea(r.Context(), g.ID, body.IdeaID, body.NextGoalStage, body.Note, true)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		snap, _ := eng.Snapshot(r.Context())
+		writeJSON(w, http.StatusOK, map[string]any{"message": msg, "snapshot": snap})
+	case "save_idea_to_canvas":
+		saved, err := eng.SaveCandidateToIdeaCanvas(r.Context(), g.ID, body.IdeaID, body.Idea)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"saved": saved})
 	default:
 		writeError(w, http.StatusBadRequest, "不支持的流水线操作: "+body.Action)
 	}

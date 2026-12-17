@@ -48,12 +48,17 @@ def build_stage_invocation_metadata(
     *,
     stage: str,
     stage_spec_schema_version: str = "",
+    translation_provider: str = "",
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "stage": stage,
         "input_protocol": "stage_spec",
         "stage_spec_schema_version": stage_spec_schema_version.strip(),
     }
+    normalized_provider = str(translation_provider or "").strip().lower()
+    if normalized_provider:
+        payload["translation_provider"] = normalized_provider
+    return payload
 
 
 def normalize_render_engine(value: Any) -> str:
@@ -236,6 +241,7 @@ class TranslateStageParams:
     thinking: str
     reviewer_api_protocol: str
     reviewer_thinking: str
+    resume_policy: str = "strict"
 
 
 @dataclass(frozen=True)
@@ -282,6 +288,9 @@ class TranslateStageSpec:
             raise RuntimeError(
                 "stage spec field 'params.glossary_entries' must be a list"
             )
+        resume_policy = str(params_payload.get("resume_policy", "strict") or "strict").strip().lower()
+        if resume_policy not in {"strict", "reuse_completed"}:
+            resume_policy = "strict"
         params = TranslateStageParams(
             start_page=_int_field(params_payload, "start_page", 0),
             end_page=_int_field(params_payload, "end_page", -1),
@@ -330,6 +339,7 @@ class TranslateStageSpec:
             base_url=str(params_payload.get("base_url", "") or ""),
             provider=str(params_payload.get("provider", "openai") or "openai"),
             credential_ref=str(params_payload.get("credential_ref", "") or ""),
+            resume_policy=resume_policy,
             **_preparation_and_reviewer_fields(params_payload),
         )
         return cls(

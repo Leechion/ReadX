@@ -20,6 +20,28 @@ export function modelRefEfforts(
   return levels.length ? levels : undefined;
 }
 
+/** 从 DS-Bot roster 里按模型引用读取真实的上下文窗口上限（如 1M = 1000000）；未声明时回落 128000。 */
+export function modelRefContextLength(
+  snapshot: Pick<DSRosterSnapshot, 'providers' | 'prefs'> | null | undefined,
+  modelRef?: string | null,
+  fallbackRef?: string | null,
+): number {
+  const DEFAULT_CTX = 128000;
+  if (!snapshot) return DEFAULT_CTX;
+  const ref = (modelRef || fallbackRef || '').trim();
+  if (!ref) return DEFAULT_CTX;
+  const slash = ref.indexOf('/');
+  if (slash <= 0) return DEFAULT_CTX;
+  const providerId = ref.slice(0, slash);
+  const modelId = ref.slice(slash + 1);
+  const provider = (snapshot.providers ?? []).find((p) => p.id === providerId);
+  const model = provider?.models?.find((m) => m.id === modelId);
+  if (model && typeof model.contextLength === 'number' && model.contextLength > 0) {
+    return model.contextLength;
+  }
+  return DEFAULT_CTX;
+}
+
 /** 模型没有明确当前档位时，用模型支持档位里最接近默认的一档展示。 */
 export function defaultEffortForLevels(levels?: string[] | null): string {
   if (!levels?.length) return 'medium';

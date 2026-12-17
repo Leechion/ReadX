@@ -50,6 +50,8 @@ class TranslationExecutionRequest:
     reviewer_model: str = ""
     reviewer_base_url: str = ""
     reviewer_api_key: str = ""
+    # 续跑策略：strict（默认，指纹变更即清盘重跑）| reuse_completed（文档/目标语言/数学模式一致时保留已完成译文，仅补翻剩余项）。
+    resume_policy: str = "strict"
 
 
 @dataclass(frozen=True)
@@ -84,16 +86,20 @@ def resolve_reviewer_connection(request: TranslationExecutionRequest) -> Reviewe
 
 
 def execute_translation_request(request: TranslationExecutionRequest) -> dict:
+    from retainpdf_translation.llm.shared.cache import translation_cache_provider_scope
     from retainpdf_translation.llm.shared.executor_context import raise_if_executor_failed
     raise_if_executor_failed()
     # Own output before opening its journal or performing domain inference.
     store = CheckpointStore(translation_checkpoint_path(request.output_dir))
     store.acquire()
     plan = None
+    invocation = request.invocation if isinstance(request.invocation, dict) else {}
+    provider_name = str(invocation.get("translation_provider", "") or "").strip().lower()
     try:
-        plan = build_translation_execution_plan(request)
-        raise_if_executor_failed()
-        return run_translation_execution_plan(request, plan, checkpoint_store=store)
+        with translation_cache_provider_scope(provider_name):
+            plan = build_translation_execution_plan(request)
+            raise_if_executor_failed()
+            return run_translation_execution_plan(request, plan, checkpoint_store=store)
     finally:
         active_error = sys.exc_info()[0] is not None
         try:

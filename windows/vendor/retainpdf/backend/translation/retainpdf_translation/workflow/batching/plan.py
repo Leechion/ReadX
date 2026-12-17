@@ -115,7 +115,9 @@ def build_batch_dispatch_plan(
         pending, effective_batch_size=effective_batch_size,
         translation_context=translation_context,
     )
-    use_shared_queue = execution_enabled()
+    import os
+    shared_env = str(os.environ.get("RETAIN_TRANSLATION_SHARED_QUEUE", "") or "").strip().lower()
+    use_shared_queue = execution_enabled() or shared_env not in {"0", "false", "no", "off"}
     if use_shared_queue:
         batches = page_ordered_batches(batches)
     batched_fast, single_fast, single_slow = _classify_translation_batches(batches)

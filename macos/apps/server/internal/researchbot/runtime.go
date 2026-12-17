@@ -81,8 +81,32 @@ func (r *SessionRunRegistry) UpdateActivity(runID string, act BotRuntimeActivity
 	act.PartID = entry.PartID
 	act.SessionKey = entry.SessionKey
 	act.RunID = entry.RunID
+	if act.RoomID == "" {
+		act.RoomID = entry.Activity.RoomID
+	}
+	if act.WorkID == "" {
+		act.WorkID = entry.WorkID
+	}
 	entry.Activity = act
 	return act, true
+}
+
+func (r *SessionRunRegistry) HasGroupRuns(groupID string) bool {
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return false
+	}
+	scopedPrefix := gid + "::"
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, entry := range r.runs {
+		if (entry.ChatKind == ChatKindGroup && entry.ChatID == gid) ||
+			(entry.ChatKind == ChatKindBot && strings.HasPrefix(entry.ChatID, scopedPrefix)) ||
+			entry.Activity.RoomID == gid {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *SessionRunRegistry) Finish(runID string) (BotRuntimeActivity, bool) {
@@ -166,6 +190,48 @@ func (r *SessionRunRegistry) CancelMatching(botID string, chatKind ChatKind, cha
 	return stoppedWorkIDs, idleActs
 }
 
+func (r *SessionRunRegistry) CancelGroup(groupID string) (stoppedWorkIDs []string, idleActs []BotRuntimeActivity) {
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return nil, nil
+	}
+	scopedPrefix := gid + "::"
+	r.mu.Lock()
+	var matched []*sessionRunEntry
+	for _, entry := range r.runs {
+		inGroupChat := entry.ChatKind == ChatKindGroup && entry.ChatID == gid
+		inScopedBotChat := entry.ChatKind == ChatKindBot && strings.HasPrefix(entry.ChatID, scopedPrefix)
+		inRoom := entry.Activity.RoomID == gid
+		if inGroupChat || inScopedBotChat || inRoom {
+			matched = append(matched, entry)
+		}
+	}
+	for _, entry := range matched {
+		delete(r.runs, entry.RunID)
+		if entry.WorkID != "" {
+			stoppedWorkIDs = append(stoppedWorkIDs, entry.WorkID)
+		}
+		idleActs = append(idleActs, BotRuntimeActivity{
+			BotID:      entry.BotID,
+			ChatKind:   string(entry.ChatKind),
+			ChatID:     entry.ChatID,
+			PartID:     entry.PartID,
+			SessionKey: entry.SessionKey,
+			RunID:      entry.RunID,
+			RoomID:     entry.Activity.RoomID,
+			WorkID:     entry.WorkID,
+			State:      "idle",
+		})
+	}
+	r.mu.Unlock()
+	for _, entry := range matched {
+		if entry.Cancel != nil {
+			entry.Cancel()
+		}
+	}
+	return stoppedWorkIDs, idleActs
+}
+
 type Engine struct {
 	dataRoot string
 	store    *Store
@@ -176,8 +242,42 @@ type Engine struct {
 
 	runs *SessionRunRegistry
 
+	epochMu    sync.Mutex
+	groupEpoch map[string]uint64
+
 	rosterMu      sync.Mutex
 	rosterPending bool
+
+	approvalMu       sync.Mutex
+	pendingApprovals map[string]*pendingApproval
+	sessionGrants    map[string]map[string]bool
+}
+
+func (e *Engine) currentGroupEpoch(groupID string) uint64 {
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return 0
+	}
+	e.epochMu.Lock()
+	defer e.epochMu.Unlock()
+	if e.groupEpoch == nil {
+		e.groupEpoch = make(map[string]uint64)
+	}
+	return e.groupEpoch[gid]
+}
+
+func (e *Engine) bumpGroupEpoch(groupID string) uint64 {
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return 0
+	}
+	e.epochMu.Lock()
+	defer e.epochMu.Unlock()
+	if e.groupEpoch == nil {
+		e.groupEpoch = make(map[string]uint64)
+	}
+	e.groupEpoch[gid]++
+	return e.groupEpoch[gid]
 }
 
 func NewEngine(db *sql.DB, dataRoot string, hooks ExternalHooks) (*Engine, error) {
@@ -188,15 +288,22 @@ func NewEngine(db *sql.DB, dataRoot string, hooks ExternalHooks) (*Engine, error
 		return nil, err
 	}
 	eng := &Engine{
-		dataRoot: dataRoot,
-		store:    store,
-		coord:    NewCoordinationStore(db),
-		bus:      NewEventBus(),
-		hooks:    hooks,
-		runs:     newSessionRunRegistry(),
+		dataRoot:         dataRoot,
+		store:            store,
+		coord:            NewCoordinationStore(db),
+		bus:              NewEventBus(),
+		hooks:            hooks,
+		runs:             newSessionRunRegistry(),
+		groupEpoch:       make(map[string]uint64),
+		pendingApprovals: make(map[string]*pendingApproval),
+		sessionGrants:    make(map[string]map[string]bool),
+	}
+	store.onBeforeDeleteGroup = func(ctx context.Context, groupID string) {
+		eng.StopGroupWithNotice(ctx, groupID, false)
 	}
 	eng.EnsureInitialBotSkillAssignments(context.Background())
 	eng.EnsureResearchTeamUpgraded(context.Background())
+	eng.EnsureDefaultPermissionUpgraded(context.Background())
 	return eng, nil
 }
 
@@ -262,7 +369,7 @@ func (e *Engine) EnsureResearchTeamUpgraded(ctx context.Context) {
 			Color:            "blue",
 			Instructions:     "论文执笔（Writer）：物理沙箱严格锁定在 manuscript/ 目录，负责同步撰写 manuscript.md 与模块化 LaTeX 工程（main.tex / sections/*.tex），完成后必须调用 verify_manuscript_grounding 通过引用白名单与数值一致性双闸门核验。",
 			Effort:           "medium",
-			PermissionPreset: "workspace",
+			PermissionPreset: "full",
 			CurrentPartID:    "part_1",
 			Parts:            []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
 			CreatedAt:        now,
@@ -455,7 +562,14 @@ func (e *Engine) StopBot(ctx context.Context, botID string) {
 
 // StopBotScoped cancels only the run(s) matching the given (botID, chatKind, chatID, partID, runID) scope
 // so stopping a 1v1 DM never kills background group or delegated work runs of the same Bot.
+// When botID == "__group__" (or chatKind == ChatKindGroup && runID == ""), it atomically stops the entire group and its relay chain.
 func (e *Engine) StopBotScoped(ctx context.Context, botID string, chatKind ChatKind, chatID, partID, runID string) int {
+	if botID == "__group__" && chatID != "" {
+		return e.StopGroupWithNotice(ctx, chatID, true)
+	}
+	if chatKind == ChatKindGroup && chatID != "" && runID == "" {
+		return e.StopGroupWithNotice(ctx, chatID, true)
+	}
 	workIDs, idleActs := e.runs.CancelMatching(botID, chatKind, chatID, partID, runID)
 	now := nowISO()
 	if len(workIDs) > 0 {
@@ -470,6 +584,75 @@ func (e *Engine) StopBotScoped(ctx context.Context, botID string, chatKind ChatK
 	}
 	e.publishRoster(ctx)
 	return len(idleActs)
+}
+
+// StopGroup cancels all active runs belonging to a group and posts a stopped notice when active work existed.
+func (e *Engine) StopGroup(ctx context.Context, groupID string) int {
+	return e.StopGroupWithNotice(ctx, groupID, true)
+}
+
+// StopGroupWithNotice bumps the group's relay epoch (preventing any in-flight turn from spawning downstream relays),
+// cancels all active runs in group chat, group::bot DMs, and room works, settles queued/working works, and optionally posts a chat notice.
+func (e *Engine) StopGroupWithNotice(ctx context.Context, groupID string, postNotice bool) int {
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return 0
+	}
+	e.bumpGroupEpoch(gid)
+	workIDs, idleActs := e.runs.CancelGroup(gid)
+	now := nowISO()
+	for _, wid := range workIDs {
+		_, _ = e.store.db.ExecContext(ctx, `UPDATE researchbot_works SET status = 'stopped', updated_at = ?, finished_at = ? WHERE work_id = ? AND status IN ('queued', 'working', 'waiting', 'paused')`, now, now, wid)
+	}
+	res, _ := e.store.db.ExecContext(ctx, `UPDATE researchbot_works SET status = 'stopped', updated_at = ?, finished_at = ? WHERE room_id = ? AND status IN ('queued', 'working', 'waiting', 'paused')`, now, now, gid)
+	var affected int64
+	if res != nil {
+		affected, _ = res.RowsAffected()
+	}
+	_, _ = e.store.db.ExecContext(ctx, `UPDATE researchbot_waits SET status = 'dropped', resolved_at = ? WHERE room_id = ? AND status = 'open'`, now, gid)
+	for _, act := range idleActs {
+		e.publishActivity(act)
+	}
+	if postNotice && (len(idleActs) > 0 || affected > 0) {
+		partID := "part_1"
+		if g, err := e.store.GetGroup(ctx, gid); err == nil && g != nil && g.CurrentPartID != "" {
+			partID = g.CurrentPartID
+		}
+		sys := Message{
+			ID:         newID("sys"),
+			ChatKind:   ChatKindGroup,
+			ChatID:     gid,
+			PartID:     partID,
+			SenderKind: "system",
+			SenderName: "系统",
+			Content:    "⏹ 已中断当前推进任务。你可以直接在群聊发消息调整方向，或随时继续。",
+			Status:     "done",
+			CreatedAt:  now,
+		}
+		if e.store.InsertMessage(ctx, &sys) == nil {
+			e.bus.Publish(SSEEvent{
+				Type:       "message",
+				ChatKind:   string(ChatKindGroup),
+				ChatID:     gid,
+				PartID:     partID,
+				SessionKey: BuildSessionKey(ChatKindGroup, gid, partID),
+				MessageID:  sys.ID,
+				Payload:    sys,
+			})
+		}
+	}
+	e.publishRoster(ctx)
+	return len(idleActs) + int(affected)
+}
+
+func isExplicitStopMessage(text string) bool {
+	s := strings.ToLower(strings.TrimSpace(text))
+	s = strings.Trim(s, "。！!.,，~ ")
+	switch s {
+	case "/stop", "stop", "停", "停止", "暂停", "中断", "停下", "停一下", "先停", "先停一下", "别跑了", "停止任务", "中断任务", "暂停任务":
+		return true
+	}
+	return false
 }
 
 func (e *Engine) publishRoster(ctx context.Context) {
@@ -800,7 +983,9 @@ func normalizeTurnEffort(effort string) string {
 	}
 }
 
-func normalizeTurnPermission(preset string) string {
+// NormalizePermissionPreset maps UI/API aliases (ask/auto/full/workspace/standard/readonly)
+// to the canonical storage preset value, or "" when unrecognized.
+func NormalizePermissionPreset(preset string) string {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
 	case "readonly", "workspace", "standard", "full":
 		return strings.ToLower(strings.TrimSpace(preset))
@@ -811,6 +996,10 @@ func normalizeTurnPermission(preset string) string {
 	default:
 		return ""
 	}
+}
+
+func normalizeTurnPermission(preset string) string {
+	return NormalizePermissionPreset(preset)
 }
 
 // applyTurnOptions returns a copy of bot with per-turn overrides applied.
@@ -968,6 +1157,23 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 	}
 
 	if chatKind == ChatKindBot || chatKind == ChatKindSide {
+		if isExplicitStopMessage(trimmed) {
+			e.StopBotScoped(ctx, bot.ID, chatKind, chatID, partID, "")
+			sys := Message{
+				ID:         newID("sys"),
+				ChatKind:   chatKind,
+				ChatID:     chatID,
+				PartID:     partID,
+				SenderKind: "system",
+				SenderName: "系统",
+				Content:    "⏹ 已中断当前任务。",
+				Status:     "done",
+				CreatedAt:  nowISO(),
+			}
+			_ = e.store.InsertMessage(ctx, &sys)
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: BuildSessionKey(chatKind, chatID, partID), MessageID: sys.ID, Payload: sys})
+			return userMsg, nil
+		}
 		if bot.PresenceStatus == "dnd" {
 			_ = e.coord.EnqueueNote(ctx, "user", "用户", bot.ID, "", promptText)
 			sys := Message{
@@ -984,6 +1190,11 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 			_ = e.store.InsertMessage(ctx, &sys)
 			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, Payload: sys})
 			return userMsg, nil
+		}
+		// Preempt any in-flight turn on the same Bot chat slot so the user's new steering message takes effect immediately.
+		_, prevIdle := e.runs.CancelMatching(bot.ID, chatKind, chatID, partID, "")
+		for _, act := range prevIdle {
+			e.publishActivity(act)
 		}
 		scopedRoomID := ""
 		if room != nil {
@@ -1016,16 +1227,24 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 					}
 				}
 			}
+			var startEpoch uint64
+			if activeRoom != nil {
+				startEpoch = e.currentGroupEpoch(activeRoom.ID)
+			}
 			reply, runErr := e.runBotTurn(context.Background(), chatKind, targetChatID, partID, b, activeRoom, &w, txt)
 			if runErr != nil {
-				_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "failed", "", runErr.Error())
+				status := "failed"
+				if strings.Contains(strings.ToLower(runErr.Error()), "canceled") {
+					status = "stopped"
+				}
+				_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, status, "", runErr.Error())
 			} else {
 				_, _, _ = e.coord.SettleWork(context.Background(), w.WorkID, "done", reply, "")
 			}
 			e.publishRoster(context.Background())
 			// If a specialist in a research group finishes work and @mentions teammates (or @Chief),
 			// mirror the report into the group chat and trigger the next relay step automatically.
-			if runErr == nil && activeRoom != nil && strings.TrimSpace(reply) != "" && mentionRe.MatchString(reply) {
+			if runErr == nil && activeRoom != nil && e.currentGroupEpoch(activeRoom.ID) == startEpoch && strings.TrimSpace(reply) != "" && mentionRe.MatchString(reply) {
 				groupPartID := emptyOr(activeRoom.CurrentPartID, "part_1")
 				groupMsg := Message{
 					ID:         newID("msg"),
@@ -1052,10 +1271,36 @@ func (e *Engine) SendUserMessageWithOptions(ctx context.Context, chatKind ChatKi
 						Payload:    groupMsg,
 					})
 				}
-				e.dispatchGroupRelay(context.Background(), activeRoom, b, reply, 0)
+				e.dispatchGroupRelayWithEpoch(context.Background(), activeRoom, b, reply, 0, startEpoch)
 			}
 		}(*bot, work, promptText, room, chatID)
 		return userMsg, nil
+	}
+
+	if isExplicitStopMessage(trimmed) {
+		stopped := e.StopGroupWithNotice(ctx, room.ID, true)
+		if stopped == 0 {
+			sys := Message{
+				ID:         newID("sys"),
+				ChatKind:   ChatKindGroup,
+				ChatID:     room.ID,
+				PartID:     partID,
+				SenderKind: "system",
+				SenderName: "系统",
+				Content:    "当前没有正在执行的群任务，随时可以发消息继续。",
+				Status:     "done",
+				CreatedAt:  nowISO(),
+			}
+			_ = e.store.InsertMessage(ctx, &sys)
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(ChatKindGroup), ChatID: room.ID, PartID: partID, SessionKey: BuildSessionKey(ChatKindGroup, room.ID, partID), MessageID: sys.ID, Payload: sys})
+		}
+		return userMsg, nil
+	}
+
+	// If the group currently has active runs, preemptively cancel the in-flight obsolete step
+	// and advance groupEpoch so the team immediately pivots to the user's new steering message!
+	if e.runs.HasGroupRuns(room.ID) {
+		e.StopGroupWithNotice(ctx, room.ID, false)
 	}
 
 	go func(gid, txt string, turnOpts TurnOptions) {
@@ -1073,12 +1318,46 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 	if err != nil || room == nil {
 		return fmt.Errorf("未找到群聊: %s", groupID)
 	}
+	startEpoch := e.currentGroupEpoch(room.ID)
 	bots, _ := e.store.ListBots(ctx)
 	byID := map[string]Bot{}
 	byName := map[string]Bot{}
 	for _, b := range bots {
 		byID[b.ID] = b
 		byName[strings.ToLower(b.Name)] = b
+	}
+
+	// Research group intent auto-alignment & natural-language idea selection
+	if room.IsResearchGroup() && callerName == "用户" {
+		stage := strings.TrimSpace(room.PipelineStage)
+		if stage == "" {
+			stage = "topic_scoping"
+		}
+		if stage == "hypothesis_ideation" && room.PipelineMeta != nil && room.PipelineMeta.IdeationPhase == "pitch_ready" && len(room.PipelineMeta.CandidateIdeas) > 0 {
+			if pickedID, upgradeGoal := DetectIdeaSelectionFromReply(room, promptText); pickedID != "" {
+				if _, selErr := e.SelectInnovationIdea(ctx, room.ID, pickedID, upgradeGoal, promptText, false); selErr == nil {
+					if refreshed, rErr := e.store.GetGroup(ctx, room.ID); rErr == nil && refreshed != nil {
+						room = refreshed
+					}
+				}
+			}
+		} else if stage == "topic_scoping" {
+			if detectedGoal, wantGate := DetectGoalStageIntent(promptText); detectedGoal != "" || wantGate {
+				changed := false
+				if detectedGoal != "" && NormalizeGoalStage(room.GoalStage) != detectedGoal {
+					room.GoalStage = detectedGoal
+					changed = true
+				}
+				if wantGate && room.AutoPilot != "milestone_gate" && detectedGoal != "ideation" {
+					room.AutoPilot = "milestone_gate"
+					changed = true
+				}
+				if changed {
+					_ = e.store.SaveGroup(ctx, *room)
+					e.publishRoster(ctx)
+				}
+			}
+		}
 	}
 
 	// Collect explicit @Name mentions among group members
@@ -1152,19 +1431,26 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 		wg.Add(1)
 		go func(b Bot) {
 			defer wg.Done()
+			if e.currentGroupEpoch(room.ID) != startEpoch {
+				return
+			}
 			b = applyTurnOptions(b, opts)
 			work, _ := e.coord.CreateWork(ctx, b.ID, room.ID, "group_request", "user", promptText)
 			e.publishRoster(ctx)
 			reply, runErr := e.runBotTurn(ctx, ChatKindGroup, room.ID, room.CurrentPartID, b, room, &work,
 				fmt.Sprintf("[群聊 %s · 来自 %s]\n%s", room.Name, callerName, promptText))
 			if runErr != nil {
-				_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "failed", "", runErr.Error())
+				status := "failed"
+				if strings.Contains(strings.ToLower(runErr.Error()), "canceled") {
+					status = "stopped"
+				}
+				_, _, _ = e.coord.SettleWork(ctx, work.WorkID, status, "", runErr.Error())
 			} else {
 				_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", reply, "")
 			}
 			e.publishRoster(ctx)
-			if runErr == nil && strings.TrimSpace(reply) != "" {
-				e.dispatchGroupRelay(context.Background(), room, b, reply, 0)
+			if runErr == nil && e.currentGroupEpoch(room.ID) == startEpoch && strings.TrimSpace(reply) != "" {
+				e.dispatchGroupRelayWithEpoch(context.Background(), room, b, reply, 0, startEpoch)
 			}
 		}(target)
 	}
@@ -1172,7 +1458,7 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 	return nil
 }
 
-const maxGroupRelayHops = 20
+const maxGroupRelayHops = 28
 
 func isCriticApproved(reply string) bool {
 	upper := strings.ToUpper(reply)
@@ -1197,6 +1483,100 @@ func isCriticApproved(reply string) bool {
 	return false
 }
 
+func isCriticRethinkIdeas(reply string) bool {
+	upper := strings.ToUpper(reply)
+	if strings.Contains(upper, "[IDEA_READY]") {
+		return false
+	}
+	if strings.Contains(upper, "[RETHINK_IDEAS]") {
+		return true
+	}
+	rethinkSignals := []string{"全部撞车", "全军覆没", "三个方案都不行", "重新构思", "换个切口重想", "全部淘汰"}
+	for _, s := range rethinkSignals {
+		if strings.Contains(reply, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCriticFixBug(reply string) bool {
+	upper := strings.ToUpper(reply)
+	if strings.Contains(upper, "[FIX_BUG]") {
+		return true
+	}
+	return false
+}
+
+func isCriticPivotIdea(reply string) bool {
+	upper := strings.ToUpper(reply)
+	if strings.Contains(upper, "[PIVOT_IDEA]") {
+		return true
+	}
+	pivotSignals := []string{"假说被证伪", "假设不成立", "建议切换备选方案", "启用备选方案", "转向备选"}
+	for _, s := range pivotSignals {
+		if strings.Contains(reply, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExecutableTrackA(room *Group) bool {
+	if room == nil || room.PathMode == "none" {
+		return false
+	}
+	isTrackA := room.PipelineMeta != nil && room.PipelineMeta.Track == "track_a_code"
+	if !isTrackA {
+		return false
+	}
+	if strings.TrimSpace(room.TrainCmd) != "" || strings.TrimSpace(room.EvalCmd) != "" {
+		return true
+	}
+	if room.PipelineMeta != nil && strings.TrimSpace(room.PipelineMeta.ProbeCmd) != "" {
+		return true
+	}
+	if repo := effectiveRepoPath(room); repo != "" {
+		if tc, ec, ok := inferRepoCommands(repo); ok && (tc != "" || ec != "") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFullCmdAfterProbe(room *Group) bool {
+	if room == nil || room.PathMode == "none" || room.PipelineMeta == nil {
+		return false
+	}
+	if room.PipelineMeta.LastRunKind != "probe" {
+		return false
+	}
+	probe := strings.TrimSpace(room.PipelineMeta.ProbeCmd)
+	full := strings.TrimSpace(room.TrainCmd)
+	if full == "" {
+		full = strings.TrimSpace(room.EvalCmd)
+	}
+	if full == "" {
+		if repo := effectiveRepoPath(room); repo != "" {
+			if tc, ec, ok := inferRepoCommands(repo); ok {
+				full = emptyOr(tc, ec)
+			}
+		}
+	}
+	return full != "" && full != probe
+}
+
+func canPivotIdea(room *Group) bool {
+	if room == nil || room.PipelineMeta == nil {
+		return true
+	}
+	maxPivots := room.PipelineMeta.MaxPivots
+	if maxPivots <= 0 {
+		maxPivots = 2
+	}
+	return room.PipelineMeta.PivotCount < maxPivots
+}
+
 func (e *Engine) setGroupPipelineStage(ctx context.Context, room *Group, stage string) *Group {
 	if room == nil || stage == "" || room.PipelineStage == stage {
 		return room
@@ -1217,61 +1597,279 @@ func (e *Engine) setGroupPipelineStage(ctx context.Context, room *Group, stage s
 	return room
 }
 
-// nextResearchChainStep enforces the strict linear layer-by-layer research pipeline:
-// Chief (topic analysis) -> Scout (literature) -> Chief (forward analysis) -> Architect (plan)
-// -> Engineer (implement & organize results) -> Writer (draft) <-> Critic (review loop until [APPROVE])
-// -> Chief (final summary -> completed).
-func nextResearchChainStep(room *Group, speaker Bot, replyText string, hop int) (nextRole string, nextStage string, taskHint string, markCompleted bool) {
+func (e *Engine) updateIdeationMeta(ctx context.Context, room *Group, phase string, incRound bool) *Group {
+	if room == nil {
+		return room
+	}
+	if latest, err := e.store.GetGroup(ctx, room.ID); err == nil && latest != nil {
+		room = latest
+	}
+	if room.PipelineMeta == nil {
+		room.PipelineMeta = &ResearchPipelineMeta{}
+	}
+	room.PipelineMeta.IdeationPhase = phase
+	if incRound {
+		room.PipelineMeta.IdeationRound++
+	}
+	_ = e.store.SaveGroup(ctx, *room)
+	e.publishRoster(ctx)
+	return room
+}
+
+type chainDecision struct {
+	nextRole      string
+	nextStage     string
+	ideationPhase string
+	incIdeaRound  bool
+	autoSelect    bool
+	triggerPivot  bool
+	ensurePitch   bool
+	taskHint      string
+	markCompleted bool
+}
+
+// nextResearchChainStep drives the full falsifiable research pipeline with:
+// 1. Failure-mode survey (Chief -> Scout -> Chief)
+// 2. 4-step Anti-Franken-Model Ideation sub-loop (Architect 3 orthogonal ideas -> Scout novelty collision check
+//    -> Critic pre-mortem tournament [IDEA_READY / RETHINK_IDEAS] -> Chief IdeaPitchCard & GoalStage brake)
+// 3. Minimal falsifiable probe + experiment execution (Architect plan -> Engineer -> Runner [Track A] -> Critic [EXP_PASS / FIX_BUG / PIVOT_IDEA])
+// 4. Deterministic ledger aggregation & zero-hallucination manuscript loop (Chief -> Writer <-> Critic -> Chief).
+func nextResearchChainStep(room *Group, speaker Bot, replyText string, hop int) chainDecision {
 	role := canonicalResearchRole(speaker)
 	stage := strings.TrimSpace(room.PipelineStage)
 	if stage == "" {
 		stage = "topic_scoping"
 	}
+	goal := NormalizeGoalStage(room.GoalStage)
+	meta := room.PipelineMeta
+	if meta == nil {
+		meta = &ResearchPipelineMeta{}
+	}
+
 	switch role {
 	case "chief":
 		switch stage {
 		case "topic_scoping":
-			return "scout", "literature_survey",
-				"【第 2 层 · 文献调研】请联合使用 academic_search（arXiv/OpenAlex/Crossref）、web_search/web_fetch 与 readx_search_papers 完成全网+本地文献调研，将分析写入 survey/literature_review.md 并用 register_verified_citation 登记真实引用，完成后只回传给 @Chief。",
-				false
+			return chainDecision{
+				nextRole:  "scout",
+				nextStage: "literature_survey",
+				taskHint:  "帮咱们把近一两年最核心的代表作和基线摸一遍，别光抄摘要——重点扒它们的 Limitations、消融掉点规律和用户书库里的批注痛点。整理好写进 survey/literature_review.md（带一张「隐含假设与失效边界表」），把核验过的文献都登记进引用白名单。搞定后在群里用大白话跟 @Chief 碰一下结论。",
+			}
 		case "literature_survey":
-			return "architect", "experiment_plan",
-				"【第 3 层 · 实验方案设计】请阅读 survey/literature_review.md 与 Chief 的调研点评，设计可证伪假说与完整实验矩阵，写入 plan/experiment_plan.md，完成后只交给 @Engineer。",
-				false
+			return chainDecision{
+				nextRole:      "architect",
+				nextStage:     "hypothesis_ideation",
+				ideationPhase: "candidates",
+				taskHint:      "Scout 的文献痛点和 Chief 的判断都齐了。请你结合当前硬件条件，沿着 3 个正交维度（表征/先验层、优化/监督层、推理/轻量适配层）构思 3 个候选创新点。记住：坚决不做 A+B 模块缝合怪，每个点子只动一个清晰的核心机制，写清打破了什么旧假设、算力开销、最小证伪探针，以及 3 组英文机制查重词。写进 plan/innovation_candidates.md 并调用 propose_innovation_ideas 登记，然后把 3 个点子和查重词交给 @Scout 去反查撞车。",
+			}
+		case "hypothesis_ideation":
+			// Chief just presented the IdeaPitchCard to the user.
+			// Brake cleanly when the user only asked for ideation or enabled milestone_gate!
+			if goal == "ideation" || room.AutoPilot == "milestone_gate" {
+				return chainDecision{ensurePitch: true}
+			}
+			// Full-auto deeper goal: auto-select primary surviving candidate and proceed to experiment_plan.
+			return chainDecision{
+				nextRole:      "architect",
+				nextStage:     "experiment_plan",
+				ideationPhase: "selected",
+				autoSelect:    true,
+				ensurePitch:   true,
+				taskHint:      "咱们全自动推进，默认采用评分最高的主选创新点（详情已落盘 plan/selected_idea.md）。请你在 plan/experiment_plan.md 写出完整的顶会级实验方案白皮书（完整包含：一、实验动机含主流路线结构缺陷表、新范式与可证伪核心科学假设；二、实验方法含 ASCII 总体架构框图、逐模块回扣动机的设计用意与显式数学方程、闭环探针/护栏机制、适配当前硬件的分阶段显存解耦训练策略与最小证伪探针及供 @Engineer 逐步执行的 5–7 步工程实现清单；三、实验设计含等预算/压力测试基准、四大阵营防审稿基线表、帕累托指标与 Ab1–Ab6 消融矩阵；四、顶会论文构思含双语题目、核心贡献、Fig.1–5 图表规划与审稿防线；若已绑代码仓请调用 configure_research_pipeline 设置 probeCmd），说完核心切口后交给下游继续。",
+			}
+		case "experiment_plan":
+			return chainDecision{
+				nextRole:  "architect",
+				nextStage: "experiment_plan",
+				taskHint:  "用户已经拍板了选定方案（详见 plan/selected_idea.md）。请你在 plan/experiment_plan.md 写出完整的顶会级实验方案白皮书（完整涵盖：一、实验动机含主流缺陷对比表与核心科学假设；二、实验方法含 ASCII 总体架构图、逐模块数学方程、硬件显存解耦训练与最小证伪探针及供 @Engineer 逐步落地的 5–7 步工程实现清单；三、实验设计含多层验证基准、防审稿基线阵营与 Ab1–Ab6 消融矩阵；四、顶会论文构思含双语题目、贡献、Fig.1–5 图表与审稿防线；若已绑代码仓请调用 configure_research_pipeline 设置 probeCmd）。",
+			}
 		case "result_synthesis":
-			return "", "completed", "", true
-		case "completed":
-			return "", "", "", false
+			if goal == "experiment_only" || goal == "survey_and_plan" {
+				return chainDecision{nextStage: "completed", markCompleted: true}
+			}
+			return chainDecision{
+				nextRole:  "writer",
+				nextStage: "manuscript_draft",
+				taskHint:  "实验账本和三线表都已经核对完落盘了。请你结合 survey/literature_review.md、plan/experiment_plan.md 和 results/results_ledger.json（或 results/experiment_results.md），在 manuscript/manuscript.md 写出结构扎实的论文初稿。严禁编造任何未登记引用或假指标，写完跑一遍 verify_manuscript_grounding，没问题后交给 @Critic 审稿。",
+			}
+		case "manuscript_draft":
+			return chainDecision{nextStage: "completed", markCompleted: true}
 		default:
-			return "", "", "", false
+			return chainDecision{}
 		}
+
 	case "scout":
-		return "chief", "literature_survey",
-			"【文献调研已回传 · 请转交架构师】Scout 已完成文献调研分析（survey/literature_review.md）。请你在群里点评提炼调研结果，然后直接传给 @Architect 设计实验方案。",
-			false
-	case "architect":
-		return "engineer", "experiment_exec",
-			"【第 4 层 · 代码实现与实验结果整理】Architect 已完成实验方案（plan/experiment_plan.md）。请在工作区完成实现与实验验证，将实验结果整理写入 results/experiment_results.md，完成后只交给 @Writer 撰写初稿。",
-			false
-	case "engineer":
-		return "writer", "manuscript_draft",
-			"【第 5 层 · 论文初稿撰写】Engineer 已完成实现并整理实验结果（results/experiment_results.md）。请结合 survey/literature_review.md、plan/experiment_plan.md 与 results/experiment_results.md，在 manuscript/manuscript.md 撰写完整初稿并调用 verify_manuscript_grounding 核验，完成后只交给 @Critic 评审。",
-			false
-	case "writer":
-		return "critic", "manuscript_draft",
-			"【第 6 层 · 评审专家审稿】Writer 已提交/修订论文初稿（manuscript/manuscript.md）。请严格评审：若需修改请写出 [REVISE] 并列出具体建议交给 @Writer；若觉得可以交付请写出 [APPROVE] 并交给 @Chief 做最终总结。",
-			false
-	case "critic":
-		if isCriticApproved(replyText) || hop >= maxGroupRelayHops-2 {
-			return "chief", "result_synthesis",
-				"【第 7 层 · 大主管最终总结】Critic 已评审通过论文初稿！请在群里做完整的项目最终总结（研究课题、文献结论、实验方案、实验结果、最终初稿路径与评审结论），正式收官交付，不再 @ 任何人。",
-				false
+		if stage == "hypothesis_ideation" {
+			return chainDecision{
+				nextRole:      "critic",
+				nextStage:     "hypothesis_ideation",
+				ideationPhase: "critic_review",
+				taskHint:      "Scout 已经拿 3 个候选点子的机制词去 arXiv/OpenAlex/GitHub 反查了一遍撞车情况（见 survey/novelty_check.md）。请你切换到最苛刻的顶会审稿人视角（可先读 ccf-idea-reviewer 技能），对照 plan/innovation_candidates.md 和 survey/novelty_check.md，从新颖性、科学自洽性、非平凡性（痛打 A+B 拼接）、算力可行性四维打 1–10 分，并用 propose_innovation_ideas 更新打分、主选/备选结论与最大拒稿风险。用大白话直说优缺点：至少有 1 个靠谱点子存活就带 [IDEA_READY] 交 @Chief；如果全撞车或全是水拼接就带 [RETHINK_IDEAS] 打回给 @Architect 换切口重想。",
+			}
 		}
-		return "writer", "manuscript_draft",
-			"【初稿修订 · 响应评审意见】Critic 提出了修改建议，请逐条对照评审意见修订/重写 manuscript/manuscript.md，完成后调用 verify_manuscript_grounding 核验并交回 @Critic 复审。",
-			false
+		return chainDecision{
+			nextRole:  "chief",
+			nextStage: "literature_survey",
+			taskHint:  "Scout 刚把文献深挖和痛点矩阵写进 survey/literature_review.md 了。请你用几句大白话替用户提炼一下最值得打的核心矛盾，然后点名 @Architect 进入创新点构思。",
+		}
+
+	case "architect":
+		if stage == "hypothesis_ideation" {
+			return chainDecision{
+				nextRole:      "scout",
+				nextStage:     "hypothesis_ideation",
+				ideationPhase: "novelty_check",
+				taskHint:      "Architect 刚出了 3 个候选创新点（见 plan/innovation_candidates.md）。别急着定稿——请你拿每个点子的英文机制关键词去 academic_search 和 web_search（重点扫 arXiv 和 GitHub）做一轮撞车反查：到底有没有同任务+同机制的论文发过？最接近的 2 篇竞品是谁？给每个点子打绿/黄/红灯并登记竞品引用，结果写进 survey/novelty_check.md，同时用 propose_innovation_ideas 更新查重结论，完事直接交给 @Critic 毒舌预审。",
+			}
+		}
+		// Architect finished experiment_plan
+		if goal == "survey_and_plan" {
+			return chainDecision{
+				nextRole:  "chief",
+				nextStage: "result_synthesis",
+				taskHint:  "调研、创新点筛选和顶会级实验方案白皮书（plan/experiment_plan.md）都齐活了，本次目标就是止步方案阶段。请你用简洁清楚的大白话给用户做个收口总结（选定方案、核心机制、探针与完整实验清单、文件位置），不再往下派人写代码。",
+			}
+		}
+		return chainDecision{
+			nextRole:  "engineer",
+			nextStage: "experiment_exec",
+			taskHint:  "架构师已将完整的实验方案白皮书写入 plan/experiment_plan.md。请你先调用 read_file 通读 plan/experiment_plan.md（重点看核心模块数学机制、训练/探针配置与工程实现步骤清单）并扫一眼工作区结构；**动手改代码前必须先调用 update_experiment_plan 列出 4–7 步实验执行计划（第 1 步设为 in_progress，其余设为 pending）**，随后在隔离分支一步一步实现并自检（严禁碰冻结评测区 frozenPaths），每完成一步实时调用 update_experiment_plan 标为 completed 并推进下一步 in_progress。若当前目录尚未放入真实数据/底座仓库，也请按计划把可运行模块与探针脚本完整写好并做语法/前向自检（写进 results/experiment_results.md，绝不编造数字），全部步骤完成后汇报交棒。",
+		}
+
+	case "engineer":
+		if hasExecutableTrackA(room) {
+			return chainDecision{
+				nextRole:  "runner",
+				nextStage: "experiment_exec",
+				taskHint:  "Engineer 已经在隔离分支改好代码并通过自检，现在请零 Token 执行真实探针/训练评测命令并写入不可变实验账本。",
+			}
+		}
+		if goal == "experiment_only" {
+			return chainDecision{
+				nextRole:  "chief",
+				nextStage: "result_synthesis",
+				taskHint:  "Engineer 已经完成了实现与验证记录（results/experiment_results.md）。请调用 aggregate_experiment_results 汇总账本（若为轨道 B 则如实说明环境现状），给用户做一次实在的结果总结并收尾。",
+			}
+		}
+		return chainDecision{
+			nextRole:  "writer",
+			nextStage: "manuscript_draft",
+			taskHint:  "Engineer 已经整理好实现与实验情况（results/experiment_results.md）。请你结合 survey/literature_review.md、plan/experiment_plan.md 和 results/experiment_results.md，在 manuscript/manuscript.md 撰写完整论文初稿（未实测指标老老实实用 [PENDING REAL RUN] 占位，绝不编数字），写完跑一遍 verify_manuscript_grounding，完成后交给 @Critic 审稿。",
+		}
+
+	case "runner":
+		return chainDecision{
+			nextRole:  "critic",
+			nextStage: "experiment_exec",
+			taskHint:  "Runner 刚跑完零 Token 实测并记进不可变实验账本了。请你用 read_branch_diff 核查一下代码改动有没有数据泄露、作弊或低级 Bug，再对比实测指标：\n- 跑通且结果站得住（探针轮通过后会自动接力跑全量实验，全量轮通过后会进汇总）→ 末尾带 [EXP_PASS]；\n- 明显是代码 Bug / 跑崩 / 需否决分支（先调 veto_branch）→ 末尾带 [FIX_BUG] 交 @Engineer 修；\n- 代码没错，但探针/实测证伪了当前假设（相比基线明显掉点）→ 末尾带 [PIVOT_IDEA] 退回 @Architect 切换备选创新点。",
+		}
+
+	case "writer":
+		return chainDecision{
+			nextRole:  "critic",
+			nextStage: "manuscript_draft",
+			taskHint:  "Writer 刚提交/改好了论文初稿（manuscript/manuscript.md）。请你对照文献笔记、方案和真实实验账本严格把关：逻辑顺不顺、有没有夸大或假引用、消融和局限性写透没有。还要改就直说具体改哪几处并在末尾带 [REVISE] 交 @Writer；觉得够扎实能交付了就带 [APPROVE] 交 @Chief 收官。",
+		}
+
+	case "critic":
+		if stage == "hypothesis_ideation" {
+			if isCriticRethinkIdeas(replyText) && meta.IdeationRound < 1 {
+				return chainDecision{
+					nextRole:      "architect",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "candidates",
+					incIdeaRound:  true,
+					taskHint:      "刚刚 3 个候选点在查重和审稿预审里没扛住（见 Critic 意见和 survey/novelty_check.md）。请你彻底避开撞车和缝合坑，换个切口重新构思 3 个正交、单一机制的硬核创新点，更新 plan/innovation_candidates.md 并调用 propose_innovation_ideas，再交给 @Scout 复查。",
+				}
+			}
+			return chainDecision{
+				nextRole:      "chief",
+				nextStage:     "hypothesis_ideation",
+				ideationPhase: "pitch_ready",
+				ensurePitch:   true,
+				taskHint:      "查重和 Critic 的毒舌预审都出结果了！请你用最实在、好懂的大白话向用户汇报存活下来的候选方案（哪个最推荐、核心好在哪、最需要注意的风险是什么），调用 propose_innovation_ideas(emitCard=true) 把交互式提案卡发出来让用户挑。如果当前目标只是构思创新点或开启了伴航模式，汇报完就停下等用户拍板，别继续往后派人。",
+			}
+		}
+		if stage == "experiment_exec" {
+			if isCriticFixBug(replyText) && hop < maxGroupRelayHops-6 {
+				return chainDecision{
+					nextRole:  "engineer",
+					nextStage: "experiment_exec",
+					taskHint:  "Critic 核查代码 Diff 和实测日志后发现实现问题或隐患，请先用 update_experiment_plan 列出修复与自检步骤，按意见修好代码自检后再次交给 @Runner 复跑。",
+				}
+			}
+			if isCriticPivotIdea(replyText) && canPivotIdea(room) {
+				return chainDecision{
+					nextRole:     "architect",
+					nextStage:    "experiment_plan",
+					triggerPivot: true,
+					taskHint:     "刚才那个假设在实测中被证伪了——科研里这很正常，负结果已经记账，别硬编理由。咱们自动切到备选创新点（或针对失败原因修正机制），请你完整更新四章顶会级实验方案白皮书 plan/experiment_plan.md（含更新后的工程实现步骤清单，如有新探针命令记得调 configure_research_pipeline 更新 probeCmd）并在新分支上推进下一轮验证。",
+				}
+			}
+			if hasFullCmdAfterProbe(room) && hop < maxGroupRelayHops-6 {
+				return chainDecision{
+					nextRole:  "runner",
+					nextStage: "experiment_exec",
+					taskHint:  "前期小规模验证已通过 Critic 复核，核心假设信号成立！现在请直接执行正式全量训练与评测命令（full run），把正式结果记入不可变实验账本。",
+				}
+			}
+			return chainDecision{
+				nextRole:  "chief",
+				nextStage: "result_synthesis",
+				taskHint:  "实验和 Critic 复核都收口了！请你调用 aggregate_experiment_results 做确定性账本汇总和 LaTeX 三线表生成，并用大白话跟用户汇报实测提升与发现。",
+			}
+		}
+		// stage == "manuscript_draft"
+		if isCriticApproved(replyText) || hop >= maxGroupRelayHops-2 {
+			return chainDecision{
+				nextRole:  "chief",
+				nextStage: "manuscript_draft",
+				taskHint:  "Critic 已经点头放行初稿了！请你用干脆利落的大白话给用户做一次完整收官：我们解决了什么痛点、最后定的是哪个创新点、实测效果（或预注册结论）如何、初稿和引用文件放在哪，收尾交付即可，不用再 @ 别人。",
+			}
+		}
+		return chainDecision{
+			nextRole:  "writer",
+			nextStage: "manuscript_draft",
+			taskHint:  "Critic 提了几条很具体的修改意见，请你逐条消化并直接改好 manuscript/manuscript.md，改完跑一下 verify_manuscript_grounding，再交回 @Critic 复审。",
+		}
+
 	default:
-		return "", "", "", false
+		return chainDecision{}
+	}
+}
+
+func (e *Engine) ensureIdeaPitchCardOnLatestChiefMsg(ctx context.Context, room *Group, chiefID string) {
+	if room == nil || room.PipelineMeta == nil || len(room.PipelineMeta.CandidateIdeas) == 0 {
+		return
+	}
+	msgs, err := e.store.ListMessages(ctx, ChatKindGroup, room.ID, emptyOr(room.CurrentPartID, "part_1"), 6)
+	if err != nil || len(msgs) == 0 {
+		return
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.SenderKind != "bot" || m.SenderID != chiefID {
+			continue
+		}
+		for _, w := range m.Widgets {
+			if w.Kind == "idea_pitch" {
+				return
+			}
+		}
+		m.Widgets = append(m.Widgets, BuildIdeaPitchCard(room))
+		if e.store.UpdateMessage(ctx, &m) == nil {
+			e.bus.Publish(SSEEvent{
+				Type:       "message",
+				ChatKind:   string(ChatKindGroup),
+				ChatID:     room.ID,
+				PartID:     m.PartID,
+				SessionKey: BuildSessionKey(ChatKindGroup, room.ID, m.PartID),
+				BotID:      m.SenderID,
+				MessageID:  m.ID,
+				Payload:    m,
+			})
+		}
+		return
 	}
 }
 
@@ -1297,7 +1895,17 @@ func findGroupBotByRole(room *Group, bots []Bot, targetRole string) (Bot, bool) 
 // dispatchGroupRelay implements deterministic single-baton layer-by-layer relay for research groups
 // and @mention relay for general collaboration groups.
 func (e *Engine) dispatchGroupRelay(ctx context.Context, room *Group, speaker Bot, replyText string, hop int) {
+	if room == nil {
+		return
+	}
+	e.dispatchGroupRelayWithEpoch(ctx, room, speaker, replyText, hop, e.currentGroupEpoch(room.ID))
+}
+
+func (e *Engine) dispatchGroupRelayWithEpoch(ctx context.Context, room *Group, speaker Bot, replyText string, hop int, expectedEpoch uint64) {
 	if room == nil || hop >= maxGroupRelayHops || strings.TrimSpace(replyText) == "" {
+		return
+	}
+	if e.currentGroupEpoch(room.ID) != expectedEpoch {
 		return
 	}
 	latestRoom, err := e.store.GetGroup(ctx, room.ID)
@@ -1308,24 +1916,54 @@ func (e *Engine) dispatchGroupRelay(ctx context.Context, room *Group, speaker Bo
 
 	// Strict single-baton deterministic pipeline for Research Groups.
 	if room.IsResearchGroup() {
-		nextRole, nextStage, taskHint, markCompleted := nextResearchChainStep(room, speaker, replyText, hop)
-		if markCompleted {
+		dec := nextResearchChainStep(room, speaker, replyText, hop)
+		if dec.ensurePitch && canonicalResearchRole(speaker) == "chief" {
+			e.ensureIdeaPitchCardOnLatestChiefMsg(ctx, room, speaker.ID)
+		}
+		if dec.markCompleted {
 			e.setGroupPipelineStage(ctx, room, "completed")
 			return
 		}
-		if nextRole != "" {
-			target, ok := findGroupBotByRole(room, bots, nextRole)
+		if dec.autoSelect && room.PipelineMeta != nil && len(room.PipelineMeta.CandidateIdeas) > 0 && room.PipelineMeta.SelectedIdeaID == "" {
+			_, _ = e.SelectInnovationIdea(ctx, room.ID, "auto", "", "", false)
+			if refreshed, rErr := e.store.GetGroup(ctx, room.ID); rErr == nil && refreshed != nil {
+				room = refreshed
+			}
+		}
+		if dec.triggerPivot {
+			fallback, pErr := e.PivotToFallbackIdea(ctx, room.ID, firstLineClip(replyText, 180))
+			if pErr == nil {
+				if refreshed, rErr := e.store.GetGroup(ctx, room.ID); rErr == nil && refreshed != nil {
+					room = refreshed
+				}
+				if fallback != nil {
+					dec.taskHint = fmt.Sprintf("原假设在实测中被证伪，负结果已记入 results/pivot_log.md。咱们已自动切到备选创新点「%s」（%s）。请你基于这个新切口在 plan/experiment_plan.md 更新完整的四章实验方案白皮书（写清系统架构、最小探针、消融矩阵及供 @Engineer 执行的 5–7 步清单），再往下推进。", fallback.Title, fallback.CoreMechanism)
+				}
+			}
+		}
+		if dec.ideationPhase != "" || dec.incIdeaRound {
+			room = e.updateIdeationMeta(ctx, room, dec.ideationPhase, dec.incIdeaRound)
+		}
+		if dec.nextRole != "" {
+			if e.currentGroupEpoch(room.ID) != expectedEpoch {
+				return
+			}
+			target, ok := findGroupBotByRole(room, bots, dec.nextRole)
 			if !ok || target.ID == speaker.ID {
 				return
 			}
 			if target.PresenceStatus == "dnd" {
-				_ = e.coord.EnqueueNote(ctx, speaker.ID, speaker.Name, target.ID, room.ID, fmt.Sprintf("[课题流水线交接] %s\n\n%s", taskHint, replyText))
+				_ = e.coord.EnqueueNote(ctx, speaker.ID, speaker.Name, target.ID, room.ID, fmt.Sprintf("[课题接力] %s\n\n%s", dec.taskHint, replyText))
 				return
 			}
-			if nextStage != "" {
-				room = e.setGroupPipelineStage(ctx, room, nextStage)
+			if dec.nextStage != "" {
+				room = e.setGroupPipelineStage(ctx, room, dec.nextStage)
 			}
-			go e.runRelayTarget(context.Background(), *room, speaker, target, taskHint, replyText, hop)
+			go e.runRelayTarget(context.Background(), *room, speaker, target, dec.taskHint, replyText, hop, expectedEpoch)
+			return
+		}
+		// Explicit GoalStage brake (e.g. goalStage == "ideation" after Chief pitches): do NOT fall through to ad-hoc @mention dispatch.
+		if dec.ensurePitch {
 			return
 		}
 	}
@@ -1355,19 +1993,22 @@ func (e *Engine) dispatchGroupRelay(ctx context.Context, room *Group, speaker Bo
 		}
 	}
 	for _, target := range mentioned {
-		go e.runRelayTarget(context.Background(), *room, speaker, target, "", replyText, hop)
+		go e.runRelayTarget(context.Background(), *room, speaker, target, "", replyText, hop, expectedEpoch)
 	}
 }
 
-func (e *Engine) runRelayTarget(ctx context.Context, rm Group, speaker Bot, tb Bot, taskHint string, upstreamReply string, hop int) {
+func (e *Engine) runRelayTarget(ctx context.Context, rm Group, speaker Bot, tb Bot, taskHint string, upstreamReply string, hop int, expectedEpoch uint64) {
+	if e.currentGroupEpoch(rm.ID) != expectedEpoch {
+		return
+	}
 	groupPartID := emptyOr(rm.CurrentPartID, "part_1")
 	isChief := canonicalResearchRole(tb) == "chief" || tb.ID == rm.AdminBotID
 
 	var goalPrompt string
 	if taskHint != "" {
-		goalPrompt = fmt.Sprintf("%s\n\n【来自 %s 的上一层汇报】\n%s", taskHint, speaker.Name, strings.TrimSpace(upstreamReply))
+		goalPrompt = fmt.Sprintf("%s\n\n（%s 刚在群里同步了这些进展：）\n%s", taskHint, speaker.Name, strings.TrimSpace(upstreamReply))
 	} else {
-		goalPrompt = fmt.Sprintf("【来自课题群「%s」· %s @你】\n%s", rm.Name, speaker.Name, strings.TrimSpace(upstreamReply))
+		goalPrompt = fmt.Sprintf("（群「%s」里 %s 刚 @了你：）\n%s", rm.Name, speaker.Name, strings.TrimSpace(upstreamReply))
 	}
 
 	work, _ := e.coord.CreateWork(ctx, tb.ID, rm.ID, "group_relay", speaker.ID, firstLineClip(emptyOr(taskHint, upstreamReply), 180))
@@ -1378,14 +2019,18 @@ func (e *Engine) runRelayTarget(ctx context.Context, rm Group, speaker Bot, tb B
 	if isChief {
 		chiefReply, runErr := e.runBotTurn(ctx, ChatKindGroup, rm.ID, groupPartID, tb, &rm, &work, goalPrompt)
 		if runErr != nil {
-			_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "failed", "", runErr.Error())
+			status := "failed"
+			if strings.Contains(strings.ToLower(runErr.Error()), "canceled") {
+				status = "stopped"
+			}
+			_, _, _ = e.coord.SettleWork(ctx, work.WorkID, status, "", runErr.Error())
 			e.publishRoster(ctx)
 			return
 		}
 		_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", chiefReply, "")
 		e.publishRoster(ctx)
-		if strings.TrimSpace(chiefReply) != "" {
-			e.dispatchGroupRelay(ctx, &rm, tb, chiefReply, hop+1)
+		if e.currentGroupEpoch(rm.ID) == expectedEpoch && strings.TrimSpace(chiefReply) != "" {
+			e.dispatchGroupRelayWithEpoch(ctx, &rm, tb, chiefReply, hop+1, expectedEpoch)
 		}
 		return
 	}
@@ -1420,43 +2065,73 @@ func (e *Engine) runRelayTarget(ctx context.Context, rm Group, speaker Bot, tb B
 
 	targetReply, runErr := e.runBotTurn(ctx, ChatKindBot, memberChatID, partID, tb, &rm, &work, goalPrompt)
 	if runErr != nil {
-		_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "failed", "", runErr.Error())
+		status := "failed"
+		if strings.Contains(strings.ToLower(runErr.Error()), "canceled") {
+			status = "stopped"
+		}
+		_, _, _ = e.coord.SettleWork(ctx, work.WorkID, status, "", runErr.Error())
 		e.publishRoster(ctx)
 		return
 	}
 	_, _, _ = e.coord.SettleWork(ctx, work.WorkID, "done", targetReply, "")
 	e.publishRoster(ctx)
 
-	trimmedReply := strings.TrimSpace(targetReply)
-	if trimmedReply == "" || strings.EqualFold(trimmedReply, "[PASS]") {
+	if e.currentGroupEpoch(rm.ID) != expectedEpoch {
 		return
 	}
-	groupMsg := Message{
-		ID:         newID("msg"),
-		ChatKind:   ChatKindGroup,
-		ChatID:     rm.ID,
-		PartID:     groupPartID,
-		SenderKind: "bot",
-		SenderID:   tb.ID,
-		SenderName: tb.Name,
-		WorkID:     work.WorkID,
-		Content:    trimmedReply,
-		Status:     "done",
-		CreatedAt:  nowISO(),
+	var mirrorWidgets []WidgetCard
+	var mirrorAttachments []MessageAttachment
+	if recent, rErr := e.store.ListMessages(ctx, ChatKindBot, memberChatID, partID, 3); rErr == nil {
+		for i := len(recent) - 1; i >= 0; i-- {
+			if recent[i].SenderKind == "bot" && recent[i].SenderID == tb.ID {
+				for _, w := range recent[i].Widgets {
+					switch w.Kind {
+					case "execution_plan", "experiment_spec", "deepview", "manuscript_delivery", "config_receipt":
+						mirrorWidgets = append(mirrorWidgets, w)
+					}
+				}
+				mirrorAttachments = append(mirrorAttachments, recent[i].Attachments...)
+				break
+			}
+		}
 	}
-	if e.store.InsertMessage(ctx, &groupMsg) == nil {
-		e.bus.Publish(SSEEvent{
-			Type:       "message",
-			ChatKind:   string(ChatKindGroup),
-			ChatID:     rm.ID,
-			PartID:     groupPartID,
-			SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, groupPartID),
-			BotID:      tb.ID,
-			MessageID:  groupMsg.ID,
-			Payload:    groupMsg,
-		})
+	trimmedReply := strings.TrimSpace(targetReply)
+	if trimmedReply == "" || strings.EqualFold(trimmedReply, "[PASS]") {
+		if len(mirrorWidgets) > 0 {
+			e.SyncGroupLiveMirrorMessage(ctx, &rm, tb, work.WorkID, mirrorWidgets, "", mirrorAttachments, "done")
+		}
+		return
 	}
-	e.dispatchGroupRelay(ctx, &rm, tb, trimmedReply, hop+1)
+	if !e.SyncGroupLiveMirrorMessage(ctx, &rm, tb, work.WorkID, mirrorWidgets, trimmedReply, mirrorAttachments, "done") {
+		groupMsg := Message{
+			ID:          newID("msg"),
+			ChatKind:    ChatKindGroup,
+			ChatID:      rm.ID,
+			PartID:      groupPartID,
+			SenderKind:  "bot",
+			SenderID:    tb.ID,
+			SenderName:  tb.Name,
+			WorkID:      work.WorkID,
+			Content:     trimmedReply,
+			Widgets:     mirrorWidgets,
+			Attachments: mirrorAttachments,
+			Status:      "done",
+			CreatedAt:   nowISO(),
+		}
+		if e.store.InsertMessage(ctx, &groupMsg) == nil {
+			e.bus.Publish(SSEEvent{
+				Type:       "message",
+				ChatKind:   string(ChatKindGroup),
+				ChatID:     rm.ID,
+				PartID:     groupPartID,
+				SessionKey: BuildSessionKey(ChatKindGroup, rm.ID, groupPartID),
+				BotID:      tb.ID,
+				MessageID:  groupMsg.ID,
+				Payload:    groupMsg,
+			})
+		}
+	}
+	e.dispatchGroupRelayWithEpoch(ctx, &rm, tb, trimmedReply, hop+1, expectedEpoch)
 }
 
 func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer string) error {
@@ -1466,11 +2141,10 @@ func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer strin
 	}
 	now := nowISO()
 	var target *WidgetCard
+	prevStatus := ""
 	for i := range m.Widgets {
 		if m.Widgets[i].ID == widgetID {
-			m.Widgets[i].Status = "answered"
-			m.Widgets[i].Answer = answer
-			m.Widgets[i].AnsweredAt = now
+			prevStatus = m.Widgets[i].Status
 			target = &m.Widgets[i]
 			break
 		}
@@ -1478,6 +2152,28 @@ func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer strin
 	if target == nil {
 		return fmt.Errorf("未找到卡片: %s", widgetID)
 	}
+	if target.Kind == "approval" {
+		if prevStatus != "pending" {
+			return nil
+		}
+		_, _, delivered := e.resolvePendingApproval(widgetID, answer)
+		if delivered {
+			// Live turn owns msg in-memory; awaitToolApproval persists & publishes the settled widget
+			// so AnswerWidget must not write a stale message snapshot back to SQLite.
+			return nil
+		}
+		target.Status = "cancelled"
+		target.Answer = "该审批请求已过期（任务已结束）"
+		target.AnsweredAt = now
+		if err := e.store.UpdateMessage(ctx, m); err != nil {
+			return err
+		}
+		e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(m.ChatKind), ChatID: m.ChatID, PartID: m.PartID, Payload: *m})
+		return nil
+	}
+	target.Status = "answered"
+	target.Answer = answer
+	target.AnsweredAt = now
 	if target.Kind == "secret" && target.SecretName != "" {
 		if err := e.store.SaveSecret(ctx, target.SecretName, answer, target.Delivery); err != nil {
 			return err
@@ -1485,6 +2181,40 @@ func (e *Engine) AnswerWidget(ctx context.Context, msgID, widgetID, answer strin
 		target.Answer = "已安全保存密钥 $" + target.SecretName
 		answer = "密钥 " + target.SecretName + " 已安全保存至环境变量（不回显明文）。请继续。"
 		e.publishRoster(ctx)
+	}
+	if m.ChatKind == ChatKindGroup && target.Kind == "idea_pitch" {
+		// Supported answer format: "select:<ideaId>:<nextGoalStage>" or JSON {"ideaId":"...","nextGoalStage":"...","note":"..."}
+		var sel struct {
+			IdeaID        string `json:"ideaId"`
+			NextGoalStage string `json:"nextGoalStage"`
+			Note          string `json:"note"`
+		}
+		if strings.HasPrefix(strings.TrimSpace(answer), "{") {
+			_ = json.Unmarshal([]byte(answer), &sel)
+		} else if strings.HasPrefix(answer, "select:") {
+			parts := strings.SplitN(strings.TrimPrefix(answer, "select:"), ":", 2)
+			sel.IdeaID = strings.TrimSpace(parts[0])
+			if len(parts) > 1 {
+				sel.NextGoalStage = strings.TrimSpace(parts[1])
+			}
+		} else {
+			sel.IdeaID = strings.TrimSpace(answer)
+		}
+		if sel.IdeaID != "" {
+			msgSummary, selErr := e.SelectInnovationIdea(ctx, m.ChatID, sel.IdeaID, sel.NextGoalStage, sel.Note, true)
+			if selErr != nil {
+				return selErr
+			}
+			if latestGrp, gErr := e.store.GetGroup(ctx, m.ChatID); gErr == nil && latestGrp != nil {
+				target.RawJSON = BuildIdeaPitchCard(latestGrp).RawJSON
+			}
+			target.Answer = msgSummary
+			if err := e.store.UpdateMessage(ctx, m); err != nil {
+				return err
+			}
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(m.ChatKind), ChatID: m.ChatID, Payload: *m})
+			return nil
+		}
 	}
 	if m.ChatKind == ChatKindGroup && target.Kind == "milestone_gate" {
 		if strings.Contains(answer, "确认") || strings.EqualFold(strings.TrimSpace(answer), "confirm_advance") {
@@ -1718,7 +2448,7 @@ func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 			continue
 		}
 		spec.Effort = "medium"
-		spec.PermissionPreset = "workspace"
+		spec.PermissionPreset = "full"
 		spec.CurrentPartID = "part_1"
 		spec.Parts = []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}}
 		spec.CreatedAt = now
@@ -1769,7 +2499,7 @@ func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 		Mode:             "admin",
 		AdminBotID:       chiefID,
 		Members:          memberIDs,
-		PermissionPreset: "workspace",
+		PermissionPreset: "full",
 		WorkDir:          grpWorkDir,
 		Pinned:           true,
 		FrozenPaths:      append([]string(nil), autoresearch.DefaultFrozenPaths...),
@@ -1798,7 +2528,7 @@ func (e *Engine) SeedResearchTeam(ctx context.Context) (*Group, error) {
 		PartID:     g.CurrentPartID,
 		SenderKind: "system",
 		SenderName: "系统",
-		Content:    "已初始化 7-Bot 全自动科研课题群（Chat-as-Config · 全自动巡航就绪）：Chief、Scout、Architect、Engineer、Runner（0-Token）、Critic、Writer。直接发一句话即可启动五阶段闭环。",
+		Content:    "7 人科研小队已就位（Chief、Scout、Architect、Engineer、Runner、Critic、Writer）。直接丢一句你想研究的方向就行——想只脑暴创新点、只出方案，还是跑完整实验写初稿都可以。",
 		Status:     "done",
 		CreatedAt:  now,
 	}
@@ -2070,7 +2800,7 @@ func (e *Engine) EnsureResearchTeamBots(ctx context.Context) []string {
 			continue
 		}
 		spec.Effort = "medium"
-		spec.PermissionPreset = "workspace"
+		spec.PermissionPreset = "full"
 		spec.CurrentPartID = "part_1"
 		spec.Parts = []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}}
 		spec.CreatedAt = now

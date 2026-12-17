@@ -70,7 +70,7 @@ export function MilestoneGateCard({
   }
 
   return (
-    <LabBorderBeam active={!settled} size="sm" colorVariant="forest" borderRadius={18}>
+    <LabBorderBeam active={!settled} size="sm" borderRadius={18}>
       <div className={`dsb-bouncy-gate${expanded ? ' is-open' : ''}`}>
         <button
           type="button"

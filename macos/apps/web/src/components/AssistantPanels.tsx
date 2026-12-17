@@ -305,7 +305,7 @@ function NotesPane({
           onChange={(event) => setQuery(event.target.value)}
           aria-label="搜索批注内容"
           placeholder="搜索批注内容"
-          className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12px] placeholder:text-ink-faint focus:border-accent focus:outline-none"
+          className="rx-field-control !h-8 min-w-0 flex-1 text-[12px]"
         />
         <button
           type="button"
@@ -483,7 +483,7 @@ function NotesPane({
                       if (event.key === 'Escape') setEditing(null);
                     }}
                     aria-label="批注内容"
-                    className="w-full resize-none rounded-lg border border-line bg-surface px-2 py-1.5 text-[12px] focus:border-accent focus:outline-none"
+                    className="rx-field-control w-full !min-h-[68px] !px-2.5 !py-2 text-[12px]"
                   />
                   <div className="mt-1 flex justify-end gap-1">
                     <button

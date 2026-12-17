@@ -231,6 +231,8 @@ func processingAction(r *http.Request) string {
 		return "AI 处理"
 	case strings.HasSuffix(p, "/retranslate"):
 		return "重新识别与翻译"
+	case strings.HasSuffix(p, "/translation/resume"):
+		return "从断点继续翻译"
 	case r.Method == http.MethodPost && (strings.HasSuffix(p, "/translated-page") || strings.HasSuffix(p, "/translated-pdf")):
 		return "译文生成与排版（可能补充识别或翻译）"
 	case p == "/v1/graph/extract":
@@ -501,6 +503,9 @@ func (s *Server) processingDestinations(r *http.Request) []string {
 			out = append(out, "OCR · "+ocrConfig.Provider+" · "+processingPublicURL(ocrConfig.BaseURL))
 		}
 	}
+	if strings.HasSuffix(r.URL.Path, "/translation/resume") {
+		out = append(out, "配置的 AI 翻译服务（仅发送未完成段落）")
+	}
 	if strings.Contains(r.URL.Path, "citations") || strings.Contains(r.URL.Path, "discovery") {
 		out = append(out, "文献目录服务／期刊来源")
 	}
@@ -566,6 +571,8 @@ func processingMaterials(r *http.Request) []string {
 		return []string{"DOI、题名或当前检索词等题录查询字段；不为此发送完整 PDF"}
 	case p == "/v1/sync":
 		return []string{"本库文献、附件、阅读位置、批注及同步记录；不是仅当前选中文档"}
+	case strings.HasSuffix(p, "/translation/resume"):
+		return []string{"从上次中断的断点恢复翻译：仅发送尚未完成的原文段落与必要术语上下文，不重新上传 PDF 或重跑 OCR"}
 	case strings.Contains(p, "import") || strings.Contains(p, "retranslate"):
 		return []string{"所选原文文件；PDF 可能完整上传 OCR；识别正文、题录、段落上下文随后可能交给 AI 翻译、核对和生成论文记忆"}
 	default:

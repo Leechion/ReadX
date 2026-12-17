@@ -224,7 +224,7 @@ func searchArxiv(ctx context.Context, query string, limit, yearFrom int) ([]Acad
 			ArxivID:  arxivID,
 			URL:      strings.TrimSpace(e.ID),
 			PDFURL:   pdfURL,
-			Abstract: clipText(e.Summary, 420),
+			Abstract: clipText(e.Summary, 1600),
 			Source:   "arxiv",
 		})
 	}
@@ -251,11 +251,12 @@ func searchOpenAlex(ctx context.Context, query string, limit, yearFrom int) ([]A
 	}
 	var decoded struct {
 		Results []struct {
-			Title           string `json:"title"`
-			PublicationYear int    `json:"publication_year"`
-			DOI             string `json:"doi"`
-			CitedByCount    int    `json:"cited_by_count"`
-			PrimaryLocation struct {
+			Title                 string           `json:"title"`
+			PublicationYear       int              `json:"publication_year"`
+			DOI                   string           `json:"doi"`
+			CitedByCount          int              `json:"cited_by_count"`
+			AbstractInvertedIndex map[string][]int `json:"abstract_inverted_index"`
+			PrimaryLocation       struct {
 				LandingPageURL string `json:"landing_page_url"`
 				PDFURL         string `json:"pdf_url"`
 				Source         struct {
@@ -301,10 +302,43 @@ func searchOpenAlex(ctx context.Context, query string, limit, yearFrom int) ([]A
 			URL:       pageURL,
 			PDFURL:    strings.TrimSpace(item.PrimaryLocation.PDFURL),
 			Citations: item.CitedByCount,
+			Abstract:  reconstructOpenAlexAbstract(item.AbstractInvertedIndex, 1600),
 			Source:    "openalex",
 		})
 	}
 	return out, nil
+}
+
+func reconstructOpenAlexAbstract(inv map[string][]int, maxRunes int) string {
+	if len(inv) == 0 {
+		return ""
+	}
+	maxPos := -1
+	for _, positions := range inv {
+		for _, pos := range positions {
+			if pos > maxPos && pos < 2000 {
+				maxPos = pos
+			}
+		}
+	}
+	if maxPos < 0 {
+		return ""
+	}
+	words := make([]string, maxPos+1)
+	for w, positions := range inv {
+		for _, pos := range positions {
+			if pos >= 0 && pos <= maxPos {
+				words[pos] = w
+			}
+		}
+	}
+	compact := make([]string, 0, len(words))
+	for _, w := range words {
+		if w != "" {
+			compact = append(compact, w)
+		}
+	}
+	return clipText(strings.Join(compact, " "), maxRunes)
 }
 
 func searchCrossref(ctx context.Context, query string, limit, yearFrom int) ([]AcademicPaperHit, error) {
@@ -384,7 +418,7 @@ func searchCrossref(ctx context.Context, query string, limit, yearFrom int) ([]A
 			DOI:       strings.TrimSpace(it.DOI),
 			URL:       strings.TrimSpace(it.URL),
 			Citations: it.ReferencedBy,
-			Abstract:  clipText(stripHTMLText(it.Abstract), 380),
+			Abstract:  clipText(stripHTMLText(it.Abstract), 1600),
 			Source:    "crossref",
 		})
 	}
@@ -562,9 +596,94 @@ func FetchWebPage(ctx context.Context, rawURL string, maxChars int) (string, err
 	if strings.Contains(ct, "html") || strings.Contains(strings.ToLower(text[:min(512, len(text))]), "<html") {
 		text = stripHTMLText(text)
 	}
-	runes := []rune(strings.TrimSpace(text))
+	text = strings.TrimSpace(text)
+	lowerURL := strings.ToLower(rawURL)
+	if (strings.Contains(lowerURL, "arxiv.org/html/") || strings.Contains(lowerURL, "ar5iv.labs.arxiv.org/html/")) && len([]rune(text)) > maxChars {
+		if focused := extractArxivFocusedSections(text, maxChars); focused != "" {
+			return focused, nil
+		}
+	}
+	runes := []rune(text)
 	if len(runes) > maxChars {
 		return string(runes[:maxChars]) + "\n... (truncated)", nil
 	}
 	return string(runes), nil
+}
+
+var arxivSectionHeadingRe = regexp.MustCompile(`(?im)^(?:\d+(?:\.\d+)*\.?\s+)?(abstract|introduction|ablation(?:\s+stud(?:y|ies))?|limitations?(?:\s+and\s+future\s+work)?|discussion(?:\s+and\s+limitations?)?|conclusions?(?:\s+and\s+future\s+work)?|broader\s+impact|future\s+work|failure\s+cases?)\s*$`)
+
+// extractArxivFocusedSections extracts Abstract/Intro plus Ablation/Limitations/Discussion/Conclusion
+// from long arXiv HTML full-texts so Scout sees failure modes and weaknesses instead of truncated intros.
+func extractArxivFocusedSections(text string, maxChars int) string {
+	locs := arxivSectionHeadingRe.FindAllStringSubmatchIndex(text, -1)
+	if len(locs) == 0 {
+		return ""
+	}
+	var sections []struct {
+		name string
+		body string
+	}
+	for i, loc := range locs {
+		heading := strings.ToLower(strings.TrimSpace(text[loc[2]:loc[3]]))
+		start := loc[0]
+		end := len(text)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		// Clip overly huge blocks (e.g. if references follow conclusion without matching heading)
+		body := strings.TrimSpace(text[start:end])
+		if refIdx := strings.Index(strings.ToLower(body), "\nreferences\n"); refIdx > 200 {
+			body = strings.TrimSpace(body[:refIdx])
+		}
+		sections = append(sections, struct {
+			name string
+			body string
+		}{name: heading, body: body})
+	}
+
+	var out strings.Builder
+	remaining := maxChars
+	appendBlock := func(label, body string, budget int) {
+		if remaining <= 200 || body == "" {
+			return
+		}
+		if budget > remaining {
+			budget = remaining
+		}
+		runes := []rune(body)
+		if len(runes) > budget {
+			body = string(runes[:budget]) + "\n…(section clipped)"
+		}
+		if out.Len() > 0 {
+			out.WriteString("\n\n---\n\n")
+		}
+		out.WriteString(body)
+		remaining -= len([]rune(body)) + 8
+	}
+
+	// Priority 1: Abstract + Limitations / Discussion / Failure cases / Ablation / Conclusion
+	priorityOrder := []func(string) bool{
+		func(n string) bool { return strings.Contains(n, "abstract") },
+		func(n string) bool { return strings.Contains(n, "limitation") || strings.Contains(n, "failure") },
+		func(n string) bool { return strings.Contains(n, "ablation") },
+		func(n string) bool { return strings.Contains(n, "discussion") },
+		func(n string) bool { return strings.Contains(n, "conclusion") || strings.Contains(n, "future") },
+		func(n string) bool { return strings.Contains(n, "introduction") },
+	}
+	used := make([]bool, len(sections))
+	for pIdx, match := range priorityOrder {
+		budget := 3200
+		if pIdx == 0 {
+			budget = 2200
+		} else if pIdx == 5 {
+			budget = 2400
+		}
+		for i, s := range sections {
+			if !used[i] && match(s.name) {
+				used[i] = true
+				appendBlock(s.name, s.body, budget)
+			}
+		}
+	}
+	return strings.TrimSpace(out.String())
 }

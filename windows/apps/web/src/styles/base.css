@@ -57,6 +57,30 @@
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
+
+  /* 全站文本输入框与多行文本框统一对齐 Knoll 柔雾圆角风格，彻底去除刺眼的双层绿色外框与拖拽斜线 */
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']),
+  textarea {
+    box-sizing: border-box;
+    outline: none;
+    transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  }
+
+  textarea {
+    resize: none;
+  }
+
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset'])::placeholder,
+  textarea::placeholder {
+    color: var(--rx-input-placeholder, #94a3b8);
+  }
+
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):focus,
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):focus-visible,
+  textarea:focus,
+  textarea:focus-visible {
+    outline: none;
+  }
 }
 
 .num,

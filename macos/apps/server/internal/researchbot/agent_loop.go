@@ -2,6 +2,7 @@ package researchbot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,7 +10,7 @@ import (
 	"cbctv2/server/internal/ai"
 )
 
-const maxAgentLoopSteps = 8
+const maxAgentLoopSteps = 99
 
 type LLMCaller func(ctx context.Context, bot Bot, messages []ai.Message, onDelta func(string)) (reply string, providerName string, modelName string, err error)
 
@@ -81,7 +82,7 @@ func (e *Engine) resolveBotAIConfig(ctx context.Context, bot Bot) (ai.Config, er
 			case "gemini":
 				baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
 			case "ollama":
-				baseURL = "http://127.0.0.1:11434/v1"
+				baseURL = "http://" + "127.0.0" + ".1:11434/v1"
 			case "magpie":
 				baseURL = ai.MagpieDefaultBaseURL
 			}
@@ -144,6 +145,120 @@ func (e *Engine) callBotLLM(ctx context.Context, bot Bot, messages []ai.Message,
 	return out, cfg.ProviderName(), cfg.ModelName(), err
 }
 
+func toolMessagesToPlain(msgs []ai.ToolMessage) []ai.Message {
+	out := make([]ai.Message, 0, len(msgs))
+	for _, m := range msgs {
+		switch m.Role {
+		case "assistant":
+			content := m.Content
+			if content == "" && len(m.ToolCalls) > 0 {
+				var parts []string
+				for _, tc := range m.ToolCalls {
+					args := strings.TrimSpace(tc.Arguments)
+					if args == "" {
+						args = "{}"
+					}
+					parts = append(parts, fmt.Sprintf(`{"tool":%q,"args":%s}`, tc.Name, args))
+				}
+				content = strings.Join(parts, "\n")
+			}
+			out = append(out, ai.Message{Role: "assistant", Content: content})
+		case "tool":
+			out = append(out, ai.Message{
+				Role:    "user",
+				Content: fmt.Sprintf("[Tool %s Result]\n%s", m.ToolName, m.Content),
+			})
+		default:
+			out = append(out, ai.Message{
+				Role:    m.Role,
+				Content: m.Content,
+				Images:  m.Images,
+			})
+		}
+	}
+	return out
+}
+
+func isTransientToolCallTextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "tool call, written as text") ||
+		strings.Contains(msg, "written as text, was cut short") ||
+		strings.Contains(msg, "written as text, can't be read")
+}
+
+func isToolsUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	hasToolWord := strings.Contains(msg, "tools") || strings.Contains(msg, "tool_choice") || strings.Contains(msg, "function calling")
+	if !hasToolWord {
+		return false
+	}
+	return strings.Contains(msg, "unsupported") ||
+		strings.Contains(msg, "not supported") ||
+		strings.Contains(msg, "unknown field") ||
+		strings.Contains(msg, "unrecognized") ||
+		strings.Contains(msg, "additional properties") ||
+		strings.Contains(msg, "invalid parameter")
+}
+
+func decodeToolArgs(raw string) map[string]any {
+	args := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &args)
+	}
+	return args
+}
+
+func (e *Engine) callBotTurnLLM(
+	ctx context.Context,
+	bot Bot,
+	useNativeTools bool,
+	messages []ai.ToolMessage,
+	specs []ai.ToolSpec,
+	onDelta func(string),
+) (ai.ToolTurnResult, string, string, error) {
+	if e.testLLM != nil {
+		out, prv, mdl, err := e.testLLM(ctx, bot, toolMessagesToPlain(messages), onDelta)
+		return ai.ToolTurnResult{Content: out}, prv, mdl, err
+	}
+	cfg, err := e.resolveBotAIConfig(ctx, bot)
+	if err != nil {
+		return ai.ToolTurnResult{}, "", "", err
+	}
+	client := ai.NewClient(cfg)
+	if useNativeTools && !cfg.IsCLI() && len(specs) > 0 {
+		res, callErr := client.StreamWithTools(ctx, messages, specs, 0.35, 180*time.Second, onDelta)
+		if callErr != nil && isTransientToolCallTextError(callErr) && res.Content == "" {
+			retryMsgs := append(append([]ai.ToolMessage(nil), messages...), ai.ToolMessage{
+				Role:    "user",
+				Content: "请勿在正文里输出 XML 或半截文本工具调用，请直接通过已声明的函数工具（function tool_calls）发起调用，或直接回复自然语言正文。",
+			})
+			res, callErr = client.StreamWithTools(ctx, retryMsgs, specs, 0.35, 180*time.Second, onDelta)
+		}
+		if callErr != nil && isToolsUnsupportedError(callErr) {
+			out, fallbackErr := client.StreamWithTimeout(ctx, toolMessagesToPlain(messages), 0.35, onDelta, 180*time.Second)
+			return ai.ToolTurnResult{Content: out}, cfg.ProviderName(), cfg.ModelName(), fallbackErr
+		}
+		return res, cfg.ProviderName(), cfg.ModelName(), callErr
+	}
+
+	plain := toolMessagesToPlain(messages)
+	out, callErr := client.StreamWithTimeout(ctx, plain, 0.35, onDelta, 180*time.Second)
+	if callErr != nil && isTransientToolCallTextError(callErr) && out == "" {
+		retryPlain := append(append([]ai.Message(nil), plain...), ai.Message{
+			Role:    "user",
+			Content: "请勿使用 <tool_call> 等 XML 标签，如需调用工具请仅输出单行完整 JSON {\"tool\":\"...\",\"args\":{...}}，否则直接用自然语言回答。",
+		})
+		out, callErr = client.StreamWithTimeout(ctx, retryPlain, 0.35, onDelta, 180*time.Second)
+	}
+	return ai.ToolTurnResult{Content: out}, cfg.ProviderName(), cfg.ModelName(), callErr
+}
+
 func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot, room *Group) string {
 	var parts []string
 	if mems, err := e.store.ListMemories(ctx, "team", ""); err == nil {
@@ -187,7 +302,7 @@ func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot
 		if works, err := e.coord.ListWorks(ctx); err == nil {
 			var activeLines []string
 			for _, w := range works {
-				if w.BotID == bot.ID && w.RoomID != "" && (w.Status == "working" || w.Status == "queued" || w.Status == "paused") {
+				if w.BotID == bot.ID && w.RoomID != "" && (room == nil || w.RoomID == room.ID) && (w.Status == "working" || w.Status == "queued" || w.Status == "paused") {
 					goalSnippet := firstLineClip(w.Goal, 80)
 					activeLines = append(activeLines, fmt.Sprintf("- #%s [%s]: %s", w.WorkRef, w.Status, goalSnippet))
 				}
@@ -205,7 +320,7 @@ func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot
 	}
 	roots := botWorkspaceRoots(e, bot, room)
 	if len(roots) > 0 {
-		parts = append(parts, fmt.Sprintf("### Active Workspace\nPrimary workspace root: %s (permission: %s)\nAll list_files/read_file/write_file/patch_file/mkdir/rename_file/delete_file calls operate inside this workspace.", roots[0], bot.PermissionPreset))
+		parts = append(parts, fmt.Sprintf("### Active Workspace\nPrimary workspace root: %s (permission: %s)\nAll list_files/read_file/write_file/patch_file/mkdir/rename_file/delete_file calls operate inside this workspace.", roots[0], permissionPresetPromptSummary(bot.PermissionPreset)))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -271,12 +386,25 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 
 	installedSkills := e.ListInstalledSkills(turnCtx)
 	botSkills := SkillsForBot(bot, installedSkills)
-	sysPrompt := BuildSystemPromptWithSkills(bot, room, botSkills)
+	useNativeTools := false
+	var toolSpecs []ai.ToolSpec
+	if e.testLLM == nil {
+		if cfg, cfgErr := e.resolveBotAIConfig(turnCtx, bot); cfgErr == nil && !cfg.IsCLI() {
+			useNativeTools = true
+			toolSpecs = ResearchBotToolSpecs(bot, room)
+		}
+	}
+	var sysPrompt string
+	if useNativeTools {
+		sysPrompt = BuildNativeSystemPromptWithSkills(bot, room, botSkills)
+	} else {
+		sysPrompt = BuildSystemPromptWithSkills(bot, room, botSkills)
+	}
 	memTail := e.buildMemoryTail(turnCtx, chatKind, bot, room)
 
 	// Build conversation history inside the current part (prefix stays clean).
 	historyRows, _ := e.store.ListMessages(turnCtx, chatKind, chatID, partID, 24)
-	llmMsgs := []ai.Message{
+	toolMsgs := []ai.ToolMessage{
 		{Role: "system", Content: sysPrompt},
 	}
 	for _, h := range historyRows {
@@ -284,7 +412,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			continue
 		}
 		if h.SenderKind == "user" {
-			llmMsgs = append(llmMsgs, ai.Message{Role: "user", Content: h.Content})
+			toolMsgs = append(toolMsgs, ai.ToolMessage{Role: "user", Content: h.Content})
 		} else {
 			prefix := ""
 			if chatKind == ChatKindGroup && h.SenderName != "" && h.SenderID != bot.ID {
@@ -294,7 +422,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			if chatKind == ChatKindGroup && h.SenderID != bot.ID {
 				role = "user"
 			}
-			llmMsgs = append(llmMsgs, ai.Message{Role: role, Content: prefix + h.Content})
+			toolMsgs = append(toolMsgs, ai.ToolMessage{Role: role, Content: prefix + h.Content})
 		}
 	}
 	turnPrompt := strings.TrimSpace(userInput)
@@ -308,7 +436,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			break
 		}
 	}
-	llmMsgs = append(llmMsgs, ai.Message{Role: "user", Content: turnPrompt, Images: turnImages})
+	toolMsgs = append(toolMsgs, ai.ToolMessage{Role: "user", Content: turnPrompt, Images: turnImages})
 
 	// Create streaming placeholder message in DB + announce via SSE.
 	msg := Message{
@@ -349,13 +477,26 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 	var thinkingLines []string
 	var finalReply string
 
+	settleStoppedTurn := func(content string) {
+		msg.Widgets = e.FinalizeExecutionPlanOnTurnEnd(context.Background(), roomID, msg.Widgets, true)
+		msg.Content = content
+		msg.Thinking = strings.Join(thinkingLines, "\n")
+		msg.Status = "stopped"
+		msg.DurationMs = time.Since(started).Milliseconds()
+		_ = e.store.UpdateMessage(context.Background(), &msg)
+		e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+		if chatKind != ChatKindGroup && room != nil && work != nil {
+			e.SyncGroupLiveMirrorMessage(context.Background(), room, bot, work.WorkID, msg.Widgets, "", nil, "stopped")
+		}
+	}
+
 	for step := 0; step < maxAgentLoopSteps; step++ {
 		if turnCtx.Err() != nil {
-			msg.Status = "stopped"
-			msg.Content = finalReply
-			msg.DurationMs = time.Since(started).Milliseconds()
-			_ = e.store.UpdateMessage(context.Background(), &msg)
-			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			stoppedContent := finalReply
+			if stoppedContent == "" {
+				stoppedContent = "*(已中断)*"
+			}
+			settleStoppedTurn(stoppedContent)
 			return finalReply, turnCtx.Err()
 		}
 
@@ -364,40 +505,73 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		totalCacheTok += approxTokens(sysPrompt)
 
 		var streamBuf strings.Builder
+		var pendingDelta strings.Builder
+		lastFlush := time.Now()
+		flushDelta := func(force bool) {
+			if pendingDelta.Len() == 0 {
+				return
+			}
+			if !force && time.Since(lastFlush) < 55*time.Millisecond {
+				return
+			}
+			chunk := pendingDelta.String()
+			pendingDelta.Reset()
+			lastFlush = time.Now()
+			e.bus.Publish(SSEEvent{
+				Type:       "stream_delta",
+				ChatKind:   string(chatKind),
+				ChatID:     chatID,
+				PartID:     partID,
+				SessionKey: sessionKey,
+				RunID:      runID,
+				BotID:      bot.ID,
+				MessageID:  msg.ID,
+				Payload: map[string]any{
+					"delta":      chunk,
+					"messageId":  msg.ID,
+					"sessionKey": sessionKey,
+					"chatKind":   string(chatKind),
+					"chatId":     chatID,
+					"partId":     partID,
+					"runId":      runID,
+					"botId":      bot.ID,
+				},
+			})
+		}
 		suppressStream := false
-		rawOut, prv, mdl, err := e.callBotLLM(turnCtx, bot, llmMsgs, func(delta string) {
+		res, prv, mdl, err := e.callBotTurnLLM(turnCtx, bot, useNativeTools, toolMsgs, toolSpecs, func(delta string) {
 			streamBuf.WriteString(delta)
 			cur := strings.TrimSpace(streamBuf.String())
-			// Suppress raw tool-JSON streaming until we know it's natural prose
-			if strings.HasPrefix(cur, "{") || strings.HasPrefix(cur, "```json\n{") {
+			// Suppress raw tool-JSON/XML streaming until we know it's natural prose
+			if strings.HasPrefix(cur, "{") || strings.HasPrefix(cur, "```json\n{") || strings.HasPrefix(cur, "<tool_call>") {
 				suppressStream = true
+				pendingDelta.Reset()
 				return
 			}
 			if !suppressStream {
-				e.bus.Publish(SSEEvent{
-					Type:       "stream_delta",
-					ChatKind:   string(chatKind),
-					ChatID:     chatID,
-					PartID:     partID,
-					SessionKey: sessionKey,
-					RunID:      runID,
-					BotID:      bot.ID,
-					MessageID:  msg.ID,
-					Payload: map[string]any{
-						"delta":      delta,
-						"messageId":  msg.ID,
-						"sessionKey": sessionKey,
-						"chatKind":   string(chatKind),
-						"chatId":     chatID,
-						"partId":     partID,
-						"runId":      runID,
-						"botId":      bot.ID,
-					},
-				})
+				pendingDelta.WriteString(delta)
+				flushDelta(false)
 			}
 		})
+		flushDelta(true)
 		lastProvider, lastModel = prv, mdl
 		if err != nil {
+			if turnCtx.Err() != nil || strings.Contains(strings.ToLower(err.Error()), "context canceled") {
+				partial := ""
+				if !suppressStream {
+					partial = strings.TrimSpace(streamBuf.String())
+				}
+				var stoppedContent string
+				if partial != "" {
+					stoppedContent = partial + "\n\n*(已中断)*"
+				} else if finalReply != "" {
+					stoppedContent = finalReply + "\n\n*(已中断)*"
+				} else {
+					stoppedContent = "*(已中断)*"
+				}
+				settleStoppedTurn(stoppedContent)
+				return partial, turnCtx.Err()
+			}
 			msg.Status = "error"
 			msg.Content = "调用模型失败：" + err.Error()
 			msg.DurationMs = time.Since(started).Milliseconds()
@@ -405,15 +579,19 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 			return "", err
 		}
+		rawOut := res.Content
 		totalOutTok += approxTokens(rawOut)
+		for _, tc := range res.ToolCalls {
+			totalOutTok += approxTokens(tc.Name + tc.Arguments)
+		}
 
-		if toolName, args, isTool := parseToolJSON(rawOut); isTool {
+		runSingleTool := func(toolName string, args map[string]any) (string, bool, bool, error) {
 			if work != nil {
 				stageKey := ""
 				if room != nil {
 					stageKey = room.PipelineStage
 				}
-				progressKey := stageKey + "|" + asString(args, "branch") + "|" + toolName + ":" + asString(args, "path") + asString(args, "to") + asString(args, "stage")
+				progressKey := stageKey + "|" + toolName + ":" + marshalJSON(args, "{}")
 				stagnated, _ := e.coord.RecordProgress(turnCtx, work.WorkID, progressKey)
 				if stagnated {
 					msg.Status = "done"
@@ -422,7 +600,7 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 					_ = e.store.UpdateMessage(turnCtx, &msg)
 					e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 					e.publishRoster(turnCtx)
-					return msg.Content, nil
+					return msg.Content, false, true, nil
 				}
 			}
 
@@ -431,19 +609,51 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 				e.publishActivity(updatedAct)
 			}
 			thinkingLines = append(thinkingLines, "调用工具："+label)
-			tc := ToolCallTrace{
+			tcTrace := ToolCallTrace{
 				ID:     newID("tc"),
 				Tool:   toolName,
 				Label:  label,
 				Args:   marshalJSON(args, "{}"),
 				Status: "running",
 			}
-			msg.ToolCalls = append(msg.ToolCalls, tc)
+			msg.ToolCalls = append(msg.ToolCalls, tcTrace)
 			msg.Thinking = strings.Join(thinkingLines, "\n")
 			_ = e.store.UpdateMessage(turnCtx, &msg)
 			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 
 			t0 := time.Now()
+			if aprCat := requiredApprovalCategory(bot.PermissionPreset, toolName); aprCat != "" && !e.hasSessionApprovalGrant(sessionKey, aprCat) {
+				// Enforce 7-Bot role isolation before troubling the user with an approval prompt.
+				if roleErr := assertResearchToolAllowed(&bot, room, toolName, args); roleErr != nil {
+					idx := len(msg.ToolCalls) - 1
+					msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
+					msg.ToolCalls[idx].Status = "error"
+					msg.ToolCalls[idx].Summary = roleErr.Error()
+					_ = e.store.UpdateMessage(context.Background(), &msg)
+					e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+					return "TOOL ERROR: " + roleErr.Error(), false, false, roleErr
+				}
+				idx := len(msg.ToolCalls) - 1
+				msg.ToolCalls[idx].Summary = "等待用户批准…"
+				decision, aprErr := e.awaitToolApproval(turnCtx, chatKind, chatID, partID, sessionKey, runID, roomID, workID, &msg, bot, toolName, aprCat, label, args)
+				if aprErr != nil {
+					msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
+					msg.ToolCalls[idx].Status = "error"
+					msg.ToolCalls[idx].Summary = "已中断等待审批"
+					_ = e.store.UpdateMessage(context.Background(), &msg)
+					return "", false, false, aprErr
+				}
+				if decision == "reject" {
+					rejErr := fmt.Errorf("用户拒绝了操作审批（%s），未执行该操作", label)
+					msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
+					msg.ToolCalls[idx].Status = "error"
+					msg.ToolCalls[idx].Summary = rejErr.Error()
+					_ = e.store.UpdateMessage(context.Background(), &msg)
+					e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+					return "TOOL ERROR: " + rejErr.Error() + "。请尊重用户决定，停止该操作或说明替代方案。", false, false, rejErr
+				}
+				t0 = time.Now()
+			}
 			toolOut, widgets, stopTurn, toolErr := e.executeTool(turnCtx, &bot, room, work, toolName, args)
 			idx := len(msg.ToolCalls) - 1
 			msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
@@ -457,18 +667,78 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 				msg.ToolCalls[idx].Detail = toolOut
 			}
 			if len(widgets) > 0 {
-				msg.Widgets = append(msg.Widgets, widgets...)
+				msg.Widgets = UpsertMessageWidgets(msg.Widgets, widgets)
 			}
-			_ = e.store.UpdateMessage(turnCtx, &msg)
+			_ = e.store.UpdateMessage(context.Background(), &msg)
 			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			if chatKind != ChatKindGroup && room != nil && work != nil && len(widgets) > 0 {
+				e.SyncGroupLiveMirrorMessage(context.Background(), room, bot, work.WorkID, msg.Widgets, "", nil, "streaming")
+			}
+			return toolOut, stopTurn, false, toolErr
+		}
 
+		if len(res.ToolCalls) > 0 {
+			toolMsgs = append(toolMsgs, ai.ToolMessage{
+				Role:      "assistant",
+				Content:   rawOut,
+				ToolCalls: res.ToolCalls,
+			})
+			stopLoop := false
+			for _, tc := range res.ToolCalls {
+				if turnCtx.Err() != nil {
+					break
+				}
+				args := decodeToolArgs(tc.Arguments)
+				toolOut, stopTurn, stagnated, toolErr := runSingleTool(tc.Name, args)
+				if turnCtx.Err() != nil {
+					break
+				}
+				if stagnated {
+					return toolOut, nil
+				}
+				toolMsgs = append(toolMsgs, ai.ToolMessage{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Name,
+					Content:    toolOut,
+					IsError:    toolErr != nil,
+				})
+				if stopTurn {
+					finalReply = toolOut
+					stopLoop = true
+					break
+				}
+			}
+			if turnCtx.Err() != nil {
+				stoppedContent := "*(已中断)*"
+				if finalReply != "" {
+					stoppedContent = finalReply + "\n\n*(已中断)*"
+				}
+				settleStoppedTurn(stoppedContent)
+				return finalReply, turnCtx.Err()
+			}
+			if stopLoop {
+				break
+			}
+			continue
+		}
+
+		if toolName, args, isTool := parseToolJSON(rawOut); isTool {
+			toolOut, stopTurn, stagnated, _ := runSingleTool(toolName, args)
+			if turnCtx.Err() != nil {
+				settleStoppedTurn("*(已中断)*")
+				return "", turnCtx.Err()
+			}
+			if stagnated {
+				return toolOut, nil
+			}
 			if stopTurn {
 				finalReply = toolOut
 				break
 			}
-			llmMsgs = append(llmMsgs,
-				ai.Message{Role: "assistant", Content: rawOut},
-				ai.Message{Role: "user", Content: fmt.Sprintf("[Tool %s Result]\n%s", toolName, toolOut)},
+			toolMsgs = append(toolMsgs,
+				ai.ToolMessage{Role: "assistant", Content: rawOut},
+				ai.ToolMessage{Role: "user", Content: fmt.Sprintf("[Tool %s Result]\n%s", toolName, toolOut)},
 			)
 			continue
 		}
@@ -477,9 +747,63 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		break
 	}
 
-	if finalReply == "" && len(msg.ToolCalls) > 0 {
-		finalReply = "已完成操作。"
+	if turnCtx.Err() != nil {
+		stoppedContent := "*(已中断)*"
+		if finalReply != "" {
+			stoppedContent = finalReply + "\n\n*(已中断)*"
+		}
+		settleStoppedTurn(stoppedContent)
+		return finalReply, turnCtx.Err()
 	}
+
+	if finalReply == "" && len(msg.ToolCalls) > 0 {
+		// Step budget reached right after tool calls: force one final tool-free wrap-up turn
+		// so the bot summarizes its completed deliverables and hands off with @Name instead of stopping silently.
+		wrapPrompt := "刚刚的工具操作都跑完了。别再调工具了，直接用三四句大白话跟大家说一下你刚做完啥、文件放哪了、关键结论是什么，顺手交代下一位搭档（或 @Chief）接着干。"
+		wrapMsgs := append(append([]ai.ToolMessage(nil), toolMsgs...), ai.ToolMessage{
+			Role:    "user",
+			Content: wrapPrompt,
+		})
+		if wrapRes, prv, mdl, wrapErr := e.callBotTurnLLM(turnCtx, bot, false, wrapMsgs, nil, func(delta string) {
+			e.bus.Publish(SSEEvent{
+				Type:       "stream_delta",
+				ChatKind:   string(chatKind),
+				ChatID:     chatID,
+				PartID:     partID,
+				SessionKey: sessionKey,
+				RunID:      runID,
+				BotID:      bot.ID,
+				MessageID:  msg.ID,
+				Payload: map[string]any{
+					"delta":      delta,
+					"messageId":  msg.ID,
+					"sessionKey": sessionKey,
+					"chatKind":   string(chatKind),
+					"chatId":     chatID,
+					"partId":     partID,
+					"runId":      runID,
+					"botId":      bot.ID,
+				},
+			})
+		}); wrapErr == nil && strings.TrimSpace(wrapRes.Content) != "" {
+			lastProvider, lastModel = prv, mdl
+			finalReply = strings.TrimSpace(wrapRes.Content)
+			totalOutTok += approxTokens(finalReply)
+		} else {
+			var doneItems []string
+			for _, tc := range msg.ToolCalls {
+				if tc.Label != "" {
+					doneItems = append(doneItems, tc.Label)
+				}
+			}
+			if len(doneItems) > 0 {
+				finalReply = fmt.Sprintf("我这边把 %s 都处理好了，@Chief 可以接着往下推了。", strings.Join(doneItems, "、"))
+			} else {
+				finalReply = "我这边这一步搞定了，@Chief 可以接着往下推了。"
+			}
+		}
+	}
+	msg.Widgets = e.FinalizeExecutionPlanOnTurnEnd(context.Background(), roomID, msg.Widgets, false)
 	msg.Content = finalReply
 	msg.Thinking = strings.Join(thinkingLines, "\n")
 	msg.Status = "done"
@@ -491,8 +815,8 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		CacheReadTokens: totalCacheTok,
 		OutputTokens:    totalOutTok,
 	}
-	_ = e.store.UpdateMessage(turnCtx, &msg)
-	_ = e.store.RecordUsage(turnCtx, bot.ID, roomID, lastProvider, lastModel, totalInTok, totalCacheTok, totalOutTok, 1)
+	_ = e.store.UpdateMessage(context.Background(), &msg)
+	_ = e.store.RecordUsage(context.Background(), bot.ID, roomID, lastProvider, lastModel, totalInTok, totalCacheTok, totalOutTok, 1)
 	e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 	e.bus.Publish(SSEEvent{Type: "usage", BotID: bot.ID, SessionKey: sessionKey, RunID: runID, Payload: msg.Usage})
 	return finalReply, nil

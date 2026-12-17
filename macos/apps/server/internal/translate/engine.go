@@ -15,6 +15,18 @@ import (
 	"unicode"
 )
 
+func translationConcurrency() int {
+	if raw := strings.TrimSpace(os.Getenv("READX_GO_TRANSLATE_CONCURRENCY")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			if parsed > 32 {
+				return 32
+			}
+			return parsed
+		}
+	}
+	return concurrency
+}
+
 // Budget 估算整篇翻译的合理总时限：按「并发波次」而不是「批数」计，
 // 因为 concurrency 个批次是并行跑的。上限 2 小时只是防止请求无限悬挂。
 func Budget(segmentCount int) time.Duration {
@@ -22,8 +34,9 @@ func Budget(segmentCount int) time.Duration {
 	if segmentCount <= 0 {
 		return 10 * time.Minute
 	}
+	workers := translationConcurrency()
 	batches := (segmentCount + batchItems - 1) / batchItems
-	waves := (batches + concurrency - 1) / concurrency
+	waves := (batches + workers - 1) / workers
 	budget := time.Duration(waves) * perWave
 	if budget < 10*time.Minute {
 		return 10 * time.Minute
@@ -102,7 +115,7 @@ func Translate(ctx context.Context, generator Generator, items []Item, options O
 		report(0, batch.start+1, batch.end)
 	}
 
-	workerCount := concurrency
+	workerCount := translationConcurrency()
 	if workerCount > len(batches) {
 		workerCount = len(batches)
 	}
@@ -582,7 +595,7 @@ func retryDeferredTranslations(ctx context.Context, generator Generator, system 
 	}
 	jobs := make(chan int, len(indices))
 	outcomes := make(chan retryOutcome, len(indices))
-	workerCount := min(concurrency, len(indices))
+	workerCount := min(translationConcurrency(), len(indices))
 	var workers sync.WaitGroup
 	for worker := 0; worker < workerCount; worker++ {
 		workers.Add(1)

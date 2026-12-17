@@ -164,16 +164,15 @@ export function modelCodeTail(id: string): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
-export function inferModelBrand(id: string, displayName = ''): ModelBrand {
-  const text = `${id} ${displayName}`.toLowerCase();
+function matchBrandText(text: string): ModelBrand {
   if (/deepseek|dfmodel/.test(text)) return 'deepseek';
   if (/minimax|mini-max|abab/.test(text)) return 'minimax';
-  if (/qwen|qwq|qmodel|qfmodel|tongyi/.test(text)) return 'qwen';
   if (/glm|zhipu|chatglm|gfmodel|codegeex/.test(text)) return 'glm';
-  if (/hunyuan|(?:^|[^a-z])hy\d|hy\d/.test(text)) return 'hunyuan';
   if (/kimi|moonshotai|moonshot/.test(text)) return 'kimi';
+  if (/hunyuan|(?:^|[^a-z])hy\d|hy\d/.test(text)) return 'hunyuan';
   if (/claude|anthropic/.test(text)) return 'claude';
   if (/gemini|gemma/.test(text)) return 'gemini';
+  if (/qwen|qwq|qmodel|qfmodel|tongyi/.test(text)) return 'qwen';
   if (/grok|(?:^|[^a-z])xai(?:[^a-z]|$)/.test(text)) return 'xai';
   if (/llama|meta-llama/.test(text)) return 'llama';
   if (/cohere|command-r|command-a/.test(text)) return 'cohere';
@@ -186,6 +185,13 @@ export function inferModelBrand(id: string, displayName = ''): ModelBrand {
   if (/doubao|skylark|(?:^|[^a-z])seed-/.test(text)) return 'doubao';
   if (/stepfun|step[-\d]/.test(text)) return 'stepfun';
   return 'generic';
+}
+
+export function inferModelBrand(id: string, displayName = ''): ModelBrand {
+  const tailText = `${modelCodeTail(id)} ${displayName}`.toLowerCase();
+  const byTail = matchBrandText(tailText);
+  if (byTail !== 'generic') return byTail;
+  return matchBrandText(id.toLowerCase());
 }
 
 function prettifyModelCode(code: string): string {

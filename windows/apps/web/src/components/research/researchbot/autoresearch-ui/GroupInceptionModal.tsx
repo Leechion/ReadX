@@ -16,7 +16,7 @@ import type {
   DSRosterSnapshot,
   DocumentSummary,
 } from '@cbct/shared';
-import { api } from '../../../../api/client';
+import { api, type ResearchIdea } from '../../../../api/client';
 import { BotMark } from '../CharacterMark';
 import {
   LabBorderBeam,
@@ -25,7 +25,7 @@ import {
 } from '../leibox/LabLeiBoxKit';
 import { Icon } from '../leibox/liquid-glass/controls/Icon';
 
-type InceptionStepKey = 'topic' | 'compute' | 'path' | 'launch';
+type InceptionStepKey = 'topic' | 'refs' | 'compute' | 'path' | 'launch';
 type GeneralStepKey = 'members' | 'mode';
 type AnyStepKey = InceptionStepKey | GeneralStepKey;
 type MorphState = 'collapsed' | 'opening-v' | 'open' | 'closing-h';
@@ -45,12 +45,13 @@ interface KnollStepMeta {
   kicker: string;
   desc: string;
   words: string[];
-  art: 'topic' | 'compute' | 'path' | 'launch' | 'members' | 'mode';
+  art: 'topic' | 'refs' | 'compute' | 'path' | 'launch' | 'members' | 'mode';
 }
 
 /* Pure white architectural inline SVG artwork — zero dark fills, zero remote assets */
 const STEP_ARTWORK: Record<KnollStepMeta['art'], string> = {
   topic: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><defs><linearGradient id="kw-t" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ffffff"/><stop offset="100%" stop-color="#f0fdf4"/></linearGradient></defs><rect width="600" height="116" fill="url(#kw-t)"/><rect x="348" y="16" width="212" height="78" rx="12" fill="#ffffff" stroke="#d1fae5" stroke-width="1.2"/><circle cx="508" cy="55" r="22" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1.2"/><line x1="366" y1="44" x2="462" y2="44" stroke="#10b981" stroke-width="2.2" stroke-linecap="round"/><line x1="366" y1="62" x2="438" y2="62" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/></svg>`,
+  refs: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><rect x="356" y="16" width="128" height="84" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/><rect x="374" y="22" width="128" height="84" rx="10" fill="#ecfdf5" stroke="#34d399" stroke-width="1.3"/><line x1="392" y1="46" x2="476" y2="46" stroke="#059669" stroke-width="2.1" stroke-linecap="round"/><line x1="392" y1="64" x2="462" y2="64" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round"/><circle cx="534" cy="58" r="20" fill="#ffffff" stroke="#10b981" stroke-width="1.4"/><path d="M534 66V50M528 56l6-6 6 6" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   compute: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><g stroke="#cbd5e1" fill="none" stroke-width="1"><circle cx="480" cy="58" r="46"/><circle cx="480" cy="58" r="30"/><circle cx="480" cy="58" r="14"/><line x1="416" y1="58" x2="544" y2="58"/><line x1="480" y1="6" x2="480" y2="110"/></g><circle cx="510" cy="34" r="5.5" fill="#059669"/><rect x="344" y="30" width="58" height="56" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/></svg>`,
   path: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#f8fafc"/><rect x="352" y="16" width="208" height="22" rx="7" fill="#ffffff" stroke="#e2e8f0"/><rect x="372" y="47" width="188" height="22" rx="7" fill="#ecfdf5" stroke="#34d399"/><rect x="352" y="78" width="208" height="22" rx="7" fill="#ffffff" stroke="#e2e8f0"/><circle cx="388" cy="58" r="4.5" fill="#059669"/></svg>`,
   launch: `<svg viewBox="0 0 600 116" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid slice"><rect width="600" height="116" fill="#ffffff"/><path d="M290 94 C365 20, 465 98, 566 18" fill="none" stroke="#059669" stroke-width="2.2"/><path d="M290 106 C375 38, 460 108, 566 42" fill="none" stroke="#cbd5e1" stroke-width="1.3"/><circle cx="488" cy="52" r="12" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/></svg>`,
@@ -64,33 +65,42 @@ const RESEARCH_STEPS: KnollStepMeta[] = [
     indexLabel: '01',
     label: '研究课题',
     kicker: 'Step 01 · Topic & Team',
-    desc: 'Lock research goal, seed papers and 7-Bot squad',
-    words: ['Lock', 'research', 'goal,', 'seed', 'papers', 'and', '7-Bot', 'squad'],
+    desc: 'Lock research goal, idea seed and 7-Bot squad',
+    words: ['Lock', 'research', 'goal,', 'idea', 'seed', 'and', '7-Bot', 'squad'],
     art: 'topic',
   },
   {
-    key: 'compute',
+    key: 'refs',
     indexLabel: '02',
+    label: '参考文献',
+    kicker: 'Step 02 · References & Upload',
+    desc: 'Select ReadX library papers or upload local PDFs',
+    words: ['Select', 'ReadX', 'library', 'papers', 'or', 'upload', 'PDFs'],
+    art: 'refs',
+  },
+  {
+    key: 'compute',
+    indexLabel: '03',
     label: '算力与显卡',
-    kicker: 'Step 02 · Compute & GPU',
+    kicker: 'Step 03 · Compute & GPU',
     desc: 'Select local or encrypted SSH GPU node',
     words: ['Select', 'local', 'or', 'encrypted', 'SSH', 'GPU', 'node'],
     art: 'compute',
   },
   {
     key: 'path',
-    indexLabel: '03',
+    indexLabel: '04',
     label: '项目路径',
-    kicker: 'Step 03 · Project Path',
+    kicker: 'Step 04 · Project Path',
     desc: 'Bind code repository, commands and frozen zone',
     words: ['Bind', 'code', 'repository,', 'commands', 'and', 'frozen', 'zone'],
     art: 'path',
   },
   {
     key: 'launch',
-    indexLabel: '04',
+    indexLabel: '05',
     label: '预检与创建',
-    kicker: 'Step 04 · Preflight & Launch',
+    kicker: 'Step 05 · Preflight & Launch',
     desc: 'Verify environment contract and launch Lab',
     words: ['Verify', 'environment', 'contract', 'and', 'launch', 'Lab'],
     art: 'launch',
@@ -131,9 +141,10 @@ const PATH_MODE_META: Array<{
 ];
 
 const GOAL_STAGE_OPTIONS = [
-  { value: 'manuscript_draft', label: '直达论文初稿' },
-  { value: 'full', label: '止步于实验结果汇总' },
-  { value: 'survey', label: '仅文献调研与方案设计' },
+  { value: 'ideation', label: '仅构思高价值创新点（含查重与审稿预审）' },
+  { value: 'survey_and_plan', label: '文献调研 + 创新点 + 完整实验方案' },
+  { value: 'experiment_only', label: '直达实测结果与三线表汇总' },
+  { value: 'manuscript_draft', label: '全流程直达论文初稿' },
 ];
 
 const AUTOPILOT_OPTIONS = [
@@ -643,11 +654,13 @@ export function ComputeNodesSettingsPanel({
 export function GroupInceptionModal({
   snapshot,
   documents = [],
+  onDocumentsChanged,
   onClose,
   onCreated,
 }: {
   snapshot: DSRosterSnapshot;
   documents?: DocumentSummary[];
+  onDocumentsChanged?: () => void;
   onClose: () => void;
   onCreated: (groupId: string) => void;
 }) {
@@ -666,7 +679,19 @@ export function GroupInceptionModal({
   const [mode, setMode] = useState<'admin' | 'everyone'>('admin');
   const [seedPapers, setSeedPapers] = useState<string[]>([]);
   const [paperFilter, setPaperFilter] = useState('');
-  const [goalStage, setGoalStage] = useState<'manuscript_draft' | 'full' | 'survey'>('manuscript_draft');
+  const [extraDocs, setExtraDocs] = useState<DocumentSummary[]>([]);
+  const [uploadedKeys, setUploadedKeys] = useState<string[]>([]);
+  const [uploadingPapers, setUploadingPapers] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState('');
+  const [dragOverUpload, setDragOverUpload] = useState(false);
+  const [ocrOnUpload, setOcrOnUpload] = useState(false);
+  const [urlImportInput, setUrlImportInput] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingOpenFilePickerRef = useRef(false);
+  const [canvasIdeas, setCanvasIdeas] = useState<ResearchIdea[]>([]);
+  const [selectedIdeaId, setSelectedIdeaId] = useState<string>('');
+  const [seedIdeaContext, setSeedIdeaContext] = useState<string>('');
+  const [goalStage, setGoalStage] = useState<'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft'>('manuscript_draft');
   const [autoPilot, setAutoPilot] = useState<'full_auto' | 'milestone_gate'>('full_auto');
   const [ensureResearchTeam, setEnsureResearchTeam] = useState(true);
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
@@ -935,11 +960,49 @@ export function GroupInceptionModal({
   }, [closeMenu, onClose]);
 
   useEffect(() => {
+    if (activeStep === 'refs' && pendingOpenFilePickerRef.current) {
+      pendingOpenFilePickerRef.current = false;
+      requestAnimationFrame(() => {
+        fileInputRef.current?.click();
+      });
+    }
+  }, [activeStep]);
+
+  useEffect(() => {
     let alive = true;
+    void Promise.all([
+      api.documents().catch(() => null),
+      typeof api.documentsMeta === 'function' ? api.documentsMeta().catch(() => null) : Promise.resolve(null),
+    ]).then(([docsRes, metaRes]) => {
+      if (!alive || !docsRes?.documents?.length) return;
+      const deletedKeys = new Set(
+        (metaRes?.meta ?? []).filter((m) => m.deleted).map((m) => m.key),
+      );
+      const activeDocs = docsRes.documents.filter((d) => !deletedKeys.has(d.key));
+      if (activeDocs.length > 0) {
+        setExtraDocs((prev) => {
+          const seen = new Set(prev.map((x) => x.key));
+          const merged = [...prev];
+          for (const d of activeDocs) {
+            if (!seen.has(d.key)) {
+              seen.add(d.key);
+              merged.push(d);
+            }
+          }
+          return merged;
+        });
+      }
+    });
     void api
       .researchbotComputeNodes()
       .then((res) => {
         if (alive && res.nodes?.length) setNodes(res.nodes);
+      })
+      .catch(() => {});
+    void api
+      .ideas()
+      .then((res) => {
+        if (alive && res.ideas?.length) setCanvasIdeas(res.ideas.slice(0, 12));
       })
       .catch(() => {});
     const localNode = nodes.find((n) => n.id === 'local');
@@ -1093,6 +1156,8 @@ export function GroupInceptionModal({
           ? {
               topicGoal: topicGoal.trim(),
               seedPapers,
+              seedIdeaId: selectedIdeaId || undefined,
+              seedIdeaContext: seedIdeaContext.trim() || undefined,
               computeNodeId,
               assignedGpuIds: selectedGpuIds.join(','),
               computeTier: pf?.computeTier || currentNode?.lastHardware?.tier || '',
@@ -1119,10 +1184,174 @@ export function GroupInceptionModal({
     }
   };
 
+  const applyCanvasIdea = (idea: ResearchIdea) => {
+    if (selectedIdeaId === idea.id) {
+      setSelectedIdeaId('');
+      setSeedIdeaContext('');
+      return;
+    }
+    setSelectedIdeaId(idea.id);
+    const contextLines = [
+      idea.question ? `研究问题：${idea.question}` : '',
+      idea.observation ? `已有观察/痛点：${idea.observation}` : '',
+      idea.hypothesis ? `初步假说：${idea.hypothesis}` : '',
+      idea.method ? `初步思路：${idea.method}` : '',
+      idea.experiment ? `实验想法：${idea.experiment}` : '',
+      ...(idea.evidence ?? []).slice(0, 4).map((ev) => {
+        const p = ev.page ? `P.${ev.page}` : '';
+        return `文献证据（${ev.paperTitle || ev.paperKey || ev.origin}${p ? ' ' + p : ''}）：${ev.excerpt}`;
+      }),
+    ].filter(Boolean);
+    setSeedIdeaContext(contextLines.join('\n'));
+    if (!topicGoal.trim()) {
+      setTopicGoal(
+        [idea.question, idea.hypothesis].filter(Boolean).join(' — ') || idea.observation || '',
+      );
+    }
+    const evidenceKeys = (idea.evidence ?? [])
+      .map((ev) => ev.paperKey)
+      .filter((k): k is string => Boolean(k && k.trim()));
+    if (evidenceKeys.length > 0) {
+      setSeedPapers((prev) => Array.from(new Set([...prev, ...evidenceKeys])));
+    }
+  };
+
+  const allDocs = useMemo(() => {
+    const uploadedSet = new Set(uploadedKeys);
+    const byKey = new Map<string, DocumentSummary>();
+    for (const d of [...extraDocs, ...documents]) {
+      if (d?.key && !byKey.has(d.key)) {
+        byKey.set(d.key, d);
+      }
+    }
+    const list = Array.from(byKey.values());
+    list.sort((a, b) => {
+      const aUp = uploadedSet.has(a.key) ? 1 : 0;
+      const bUp = uploadedSet.has(b.key) ? 1 : 0;
+      if (aUp !== bUp) return bUp - aUp;
+      return (b.addedAt || '').localeCompare(a.addedAt || '');
+    });
+    return list;
+  }, [extraDocs, documents, uploadedKeys]);
+
+  const docsByKey = useMemo(() => {
+    const m: Record<string, DocumentSummary> = {};
+    for (const d of allDocs) m[d.key] = d;
+    return m;
+  }, [allDocs]);
+
   const filteredDocs = useMemo(() => {
     const q = paperFilter.trim().toLowerCase();
-    return documents.filter((d) => !q || (d.title || d.key).toLowerCase().includes(q)).slice(0, 14);
-  }, [documents, paperFilter]);
+    if (!q) return allDocs;
+    return allDocs.filter((d) => {
+      const hay = [
+        d.title,
+        d.translatedTitle,
+        ...(d.authors ?? []),
+        d.year ? String(d.year) : '',
+        d.venue,
+        d.doi,
+        d.key,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [allDocs, paperFilter]);
+
+  const handleUploadFiles = async (inputFiles: FileList | File[]) => {
+    const files = Array.from(inputFiles).filter((f) => f && f.size > 0);
+    if (files.length === 0 || uploadingPapers) return;
+    setUploadingPapers(true);
+    setError('');
+    setUploadStatus(`正在导入 ${files.length} 篇文献到 ReadX 书库…`);
+    try {
+      const hints = files.map((f) => ({
+        localOnly: !ocrOnUpload,
+        title: f.name.replace(/\.[^.]+$/, ''),
+        author: '',
+        doi: '',
+        arxiv: '',
+        firstPage: '',
+      }));
+      const res = await api.upload(files, undefined, hints, (ev) => {
+        if (ev.progress?.message) {
+          setUploadStatus(ev.progress.message);
+        }
+      });
+      const addedDocs: DocumentSummary[] = [];
+      const errors: string[] = [];
+      for (const item of res.results ?? []) {
+        if (item.error) {
+          errors.push(item.error);
+        } else if (item.document?.key) {
+          addedDocs.push(item.document);
+        }
+      }
+      if (addedDocs.length > 0) {
+        const keys = addedDocs.map((d) => d.key);
+        setExtraDocs((prev) => {
+          const rest = prev.filter((p) => !keys.includes(p.key));
+          return [...addedDocs, ...rest];
+        });
+        setUploadedKeys((prev) => Array.from(new Set([...keys, ...prev])));
+        setSeedPapers((prev) => Array.from(new Set([...prev, ...keys])));
+        onDocumentsChanged?.();
+      }
+      if (errors.length > 0) {
+        setError(`部分文献导入失败：${errors[0]}`);
+      }
+      if (addedDocs.length > 0) {
+        setUploadStatus(`✓ 已入库并勾选 ${addedDocs.length} 篇参考论文`);
+      } else if (errors.length === 0) {
+        setUploadStatus('');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '上传参考论文失败');
+      setUploadStatus('');
+    } finally {
+      setUploadingPapers(false);
+    }
+  };
+
+  const handleImportByUrl = async () => {
+    const locator = urlImportInput.trim();
+    if (!locator || uploadingPapers) return;
+    setUploadingPapers(true);
+    setError('');
+    setUploadStatus(`正在拉取 ${locator}…`);
+    try {
+      const { file, source } = await api.downloadPublication(locator, undefined);
+      setUploadStatus(`已下载 ${file.name}，正在写入 ReadX 书库…`);
+      const res = await api.upload(
+        [file],
+        undefined,
+        [{ localOnly: !ocrOnUpload, title: '', author: '', doi: '', arxiv: '', firstPage: '', source }],
+        (ev) => {
+          if (ev.progress?.message) setUploadStatus(ev.progress.message);
+        },
+      );
+      const first = res.results?.[0];
+      if (first?.error) {
+        throw new Error(first.error);
+      }
+      if (first?.document?.key) {
+        const doc = first.document;
+        setExtraDocs((prev) => [doc, ...prev.filter((p) => p.key !== doc.key)]);
+        setUploadedKeys((prev) => Array.from(new Set([doc.key, ...prev])));
+        setSeedPapers((prev) => Array.from(new Set([...prev, doc.key])));
+        setUrlImportInput('');
+        setUploadStatus(`✓ 已拉取并勾选《${doc.title || file.name}》`);
+        onDocumentsChanged?.();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '拉取论文链接失败');
+      setUploadStatus('');
+    } finally {
+      setUploadingPapers(false);
+    }
+  };
 
   const memberAdminOptions = useMemo(
     () =>
@@ -1157,6 +1386,8 @@ export function GroupInceptionModal({
     switch (key) {
       case 'topic':
         return topicGoal.trim() ? '已填写' : '待填';
+      case 'refs':
+        return seedPapers.length > 0 ? `已选 ${seedPapers.length} 篇` : '书库/上传';
       case 'compute':
         return selectedGpuIds.length ? `GPU ${selectedGpuIds.join(',')}` : currentNode?.kind === 'local' ? 'Local' : currentNode?.name || 'Local';
       case 'path':
@@ -1401,7 +1632,9 @@ export function GroupInceptionModal({
                         label="目标终点"
                         value={goalStage}
                         onValueChange={(v) => {
-                          if (v) setGoalStage(v as 'manuscript_draft' | 'full' | 'survey');
+                          if (v) {
+                            setGoalStage(v as 'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft');
+                          }
                         }}
                         options={GOAL_STAGE_OPTIONS}
                       />
@@ -1415,37 +1648,77 @@ export function GroupInceptionModal({
                       />
                     </div>
 
-                    {documents.length > 0 && (
+                    <div className={`dsb-inc-ref-quickbar ${seedPapers.length > 0 ? 'has-selected' : ''}`}>
+                      <div className="dsb-inc-ref-quickbar-head">
+                        <div className="dsb-inc-ref-quickbar-title">
+                          <strong>
+                            参考文献（已勾选 {seedPapers.length} 篇 · ReadX 文献库共 {allDocs.length} 篇）
+                          </strong>
+                          <span>可从 ReadX 文献库勾选文章，或直接上传本地 PDF / EPUB / MD / DOCX 与 arXiv 链接</span>
+                        </div>
+                        <div className="dsb-inc-ref-quickbar-acts">
+                          <SolidButton size="sm" onClick={() => activateStep('refs')}>
+                            勾选书库文献 ({allDocs.length})
+                          </SolidButton>
+                          <SolidButton
+                            variant="primary"
+                            size="sm"
+                            icon={<Icon name="plus" size={13} />}
+                            onClick={() => {
+                              pendingOpenFilePickerRef.current = true;
+                              activateStep('refs');
+                            }}
+                          >
+                            上传本地论文
+                          </SolidButton>
+                        </div>
+                      </div>
+                      {seedPapers.length > 0 && (
+                        <div className="dsb-inc-selected-pills">
+                          {seedPapers.map((key) => {
+                            const doc = docsByKey[key];
+                            return (
+                              <span key={key} className="dsb-inc-selected-pill" title={doc?.title || key}>
+                                <span>{doc?.title || key}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`移除 ${doc?.title || key}`}
+                                  onClick={() => setSeedPapers((prev) => prev.filter((k) => k !== key))}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {canvasIdeas.length > 0 && (
                       <div className="bt-field">
                         <div className="dsb-sec-between">
-                          <span className="bt-field-label whitespace-nowrap">关联参考论文（选填，已选 {seedPapers.length} 篇）</span>
-                          <SolidInput
-                            size="sm"
-                            className="w-48"
-                            start={<Icon name="search" size={13} />}
-                            value={paperFilter}
-                            onValueChange={setPaperFilter}
-                            placeholder="筛选书库论文…"
-                          />
+                          <span className="bt-field-label whitespace-nowrap">
+                            从 ReadX 灵感画布导入种子灵感（选填{selectedIdeaId ? ' · 已导入 1 条' : ''}）
+                          </span>
                         </div>
-                        <div className="dsb-inc-paper-chips">
-                          {filteredDocs.map((doc) => {
-                            const on = seedPapers.includes(doc.key);
+                        <div className="dsb-inc-idea-chips">
+                          {canvasIdeas.map((idea) => {
+                            const on = selectedIdeaId === idea.id;
                             return (
                               <button
-                                key={doc.key}
+                                key={idea.id}
                                 type="button"
-                                className={`dsb-inc-paper-chip ${on ? 'is-on' : ''}`}
-                                onClick={() =>
-                                  setSeedPapers((prev) =>
-                                    prev.includes(doc.key) ? prev.filter((k) => k !== doc.key) : [...prev, doc.key],
-                                  )
-                                }
+                                className={`dsb-inc-idea-chip ${on ? 'is-on' : ''}`}
+                                onClick={() => applyCanvasIdea(idea)}
+                                title={idea.hypothesis || idea.observation || idea.question}
                               >
                                 <span className={`dsb-inc-paper-badge ${on ? 'is-on' : ''}`} aria-hidden="true">
                                   <Icon name={on ? 'check' : 'plus'} size={11} strokeWidth={2.4} />
                                 </span>
-                                <span className="dsb-inc-paper-title">{doc.title || doc.key}</span>
+                                <span className="dsb-inc-idea-text">
+                                  <strong>{idea.question || '未命名灵感'}</strong>
+                                  {idea.hypothesis && <em>{idea.hypothesis}</em>}
+                                </span>
                               </button>
                             );
                           })}
@@ -1484,6 +1757,187 @@ export function GroupInceptionModal({
                           );
                         })}
                       </div>
+                    </div>
+                  </div>
+                )}
+
+                {groupKind === 'research' && activeStep === 'refs' && (
+                  <div className="dsb-knoll-step-pane">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept=".pdf,.epub,.md,.txt,.docx,.fb2,.mobi"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        if (e.target.files && e.target.files.length > 0) {
+                          void handleUploadFiles(e.target.files);
+                          e.target.value = '';
+                        }
+                      }}
+                    />
+
+                    <div
+                      className={`dsb-inc-upload-zone ${dragOverUpload ? 'is-dragging' : ''}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (!dragOverUpload) setDragOverUpload(true);
+                      }}
+                      onDragLeave={() => setDragOverUpload(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverUpload(false);
+                        if (e.dataTransfer?.files?.length) {
+                          void handleUploadFiles(e.dataTransfer.files);
+                        }
+                      }}
+                    >
+                      <div className="dsb-inc-upload-top">
+                        <div className="dsb-inc-upload-copy">
+                          <strong>上传本地论文或拖拽文件到此处</strong>
+                          <span>支持 PDF / EPUB / MD / TXT / DOCX，上传后自动存入 ReadX 文献库并勾选为本群参考文献</span>
+                        </div>
+                        <SolidButton
+                          variant="primary"
+                          size="sm"
+                          disabled={uploadingPapers}
+                          icon={<Icon name="plus" size={13} />}
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          {uploadingPapers ? '导入中…' : '选择本地文件'}
+                        </SolidButton>
+                      </div>
+
+                      <div className="dsb-inc-url-row">
+                        <SolidInput
+                          size="sm"
+                          className="flex-1"
+                          value={urlImportInput}
+                          onValueChange={setUrlImportInput}
+                          placeholder="或粘贴 arXiv 编号（如 2403.01234）、DOI 或 PDF 直链…"
+                        />
+                        <SolidButton
+                          size="sm"
+                          disabled={uploadingPapers || !urlImportInput.trim()}
+                          onClick={() => void handleImportByUrl()}
+                        >
+                          拉取并勾选
+                        </SolidButton>
+                      </div>
+
+                      <div className="dsb-inc-upload-foot">
+                        <SolidCheckbox
+                          checked={ocrOnUpload}
+                          onChange={setOcrOnUpload}
+                          label="上传 PDF 时同步运行 OCR/翻译精排（默认关闭，秒级快速入库）"
+                        />
+                        {uploadStatus && <span className="dsb-inc-upload-status">{uploadStatus}</span>}
+                      </div>
+                    </div>
+
+                    {seedPapers.length > 0 && (
+                      <div className="dsb-inc-selected-pills">
+                        {seedPapers.map((key) => {
+                          const doc = docsByKey[key];
+                          return (
+                            <span key={key} className="dsb-inc-selected-pill" title={doc?.title || key}>
+                              <span>{doc?.title || key}</span>
+                              <button
+                                type="button"
+                                aria-label={`取消勾选 ${doc?.title || key}`}
+                                onClick={() => setSeedPapers((prev) => prev.filter((k) => k !== key))}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="bt-field">
+                      <div className="dsb-inc-paper-toolbar">
+                        <span className="bt-field-label">
+                          从 ReadX 文献库勾选（共 {allDocs.length} 篇，已选 {seedPapers.length} 篇）
+                        </span>
+                        <div className="dsb-inc-paper-toolbar-right">
+                          {filteredDocs.length > 0 && (
+                            <SolidButton
+                              size="sm"
+                              onClick={() => {
+                                const visibleKeys = filteredDocs.map((d) => d.key);
+                                const allChecked = visibleKeys.every((k) => seedPapers.includes(k));
+                                if (allChecked) {
+                                  setSeedPapers((prev) => prev.filter((k) => !visibleKeys.includes(k)));
+                                } else {
+                                  setSeedPapers((prev) => Array.from(new Set([...prev, ...visibleKeys])));
+                                }
+                              }}
+                            >
+                              {filteredDocs.every((d) => seedPapers.includes(d.key)) ? '取消当前全选' : '全选当前列表'}
+                            </SolidButton>
+                          )}
+                          {seedPapers.length > 0 && (
+                            <SolidButton size="sm" onClick={() => setSeedPapers([])}>
+                              清空已选
+                            </SolidButton>
+                          )}
+                          <SolidInput
+                            size="sm"
+                            className="w-52"
+                            start={<Icon name="search" size={13} />}
+                            value={paperFilter}
+                            onValueChange={setPaperFilter}
+                            placeholder="搜索标题 / 作者 / 年份 / 期刊…"
+                          />
+                        </div>
+                      </div>
+
+                      {allDocs.length === 0 ? (
+                        <div className="dsb-inc-paper-empty">
+                          当前 ReadX 文献库暂无文章。点击上方「选择本地文件」或粘贴 arXiv / DOI 链接即可上传并自动勾选；也可留空，建群后由 Scout 自动全网检索。
+                        </div>
+                      ) : filteredDocs.length === 0 ? (
+                        <div className="dsb-inc-paper-empty">
+                          未在书库中找到匹配「{paperFilter}」的文献，可直接点击上方上传或通过 arXiv / DOI 链接拉取。
+                        </div>
+                      ) : (
+                        <div className="dsb-inc-paper-list">
+                          {filteredDocs.map((doc) => {
+                            const on = seedPapers.includes(doc.key);
+                            const isNew = uploadedKeys.includes(doc.key);
+                            const authorLine = (doc.authors ?? []).slice(0, 3).join(', ') + ((doc.authors?.length ?? 0) > 3 ? ' et al.' : '');
+                            return (
+                              <button
+                                key={doc.key}
+                                type="button"
+                                className={`dsb-inc-paper-row ${on ? 'is-on' : ''}`}
+                                onClick={() =>
+                                  setSeedPapers((prev) =>
+                                    prev.includes(doc.key) ? prev.filter((k) => k !== doc.key) : [...prev, doc.key],
+                                  )
+                                }
+                              >
+                                <span className={`dsb-inc-paper-badge ${on ? 'is-on' : ''}`} aria-hidden="true">
+                                  <Icon name={on ? 'check' : 'plus'} size={11} strokeWidth={2.4} />
+                                </span>
+                                <span className="dsb-inc-paper-row-body">
+                                  <span className="dsb-inc-paper-row-title">{doc.title || doc.key}</span>
+                                  {doc.translatedTitle && doc.translatedTitle !== doc.title && (
+                                    <span className="dsb-inc-paper-row-sub">{doc.translatedTitle}</span>
+                                  )}
+                                  <span className="dsb-inc-paper-row-meta">
+                                    {isNew && <span className="dsb-inc-new-tag">刚上传</span>}
+                                    {doc.year ? <span>{doc.year}</span> : null}
+                                    {doc.venue ? <span>{doc.venue}</span> : null}
+                                    {authorLine ? <span>{authorLine}</span> : null}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1691,12 +2145,20 @@ export function GroupInceptionModal({
                         <span>01 · 课题目标</span>
                         <strong>{topicGoal.trim() || '未填写课题目标'}</strong>
                       </div>
+                      <div className="dsb-knoll-summary-card" onClick={() => activateStep('refs')}>
+                        <span>02 · 参考文献</span>
+                        <strong>
+                          {seedPapers.length > 0
+                            ? `已关联 ${seedPapers.length} 篇参考论文`
+                            : '未指定（由 Scout 全网检索）'}
+                        </strong>
+                      </div>
                       <div className="dsb-knoll-summary-card" onClick={() => activateStep('compute')}>
-                        <span>02 · 算力显卡</span>
+                        <span>03 · 算力显卡</span>
                         <strong>{currentNode?.name || 'Local'} · {selectedGpuIds.length ? `GPU ${selectedGpuIds.join(',')}` : '自动分配'}</strong>
                       </div>
                       <div className="dsb-knoll-summary-card" onClick={() => activateStep('path')}>
-                        <span>03 · 项目环境</span>
+                        <span>04 · 项目环境</span>
                         <strong>{pathMode === 'none' ? '纯调研模式' : repoPath.trim() || remoteRepoPath.trim() || '待绑定或默认目录'}</strong>
                       </div>
                     </div>

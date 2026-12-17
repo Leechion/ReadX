@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,6 +32,7 @@ type ToolCall struct {
 type ToolMessage struct {
 	Role       string
 	Content    string
+	Images     []ImageInput
 	ToolCalls  []ToolCall
 	ToolCallID string
 	ToolName   string
@@ -97,7 +99,14 @@ func (c *Client) StreamWithTools(
 				}
 				content = fmt.Sprintf("[tool_calls: %s]", strings.Join(names, ", "))
 			}
-			plain = append(plain, Message{Role: m.Role, Content: content})
+			plain = append(plain, Message{Role: m.Role, Content: content, Images: m.Images})
+		}
+		if messagesHaveImages(plain) {
+			if err := validateMessageImages(plain); err != nil {
+				return ToolTurnResult{}, err
+			}
+			text, err := c.streamCLIWithImages(ctx, plain, messageImageBytes(plain), onDelta)
+			return ToolTurnResult{Content: text, FinishReason: "stop"}, err
 		}
 		var ws WorkspaceRunOptions
 		if len(workspace) > 0 {
@@ -156,10 +165,17 @@ func buildOpenAIToolPayload(model string, messages []ToolMessage, tools []ToolSp
 			}
 			wireMessages = append(wireMessages, entry)
 		default:
-			wireMessages = append(wireMessages, map[string]any{
-				"role":    m.Role,
-				"content": m.Content,
-			})
+			if len(m.Images) > 0 {
+				wireMessages = append(wireMessages, map[string]any{
+					"role":    m.Role,
+					"content": openAIContentWithImages(Message{Content: m.Content, Images: m.Images}),
+				})
+			} else {
+				wireMessages = append(wireMessages, map[string]any{
+					"role":    m.Role,
+					"content": m.Content,
+				})
+			}
 		}
 	}
 
@@ -505,7 +521,26 @@ func (c *Client) streamAnthropicWithTools(
 			i--
 			wireMessages = append(wireMessages, map[string]any{"role": "user", "content": blocks})
 		default:
-			wireMessages = append(wireMessages, map[string]any{"role": "user", "content": m.Content})
+			if len(m.Images) > 0 {
+				parts := []any{map[string]any{"type": "text", "text": m.Content}}
+				for _, img := range m.Images {
+					mime := NormalizeImageMIME(img.MIME)
+					if mime == "" {
+						mime = "image/png"
+					}
+					parts = append(parts, map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": mime,
+							"data":       base64.StdEncoding.EncodeToString(img.Data),
+						},
+					})
+				}
+				wireMessages = append(wireMessages, map[string]any{"role": "user", "content": parts})
+			} else {
+				wireMessages = append(wireMessages, map[string]any{"role": "user", "content": m.Content})
+			}
 		}
 	}
 

@@ -11,27 +11,27 @@ const VALID_STATUSES = /** @type {const} */ (['online', 'focus', 'dnd']);
 const STATUS_META = {
   online: {
     id: 'online',
-    label: 'Online',
-    ariaLabel: 'Set status to Online',
+    label: '空闲',
+    ariaLabel: '设为空闲在线',
     color: '#22d44a',
     expandedLeft: 9,
-    minTooltipWidth: 88,
+    minTooltipWidth: 72,
   },
   focus: {
     id: 'focus',
-    label: 'Focus',
-    ariaLabel: 'Set status to Focus',
+    label: '工作中',
+    ariaLabel: '设为工作专注模式',
     color: '#f7c508',
     expandedLeft: 95,
-    minTooltipWidth: 88,
+    minTooltipWidth: 84,
   },
   dnd: {
     id: 'dnd',
-    label: 'Do Not Disturb',
-    ariaLabel: 'Set status to Do Not Disturb',
-    color: '#f26f14',
+    label: '下线',
+    ariaLabel: '设为下线勿扰',
+    color: '#ef4444',
     expandedLeft: 181,
-    minTooltipWidth: 164,
+    minTooltipWidth: 72,
   },
 };
 
@@ -661,9 +661,9 @@ export function createStatusPickerEngine(host, initialOptions = {}) {
 
   /** @type {Record<'online' | 'focus' | 'dnd', number>} */
   const measuredWidths = {
-    online: 88,
-    focus: 88,
-    dnd: 164,
+    online: 72,
+    focus: 84,
+    dnd: 72,
   };
 
   function measureTooltipWidths() {

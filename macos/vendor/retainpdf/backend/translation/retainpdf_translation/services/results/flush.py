@@ -17,7 +17,7 @@ class TranslationFlushState:
         total_batches: int,
         progress_callback: Callable[[int, int, set[int], str], None] | None = None,
         flush_callback: Callable[[set[int], dict[int, set[str]]], None] | None = None,
-        flush_max_delay_seconds: float = 0.75,
+        flush_max_delay_seconds: float = 2.5,
     ) -> None:
         self.page_payloads = page_payloads
         self.translation_paths = translation_paths
@@ -27,7 +27,7 @@ class TranslationFlushState:
         self.flush_callback = flush_callback
         self.dirty_pages: set[int] = set()
         self.dirty_item_ids_by_page: dict[int, set[str]] = {}
-        self.flush_max_delay_seconds = max(0.5, min(1.0, float(flush_max_delay_seconds)))
+        self.flush_max_delay_seconds = max(0.5, min(5.0, float(flush_max_delay_seconds)))
         self._last_progress_emit_at = 0.0
         self._last_progress_emit_completed = 0
         self._last_flush_completed = 0

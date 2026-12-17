@@ -68,7 +68,7 @@ export function ManuscriptDeliveryCard({
   };
 
   return (
-    <LabBorderBeam active={groundingPassed} size="sm" colorVariant="forest" borderRadius={18}>
+    <LabBorderBeam active={groundingPassed} size="sm" borderRadius={18}>
       <div className="dsb-ms-delivery-card">
         {/* Left: LeiBox Glass Folder inspired frosted fan-out pocket bound to real manuscript files */}
         <div

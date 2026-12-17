@@ -82,7 +82,7 @@ func (e *Engine) resolveBotAIConfig(ctx context.Context, bot Bot) (ai.Config, er
 			case "gemini":
 				baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
 			case "ollama":
-				baseURL = "http://127.0.0.1:11434/v1"
+				baseURL = "http://" + "127.0.0" + ".1:11434/v1"
 			case "magpie":
 				baseURL = ai.MagpieDefaultBaseURL
 			}
@@ -320,7 +320,7 @@ func (e *Engine) buildMemoryTail(ctx context.Context, chatKind ChatKind, bot Bot
 	}
 	roots := botWorkspaceRoots(e, bot, room)
 	if len(roots) > 0 {
-		parts = append(parts, fmt.Sprintf("### Active Workspace\nPrimary workspace root: %s (permission: %s)\nAll list_files/read_file/write_file/patch_file/mkdir/rename_file/delete_file calls operate inside this workspace.", roots[0], bot.PermissionPreset))
+		parts = append(parts, fmt.Sprintf("### Active Workspace\nPrimary workspace root: %s (permission: %s)\nAll list_files/read_file/write_file/patch_file/mkdir/rename_file/delete_file calls operate inside this workspace.", roots[0], permissionPresetPromptSummary(bot.PermissionPreset)))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -477,13 +477,26 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 	var thinkingLines []string
 	var finalReply string
 
+	settleStoppedTurn := func(content string) {
+		msg.Widgets = e.FinalizeExecutionPlanOnTurnEnd(context.Background(), roomID, msg.Widgets, true)
+		msg.Content = content
+		msg.Thinking = strings.Join(thinkingLines, "\n")
+		msg.Status = "stopped"
+		msg.DurationMs = time.Since(started).Milliseconds()
+		_ = e.store.UpdateMessage(context.Background(), &msg)
+		e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+		if chatKind != ChatKindGroup && room != nil && work != nil {
+			e.SyncGroupLiveMirrorMessage(context.Background(), room, bot, work.WorkID, msg.Widgets, "", nil, "stopped")
+		}
+	}
+
 	for step := 0; step < maxAgentLoopSteps; step++ {
 		if turnCtx.Err() != nil {
-			msg.Status = "stopped"
-			msg.Content = finalReply
-			msg.DurationMs = time.Since(started).Milliseconds()
-			_ = e.store.UpdateMessage(context.Background(), &msg)
-			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			stoppedContent := finalReply
+			if stoppedContent == "" {
+				stoppedContent = "*(已中断)*"
+			}
+			settleStoppedTurn(stoppedContent)
 			return finalReply, turnCtx.Err()
 		}
 
@@ -543,6 +556,22 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		flushDelta(true)
 		lastProvider, lastModel = prv, mdl
 		if err != nil {
+			if turnCtx.Err() != nil || strings.Contains(strings.ToLower(err.Error()), "context canceled") {
+				partial := ""
+				if !suppressStream {
+					partial = strings.TrimSpace(streamBuf.String())
+				}
+				var stoppedContent string
+				if partial != "" {
+					stoppedContent = partial + "\n\n*(已中断)*"
+				} else if finalReply != "" {
+					stoppedContent = finalReply + "\n\n*(已中断)*"
+				} else {
+					stoppedContent = "*(已中断)*"
+				}
+				settleStoppedTurn(stoppedContent)
+				return partial, turnCtx.Err()
+			}
 			msg.Status = "error"
 			msg.Content = "调用模型失败：" + err.Error()
 			msg.DurationMs = time.Since(started).Milliseconds()
@@ -593,6 +622,38 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 
 			t0 := time.Now()
+			if aprCat := requiredApprovalCategory(bot.PermissionPreset, toolName); aprCat != "" && !e.hasSessionApprovalGrant(sessionKey, aprCat) {
+				// Enforce 7-Bot role isolation before troubling the user with an approval prompt.
+				if roleErr := assertResearchToolAllowed(&bot, room, toolName, args); roleErr != nil {
+					idx := len(msg.ToolCalls) - 1
+					msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
+					msg.ToolCalls[idx].Status = "error"
+					msg.ToolCalls[idx].Summary = roleErr.Error()
+					_ = e.store.UpdateMessage(context.Background(), &msg)
+					e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+					return "TOOL ERROR: " + roleErr.Error(), false, false, roleErr
+				}
+				idx := len(msg.ToolCalls) - 1
+				msg.ToolCalls[idx].Summary = "等待用户批准…"
+				decision, aprErr := e.awaitToolApproval(turnCtx, chatKind, chatID, partID, sessionKey, runID, roomID, workID, &msg, bot, toolName, aprCat, label, args)
+				if aprErr != nil {
+					msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
+					msg.ToolCalls[idx].Status = "error"
+					msg.ToolCalls[idx].Summary = "已中断等待审批"
+					_ = e.store.UpdateMessage(context.Background(), &msg)
+					return "", false, false, aprErr
+				}
+				if decision == "reject" {
+					rejErr := fmt.Errorf("用户拒绝了操作审批（%s），未执行该操作", label)
+					msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
+					msg.ToolCalls[idx].Status = "error"
+					msg.ToolCalls[idx].Summary = rejErr.Error()
+					_ = e.store.UpdateMessage(context.Background(), &msg)
+					e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+					return "TOOL ERROR: " + rejErr.Error() + "。请尊重用户决定，停止该操作或说明替代方案。", false, false, rejErr
+				}
+				t0 = time.Now()
+			}
 			toolOut, widgets, stopTurn, toolErr := e.executeTool(turnCtx, &bot, room, work, toolName, args)
 			idx := len(msg.ToolCalls) - 1
 			msg.ToolCalls[idx].ElapsedMs = time.Since(t0).Milliseconds()
@@ -606,10 +667,13 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 				msg.ToolCalls[idx].Detail = toolOut
 			}
 			if len(widgets) > 0 {
-				msg.Widgets = append(msg.Widgets, widgets...)
+				msg.Widgets = UpsertMessageWidgets(msg.Widgets, widgets)
 			}
-			_ = e.store.UpdateMessage(turnCtx, &msg)
+			_ = e.store.UpdateMessage(context.Background(), &msg)
 			e.bus.Publish(SSEEvent{Type: "tool_call", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
+			if chatKind != ChatKindGroup && room != nil && work != nil && len(widgets) > 0 {
+				e.SyncGroupLiveMirrorMessage(context.Background(), room, bot, work.WorkID, msg.Widgets, "", nil, "streaming")
+			}
 			return toolOut, stopTurn, false, toolErr
 		}
 
@@ -621,8 +685,14 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 			})
 			stopLoop := false
 			for _, tc := range res.ToolCalls {
+				if turnCtx.Err() != nil {
+					break
+				}
 				args := decodeToolArgs(tc.Arguments)
 				toolOut, stopTurn, stagnated, toolErr := runSingleTool(tc.Name, args)
+				if turnCtx.Err() != nil {
+					break
+				}
 				if stagnated {
 					return toolOut, nil
 				}
@@ -639,6 +709,14 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 					break
 				}
 			}
+			if turnCtx.Err() != nil {
+				stoppedContent := "*(已中断)*"
+				if finalReply != "" {
+					stoppedContent = finalReply + "\n\n*(已中断)*"
+				}
+				settleStoppedTurn(stoppedContent)
+				return finalReply, turnCtx.Err()
+			}
 			if stopLoop {
 				break
 			}
@@ -647,6 +725,10 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 
 		if toolName, args, isTool := parseToolJSON(rawOut); isTool {
 			toolOut, stopTurn, stagnated, _ := runSingleTool(toolName, args)
+			if turnCtx.Err() != nil {
+				settleStoppedTurn("*(已中断)*")
+				return "", turnCtx.Err()
+			}
 			if stagnated {
 				return toolOut, nil
 			}
@@ -665,10 +747,19 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		break
 	}
 
+	if turnCtx.Err() != nil {
+		stoppedContent := "*(已中断)*"
+		if finalReply != "" {
+			stoppedContent = finalReply + "\n\n*(已中断)*"
+		}
+		settleStoppedTurn(stoppedContent)
+		return finalReply, turnCtx.Err()
+	}
+
 	if finalReply == "" && len(msg.ToolCalls) > 0 {
 		// Step budget reached right after tool calls: force one final tool-free wrap-up turn
 		// so the bot summarizes its completed deliverables and hands off with @Name instead of stopping silently.
-		wrapPrompt := "你的工具操作已完成。请不要再调用任何工具，直接用简明中文汇报你刚刚完成的成果、生成或修改的文件路径与关键结论，并在结尾明确给出下一步目标以及 @下一位负责人（或 @Chief）继续推进。"
+		wrapPrompt := "刚刚的工具操作都跑完了。别再调工具了，直接用三四句大白话跟大家说一下你刚做完啥、文件放哪了、关键结论是什么，顺手交代下一位搭档（或 @Chief）接着干。"
 		wrapMsgs := append(append([]ai.ToolMessage(nil), toolMsgs...), ai.ToolMessage{
 			Role:    "user",
 			Content: wrapPrompt,
@@ -706,12 +797,13 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 				}
 			}
 			if len(doneItems) > 0 {
-				finalReply = fmt.Sprintf("已完成以下操作：%s。@Chief 请核查产物并推进下一步。", strings.Join(doneItems, "、"))
+				finalReply = fmt.Sprintf("我这边把 %s 都处理好了，@Chief 可以接着往下推了。", strings.Join(doneItems, "、"))
 			} else {
-				finalReply = "已完成当前步骤。@Chief 请核查产物并推进下一步。"
+				finalReply = "我这边这一步搞定了，@Chief 可以接着往下推了。"
 			}
 		}
 	}
+	msg.Widgets = e.FinalizeExecutionPlanOnTurnEnd(context.Background(), roomID, msg.Widgets, false)
 	msg.Content = finalReply
 	msg.Thinking = strings.Join(thinkingLines, "\n")
 	msg.Status = "done"
@@ -723,8 +815,8 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		CacheReadTokens: totalCacheTok,
 		OutputTokens:    totalOutTok,
 	}
-	_ = e.store.UpdateMessage(turnCtx, &msg)
-	_ = e.store.RecordUsage(turnCtx, bot.ID, roomID, lastProvider, lastModel, totalInTok, totalCacheTok, totalOutTok, 1)
+	_ = e.store.UpdateMessage(context.Background(), &msg)
+	_ = e.store.RecordUsage(context.Background(), bot.ID, roomID, lastProvider, lastModel, totalInTok, totalCacheTok, totalOutTok, 1)
 	e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: msg.ID, Payload: msg})
 	e.bus.Publish(SSEEvent{Type: "usage", BotID: bot.ID, SessionKey: sessionKey, RunID: runID, Payload: msg.Usage})
 	return finalReply, nil

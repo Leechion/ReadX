@@ -22,11 +22,12 @@ type leeStageObservation struct {
 // Keep the original log and consume complete observations even when writes
 // split a UTF-8 character or combine several records.
 type leeImportLogWriter struct {
-	sink     io.Writer
-	observe  func(leeStageObservation)
-	line     []byte
-	oversize bool
-	failure  string
+	sink         io.Writer
+	observe      func(leeStageObservation)
+	onCheckpoint func([]int)
+	line         []byte
+	oversize     bool
+	failure      string
 }
 
 func (w *leeImportLogWriter) Write(p []byte) (int, error) {
@@ -87,6 +88,24 @@ func (w *leeImportLogWriter) consume(line []byte) {
 			}
 		}
 		return
+	}
+	if w.onCheckpoint != nil && strings.Contains(text, `"pipeline_checkpoint"`) {
+		var envelope struct {
+			EventType string `json:"event_type"`
+			Payload   struct {
+				CommittedPages []struct {
+					PageIndex int `json:"page_index"`
+				} `json:"committed_pages"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &envelope) == nil && envelope.EventType == "pipeline_checkpoint" && len(envelope.Payload.CommittedPages) > 0 {
+			pages := make([]int, 0, len(envelope.Payload.CommittedPages))
+			for _, page := range envelope.Payload.CommittedPages {
+				pages = append(pages, page.PageIndex)
+			}
+			w.onCheckpoint(pages)
+			return
+		}
 	}
 	var event leeStageObservation
 	if json.Unmarshal(line, &event) == nil && event.Schema == "pipeline_stage_observation_v1" && w.observe != nil {

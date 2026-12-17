@@ -10,9 +10,28 @@ interface ConfigReceiptPayload {
   repoPath?: string;
   trainCmd?: string;
   evalCmd?: string;
+  probeCmd?: string;
+  goalStage?: string;
   inferredCommands?: boolean;
   frozenPaths?: string[];
   autoPilot?: string;
+}
+
+function goalStageTagLabel(goalStage?: string): string {
+  switch ((goalStage || '').toLowerCase()) {
+    case 'ideation':
+      return '🎯 仅构思创新点';
+    case 'survey_and_plan':
+    case 'survey':
+      return '🎯 调研 + 方案';
+    case 'experiment_only':
+    case 'full':
+      return '🎯 实测 + 汇总';
+    case 'manuscript_draft':
+      return '🎯 直达论文初稿';
+    default:
+      return '';
+  }
 }
 
 export function ChatConfigReceiptCard({
@@ -64,8 +83,11 @@ export function ChatConfigReceiptCard({
 
       <div className="dsb-receipt-badges">
         <span className={`dsb-track-pill ${isTrackA ? 'is-track-a' : 'is-track-b'}`}>
-          {isTrackA ? '轨道 A · 本地仓库真跑' : '轨道 B · 预注册协议（0 假数据）'}
+          {isTrackA ? '已绑代码仓 · 可真实跑卡' : '未绑代码仓 · 零假数据协议'}
         </span>
+        {goalStageTagLabel(data.goalStage) && (
+          <span className="bt-tag">{goalStageTagLabel(data.goalStage)}</span>
+        )}
         {data.hardwareSummary && (
           <span className="dsb-hw-pill">算力：{data.hardwareSummary}</span>
         )}
@@ -73,7 +95,7 @@ export function ChatConfigReceiptCard({
           {data.autoPilot === 'milestone_gate' ? '🧭 里程碑伴航' : '⚡ 全自动巡航'}
         </span>
         {data.inferredCommands && (
-          <span className="bt-tag">Engineer 已自动探仓推断命令</span>
+          <span className="bt-tag">已自动识别训练/评测脚本</span>
         )}
       </div>
 
@@ -81,6 +103,12 @@ export function ChatConfigReceiptCard({
         <dl className="dsb-receipt-grid">
           <dt>本地代码仓</dt>
           <dd><code>{data.repoPath || '（未绑定，止步于预注册协议与初稿占位符）'}</code></dd>
+          {data.probeCmd && (
+            <>
+              <dt>最小探针命令</dt>
+              <dd><code>{data.probeCmd}</code></dd>
+            </>
+          )}
           <dt>训练命令</dt>
           <dd><code>{data.trainCmd || '—'}</code></dd>
           <dt>评测命令</dt>

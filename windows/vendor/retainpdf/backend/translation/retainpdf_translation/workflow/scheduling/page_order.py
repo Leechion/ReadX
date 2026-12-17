@@ -23,5 +23,18 @@ def page_ordered_batches(batches):
     return sorted(result, key=lambda batch: item_order(batch[0]))
 
 
+def _task_weight(batch):
+    heavy = any(bool(item.get("_heavy_formula_split_applied")) for item in batch)
+    chars = sum(
+        len(str(item.get("translation_unit_protected_source_text") or item.get("source_text") or ""))
+        for item in batch
+    )
+    return (0 if heavy else 1, -chars)
+
+
 def task_order(task):
-    return min((item_order(item) for item in task[3]), default=(2**31, 2**31, 2**31, ""))
+    batch = task[3]
+    first = min((item_order(item) for item in batch), default=(2**31, 2**31, 2**31, ""))
+    weight = _task_weight(batch)
+    # Earlier pages first (fast TTFP for reader), heavier items first within each page (LPT)
+    return (first[0], weight[0], weight[1], first[1], first[2], first[3])

@@ -213,13 +213,13 @@ export function DailyRecommendations({ documents, onReload, embedded = false, on
             <input value={draft.field} onChange={(event) => setDraft((value) => ({ ...value, field: event.target.value }))} placeholder="例如：计算机视觉、医学影像重建" className="rx-field-control text-xs" />
           </label>
           <label className="grid gap-1 text-xs text-ink-soft">检索词（每行一个，任一命中即可）
-            <textarea value={draft.keywords} onChange={(event) => setDraft((value) => ({ ...value, keywords: event.target.value }))} rows={3} placeholder={'例如：\nobject detection\nvision-language model\nmedical image segmentation'} className="resize-y rounded-md border border-line bg-surface px-2.5 py-2 text-xs text-ink" />
+            <textarea value={draft.keywords} onChange={(event) => setDraft((value) => ({ ...value, keywords: event.target.value }))} rows={3} placeholder={'例如：\nobject detection\nvision-language model\nmedical image segmentation'} className="rx-field-control text-xs" />
           </label>
           <label className="grid gap-1 text-xs text-ink-soft">排除词（可选，每行一个）
-            <textarea value={draft.exclude} onChange={(event) => setDraft((value) => ({ ...value, exclude: event.target.value }))} rows={2} placeholder="例如：survey、editorial" className="resize-y rounded-md border border-line bg-surface px-2.5 py-2 text-xs text-ink" />
+            <textarea value={draft.exclude} onChange={(event) => setDraft((value) => ({ ...value, exclude: event.target.value }))} rows={2} placeholder="例如：survey、editorial" className="rx-field-control text-xs" />
           </label>
           <label className="grid gap-1 text-xs text-ink-soft">限定会议 / 期刊（可选；留空不限来源）
-            <textarea value={draft.venues} onChange={(event) => setDraft((value) => ({ ...value, venues: event.target.value }))} rows={2} placeholder={'例如：\nCVPR\nIEEE TMI'} className="resize-y rounded-md border border-line bg-surface px-2.5 py-2 text-xs text-ink" />
+            <textarea value={draft.venues} onChange={(event) => setDraft((value) => ({ ...value, venues: event.target.value }))} rows={2} placeholder={'例如：\nCVPR\nIEEE TMI'} className="rx-field-control text-xs" />
           </label>
           <label className="flex items-center justify-between gap-2 text-xs text-ink-soft">检索时间范围
             <RxSelect value={draft.years} onChange={(event) => setDraft((value) => ({ ...value, years: Number(event.target.value) }))} className="rx-field-control h-8 text-xs">

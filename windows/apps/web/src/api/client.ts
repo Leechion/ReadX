@@ -746,6 +746,17 @@ export interface JobRun {
   error?: string;
 }
 
+export interface JobResumeInfo {
+  available: boolean;
+  jobKey?: string;
+  completedItems: number;
+  totalItems: number;
+  completedPages: number;
+  totalPages: number;
+  renderedPages: number;
+  phase?: string;
+}
+
 export interface DocumentJob {
   key: string;
   name: string;
@@ -756,6 +767,7 @@ export interface DocumentJob {
   pages: number;
   stages: JobStage[];
   runs: JobRun[];
+  resumable?: JobResumeInfo;
 }
 
 export interface DocumentProcessingJob extends DocumentJob {
@@ -1236,6 +1248,8 @@ export interface AISettings {
   reasoningEffort?: string;
   codexFastMode?: boolean;
   translationPreparation?: 'off' | 'artifacts_only' | 'terms' | 'terms+style' | 'editorial';
+  translationWorkers?: number;
+  recommendedWorkers?: number;
   keyConfigured: boolean;
   status: AIStatus;
   /** LaTeX 工作区的模型渠道状态（与全局分开）。 */
@@ -1665,6 +1679,7 @@ export const api = {
     reasoningEffort?: string;
     codexFastMode?: boolean;
     translationPreparation?: 'off' | 'artifacts_only' | 'terms' | 'terms+style' | 'editorial';
+    translationWorkers?: number;
     apiKey?: string;
     clearKey?: boolean;
     workflows?: Partial<Record<WorkflowKind, WorkflowAISettingInput>>;
@@ -1792,6 +1807,11 @@ export const api = {
   retranslate: (key: string, signal?: AbortSignal) =>
     request<{ jobKey: string; status: string }>(
       `/v1/documents/${encodeURIComponent(key)}/retranslate`,
+      { method: 'POST', signal },
+    ),
+  resumeTranslation: (key: string, signal?: AbortSignal) =>
+    request<{ jobKey: string; status: string; ocr?: string; resumed?: boolean }>(
+      `/v1/documents/${encodeURIComponent(key)}/translation/resume`,
       { method: 'POST', signal },
     ),
   section: (key: string, index: number, signal?: AbortSignal) =>
@@ -2513,6 +2533,8 @@ export const api = {
     sectionId?: string;
     topicGoal?: string;
     seedPapers?: string[];
+    seedIdeaId?: string;
+    seedIdeaContext?: string;
     computeNodeId?: string;
     assignedGpuIds?: string;
     computeTier?: string;
@@ -2566,14 +2588,42 @@ export const api = {
   researchbotGroupPipeline: (
     id: string,
     body: {
-      action: 'set_autopilot' | 'advance_stage' | 'confirm_milestone' | 'configure' | 'post_intake_form' | 'verify_grounding' | 'aggregate';
+      action:
+        | 'set_autopilot'
+        | 'advance_stage'
+        | 'confirm_milestone'
+        | 'configure'
+        | 'post_intake_form'
+        | 'verify_grounding'
+        | 'aggregate'
+        | 'select_idea'
+        | 'save_idea_to_canvas';
       autoPilot?: 'full_auto' | 'milestone_gate';
       stage?: string;
       summary?: string;
       config?: Record<string, unknown>;
+      ideaId?: string;
+      nextGoalStage?: string;
+      note?: string;
+      idea?: {
+        question: string;
+        observation?: string;
+        hypothesis?: string;
+        method?: string;
+        experiment?: string;
+        status?: string;
+      };
     },
   ) =>
-    request<{ message?: string; group?: DSGroup; snapshot?: DSRosterSnapshot; passed?: boolean; issues?: string[]; aggregation?: DSExperimentAggregation }>(
+    request<{
+      message?: string;
+      group?: DSGroup;
+      snapshot?: DSRosterSnapshot;
+      passed?: boolean;
+      issues?: string[];
+      aggregation?: DSExperimentAggregation;
+      saved?: { id: string; question: string; status: string };
+    }>(
       `/v1/researchbot/groups/${encodeURIComponent(id)}/pipeline`,
       { method: 'POST', body },
     ),

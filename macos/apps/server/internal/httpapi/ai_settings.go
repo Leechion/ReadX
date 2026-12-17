@@ -37,6 +37,7 @@ func (s *Server) handleAISettings(w http.ResponseWriter, r *http.Request) {
 			ReasoningEffort        *string                           `json:"reasoningEffort"`
 			CodexFastMode          *bool                             `json:"codexFastMode"`
 			TranslationPreparation string                            `json:"translationPreparation"`
+			TranslationWorkers     *int                              `json:"translationWorkers"`
 			Workflows              map[string]WorkflowAISettingInput `json:"workflows,omitempty"`
 		}
 		if decodeJSON(w, r, &body) != nil {
@@ -95,6 +96,15 @@ func (s *Server) handleAISettings(w http.ResponseWriter, r *http.Request) {
 			preparation = "off"
 		}
 		raw["translationPreparation"] = preparation
+		if body.TranslationWorkers != nil {
+			workers := *body.TranslationWorkers
+			if workers < 0 {
+				workers = 0
+			} else if workers > 48 {
+				workers = 48
+			}
+			raw["translationWorkers"] = workers
+		}
 		if body.ReasoningEffort != nil {
 			raw["reasoningEffort"] = normalizeReasoningEffort(body.Provider, *body.ReasoningEffort)
 		} else if previousProvider != body.Provider || previousModel != strings.TrimSpace(body.Model) {
@@ -171,6 +181,8 @@ func (s *Server) handleAISettings(w http.ResponseWriter, r *http.Request) {
 		"reasoningEffort":        cfg.ReasoningEffort,
 		"codexFastMode":          cfg.CodexFastMode,
 		"translationPreparation": cfg.TranslationPreparation,
+		"translationWorkers":     cfg.TranslationWorkers,
+		"recommendedWorkers":     cfg.RecommendedTranslationWorkers(),
 		"keyConfigured":          cfg.APIKey != "",
 		"status":                 cfg.Redact(),
 		"latex":                  s.latexAISettingsView(cfg),

@@ -458,11 +458,11 @@ class TranslationRunDiagnostics:
         min_limit = max(1, min(self._adaptive_floor_limit, self.configured_workers))
         max_limit = max(1, self.configured_workers)
         timeout_like = error_class in {"ReadTimeout", "ConnectTimeout", "Timeout", "ConnectionError"}
-        overloaded_status = status_code in {408, 429, 500, 502, 503, 504}
+        overloaded_status = status_code in {408, 429, 500, 502, 503, 504, 529}
         high_capacity_provider = self.provider_family == "deepseek_official"
         if not success and overloaded_status:
             self._adaptive_recent_failure_count += 1
-            ratio = 0.75 if high_capacity_provider else 0.5
+            ratio = 0.8 if high_capacity_provider else 0.75
             reduced = max(min_limit, int(math.floor(self._adaptive_limit * ratio)))
             self._adaptive_limit = reduced
             self._adaptive_success_streak = 0
@@ -473,35 +473,29 @@ class TranslationRunDiagnostics:
             self._adaptive_success_streak = 0
             self._adaptive_slow_success_streak = 0
             if high_capacity_provider:
-                # 孤立超时容忍不降速;但失败连续堆积说明网络/provider 边缘
-                # 正在劣化(实测连接超时风暴中 limit 钉死 100 只会加剧惊群),
-                # 每堆积 5 次温和降速一档。成功会清零计数。
                 if self._adaptive_recent_failure_count % 5 == 0:
                     self._adaptive_limit = max(min_limit, int(math.floor(self._adaptive_limit * 0.85)))
                 return
-            reduced = max(min_limit, int(math.floor(self._adaptive_limit * 0.5)))
-            self._adaptive_limit = reduced
+            # Tolerate an isolated timeout without halving throughput; throttle gently on repeated timeouts.
+            if self._adaptive_recent_failure_count % 2 == 0:
+                reduced = max(min_limit, int(math.floor(self._adaptive_limit * 0.85)))
+                self._adaptive_limit = reduced
             return
         if high_capacity_provider and success:
             self._adaptive_recent_failure_count = 0
             self._adaptive_slow_success_streak = 0
             self._adaptive_success_streak += 1
-            if elapsed_ms <= 15000 and self._adaptive_success_streak >= 12 and self._adaptive_limit < max_limit:
+            if elapsed_ms <= 20000 and self._adaptive_success_streak >= 4 and self._adaptive_limit < max_limit:
                 self._adaptive_limit += 1
                 self._adaptive_peak_limit = max(self._adaptive_peak_limit, self._adaptive_limit)
                 self._adaptive_success_streak = 0
             return
         if success and elapsed_ms >= 90000:
-            self._adaptive_limit = max(min_limit, int(math.floor(self._adaptive_limit * 0.5)))
-            self._adaptive_success_streak = 0
-            self._adaptive_slow_success_streak = 0
-            return
-        if success and elapsed_ms >= 60000:
             self._adaptive_limit = max(min_limit, int(math.floor(self._adaptive_limit * 0.75)))
             self._adaptive_success_streak = 0
             self._adaptive_slow_success_streak = 0
             return
-        if success and elapsed_ms >= 45000:
+        if success and elapsed_ms >= 60000:
             self._adaptive_slow_success_streak += 1
             self._adaptive_success_streak = 0
             if self._adaptive_slow_success_streak >= 2:
@@ -512,7 +506,7 @@ class TranslationRunDiagnostics:
             self._adaptive_recent_failure_count = 0
             self._adaptive_slow_success_streak = 0
             self._adaptive_success_streak += 1
-            if elapsed_ms <= 15000 and self._adaptive_success_streak >= 12 and self._adaptive_limit < max_limit:
+            if elapsed_ms <= 25000 and self._adaptive_success_streak >= 4 and self._adaptive_limit < max_limit:
                 self._adaptive_limit += 1
                 self._adaptive_peak_limit = max(self._adaptive_peak_limit, self._adaptive_limit)
                 self._adaptive_success_streak = 0

@@ -102,7 +102,7 @@ type ProgressFunc func(completed, total, start, end int)
 const (
 	batchChars      = 2400
 	batchItems      = 8
-	concurrency     = 3
+	concurrency     = 8
 	defaultRepair   = 2
 	maxRepairRounds = 3
 	// LeePDF's translation executor defaults to temperature=0.2 for normal

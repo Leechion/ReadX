@@ -4,7 +4,7 @@
  * thinking-orbs, border-beam, bot-avatars, tactile-push-button,
  * ai-generating, thinking-particles, elastic-panel-resize, stacked-metadata, upload-tile.
  */
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ThinkingOrb, type OrbState } from 'thinking-orbs';
 import { BorderBeam, type BorderBeamColorVariant, type BorderBeamSize } from 'border-beam';
 import {
@@ -14,33 +14,49 @@ import {
   type BotAvatarType,
 } from 'bot-avatars';
 import { GRADIENTS, INKS } from '../tokens';
+import { GlassButton } from './liquid-glass/glass-button';
 
-/** Observe dark theme attribute on closest `.dsb-root`. */
-export function useLabDarkTheme(): 'dark' | 'light' {
-  const [dark, setDark] = useState<'dark' | 'light'>(() => {
-    if (typeof document === 'undefined') return 'light';
-    const root = document.querySelector('.dsb-root');
-    return root?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light';
-  });
+/** Shared singleton dark-theme observer across all LeiBox widgets (1 MutationObserver total). */
+let sharedLabTheme: 'dark' | 'light' = 'light';
+let sharedThemeObs: MutationObserver | null = null;
+const themeListeners = new Set<() => void>();
 
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
+function readLabDarkTheme(): 'dark' | 'light' {
+  if (typeof document === 'undefined') return 'light';
+  const root = document.querySelector('.dsb-root');
+  return root?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light';
+}
+
+function subscribeLabDarkTheme(listener: () => void): () => void {
+  themeListeners.add(listener);
+  if (typeof document !== 'undefined' && !sharedThemeObs) {
+    sharedLabTheme = readLabDarkTheme();
     const sync = () => {
-      const root = document.querySelector('.dsb-root');
-      setDark(root?.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light');
+      const next = readLabDarkTheme();
+      if (next !== sharedLabTheme) {
+        sharedLabTheme = next;
+        themeListeners.forEach((fn) => fn());
+      }
     };
-    sync();
-    const obs = new MutationObserver(sync);
     const root = document.querySelector('.dsb-root');
+    sharedThemeObs = new MutationObserver(sync);
     if (root) {
-      obs.observe(root, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
+      sharedThemeObs.observe(root, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
     } else {
-      obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ds-dark-theme'] });
+      sharedThemeObs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ds-dark-theme'] });
     }
-    return () => obs.disconnect();
-  }, []);
+  }
+  return () => {
+    themeListeners.delete(listener);
+    if (themeListeners.size === 0 && sharedThemeObs) {
+      sharedThemeObs.disconnect();
+      sharedThemeObs = null;
+    }
+  };
+}
 
-  return dark;
+export function useLabDarkTheme(): 'dark' | 'light' {
+  return useSyncExternalStore(subscribeLabDarkTheme, readLabDarkTheme, () => 'light');
 }
 
 const SHAPE_TO_BOT_AVATAR: Record<string, BotAvatarType> = {
@@ -70,7 +86,7 @@ const SHAPE_TO_BOT_AVATAR: Record<string, BotAvatarType> = {
 };
 
 export function resolveBotHexColor(colorKey?: string): string {
-  if (!colorKey) return '#2B6651';
+  if (!colorKey) return '#1f2630';
   if (colorKey.startsWith('#')) return colorKey;
   const grad = GRADIENTS[colorKey];
   if (grad && grad.length > 0) return grad[1]?.[1] ?? grad[0]?.[1] ?? '#00B8D4';
@@ -106,7 +122,8 @@ export function LabBotAvatar({
   const avatarState: BotAvatarState =
     state === 'work' ? 'working' : presenceStatus === 'dnd' ? 'sleeping' : 'default';
   const hex = resolveBotHexColor(color);
-  const autoPaused = paused || (size < 20 && avatarState === 'default');
+  // Pause idle Canvas 2D avatars so only actively working bots run 60fps Canvas loops.
+  const autoPaused = paused || avatarState === 'default';
 
   return (
     <BotAvatar
@@ -143,14 +160,13 @@ export function LabThinkingOrb({
   label?: string;
 }) {
   const theme = useLabDarkTheme();
-  const resolvedColor = color ?? (theme === 'dark' ? '#34d399' : '#1f6f4a');
   return (
     <span className={`leibox-orb-wrap ${className}`} title={label}>
       <ThinkingOrb
         state={state}
         size={size}
         theme={theme}
-        color={resolvedColor}
+        color={color}
         paused={paused}
         aria-label={label || 'AI 思考中'}
       />
@@ -165,7 +181,7 @@ export function LabBorderBeam({
   children,
   active = true,
   size = 'sm',
-  colorVariant = 'forest',
+  colorVariant = 'colorful',
   borderRadius,
   strength = 0.78,
   duration = 2.6,
@@ -198,8 +214,8 @@ export function LabBorderBeam({
 }
 
 /**
- * LeiBox `ai-generating` 16x16 organic breathing dot field on Canvas 2D,
- * colored in ReadX emerald tones without heavy Shadow-DOM wrappers.
+ * LeiBox `ai-generating` 14x14 organic breathing dot field on Canvas 2D,
+ * rendered in native LeiBox neutral grayscale tones.
  */
 export function LabMatrixPulse({
   size = 112,
@@ -230,8 +246,8 @@ export function LabMatrixPulse({
     const rows = 14;
     const step = size / (cols + 1);
     const radius = size * 0.36;
-    const baseRGB: [number, number, number] = theme === 'dark' ? [48, 66, 56] : [214, 228, 219];
-    const activeRGB: [number, number, number] = theme === 'dark' ? [52, 211, 153] : [31, 111, 74];
+    const baseRGB: [number, number, number] = theme === 'dark' ? [46, 46, 52] : [228, 228, 231];
+    const activeRGB: [number, number, number] = theme === 'dark' ? [161, 161, 170] : [152, 152, 152];
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     let raf = 0;
@@ -294,8 +310,25 @@ export function LabThinkingBadge({ active = true }: { active?: boolean }) {
   );
 }
 
+function normalizeGlassButtonChildren(children: React.ReactNode): React.ReactNode {
+  if (typeof children === 'string' || typeof children === 'number') return String(children);
+  if (
+    Array.isArray(children) &&
+    children.every(
+      (c) => c == null || typeof c === 'string' || typeof c === 'number' || typeof c === 'boolean',
+    )
+  ) {
+    return children
+      .filter((c): c is string | number => typeof c === 'string' || typeof c === 'number')
+      .join('');
+  }
+  return children;
+}
+
 /**
- * LeiBox `tactile-push-button` tactile multi-shadow pill button themed in ReadX emerald or matte neutral.
+ * LeiBox `liquid-glass-button` (GlassButton) — WebGL2 liquid-glass pill button
+ * with specular rim refraction, spring hover swell, press bounce, gel drag pull,
+ * and blur letter-by-letter text swap.
  */
 export function LabTactileButton({
   children,
@@ -304,24 +337,38 @@ export function LabTactileButton({
   className = '',
   disabled = false,
   type = 'button',
+  onClick,
   ...rest
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: 'primary' | 'neutral' | 'danger';
   size?: 'sm' | 'md';
 }) {
+  const material = variant === 'neutral' ? 'clear' : 'tinted';
+  const toneClass =
+    variant === 'danger'
+      ? 'leibox-glass-cta is-danger'
+      : variant === 'neutral'
+        ? 'leibox-glass-cta is-neutral'
+        : 'leibox-glass-cta is-primary';
+
   return (
-    <button
+    <GlassButton
       type={type}
+      material={material}
+      size={size}
       disabled={disabled}
-      className={`leibox-tactile-btn is-${variant} is-${size} ${className}`}
-      {...rest}
+      tint={variant === 'neutral' ? 0.58 : undefined}
+      tempo="quick"
+      className={`${toneClass} is-${size} ${className}`.trim()}
+      onClick={
+        onClick
+          ? (event) => onClick(event as React.MouseEvent<HTMLButtonElement>)
+          : undefined
+      }
+      {...(rest as Record<string, unknown>)}
     >
-      <span className="leibox-tactile-outer">
-        <span className="leibox-tactile-inner">
-          <span className="leibox-tactile-label">{children}</span>
-        </span>
-      </span>
-    </button>
+      {normalizeGlassButtonChildren(children)}
+    </GlassButton>
   );
 }
 

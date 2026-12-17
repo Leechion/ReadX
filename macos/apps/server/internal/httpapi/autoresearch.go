@@ -65,8 +65,12 @@ func (s *Server) searchArxiv(ctx context.Context, q string, limit int) ([]schola
 			}
 		}
 		link := strings.TrimSpace(entry.ID)
+		summary := strings.Join(strings.Fields(entry.Summary), " ")
+		if r := []rune(summary); len(r) > 1600 {
+			summary = string(r[:1600]) + "…"
+		}
 		hits = append(hits, scholarHit{
-			paperCandidate: paperCandidate{Title: title, Authors: authors, Venue: "arXiv", Year: year, URL: link},
+			paperCandidate: paperCandidate{Title: title, Authors: authors, Venue: "arXiv", Year: year, URL: link, Summary: summary},
 			Source:         "arxiv",
 			SourceID:       link,
 		})
@@ -135,6 +139,7 @@ func (s *Server) searchLabPapers(ctx context.Context, topic, domain string, limi
 			DOI:     h.DOI,
 			URL:     h.URL,
 			Source:  h.Source,
+			Summary: h.Summary,
 		})
 	}
 	return out

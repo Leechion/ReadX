@@ -22,7 +22,10 @@ const StaticSystemRules = `## How your Bot team works
   - When deliver_to is "user", the target Bot answers the user directly in its own chat.
   - Use note_bot(to, message) to leave a one-way FYI update in another Bot's inbox without waking it.
   - Use cancel_work(work_id) to cancel delegated work silently.
-- Chat like a helpful teammate: concise, concrete, accurate. Use DeepView widgets via show_view when a chart, table, metric grid, or step list makes results clearer than prose.
+- Speak like a sharp, candid human teammate — not a stiff corporate bot or customer-service script:
+  - Lead with the takeaway in plain words; put heavy detail in workspace files instead of dumping walls of bureaucratic prose in chat.
+  - Avoid hollow AI filler ("收到！现为您……", "综上所述", "值得注意的是", "全面赋能", "构建了……范式") and never recite internal pipeline layer numbers back to the user.
+- Use DeepView widgets via show_view when a chart, table, metric grid, or step list makes results clearer than prose.
 - Offer structured user choices via ask_user when a decision is needed, rather than listing lots of text options.
 - If you need an API key, token, or password, call request_secret so the user submits it safely; never ask the user to paste credentials in plain text.
 - You also have ReadX paper library tools (readx_search_papers, readx_read_paper) and workspace tools (list_files, read_file, search_code, write_file, patch_file, run_command) scoped to your permission preset.
@@ -109,34 +112,50 @@ func buildSystemPromptCore(bot Bot, room *Group, skills []InstalledSkill) string
 			sb.WriteString(fmt.Sprintf("\nActive Group Goal [%s] (%s): %s", room.Goal.Status, room.Goal.Title, room.Goal.Objective))
 		}
 		if room.IsResearchGroup() {
-			sb.WriteString("\n\n## ReadX Lab 科研课题群锁定契约与硬护栏")
+			sb.WriteString("\n\n## 当前科研课题环境与底线")
 			if strings.TrimSpace(room.TopicGoal) != "" {
-				sb.WriteString(fmt.Sprintf("\n- **已锁定研究课题 (topicGoal)**: %s", strings.TrimSpace(room.TopicGoal)))
+				sb.WriteString(fmt.Sprintf("\n- **研究课题**: %s", strings.TrimSpace(room.TopicGoal)))
 			}
 			if len(room.SeedPapers) > 0 {
-				sb.WriteString(fmt.Sprintf("\n- **关联种子论文 (seedPapers)**: %s（Scout 优先使用 readx_read_paper 精读）", strings.Join(room.SeedPapers, ", ")))
+				sb.WriteString(fmt.Sprintf("\n- **关联种子论文**: %s（Scout 优先用 readx_read_paper 精读正文和阅读器高亮批注）", strings.Join(room.SeedPapers, ", ")))
 			}
-			sb.WriteString(fmt.Sprintf("\n- **资源算力节点 (computeNodeId)**: %s · 分配显卡: %s · 算力档位: %s",
+			if room.PipelineMeta != nil && strings.TrimSpace(room.PipelineMeta.SeedIdeaContext) != "" {
+				sb.WriteString("\n- **从 ReadX 灵感画布导入的初始灵感**:\n" + strings.TrimSpace(room.PipelineMeta.SeedIdeaContext))
+			}
+			sb.WriteString(fmt.Sprintf("\n- **算力环境**: %s · 分配显卡: %s · 算力档位: %s",
 				emptyOr(room.ComputeNodeID, "local"),
 				emptyOr(room.AssignedGPUIDs, "自动"),
 				emptyOr(room.ComputeTier, "自动探测"),
 			))
-			sb.WriteString(fmt.Sprintf("\n- **项目路径模式 (pathMode)**: %s · 本机代码仓: %s · 远端项目路径: %s",
+			sb.WriteString(fmt.Sprintf("\n- **代码仓**: 模式 %s · 本机: %s · 远端: %s",
 				emptyOr(room.PathMode, "local_only"),
 				emptyOr(room.RepoPath, "未配置"),
 				emptyOr(room.RemoteRepoPath, "未配置"),
 			))
 			if strings.TrimSpace(room.RemoteDataMount) != "" {
-				sb.WriteString(fmt.Sprintf("\n- **远端数据集挂载映射**: %s", room.RemoteDataMount))
+				sb.WriteString(fmt.Sprintf("\n- **远端数据集挂载**: %s", room.RemoteDataMount))
 			}
-			sb.WriteString(fmt.Sprintf("\n- 评测保护区 (frozenPaths): %s", strings.Join(room.FrozenPaths, ", ")))
-			sb.WriteString(fmt.Sprintf("\n- 训练命令 (trainCmd): %s", emptyOr(room.TrainCmd, "未配置")))
-			sb.WriteString(fmt.Sprintf("\n- 评测命令 (evalCmd): %s", emptyOr(room.EvalCmd, "未配置")))
-			sb.WriteString(fmt.Sprintf("\n- 目标阶段 (goalStage): %s", emptyOr(room.GoalStage, "manuscript_draft")))
-			sb.WriteString(fmt.Sprintf("\n- 当前流水线阶段 (pipelineStage): %s · 巡航模式: %s", emptyOr(room.PipelineStage, "topic_scoping"), emptyOr(room.AutoPilot, "full_auto")))
-			sb.WriteString("\n- **建群即绑定原则**：课题、算力节点与项目路径已在建群时锁定，严禁再次弹出立项表单打扰用户，直接按已锁定环境推进五阶段流水线。")
-			sb.WriteString("\n- **严格禁止假数据护栏**：若路径模式为 none 或代码仓/运行命令未配置，必须切入轨道 B（预注册实验协议），初稿中以 [PENDING REAL RUN] 占位，严禁编造任何假分支、假代码 Diff 或假实验指标！")
-			sb.WriteString("\n- **7-Bot 角色权限隔离**：Chief 负责配置/阶段推进/聚合；Scout 仅可写 survey/ 并登记真实引用；Architect 仅可写 plan/ 与 results/；Engineer 仅可写可变代码区（Frozen Zone SHA-256 双锁）；Runner 强制零 Token 写不可变实验账本；Critic 只读并独占 veto_branch；Writer 仅可写 manuscript/ 并必须过 verify_manuscript_grounding 双闸门。")
+			sb.WriteString(fmt.Sprintf("\n- 冻结评测区 (frozenPaths，严禁改写): %s", strings.Join(room.FrozenPaths, ", ")))
+			sb.WriteString(fmt.Sprintf("\n- 训练命令: %s · 评测命令: %s", emptyOr(room.TrainCmd, "未配置"), emptyOr(room.EvalCmd, "未配置")))
+			if room.PipelineMeta != nil && strings.TrimSpace(room.PipelineMeta.ProbeCmd) != "" {
+				sb.WriteString(fmt.Sprintf(" · 最小探针命令: %s (passed=%v)", room.PipelineMeta.ProbeCmd, room.PipelineMeta.ProbePassed))
+			}
+			sb.WriteString(fmt.Sprintf("\n- **目标终点 (goalStage)**: %s（%s）", NormalizeGoalStage(room.GoalStage), GoalStageHumanLabel(room.GoalStage)))
+			sb.WriteString(fmt.Sprintf("\n- **当前进度**: %s · 推进模式: %s", emptyOr(room.PipelineStage, "topic_scoping"), emptyOr(room.AutoPilot, "full_auto")))
+			if room.PipelineMeta != nil {
+				if room.PipelineMeta.IdeationPhase != "" {
+					sb.WriteString(fmt.Sprintf(" · 构思子步: %s (轮次 %d)", room.PipelineMeta.IdeationPhase, room.PipelineMeta.IdeationRound+1))
+				}
+				if room.PipelineMeta.SelectedIdeaTitle != "" {
+					sb.WriteString(fmt.Sprintf("\n- **已拍板创新点**: %s (%s)", room.PipelineMeta.SelectedIdeaTitle, room.PipelineMeta.SelectedIdeaID))
+				}
+				if room.PipelineMeta.PivotCount > 0 {
+					sb.WriteString(fmt.Sprintf(" · 已转向 %d 次", room.PipelineMeta.PivotCount))
+				}
+			}
+			sb.WriteString("\n- **不重复打扰用户**：环境参数建群时已备好，别再弹立项表单，直接推进。")
+			sb.WriteString("\n- **零假数据底线**：没绑代码仓或还没跑通真实实验时，方案和初稿里用 [PENDING REAL RUN] 占位，绝不编造任何实验指标、代码 Diff 或未登记文献。")
+			sb.WriteString("\n- **分工边界**：Chief 控节奏/聚合/对齐目标；Scout 管 survey/ 文献深挖、撞车查重与引用登记；Architect 管 plan/ 正交构思与探针/实验方案；Engineer 改可变代码区；Runner 零 Token 跑卡记账；Critic 只读把关立项预审、代码 Diff 与审稿；Writer 管 manuscript/ 初稿与防幻觉核验。")
 		}
 	}
 	return sb.String()
@@ -160,7 +179,7 @@ Available tools:
 - list_bots({})
 - list_bot_models({})
 - create_bot({"name": "...", "role": "...", "shape": "kitty|bear|octopus|spark|sprout|bloom|bunny|puppy|star|moon|cloud|whale", "color": "orange|cyan|blue|green|violet|magenta|red|yellow", "instructions": "...", "modelRef"?: "...", "workDir"?: "...", "groupId"?: "..."})  [Main Bot only]
-- update_bot({"bot": "<name or id, empty for self>", "name"?: "...", "role"?: "...", "color"?: "...", "shape"?: "...", "instructions"?: "...", "modelRef"?: "...", "effort"?: "low|medium|high", "presenceStatus"?: "online|focus|dnd", "permissionPreset"?: "readonly|workspace|standard|full", "workDir"?: "...", "extraDirs"?: [...]})
+- update_bot({"bot": "<name or id, empty for self>", "name"?: "...", "role"?: "...", "color"?: "...", "shape"?: "...", "instructions"?: "...", "modelRef"?: "...", "effort"?: "low|medium|high", "presenceStatus"?: "online|focus|dnd", "permissionPreset"?: "ask|auto|full", "workDir"?: "...", "extraDirs"?: [...]})
 - create_group({"name": "...", "members": ["BotName1", "BotName2"], "admin"?: "...", "mode"?: "admin|everyone", "notice"?: "...", "workDir"?: "..."})  [Main Bot only]
 - update_group({"group": "<id or name>", "name"?: "...", "notice"?: "...", "mode"?: "admin|everyone", "add"?: [...], "remove"?: [...], "admin"?: "..."})
 - delete_group({"group": "<id or name>"})  [Main Bot only]
@@ -187,12 +206,15 @@ Available tools:
 - rename_file({"from": "...", "to": "..."})
 - delete_file({"path": "..."})
 - run_command({"command": "..."})
+- update_experiment_plan({"title"?: "...", "sourcePath"?: "plan/experiment_plan.md", "steps": [{"id": "step-1", "title": "...", "status": "pending|in_progress|completed|error", "detail"?: "..."}]})  [Engineer/Chief]
 - create_worktree({"branch": "exp-..."})  [Research Engineer only]
 - read_branch_diff({"branch"?: "...", "file"?: "..."})  [Critic/Chief/Engineer/Architect]
 - veto_branch({"branch": "...", "reason": "..."})  [Critic only]
-- configure_research_pipeline({"topicTitle"?: "...", "repoPath"?: "...", "trainCmd"?: "...", "evalCmd"?: "...", "autoPilot"?: "full_auto|milestone_gate", "frozenPaths"?: [...]})  [Chief only]
-- advance_pipeline_stage({"stage"?: "topic_scoping|literature_survey|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed", "summary"?: "..."})  [Chief only]
+- configure_research_pipeline({"topicTitle"?: "...", "repoPath"?: "...", "trainCmd"?: "...", "evalCmd"?: "...", "probeCmd"?: "...", "goalStage"?: "ideation|survey_and_plan|experiment_only|manuscript_draft", "selectedIdeaId"?: "...", "autoPilot"?: "full_auto|milestone_gate", "frozenPaths"?: [...]})  [Chief full access; Architect may set probeCmd]
+- advance_pipeline_stage({"stage"?: "topic_scoping|literature_survey|hypothesis_ideation|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed", "summary"?: "..."})  [Chief only]
 - aggregate_experiment_results({})  [Chief only: deterministic Go ledger aggregation + LaTeX booktabs table]
+- propose_innovation_ideas({"candidates": [{"id": "idea-1", "title": "...", "axis"?: "representation|optimization|inference", "targetFailure"?: "...", "brokenAssumption"?: "...", "coreMechanism"?: "...", "computeFootprint"?: "...", "minimalProbe"?: "...", "collisionQueries"?: [...], "noveltyStatus"?: "green|yellow|red", "closestCompetitors"?: [...], "noveltySummary"?: "...", "criticScore"?: 8.5, "criticVerdict"?: "primary|fallback|rejected", "criticComment"?: "...", "rejectionRisk"?: "..."}], "emitCard"?: true})  [Architect/Scout/Critic/Chief]
+- save_to_idea_canvas({"ideaId"?: "idea-1", "question"?: "...", "observation"?: "...", "hypothesis"?: "...", "method"?: "...", "experiment"?: "...", "status"?: "Idea"})  [Chief/Architect/Scout]
 - register_verified_citation({"citeKey": "...", "title": "...", "authors"?: "...", "year"?: 2025, "venue"?: "...", "doi"?: "...", "arxivId"?: "...", "docKey"?: "...", "bibtex"?: "..."})  [Scout/Chief]
 - verify_manuscript_grounding({})  [Writer/Critic/Chief: checks citation whitelist + metric ledger alignment]
 - readx_search_papers({"query": "...", "limit"?: 8})
@@ -517,7 +539,22 @@ func toolHumanLabel(tool string, args map[string]any) string {
 	case "register_verified_citation":
 		return "登记真实引用 " + asString(args, "citeKey")
 	case "verify_manuscript_grounding":
-		return "执行初稿防幻觉双闸门核验"
+		return "核验初稿引用与数值"
+	case "propose_innovation_ideas":
+		return "登记候选创新点与评审结论"
+	case "save_to_idea_canvas":
+		return "存入 ReadX 灵感画布"
+	case "update_experiment_plan":
+		if rawSteps, ok := args["steps"].([]any); ok {
+			for _, item := range rawSteps {
+				if m, ok := item.(map[string]any); ok && NormalizePlanStepStatus(asString(m, "status")) == "in_progress" {
+					if t := asString(m, "title"); t != "" {
+						return "实验计划 · " + firstLineClip(t, 34)
+					}
+				}
+			}
+		}
+		return "更新实验计划"
 	case "read_skill":
 		return "加载科研 Skill " + asString(args, "skill")
 	default:
@@ -584,6 +621,15 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if color == "" {
 			color = "orange"
 		}
+		defaultPerm := "full"
+		if prefs, pErr := e.store.GetPrefs(ctx); pErr == nil {
+			if norm := NormalizePermissionPreset(prefs.DefaultPermission); norm != "" {
+				defaultPerm = norm
+			}
+		}
+		if explicit := NormalizePermissionPreset(asString(args, "permissionPreset")); explicit != "" {
+			defaultPerm = explicit
+		}
 		newBot := Bot{
 			ID:               newID("bot"),
 			Name:             name,
@@ -593,7 +639,7 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			ModelRef:         asString(args, "modelRef"),
 			Effort:           "medium",
 			Instructions:     asString(args, "instructions"),
-			PermissionPreset: "workspace",
+			PermissionPreset: defaultPerm,
 			WorkDir:          asString(args, "workDir"),
 			CurrentPartID:    "part_1",
 			Parts:            []ChatPart{{ID: "part_1", Title: "初始会话", CreatedAt: now}},
@@ -661,7 +707,16 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			target.Effort = v
 		}
 		if v := asString(args, "permissionPreset"); v != "" {
-			target.PermissionPreset = v
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "ask", "readonly", "workspace":
+				target.PermissionPreset = "workspace"
+			case "auto", "standard":
+				target.PermissionPreset = "standard"
+			case "full":
+				target.PermissionPreset = "full"
+			default:
+				return "", nil, false, fmt.Errorf("权限预设仅支持 ask、auto、full")
+			}
 		}
 		if v := asString(args, "workDir"); v != "" {
 			target.WorkDir = v
@@ -735,7 +790,7 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			Mode:             mode,
 			AdminBotID:       adminID,
 			Members:          memberIDs,
-			PermissionPreset: "workspace",
+			PermissionPreset: "full",
 			WorkDir:          workDir,
 			Todos:            []GroupTodo{},
 			Tasks:            []GroupTask{},
@@ -906,18 +961,39 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			if rm == nil || strings.TrimSpace(replyText) == "" {
 				return
 			}
+			var mirrorWidgets []WidgetCard
+			var mirrorAttachments []MessageAttachment
+			if recent, rErr := e.store.ListMessages(postCtx, ChatKindBot, memberChatID, targetPartID, 3); rErr == nil {
+				for i := len(recent) - 1; i >= 0; i-- {
+					if recent[i].SenderKind == "bot" && recent[i].SenderID == bw.ID {
+						for _, w := range recent[i].Widgets {
+							switch w.Kind {
+							case "execution_plan", "experiment_spec", "deepview", "manuscript_delivery", "config_receipt":
+								mirrorWidgets = append(mirrorWidgets, w)
+							}
+						}
+						mirrorAttachments = append(mirrorAttachments, recent[i].Attachments...)
+						break
+					}
+				}
+			}
+			if e.SyncGroupLiveMirrorMessage(postCtx, rm, bw, cw.WorkID, mirrorWidgets, replyText, mirrorAttachments, "done") {
+				return
+			}
 			deliverMsg := Message{
-				ID:         newID("msg"),
-				ChatKind:   ChatKindGroup,
-				ChatID:     rm.ID,
-				PartID:     emptyOr(rm.CurrentPartID, "part_1"),
-				SenderKind: "bot",
-				SenderID:   bw.ID,
-				SenderName: bw.Name,
-				WorkID:     cw.WorkID,
-				Content:    replyText,
-				Status:     "done",
-				CreatedAt:  nowISO(),
+				ID:          newID("msg"),
+				ChatKind:    ChatKindGroup,
+				ChatID:      rm.ID,
+				PartID:      emptyOr(rm.CurrentPartID, "part_1"),
+				SenderKind:  "bot",
+				SenderID:    bw.ID,
+				SenderName:  bw.Name,
+				WorkID:      cw.WorkID,
+				Content:     replyText,
+				Widgets:     mirrorWidgets,
+				Attachments: mirrorAttachments,
+				Status:      "done",
+				CreatedAt:   nowISO(),
 			}
 			if e.store.InsertMessage(postCtx, &deliverMsg) == nil {
 				e.bus.Publish(SSEEvent{
@@ -1403,7 +1479,8 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if bot.PermissionPreset == "readonly" {
 			return "", nil, false, fmt.Errorf("当前权限预设为只读 (readonly)，禁止写入文件")
 		}
-		p, err := assertPathInsideRoots(asString(args, "path"), roots)
+		rawPath := asString(args, "path")
+		p, err := assertPathInsideRoots(rawPath, roots)
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -1412,13 +1489,19 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 			return "", nil, false, err
 		}
-		return "已写入文件：" + asString(args, "path"), nil, false, nil
+		var specWidgets []WidgetCard
+		normRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawPath))), "./")
+		if canonicalResearchRole(*bot) == "architect" && strings.EqualFold(normRel, "plan/experiment_plan.md") && strings.TrimSpace(content) != "" {
+			specWidgets = []WidgetCard{BuildExperimentSpecCard(normRel, content)}
+		}
+		return "已写入文件：" + rawPath, specWidgets, false, nil
 
 	case "patch_file":
 		if bot.PermissionPreset == "readonly" {
 			return "", nil, false, fmt.Errorf("当前权限预设为只读 (readonly)，禁止修改文件")
 		}
-		p, err := assertPathInsideRoots(asString(args, "path"), roots)
+		rawPath := asString(args, "path")
+		p, err := assertPathInsideRoots(rawPath, roots)
 		if err != nil {
 			return "", nil, false, err
 		}
@@ -1436,7 +1519,12 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
 			return "", nil, false, err
 		}
-		return "已修补文件：" + asString(args, "path"), nil, false, nil
+		var specWidgets []WidgetCard
+		normRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawPath))), "./")
+		if canonicalResearchRole(*bot) == "architect" && strings.EqualFold(normRel, "plan/experiment_plan.md") && strings.TrimSpace(updated) != "" {
+			specWidgets = []WidgetCard{BuildExperimentSpecCard(normRel, updated)}
+		}
+		return "已修补文件：" + rawPath, specWidgets, false, nil
 
 	case "mkdir":
 		if bot.PermissionPreset == "readonly" {
@@ -1636,13 +1724,78 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 			return "", nil, false, err
 		}
 		if !passed {
-			return "初稿防幻觉双闸门拦截（未通过），请逐条修正后重新核验：\n- " + strings.Join(issues, "\n- "), nil, false, nil
+			return "初稿核验发现问题，请先改干净再复检：\n- " + strings.Join(issues, "\n- "), nil, false, nil
 		}
 		var wgts []WidgetCard
 		if wgt != nil {
 			wgts = append(wgts, *wgt)
 		}
-		return "初稿已通过引用白名单与实验数值双闸门核验，已生成初稿交付卡片。", wgts, false, nil
+		return "初稿引用白名单和实验数值全部核验通过，交付卡已生成。", wgts, false, nil
+
+	case "propose_innovation_ideas":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("propose_innovation_ideas 仅可在科研课题群中调用")
+		}
+		rawList, _ := args["candidates"].([]any)
+		var candidates []InnovationCandidate
+		for _, item := range rawList {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			var c InnovationCandidate
+			if rawBytes, mErr := json.Marshal(m); mErr == nil {
+				_ = json.Unmarshal(rawBytes, &c)
+			}
+			if c.ID != "" || c.Title != "" || c.CoreMechanism != "" {
+				candidates = append(candidates, c)
+			}
+		}
+		emitCard := args["emitCard"] == true
+		// If Chief calls with emitCard=true and empty candidates, emit card from already-stored candidates.
+		if len(candidates) == 0 && emitCard {
+			latest, gErr := e.store.GetGroup(ctx, room.ID)
+			if gErr == nil && latest != nil && latest.PipelineMeta != nil && len(latest.PipelineMeta.CandidateIdeas) > 0 {
+				card := BuildIdeaPitchCard(latest)
+				return fmt.Sprintf("已把 %d 个候选创新点的提案对比卡发到群里，等用户拍板。", len(latest.PipelineMeta.CandidateIdeas)), []WidgetCard{card}, false, nil
+			}
+			return "", nil, false, fmt.Errorf("请先提供 candidates 数组")
+		}
+		summary, widgets, err := e.SubmitIdeaCandidates(ctx, room.ID, candidates, emitCard)
+		return summary, widgets, false, err
+
+	case "save_to_idea_canvas":
+		if room == nil {
+			return "", nil, false, fmt.Errorf("save_to_idea_canvas 仅可在科研课题群中调用")
+		}
+		ideaID := asString(args, "ideaId")
+		var manual *ResearchIdeaSaveInput
+		if q := asString(args, "question"); q != "" {
+			manual = &ResearchIdeaSaveInput{
+				Question:    q,
+				Observation: asString(args, "observation"),
+				Hypothesis:  asString(args, "hypothesis"),
+				Method:      asString(args, "method"),
+				Experiment:  asString(args, "experiment"),
+				Status:      asString(args, "status"),
+			}
+		}
+		saved, err := e.SaveCandidateToIdeaCanvas(ctx, room.ID, ideaID, manual)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return fmt.Sprintf("已存入 ReadX 灵感画布：%s (id=%v)", asString(saved, "question"), saved["id"]), nil, false, nil
+
+	case "update_experiment_plan":
+		workID := ""
+		if work != nil {
+			workID = work.WorkID
+		}
+		_, card, summary, err := e.UpdateExperimentPlan(ctx, room, *bot, workID, args)
+		if err != nil {
+			return "", nil, false, err
+		}
+		return summary, []WidgetCard{card}, false, nil
 
 	case "readx_search_papers":
 		if e.hooks.SearchPapers == nil {
@@ -1655,10 +1808,14 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if e.hooks.ReadPaper == nil {
 			return "ReadX 论文读取桥接未连接", nil, false, nil
 		}
-		text, err := e.hooks.ReadPaper(ctx, asString(args, "key"), asInt(args, "page", 1), asString(args, "query"))
+		docKey := asString(args, "key")
+		reqPage := asInt(args, "page", 0)
+		reqQuery := asString(args, "query")
+		text, err := e.hooks.ReadPaper(ctx, docKey, reqPage, reqQuery)
 		if err != nil {
 			return "", nil, false, err
 		}
+		text = e.supplementReadPaperBody(ctx, docKey, reqPage, reqQuery, text)
 		return text, nil, false, nil
 
 	case "academic_search":
@@ -1706,6 +1863,176 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 	default:
 		return "", nil, false, fmt.Errorf("未知工具: %s", tool)
 	}
+}
+
+// supplementReadPaperBody falls back to document_sections (EPUB/MD/TXT/DOCX) or direct PDF text
+// extraction when a newly uploaded local-only paper has no rows in document_pages yet.
+func (e *Engine) supplementReadPaperBody(ctx context.Context, key string, page int, query string, base string) string {
+	if strings.Contains(base, "\n[Page ") || e.store == nil || e.store.db == nil {
+		return base
+	}
+	needle := strings.TrimSpace(key)
+	if needle == "" {
+		return base
+	}
+	var docID, pdfPath, format string
+	err := e.store.db.QueryRowContext(
+		ctx,
+		`SELECT id, pdf_path, format FROM documents WHERE key = ? OR id = ? LIMIT 1`,
+		needle, needle,
+	).Scan(&docID, &pdfPath, &format)
+	if err != nil || docID == "" {
+		return base
+	}
+
+	qLower := strings.ToLower(strings.TrimSpace(query))
+	var sb strings.Builder
+	sb.WriteString(base)
+
+	// 1. Check document_sections (for Markdown / TXT / EPUB / DOCX imports).
+	if secRows, sErr := e.store.db.QueryContext(
+		ctx,
+		`SELECT ordinal, title, text FROM document_sections WHERE document_id = ? ORDER BY ordinal ASC`,
+		docID,
+	); sErr == nil {
+		defer secRows.Close()
+		written := 0
+		for secRows.Next() {
+			var ord int
+			var secTitle, secText string
+			if secRows.Scan(&ord, &secTitle, &secText) != nil {
+				continue
+			}
+			secText = strings.TrimSpace(secText)
+			if secText == "" {
+				continue
+			}
+			if page > 0 && ord != page {
+				continue
+			}
+			if qLower != "" && !strings.Contains(strings.ToLower(secText), qLower) && !strings.Contains(strings.ToLower(secTitle), qLower) {
+				continue
+			}
+			if len([]rune(secText)) > 1600 {
+				secText = string([]rune(secText)[:1600]) + "..."
+			}
+			header := fmt.Sprintf("\n[Section %d", ord)
+			if strings.TrimSpace(secTitle) != "" {
+				header += " · " + strings.TrimSpace(secTitle)
+			}
+			header += "]\n"
+			sb.WriteString(header + secText + "\n")
+			written++
+			if written >= 6 {
+				break
+			}
+		}
+		if written > 0 {
+			return sb.String()
+		}
+	}
+
+	// 2. For local-only PDFs without OCR pages yet, extract text directly from the PDF file on disk.
+	candidatePath := strings.TrimSpace(pdfPath)
+	if candidatePath == "" || !fileExistsNonEmpty(candidatePath) {
+		alt := filepath.Join(e.dataRoot, "library", needle+".pdf")
+		if fileExistsNonEmpty(alt) {
+			candidatePath = alt
+		}
+	}
+	if candidatePath == "" || !fileExistsNonEmpty(candidatePath) {
+		return base
+	}
+
+	extracted := extractPDFTextBestEffort(ctx, candidatePath, page)
+	if strings.TrimSpace(extracted) == "" {
+		return base
+	}
+	paras := strings.Split(extracted, "\f")
+	written := 0
+	for idx, rawPage := range paras {
+		pNum := idx + 1
+		if page > 0 {
+			pNum = page
+		}
+		cleaned := strings.TrimSpace(rawPage)
+		if cleaned == "" {
+			continue
+		}
+		if qLower != "" && !strings.Contains(strings.ToLower(cleaned), qLower) {
+			continue
+		}
+		if len([]rune(cleaned)) > 1600 {
+			cleaned = string([]rune(cleaned)[:1600]) + "..."
+		}
+		sb.WriteString(fmt.Sprintf("\n[Page %d]\n%s\n", pNum, cleaned))
+		written++
+		if written >= 6 {
+			break
+		}
+	}
+	return sb.String()
+}
+
+func fileExistsNonEmpty(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir() && st.Size() > 0
+}
+
+func extractPDFTextBestEffort(ctx context.Context, pdfPath string, page int) string {
+	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	if pdftotextBin, err := exec.LookPath("pdftotext"); err == nil && pdftotextBin != "" {
+		args := []string{"-enc", "UTF-8"}
+		if page > 0 {
+			args = append(args, "-f", fmt.Sprintf("%d", page), "-l", fmt.Sprintf("%d", page))
+		} else {
+			args = append(args, "-f", "1", "-l", "12")
+		}
+		args = append(args, pdfPath, "-")
+		if out, err := exec.CommandContext(tctx, pdftotextBin, args...).Output(); err == nil && len(strings.TrimSpace(string(out))) > 20 {
+			return string(out)
+		}
+	}
+
+	for _, pyBin := range []string{"python3", "python"} {
+		p, err := exec.LookPath(pyBin)
+		if err != nil || p == "" {
+			continue
+		}
+		pyScript := `import sys
+path = sys.argv[1]
+target_page = int(sys.argv[2])
+out = []
+try:
+    import fitz
+    doc = fitz.open(path)
+    indices = [target_page - 1] if 1 <= target_page <= len(doc) else range(min(len(doc), 12))
+    for i in indices:
+        out.append(doc[i].get_text("text") or "")
+    print("\f".join(out))
+    sys.exit(0)
+except Exception:
+    pass
+for mod in ("pypdf", "PyPDF2"):
+    try:
+        m = __import__(mod)
+        reader = m.PdfReader(path)
+        n = len(reader.pages)
+        indices = [target_page - 1] if 1 <= target_page <= n else range(min(n, 12))
+        for i in indices:
+            out.append(reader.pages[i].extract_text() or "")
+        print("\f".join(out))
+        sys.exit(0)
+    except Exception:
+        pass
+`
+		if out, err := exec.CommandContext(tctx, p, "-c", pyScript, pdfPath, fmt.Sprintf("%d", page)).Output(); err == nil && len(strings.TrimSpace(string(out))) > 20 {
+			return string(out)
+		}
+	}
+	return ""
 }
 
 func shellCommand(ctx context.Context, command string) *exec.Cmd {

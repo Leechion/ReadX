@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   isDSResearchGroup,
   type ResearchBot,
@@ -9,8 +9,17 @@ import {
 import { BotMark, RoomCluster } from './CharacterMark';
 import { api } from '../../../api/client';
 import { LabBorderBeam, LabStackedTags, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import {
+  GlassDropdownMenu,
+  GlassDropdownMenuContent,
+  GlassDropdownMenuItem,
+  GlassDropdownMenuSeparator,
+  GlassDropdownMenuTrigger,
+} from './leibox/liquid-glass/glass-dropdown-menu';
 import { PipelineStageBar } from './autoresearch-ui/PipelineStageBar';
 import type { DrawerTabId } from './DetailsDrawer';
+import type { SettingsPageId } from './ResearchBotSidebar';
+import type { WorkbenchTabId } from './WorkbenchPanel';
 
 export function HeaderPillIsland({
   snapshot,
@@ -22,6 +31,7 @@ export function HeaderPillIsland({
   memoryBannerBotId,
   onToggleDrawer,
   onOpenDrawerTab,
+  onOpenWorkbenchTab,
   onOpenSettings,
   onReconnect,
   onRefresh,
@@ -35,12 +45,22 @@ export function HeaderPillIsland({
   memoryBannerBotId: string;
   onToggleDrawer: () => void;
   onOpenDrawerTab?: (tab: DrawerTabId) => void;
-  onOpenSettings?: (page: 'bots' | 'models', targetId?: string) => void;
+  onOpenWorkbenchTab?: (tab: WorkbenchTabId) => void;
+  onOpenSettings?: (page: SettingsPageId, targetId?: string) => void;
   onSelectChat?: (kind: DSChatKind, id: string) => void;
   onReconnect: () => void;
   onRefresh: () => void;
 }) {
   const [islandExpanded, setIslandExpanded] = useState(false);
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [gitStats, setGitStats] = useState<{ additions: number; deletions: number; branch: string; hasRepo: boolean }>({
+    additions: 0,
+    deletions: 0,
+    branch: '',
+    hasRepo: false,
+  });
+  const [runCount, setRunCount] = useState(0);
+  const [overviewNonce, setOverviewNonce] = useState(0);
   const isResearchGrp = isDSResearchGroup(activeGroup, botsById);
 
   const activeWorks = snapshot.works.filter((w) => w.status === 'working' || w.status === 'paused');
@@ -50,6 +70,58 @@ export function HeaderPillIsland({
     Boolean(memoryBannerBotId) &&
     ((activeBot && activeBot.id === memoryBannerBotId) ||
       (activeGroup && activeGroup.members.includes(memoryBannerBotId)));
+
+  const backgroundTaskCount =
+    (activeGroup ? snapshot.works.filter((w) => w.roomId === activeGroup.id).length : snapshot.works.length) +
+    (snapshot.schedules?.length ?? 0) +
+    runCount;
+
+  useEffect(() => {
+    if (!activeGroup?.id || !activeGroup.repoPath?.trim()) {
+      setGitStats({ additions: 0, deletions: 0, branch: '', hasRepo: false });
+      setRunCount(0);
+      return;
+    }
+    const ac = new AbortController();
+    api
+      .researchbotGroupDiff(activeGroup.id, undefined, undefined, ac.signal)
+      .then((res) => {
+        const raw = res as unknown as {
+          totalAdditions?: number;
+          totalDeletions?: number;
+          branch?: string;
+          changes?: Array<{ additions?: number; deletions?: number }>;
+        };
+        const additions =
+          typeof raw.totalAdditions === 'number'
+            ? raw.totalAdditions
+            : (raw.changes ?? []).reduce((sum, f) => sum + (f.additions ?? 0), 0);
+        const deletions =
+          typeof raw.totalDeletions === 'number'
+            ? raw.totalDeletions
+            : (raw.changes ?? []).reduce((sum, f) => sum + (f.deletions ?? 0), 0);
+        setGitStats({
+          additions,
+          deletions,
+          branch: raw.branch || '',
+          hasRepo: true,
+        });
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          setGitStats({ additions: 0, deletions: 0, branch: '', hasRepo: Boolean(activeGroup.repoPath?.trim()) });
+        }
+      });
+    api
+      .researchbotGroupRuns(activeGroup.id, ac.signal)
+      .then((res) => {
+        setRunCount(res.runs?.length ?? 0);
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setRunCount(0);
+      });
+    return () => ac.abort();
+  }, [activeGroup?.id, activeGroup?.repoPath, snapshot.works.length, overviewNonce]);
 
   const title = activeGroup ? activeGroup.name : activeBot?.name ?? 'Chief';
   const showPod = Boolean(
@@ -104,6 +176,155 @@ export function HeaderPillIsland({
             </svg>
           </span>
         </button>
+
+        <div className="dsb-head-overview-anchor">
+          <GlassDropdownMenu
+            open={overviewOpen}
+            onOpenChange={(next) => {
+              setOverviewOpen(next);
+              if (next) setOverviewNonce((n) => n + 1);
+            }}
+            over="edge"
+            tempo="quick"
+          >
+            <GlassDropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className={`dsb-overview-trigger${overviewOpen ? ' is-open' : ''}`}
+                title="工作区概览与 Git 变更"
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <circle cx="4.5" cy="3.5" r="1.5" />
+                  <circle cx="4.5" cy="12.5" r="1.5" />
+                  <circle cx="11.5" cy="6" r="1.5" />
+                  <path d="M4.5 5v6M11.5 7.5c0 2.2-1.8 3.5-7 3.5" strokeLinecap="round" />
+                </svg>
+                <span>Overview</span>
+                {gitStats.hasRepo && (gitStats.additions > 0 || gitStats.deletions > 0) && (
+                  <span className="dsb-ov-diff-inline">
+                    <span className="is-add">+{gitStats.additions}</span>
+                    <span className="is-del">-{gitStats.deletions}</span>
+                  </span>
+                )}
+              </button>
+            </GlassDropdownMenuTrigger>
+
+            <GlassDropdownMenuContent
+              align="end"
+              sideOffset={8}
+              className="dsb-overview-card dsb-ov-leibox-menu"
+            >
+              <div className="dsb-ov-header">
+                <span className="dsb-ov-title">Overview</span>
+                <button
+                  type="button"
+                  className="dsb-ov-more"
+                  title="刷新 Git 与任务状态"
+                  aria-label="刷新概览"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOverviewNonce((n) => n + 1);
+                    onRefresh();
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <path d="M13 8a5 5 0 1 1-1.35-3.4" strokeLinecap="round" />
+                    <path d="M13 3.2v2.4h-2.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </button>
+              </div>
+
+              <GlassDropdownMenuItem
+                className="dsb-ov-item"
+                onSelect={() => {
+                  setOverviewOpen(false);
+                  onOpenWorkbenchTab?.('review');
+                }}
+              >
+                <svg className="dsb-ov-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                  <rect x="3" y="2.2" width="10" height="11.6" rx="1.8" />
+                  <path d="M6.2 6h3.6M8 4.2v3.6M6.2 10.5h3.6" strokeLinecap="round" />
+                </svg>
+                <span className="dsb-ov-label">Review</span>
+                <span className="dsb-ov-diff">
+                  <span className="is-add">+{gitStats.additions}</span>
+                  <span className="is-del">-{gitStats.deletions}</span>
+                </span>
+              </GlassDropdownMenuItem>
+
+              <GlassDropdownMenuItem
+                className="dsb-ov-item"
+                onSelect={() => {
+                  setOverviewOpen(false);
+                  onOpenWorkbenchTab?.('files');
+                }}
+              >
+                <svg className="dsb-ov-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                  <path d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z" strokeLinejoin="round" />
+                  <path d="M9 2.2v3.5h3.5" strokeLinejoin="round" />
+                </svg>
+                <span className="dsb-ov-label">Files</span>
+              </GlassDropdownMenuItem>
+
+              <GlassDropdownMenuItem
+                className="dsb-ov-item"
+                onSelect={() => {
+                  setOverviewOpen(false);
+                  onOpenWorkbenchTab?.('terminal');
+                }}
+              >
+                <svg className="dsb-ov-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                  <rect x="2.2" y="3" width="11.6" height="10" rx="1.8" />
+                  <path d="M5 6.4 7 8 5 9.6M8.2 9.8h2.6" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span className="dsb-ov-label">Terminal</span>
+              </GlassDropdownMenuItem>
+
+              <GlassDropdownMenuItem
+                className="dsb-ov-item"
+                onSelect={() => {
+                  setOverviewOpen(false);
+                  onOpenWorkbenchTab?.('browser');
+                }}
+              >
+                <svg className="dsb-ov-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                  <circle cx="8" cy="8" r="5.8" />
+                  <path d="M2.4 8h11.2M8 2.2c1.8 1.6 2.5 3.6 2.5 5.8s-.7 4.2-2.5 5.8C6.2 12.2 5.5 10.2 5.5 8S6.2 3.8 8 2.2Z" />
+                </svg>
+                <span className="dsb-ov-label">Browser</span>
+              </GlassDropdownMenuItem>
+
+              <GlassDropdownMenuItem
+                className="dsb-ov-item"
+                onSelect={() => {
+                  setOverviewOpen(false);
+                  onOpenSettings?.('skills');
+                }}
+              >
+                <svg className="dsb-ov-ico" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                  <path d="M6.2 2.8a1.4 1.4 0 1 1 2.8 0v1h2.2a1 1 0 0 1 1 1V7h1a1.4 1.4 0 1 1 0 2.8h-1v2.4a1 1 0 0 1-1 1H8.8v-1a1.4 1.4 0 1 0-2.8 0v1H3.8a1 1 0 0 1-1-1V9.6h1a1.4 1.4 0 1 0 0-2.8h-1V4.8a1 1 0 0 1 1-1h2.4v-1Z" strokeLinejoin="round" />
+                </svg>
+                <span className="dsb-ov-label">Plugins</span>
+                <svg className="dsb-ov-chev" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                  <path d="M6 4.5 9.5 8 6 11.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </GlassDropdownMenuItem>
+
+              <GlassDropdownMenuSeparator className="dsb-ov-divider" />
+
+              <GlassDropdownMenuItem
+                className="dsb-ov-item dsb-ov-row"
+                onSelect={() => {
+                  setOverviewOpen(false);
+                  onOpenWorkbenchTab?.('tasks');
+                }}
+              >
+                <span className="dsb-ov-row-label">Background Tasks</span>
+                <span className="dsb-ov-badge">{backgroundTaskCount}</span>
+              </GlassDropdownMenuItem>
+            </GlassDropdownMenuContent>
+          </GlassDropdownMenu>
+        </div>
       </div>
 
       {/* Locked Three-Element Group Inception Strip (Topic + Compute/GPU + Project Path) */}

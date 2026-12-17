@@ -603,6 +603,8 @@ export interface DSWorktreeBranch {
 export interface DSBranchFileChange {
   path: string;
   status: string;
+  additions?: number;
+  deletions?: number;
   frozen?: boolean;
 }
 
@@ -611,6 +613,8 @@ export interface DSBranchCodeDiff {
   repoPath: string;
   branch: string;
   worktreePath: string;
+  totalAdditions?: number;
+  totalDeletions?: number;
   frozenIntact: boolean;
   frozenSha256: string;
   frozenFiles: string[];

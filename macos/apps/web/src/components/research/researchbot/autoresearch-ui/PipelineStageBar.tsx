@@ -19,7 +19,7 @@ interface StageDef {
   drawerTab: DrawerTargetTab;
 }
 
-const STAGES: StageDef[] = [
+const ALL_STAGES: StageDef[] = [
   { id: 'topic_scoping', num: '1', label: '确立选题', matches: ['topic_scoping'], drawerTab: 'details' },
   { id: 'literature_survey', num: '2', label: '调研文献', matches: ['literature_survey'], drawerTab: 'details' },
   { id: 'hypothesis_ideation', num: '3', label: '构思查重', matches: ['hypothesis_ideation'], drawerTab: 'details' },
@@ -28,11 +28,40 @@ const STAGES: StageDef[] = [
   { id: 'manuscript_draft', num: '6', label: '初稿编写', matches: ['manuscript_draft', 'completed'], drawerTab: 'manuscript' },
 ];
 
-function resolveStageIndex(stage?: string): number {
+export function stagesForGoalStage(goalStage?: string): StageDef[] {
+  switch ((goalStage || '').toLowerCase()) {
+    case 'ideation':
+    case 'idea':
+    case 'ideas':
+      return ALL_STAGES.slice(0, 3);
+    case 'survey':
+    case 'survey_and_plan':
+    case 'plan':
+    case 'experiment_plan':
+      return [
+        ...ALL_STAGES.slice(0, 3),
+        { id: 'experiment_plan', num: '4', label: '实验方案', matches: ['experiment_plan', 'completed'], drawerTab: 'details' },
+      ];
+    case 'experiment_only':
+    case 'full':
+    case 'full_experiment':
+    case 'code':
+    case 'code_and_sanity':
+    case 'result_synthesis':
+      return ALL_STAGES.slice(0, 5);
+    default:
+      return ALL_STAGES;
+  }
+}
+
+function resolveStageIndex(stage: string | undefined, stages: StageDef[]): number {
   const s = (stage || 'topic_scoping').trim();
-  if (s === 'completed') return STAGES.length;
-  const idx = STAGES.findIndex((st) => st.matches.includes(s));
-  return idx >= 0 ? idx : 0;
+  if (s === 'completed') return stages.length;
+  const idx = stages.findIndex((st) => st.matches.includes(s));
+  if (idx >= 0) return idx;
+  const globalIdx = ALL_STAGES.findIndex((st) => st.matches.includes(s));
+  if (globalIdx >= stages.length) return stages.length;
+  return 0;
 }
 
 function goalStageBadgeText(goalStage?: string): string {
@@ -71,9 +100,10 @@ export function PipelineStageBar({
   const [switching, setSwitching] = useState(false);
   const [toast, setToast] = useState('');
 
+  const stages = stagesForGoalStage(group.goalStage);
   const curStage = group.pipelineStage || 'topic_scoping';
-  const curIdx = resolveStageIndex(curStage);
-  const completed = curStage === 'completed';
+  const curIdx = resolveStageIndex(curStage, stages);
+  const completed = curStage === 'completed' || curIdx >= stages.length;
   const autoPilot: DSAutoPilotMode = group.autoPilot === 'milestone_gate' ? 'milestone_gate' : 'full_auto';
   const meta = group.pipelineMeta;
   const pendingGate = Boolean(meta?.pendingMilestone);
@@ -122,8 +152,8 @@ export function PipelineStageBar({
         borderRadius={16}
       >
         <div className="dsb-pipeline-bar">
-          <ol className="dsb-pipeline-steps" aria-label="六阶段科研流水线">
-            {STAGES.map((st, idx) => {
+          <ol className="dsb-pipeline-steps" aria-label={`${stages.length}阶段科研流水线`}>
+            {stages.map((st, idx) => {
               const isDone = completed || idx < curIdx;
               const isCurrent = !completed && idx === curIdx;
               const isWaiting = isCurrent && (pendingGate || waitingIdeaPick);
@@ -151,7 +181,7 @@ export function PipelineStageBar({
                     </span>
                     <span className="dsb-pipe-lbl">{st.label}</span>
                   </button>
-                  {idx < STAGES.length - 1 && (
+                  {idx < stages.length - 1 && (
                     <span className={`dsb-pipe-rail${isDone ? ' is-done' : ''}`} aria-hidden="true" />
                   )}
                 </li>
@@ -181,7 +211,7 @@ export function PipelineStageBar({
                 onClick={() => void setAutoPilot('full_auto')}
                 title="全自动巡航：五阶段接力自动推进至初稿，零表单打断"
               >
-                ⚡ 全自动
+                全自动
               </button>
               <button
                 type="button"
@@ -190,7 +220,7 @@ export function PipelineStageBar({
                 onClick={() => void setAutoPilot('milestone_gate')}
                 title="里程碑伴航：在选题确立后与烧 GPU 实验前弹出确认气泡"
               >
-                🧭 伴航
+                伴航
               </button>
             </div>
           </div>

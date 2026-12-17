@@ -2762,23 +2762,36 @@ func (e *Engine) PreflightGroupInception(ctx context.Context, req GroupPreflight
 		pathMsg += " · 非 Git 仓库（将启用目录快照沙箱）"
 	}
 	res.Checks = append(res.Checks, PreflightCheckItem{Key: "path", Label: "项目路径与 Git 核验", Status: "ok", Message: pathMsg})
-
-	cmdMsg := "未自动识别到标准 train/eval 脚本，可手动填写或交由 Engineer 进群探测"
-	cmdStatus := "warn"
-	if scan.InferredTrainCmd != "" || scan.InferredEvalCmd != "" {
-		cmdStatus = "ok"
-		cmdMsg = fmt.Sprintf("已推断训练：%s · 评测：%s", emptyOr(scan.InferredTrainCmd, "待定"), emptyOr(scan.InferredEvalCmd, "待定"))
-	}
-	res.Checks = append(res.Checks, PreflightCheckItem{Key: "scripts", Label: "脚本自动推断与冻结区", Status: cmdStatus, Message: cmdMsg})
 	return res
+}
+
+// ResearchTeamRolesForGoalStage returns the canonical ordered Bot IDs needed for a given goalStage.
+func ResearchTeamRolesForGoalStage(goalStage string) []string {
+	switch NormalizeGoalStage(goalStage) {
+	case "ideation", "survey_and_plan":
+		return []string{"chief", "scout", "architect", "critic"}
+	case "experiment_only":
+		return []string{"chief", "scout", "architect", "engineer", "runner", "critic"}
+	default:
+		return []string{"chief", "scout", "architect", "engineer", "runner", "critic", "writer"}
+	}
 }
 
 // EnsureResearchTeamBots guarantees all 7 canonical research team Bots exist and returns their ordered IDs.
 func (e *Engine) EnsureResearchTeamBots(ctx context.Context) []string {
+	return e.EnsureResearchTeamBotsForGoal(ctx, "manuscript_draft")
+}
+
+// EnsureResearchTeamBotsForGoal guarantees only the research team Bots required for goalStage exist and returns their ordered IDs.
+func (e *Engine) EnsureResearchTeamBotsForGoal(ctx context.Context, goalStage string) []string {
 	now := nowISO()
 	chiefID := "chief"
 	if chief, _ := e.store.GetBot(ctx, "chief"); chief != nil {
 		chiefID = chief.ID
+	}
+	wanted := make(map[string]bool)
+	for _, r := range ResearchTeamRolesForGoalStage(goalStage) {
+		wanted[r] = true
 	}
 	specs := []Bot{
 		{ID: "scout", Name: "Scout", Role: "文献侦察", Shape: "owl", Color: "cyan", Instructions: "文献侦察（Scout）：专注 ReadX 本地书库与学术检索，提炼 SOTA 与开源基线；仅可写入 survey/，并用 register_verified_citation 登记真实引用白名单。无代码写权限与算力权限。"},
@@ -2791,6 +2804,9 @@ func (e *Engine) EnsureResearchTeamBots(ctx context.Context) []string {
 	ids := []string{chiefID}
 	createdAny := false
 	for _, spec := range specs {
+		if !wanted[spec.ID] {
+			continue
+		}
 		existing, _ := e.store.GetBot(ctx, spec.ID)
 		if existing == nil {
 			existing, _ = e.store.GetBot(ctx, spec.Name)

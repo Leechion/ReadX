@@ -69,6 +69,38 @@ func IsGitRepo(ctx context.Context, dir string) bool {
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
+// EnsureGitRepo 确保本地目录已初始化为 Git 仓库，并建立初始基线提交以便统计增删行数与分支 Diff。
+func EnsureGitRepo(ctx context.Context, dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if IsGitRepo(ctx, dir) {
+		return nil
+	}
+	initCmd := exec.CommandContext(ctx, "git", "-C", dir, "init", "-b", "main")
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		// 兼容旧版 git 不支持 -b 参数
+		fallback := exec.CommandContext(ctx, "git", "-C", dir, "init")
+		if out2, err2 := fallback.CombinedOutput(); err2 != nil {
+			return fmt.Errorf("git init 失败: %v (%s / %s)", err2, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+		}
+	}
+	// 仅在本仓库设置默认提交身份（若全局未配置），不触碰全局 gitconfig
+	if exec.CommandContext(ctx, "git", "-C", dir, "config", "user.name").Run() != nil {
+		_ = exec.CommandContext(ctx, "git", "-C", dir, "config", "user.name", "ReadX Lab").Run()
+	}
+	if exec.CommandContext(ctx, "git", "-C", dir, "config", "user.email").Run() != nil {
+		_ = exec.CommandContext(ctx, "git", "-C", dir, "config", "user.email", "lab@readx.local").Run()
+	}
+	_ = exec.CommandContext(ctx, "git", "-C", dir, "add", "-A").Run()
+	_ = exec.CommandContext(ctx, "git", "-C", dir, "commit", "--allow-empty", "-m", "chore: initialize ReadX Lab workspace").Run()
+	return nil
+}
+
 // SanitizeBranchName 将任意分支标题清洗为合法的 git 分支名。
 func SanitizeBranchName(name string) string {
 	s := strings.TrimSpace(name)
@@ -433,9 +465,11 @@ func ComputeBranchDiff(ctx context.Context, repoPath, worktreePath, branchName, 
 					continue
 				}
 				res.Files = append(res.Files, BranchFileChange{
-					Path:   p,
-					Status: "untracked",
-					Frozen: isPathFrozen(p, frozenPaths),
+					Path:      p,
+					Status:    "untracked",
+					Additions: countFileLines(filepath.Join(worktreePath, filepath.FromSlash(p))),
+					Deletions: 0,
+					Frozen:    isPathFrozen(p, frozenPaths),
 				})
 			}
 		}
@@ -483,9 +517,11 @@ func ComputeBranchDiff(ctx context.Context, repoPath, worktreePath, branchName, 
 			}
 			rel = filepath.ToSlash(rel)
 			res.Files = append(res.Files, BranchFileChange{
-				Path:   rel,
-				Status: "file",
-				Frozen: isPathFrozen(rel, frozenPaths),
+				Path:      rel,
+				Status:    "file",
+				Additions: countFileLines(path),
+				Deletions: 0,
+				Frozen:    isPathFrozen(rel, frozenPaths),
 			})
 			return nil
 		})
@@ -498,6 +534,32 @@ func ComputeBranchDiff(ctx context.Context, repoPath, worktreePath, branchName, 
 		}
 	}
 	return res
+}
+
+func countFileLines(absPath string) int {
+	info, err := os.Stat(absPath)
+	if err != nil || info.IsDir() || info.Size() == 0 || info.Size() > 2*1024*1024 {
+		return 0
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil || len(data) == 0 {
+		return 0
+	}
+	// Skip binary files containing NUL bytes in the first 4KB.
+	checkLen := len(data)
+	if checkLen > 4096 {
+		checkLen = 4096
+	}
+	for i := 0; i < checkLen; i++ {
+		if data[i] == 0 {
+			return 0
+		}
+	}
+	lines := strings.Count(string(data), "\n")
+	if data[len(data)-1] != '\n' {
+		lines++
+	}
+	return lines
 }
 
 func resolveDiffBase(ctx context.Context, worktreePath, baseBranch string) string {

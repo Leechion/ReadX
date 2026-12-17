@@ -2578,6 +2578,11 @@ export const api = {
       `/v1/researchbot/groups/${encodeURIComponent(id)}/runs`,
       { signal },
     ),
+  researchbotGroupTerminal: (id: string, body: { command: string; cwd?: string }) =>
+    request<{ stdout: string; stderr: string; exitCode: number; cwd: string; durationMs: number }>(
+      `/v1/researchbot/groups/${encodeURIComponent(id)}/terminal`,
+      { method: 'POST', body },
+    ),
   researchbotGroupManuscript: (id: string, file?: string, signal?: AbortSignal) => {
     const qs = file ? `?file=${encodeURIComponent(file)}` : '';
     return request<DSManuscriptBundle>(

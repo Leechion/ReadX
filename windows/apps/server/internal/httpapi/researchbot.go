@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"database/sql"
@@ -12,7 +13,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -637,7 +640,7 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 	}
 	members := body.Members
 	if body.EnsureResearchTeam {
-		members = eng.EnsureResearchTeamBots(r.Context())
+		members = eng.EnsureResearchTeamBotsForGoal(r.Context(), body.GoalStage)
 	}
 	if len(members) == 0 {
 		members = []string{"chief"}
@@ -669,6 +672,9 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 	_ = os.MkdirAll(workDir, 0o755)
 	if repoPath == "" {
 		repoPath = workDir
+	}
+	if repoPath != "" {
+		_ = autoresearch.EnsureGitRepo(r.Context(), repoPath)
 	}
 	computeNodeID := strings.TrimSpace(body.ComputeNodeID)
 	if computeNodeID == "" {
@@ -2437,7 +2443,11 @@ func (s *Server) handleResearchBotGroupDiff(w http.ResponseWriter, r *http.Reque
 	intact, sha, frozenFiles := autoresearch.VerifyWorktreeFrozenIntact(g.RepoPath, targetPath, g.FrozenPaths)
 	mutableFiles := make([]string, 0, len(diff.Files))
 	changes := make([]map[string]any, 0, len(diff.Files))
+	totalAdditions := 0
+	totalDeletions := 0
 	for _, f := range diff.Files {
+		totalAdditions += f.Additions
+		totalDeletions += f.Deletions
 		if !f.Frozen {
 			mutableFiles = append(mutableFiles, f.Path)
 		}
@@ -2457,6 +2467,9 @@ func (s *Server) handleResearchBotGroupDiff(w http.ResponseWriter, r *http.Reque
 		"repoPath":          g.RepoPath,
 		"branch":            diff.BranchName,
 		"worktreePath":      diff.WorktreePath,
+		"isGit":             diff.IsGit,
+		"totalAdditions":    totalAdditions,
+		"totalDeletions":    totalDeletions,
 		"frozenIntact":      intact,
 		"frozenSha256":      sha,
 		"frozenFiles":       frozenFiles,
@@ -2466,6 +2479,94 @@ func (s *Server) handleResearchBotGroupDiff(w http.ResponseWriter, r *http.Reque
 		"activeFileName":    diff.SelectedFile,
 		"activeFileContent": diff.FileContent,
 		"summary":           diff.Summary,
+	})
+}
+
+func (s *Server) handleResearchBotGroupTerminal(w http.ResponseWriter, r *http.Request) {
+	groupID := strings.TrimSpace(r.PathValue("id"))
+	root, err := s.resolveResearchBotWorkspaceRoot(r.Context(), groupID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var req struct {
+		Command string `json:"command"`
+		Cwd     string `json:"cwd"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求体格式错误")
+		return
+	}
+	command := strings.TrimSpace(req.Command)
+	if command == "" {
+		writeError(w, http.StatusBadRequest, "命令不能为空")
+		return
+	}
+	workDir := root
+	if reqCwd := strings.TrimSpace(req.Cwd); reqCwd != "" {
+		if filepath.IsAbs(reqCwd) {
+			if info, statErr := os.Stat(reqCwd); statErr == nil && info.IsDir() {
+				cleanRoot := filepath.Clean(root)
+				cleanTarget := filepath.Clean(reqCwd)
+				rel, relErr := filepath.Rel(cleanRoot, cleanTarget)
+				if relErr == nil && !strings.HasPrefix(rel, "..") {
+					workDir = cleanTarget
+				}
+			}
+		} else if target, relErr := resolveSafeWorkspaceTarget(root, reqCwd); relErr == nil {
+			if info, statErr := os.Stat(target); statErr == nil && info.IsDir() {
+				workDir = target
+			}
+		}
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", command)
+	}
+	cmd.Dir = workDir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	start := time.Now()
+	runErr := cmd.Run()
+	durationMs := time.Since(start).Milliseconds()
+	exitCode := 0
+	if runErr != nil {
+		if exitErr, ok := runErr.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else if ctx.Err() == context.DeadlineExceeded {
+			exitCode = 124
+			if stderr.Len() == 0 {
+				stderr.WriteString("命令执行超时（30s）")
+			}
+		} else {
+			writeError(w, http.StatusInternalServerError, runErr.Error())
+			return
+		}
+	}
+	const maxOut = 128 << 10
+	outStr := stdout.String()
+	if len(outStr) > maxOut {
+		outStr = outStr[:maxOut] + "\n... (truncated)"
+	}
+	errStr := stderr.String()
+	if len(errStr) > maxOut {
+		errStr = errStr[:maxOut] + "\n... (truncated)"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stdout":     outStr,
+		"stderr":     errStr,
+		"exitCode":   exitCode,
+		"cwd":        workDir,
+		"durationMs": durationMs,
 	})
 }
 

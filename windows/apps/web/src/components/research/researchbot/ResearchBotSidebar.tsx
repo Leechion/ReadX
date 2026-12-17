@@ -282,16 +282,26 @@ export function ResearchBotSidebar({
 
   const stageLabelForGroup = (g: DSGroup): string => {
     if (!isDSResearchGroup(g, botsById)) return `${g.members.length} 成员`;
+    if (g.pipelineStage === 'completed') return '已完成';
+    const goal = (g.goalStage || '').toLowerCase();
+    const total =
+      goal === 'ideation' || goal === 'idea' || goal === 'ideas'
+        ? 3
+        : goal === 'survey' || goal === 'survey_and_plan' || goal === 'plan' || goal === 'experiment_plan'
+          ? 4
+          : goal === 'experiment_only' || goal === 'full' || goal === 'full_experiment' || goal === 'code' || goal === 'code_and_sanity' || goal === 'result_synthesis'
+            ? 5
+            : 6;
     switch (g.pipelineStage) {
-      case 'topic_scoping': return '1/6 立项';
-      case 'literature_survey': return '2/6 文献';
-      case 'hypothesis_ideation': return '3/6 构思';
+      case 'topic_scoping': return `1/${total} 立项`;
+      case 'literature_survey': return `2/${total} 文献`;
+      case 'hypothesis_ideation': return `3/${total} 构思`;
       case 'experiment_plan':
-      case 'experiment_exec': return '4/6 实验';
-      case 'result_synthesis': return '5/6 汇总';
-      case 'manuscript_draft': return '6/6 初稿';
-      case 'completed': return '已完成';
-      default: return '1/6 立项';
+        return total === 4 ? `4/4 方案` : `4/${total} 实验`;
+      case 'experiment_exec': return `4/${total} 实验`;
+      case 'result_synthesis': return `5/${total} 汇总`;
+      case 'manuscript_draft': return `${total}/${total} 初稿`;
+      default: return `1/${total} 立项`;
     }
   };
 
@@ -617,7 +627,7 @@ export function ResearchBotSidebar({
                         onOpenCreateGroup();
                       }}
                     >
-                      <span>新建课题群（锁定课题·算力·路径）</span>
+                      <span>新建课题群</span>
                     </button>
                     <div className="bt-menu-sep" />
                     <button
@@ -799,18 +809,6 @@ export function ResearchBotSidebar({
                         </div>
                       );
                     })}
-                  </div>
-                  <div className="dsb-topic-menu-foot">
-                    <button
-                      type="button"
-                      className="dsb-topic-create-btn"
-                      onClick={() => {
-                        setTopicMenuOpen(false);
-                        onOpenCreateGroup();
-                      }}
-                    >
-                      <span>+ 新建课题群</span>
-                    </button>
                   </div>
                 </div>
               )}

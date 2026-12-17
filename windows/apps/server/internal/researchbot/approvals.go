@@ -104,6 +104,11 @@ func (e *Engine) grantSessionApproval(sessionKey, category string) {
 func normalizeApprovalDecision(raw string) (decision string, displayLabel string) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch {
+	case s == "" || s == "reject" || s == "deny" || s == "denied" || s == "cancel" || s == "no" ||
+		strings.Contains(s, "拒绝") || strings.Contains(s, "取消") || strings.Contains(s, "禁止") ||
+		strings.Contains(s, "不批准") || strings.Contains(s, "不允许") || strings.Contains(s, "不同意") ||
+		strings.Contains(s, "别") || strings.Contains(s, "不要") || strings.Contains(s, "不免批"):
+		return "reject", "已拒绝此操作"
 	case s == "approve_session" || strings.Contains(s, "本会话") || strings.Contains(s, "免批") || s == "session":
 		return "approve_session", "已批准（本会话同类免批）"
 	case s == "approve_once" || s == "approve" || strings.Contains(s, "批准") || strings.Contains(s, "允许") || strings.Contains(s, "同意"):

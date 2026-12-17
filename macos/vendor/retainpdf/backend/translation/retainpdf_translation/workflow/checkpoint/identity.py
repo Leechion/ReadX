@@ -97,6 +97,18 @@ def build_translation_identity(
         base_url=request.base_url,
         translation_provider=translation_provider,
     )
+    glossary_payload = [
+        {
+            "source": entry.source,
+            "target": entry.target,
+            "level": entry.level,
+            "match_mode": entry.match_mode,
+            "context": entry.context,
+            "note": entry.note,
+        }
+        for entry in plan.glossary_entries
+    ]
+    resolved_policy_sha256 = _sha256_json(resolved_policy)
     parameters = {
         "start_page": plan.start,
         "end_page": plan.stop,
@@ -109,33 +121,25 @@ def build_translation_identity(
         "base_url": stable_base_url,
         "rule_profile_name": plan.policy_config.rule_profile_name,
         "custom_rules_text": plan.policy_config.custom_rules_text,
-        "resolved_policy_sha256": _sha256_json(resolved_policy),
+        "resolved_policy_sha256": resolved_policy_sha256,
         "context_mode": request.context_mode,
         "glossary_mode": request.glossary_mode,
         "memory_mode": request.memory_mode,
         "translation_engine": translation_engine_identity(mode=request.mode),
-        "glossary": [
-            {
-                "source": entry.source,
-                "target": entry.target,
-                "level": entry.level,
-                "match_mode": entry.match_mode,
-                "context": entry.context,
-                "note": entry.note,
-            }
-            for entry in plan.glossary_entries
-        ],
+        "glossary": glossary_payload,
     }
     if translation_provider:
         parameters["translation_provider"] = translation_provider
     preparation = getattr(plan, "preparation", None)
-    if preparation is not None:
+    preparation_identity = preparation.identity() if preparation is not None else None
+    if preparation_identity is not None:
         # 只有开了译前准备才加这个键：off 时参数集合与改动前逐字节相同，
         # 旧 checkpoint 照常续跑。冻结产物的哈希进指纹，产物换了就不能拿旧译文续跑。
-        parameters["preparation"] = preparation.identity()
+        parameters["preparation"] = preparation_identity
     # Provider/model-agnostic structural identity for reuse_completed resumes:
     # allows continuing from completed blocks even after switching provider/model
-    # or tuning batch_size/workers following a 402/429/outage failure.
+    # or tuning batch_size/workers following a 402/429/outage failure, while
+    # still invalidating resume when glossary, rules, policy, or preparation change.
     resume_compatible = {
         "start_page": plan.start,
         "end_page": plan.stop,
@@ -143,7 +147,14 @@ def build_translation_identity(
         "math_mode": request.math_mode,
         "skip_title_translation": bool(request.skip_title_translation),
         "target_lang": str(getattr(plan.translation_context, "target_lang", "zh-CN") or "zh-CN"),
+        "rule_profile_name": plan.policy_config.rule_profile_name,
+        "custom_rules_text": plan.policy_config.custom_rules_text,
+        "resolved_policy_sha256": resolved_policy_sha256,
+        "glossary_mode": request.glossary_mode,
+        "glossary": glossary_payload,
     }
+    if preparation_identity is not None:
+        resume_compatible["preparation"] = preparation_identity
     return build_document_identity(
         normalized_document_path=request.source_json_path,
         parameters_sha256=_sha256_json(parameters),

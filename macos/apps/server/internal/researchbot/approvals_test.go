@@ -393,3 +393,33 @@ func TestDefaultPermissionMigrationIdempotent(t *testing.T) {
 		t.Fatalf("expected user-selected workspace preset to be preserved on restart, got %q", chiefFinal.PermissionPreset)
 	}
 }
+
+func TestNormalizeApprovalDecision(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"approve_once", "approve_once"},
+		{"approve", "approve_once"},
+		{"批准", "approve_once"},
+		{"允许", "approve_once"},
+		{"同意", "approve_once"},
+		{"approve_session", "approve_session"},
+		{"session", "approve_session"},
+		{"本会话同类免批", "approve_session"},
+		{"不允许", "reject"},
+		{"不同意", "reject"},
+		{"不批准", "reject"},
+		{"不要本会话免批", "reject"},
+		{"拒绝", "reject"},
+		{"拒绝本次执行", "reject"},
+		{"cancel", "reject"},
+		{"", "reject"},
+	}
+	for _, tc := range cases {
+		got, _ := normalizeApprovalDecision(tc.raw)
+		if got != tc.want {
+			t.Errorf("normalizeApprovalDecision(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

@@ -529,30 +529,31 @@ func (e *Engine) runZeroTokenRunnerTurn(ctx context.Context, chatKind ChatKind, 
 			Status:     "streaming",
 			CreatedAt:  nowISO(),
 		}
-		if err := e.store.InsertMessage(context.Background(), &aprMsg); err == nil {
-			decision, aprErr := e.awaitToolApproval(ctx, chatKind, chatID, partID, sessionKey, runID, room.ID, "", &aprMsg, bot, "run_command", aprCat, "执行实验命令 "+cmd, map[string]any{"command": cmd})
-			if aprErr != nil {
-				aprMsg.Status = "stopped"
-				aprMsg.Content = "已中断实验命令审批。"
-				aprMsg.DurationMs = time.Since(started).Milliseconds()
-				_ = e.store.UpdateMessage(context.Background(), &aprMsg)
-				e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: aprMsg.ID, Payload: aprMsg})
-				return "", aprErr
-			}
-			if decision == "reject" {
-				aprMsg.Status = "done"
-				aprMsg.Content = "已取消本次实验命令执行（用户拒绝审批）。"
-				aprMsg.DurationMs = time.Since(started).Milliseconds()
-				_ = e.store.UpdateMessage(context.Background(), &aprMsg)
-				e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: aprMsg.ID, Payload: aprMsg})
-				return aprMsg.Content, nil
-			}
-			aprMsg.Status = "done"
-			aprMsg.Content = "审批已通过，正在启动实验运行…"
+		if err := e.store.InsertMessage(context.Background(), &aprMsg); err != nil {
+			return "", fmt.Errorf("创建实验审批消息失败，已中止执行: %w", err)
+		}
+		decision, aprErr := e.awaitToolApproval(ctx, chatKind, chatID, partID, sessionKey, runID, room.ID, "", &aprMsg, bot, "run_command", aprCat, "执行实验命令 "+cmd, map[string]any{"command": cmd})
+		if aprErr != nil {
+			aprMsg.Status = "stopped"
+			aprMsg.Content = "已中断实验命令审批。"
 			aprMsg.DurationMs = time.Since(started).Milliseconds()
 			_ = e.store.UpdateMessage(context.Background(), &aprMsg)
 			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: aprMsg.ID, Payload: aprMsg})
+			return "", aprErr
 		}
+		if decision == "reject" {
+			aprMsg.Status = "done"
+			aprMsg.Content = "已取消本次实验命令执行（用户拒绝审批）。"
+			aprMsg.DurationMs = time.Since(started).Milliseconds()
+			_ = e.store.UpdateMessage(context.Background(), &aprMsg)
+			e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: aprMsg.ID, Payload: aprMsg})
+			return aprMsg.Content, nil
+		}
+		aprMsg.Status = "done"
+		aprMsg.Content = "审批已通过，正在启动实验运行…"
+		aprMsg.DurationMs = time.Since(started).Milliseconds()
+		_ = e.store.UpdateMessage(context.Background(), &aprMsg)
+		e.bus.Publish(SSEEvent{Type: "message", ChatKind: string(chatKind), ChatID: chatID, PartID: partID, SessionKey: sessionKey, RunID: runID, BotID: bot.ID, MessageID: aprMsg.ID, Payload: aprMsg})
 	}
 
 	artDir := e.GroupArtifactDir(room.ID)

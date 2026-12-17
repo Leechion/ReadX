@@ -351,6 +351,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/researchbot/groups/{id}/runs", withAuth(s.handleResearchBotGroupRuns))
 	mux.Handle("GET /v1/researchbot/groups/{id}/manuscript", withAuth(s.handleResearchBotGroupManuscript))
 	mux.Handle("POST /v1/researchbot/groups/{id}/pipeline", withAuth(s.handleResearchBotGroupPipeline))
+	mux.Handle("POST /v1/researchbot/groups/{id}/terminal", withAuth(s.handleResearchBotGroupTerminal))
 	mux.Handle("POST /v1/researchbot/groups/{id}/manuscript/import-latex", withAuth(s.handleResearchBotGroupManuscriptImportLatex))
 	mux.Handle("POST /v1/researchbot/sections", withAuth(s.handleResearchBotSections))
 	mux.Handle("PATCH /v1/researchbot/sections/{id}", withAuth(s.handleResearchBotSections))

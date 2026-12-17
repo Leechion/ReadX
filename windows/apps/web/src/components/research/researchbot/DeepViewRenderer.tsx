@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { ResearchBot, DSToolCallTrace, DSWidgetCard } from '@cbct/shared';
 import { LabBorderBeam, LabTactileButton, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import { FileTypeIcon } from '../../ui/FileTypeIcon';
 import { ChatConfigReceiptCard } from './autoresearch-ui/ChatConfigReceiptCard';
 import { MilestoneGateCard } from './autoresearch-ui/MilestoneGateCard';
 import { ManuscriptDeliveryCard } from './autoresearch-ui/ManuscriptDeliveryCard';
@@ -8,11 +9,15 @@ import { IdeaPitchCard } from './autoresearch-ui/IdeaPitchCard';
 import { ExecutionPlanCard, ExperimentSpecCard } from './autoresearch-ui/ExecutionPlanCard';
 import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 
+const FILE_ACTION_RE = /^(读取文件|写入文件|编辑文件|修改文件|创建文件|删除文件|查看文件|Read|Edit|Write|Analyzed)\s+([^\s]+(?:\.[a-zA-Z0-9]+))(.*)$/;
+
 export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
   const [open, setOpen] = useState(false);
   const hasDetail = Boolean(trace.detail || trace.args);
   const dotTone =
     trace.status === 'error' ? 'danger' : trace.status === 'running' ? 'green' : 'muted';
+  const rawLabel = trace.label || trace.tool;
+  const fileMatch = rawLabel.match(FILE_ACTION_RE);
   return (
     <div className="dsb-tool-row">
       <button
@@ -28,9 +33,20 @@ export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
         ) : null}
         <span
           className={`dsb-tool-label ${trace.summary ? 'has-summary' : ''}`}
-          title={trace.label || trace.tool}
+          title={rawLabel}
         >
-          {trace.label || trace.tool}
+          {fileMatch ? (
+            <span className="inline-flex items-center gap-1.5 align-middle">
+              <span>{fileMatch[1]}</span>
+              <FileTypeIcon filename={fileMatch[2] || ''} size={14} />
+              <span>
+                {fileMatch[2]}
+                {fileMatch[3]}
+              </span>
+            </span>
+          ) : (
+            rawLabel
+          )}
         </span>
         {trace.summary ? <span className="dsb-tool-summary">{trace.summary}</span> : null}
         {trace.elapsedMs ? <span className="dsb-tool-time">{trace.elapsedMs}ms</span> : null}

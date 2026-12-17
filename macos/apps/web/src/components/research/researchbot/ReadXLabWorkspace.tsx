@@ -7,6 +7,7 @@ import { ResearchBotSidebar, type SettingsPageId } from './ResearchBotSidebar';
 import { HeaderPillIsland } from './HeaderPillIsland';
 import { ConversationStage } from './ConversationStage';
 import { DetailsDrawer, type DrawerTabId } from './DetailsDrawer';
+import { WorkbenchPanel, type WorkbenchTabId } from './WorkbenchPanel';
 import { SettingsConsole } from './SettingsConsole';
 import {
   CreateBotModal,
@@ -104,11 +105,15 @@ export function ReadXLabWorkspace({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabId>('details');
   const [drawerWidth, setDrawerWidth] = useState(420);
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabId>('files');
+  const [workbenchWidth, setWorkbenchWidth] = useState(480);
   const [manuscriptInitialFile, setManuscriptInitialFile] = useState('');
   const [workspaceInitialFile, setWorkspaceInitialFile] = useState<{ path: string; seq: number } | null>(null);
   const [quickPromptDraft, setQuickPromptDraft] = useState<{ text: string; seq: number } | null>(null);
 
   const openDrawerTab = (nextTab: DrawerTabId, filePath?: string) => {
+    setWorkbenchOpen(false);
     setDrawerTab(nextTab);
     if (nextTab === 'manuscript' && filePath) {
       setManuscriptInitialFile(filePath);
@@ -116,6 +121,12 @@ export function ReadXLabWorkspace({
       setWorkspaceInitialFile((prev) => ({ path: filePath, seq: (prev?.seq ?? 0) + 1 }));
     }
     setDrawerOpen(true);
+  };
+
+  const openWorkbenchTab = (nextTab: WorkbenchTabId) => {
+    setDrawerOpen(false);
+    setWorkbenchTab(nextTab);
+    setWorkbenchOpen(true);
   };
 
   const prefillChatDraft = (text: string) => {
@@ -282,8 +293,12 @@ export function ReadXLabWorkspace({
           drawerOpen={drawerOpen}
           connectionState={store.connectionState}
           memoryBannerBotId={store.memoryBannerBotId}
-          onToggleDrawer={() => setDrawerOpen((v) => !v)}
+          onToggleDrawer={() => {
+            setWorkbenchOpen(false);
+            setDrawerOpen((v) => !v);
+          }}
           onOpenDrawerTab={(tab) => openDrawerTab(tab)}
+          onOpenWorkbenchTab={(tab) => openWorkbenchTab(tab)}
           onOpenSettings={(page, targetId) => setSettingsState({ page, targetId })}
           onSelectChat={store.selectChat}
           onReconnect={() => void store.loadSnapshot()}
@@ -351,6 +366,22 @@ export function ReadXLabWorkspace({
             onOpenMemoryModal={(scope, ownerId, title) => setMemoryModal({ scope, ownerId, title })}
             onUpdateBotPermission={(botId, permissionPreset) => store.updateBotPermission(botId, permissionPreset)}
             onDeleteGroup={handleDeleteGroup}
+            onRefresh={() => void store.loadSnapshot()}
+          />
+        </ResearchBotDrawerErrorBoundary>
+      )}
+
+      {workbenchOpen && (
+        <ResearchBotDrawerErrorBoundary onReset={() => setWorkbenchOpen(false)}>
+          <WorkbenchPanel
+            activeTab={workbenchTab}
+            onChangeTab={setWorkbenchTab}
+            activeGroup={store.activeGroup}
+            activeBot={store.activeBot}
+            snapshot={snap}
+            width={workbenchWidth}
+            onResizeWidth={setWorkbenchWidth}
+            onClose={() => setWorkbenchOpen(false)}
             onRefresh={() => void store.loadSnapshot()}
           />
         </ResearchBotDrawerErrorBoundary>

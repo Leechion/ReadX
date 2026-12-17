@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type * as Monaco from 'monaco-editor';
-import type { DSBranchCodeDiff, DSGroup, DSWorktreeBranch } from '@cbct/shared';
+import type { DSBranchCodeDiff, DSBranchFileChange, DSGroup, DSWorktreeBranch } from '@cbct/shared';
 import { api } from '../../../api/client';
 import { RxSelect } from '../../ui/Primitives';
+import { FileTypeIcon } from '../../ui/FileTypeIcon';
+import { LabTactileButton, LabThinkingOrb } from '../researchbot/leibox/LabLeiBoxKit';
+import { GlassTabs } from '../researchbot/leibox/liquid-glass/glass-tabs';
 
 interface LabCodeTabProps {
   group: DSGroup;
@@ -12,7 +15,7 @@ interface LabCodeTabProps {
 function shortSha(sha?: string): string {
   const s = (sha || '').trim();
   if (!s) return '—';
-  return s.length > 10 ? s.slice(0, 10) : s;
+  return s.length > 8 ? s.slice(0, 8) : s;
 }
 
 function currentMonacoTheme(): 'vs-dark' | 'vs' {
@@ -33,8 +36,40 @@ function languageForFile(name: string): string {
   if (lower.endsWith('.md')) return 'markdown';
   if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
   if (lower.endsWith('.sh')) return 'shell';
-  if (lower.endsWith('.tex')) return 'latex';
+  if (lower.endsWith('.tex') || lower.endsWith('.bib')) return 'latex';
+  if (lower.endsWith('.css')) return 'css';
   return 'plaintext';
+}
+
+function splitFilePath(fullPath: string): { name: string; dir: string } {
+  const norm = fullPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const idx = norm.lastIndexOf('/');
+  if (idx < 0) return { name: norm, dir: '' };
+  return { name: norm.slice(idx + 1), dir: norm.slice(0, idx) };
+}
+
+/** Fallback parser for unified diff text if a file lacks backend additions/deletions counts. */
+function parseDiffCounts(diffText: string): Record<string, { additions: number; deletions: number }> {
+  const out: Record<string, { additions: number; deletions: number }> = {};
+  if (!diffText) return out;
+  let current = '';
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/ b\/(.+)$/);
+      if (m?.[1]) {
+        current = m[1].trim();
+        if (!out[current]) out[current] = { additions: 0, deletions: 0 };
+      }
+      continue;
+    }
+    if (!current) continue;
+    const entry = out[current];
+    if (!entry) continue;
+    if (line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('+')) entry.additions += 1;
+    else if (line.startsWith('-')) entry.deletions += 1;
+  }
+  return out;
 }
 
 export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
@@ -46,6 +81,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'diff' | 'code'>('diff');
   const [selectedFile, setSelectedFile] = useState('');
+  const [frozenExpanded, setFrozenExpanded] = useState(false);
   const [manualReload, setManualReload] = useState(0);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -115,6 +151,44 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
     return () => ac.abort();
   }, [group.id, repoPath, selectedBranch, selectedFile, refreshTrigger, manualReload]);
 
+  const parsedCounts = useMemo(() => parseDiffCounts(diffData?.diffText || ''), [diffData?.diffText]);
+
+  const changeRows = useMemo<Array<{ path: string; status: string; additions: number; deletions: number }>>(() => {
+    const rawChanges: DSBranchFileChange[] = diffData?.changes ?? [];
+    if (rawChanges.length > 0) {
+      return rawChanges
+        .filter((c) => !c.frozen)
+        .map((c) => {
+          const fallback = parsedCounts[c.path];
+          return {
+            path: c.path,
+            status: c.status || 'M',
+            additions: typeof c.additions === 'number' ? c.additions : (fallback?.additions ?? 0),
+            deletions: typeof c.deletions === 'number' ? c.deletions : (fallback?.deletions ?? 0),
+          };
+        });
+    }
+    return (diffData?.mutableFiles ?? []).map((p) => {
+      const fallback = parsedCounts[p];
+      return {
+        path: p,
+        status: 'M',
+        additions: fallback?.additions ?? 0,
+        deletions: fallback?.deletions ?? 0,
+      };
+    });
+  }, [diffData?.changes, diffData?.mutableFiles, parsedCounts]);
+
+  const totalAdditions = useMemo(() => {
+    if (typeof diffData?.totalAdditions === 'number') return diffData.totalAdditions;
+    return changeRows.reduce((s, r) => s + r.additions, 0);
+  }, [diffData?.totalAdditions, changeRows]);
+
+  const totalDeletions = useMemo(() => {
+    if (typeof diffData?.totalDeletions === 'number') return diffData.totalDeletions;
+    return changeRows.reduce((s, r) => s + r.deletions, 0);
+  }, [diffData?.totalDeletions, changeRows]);
+
   const openFileSource = (file: string) => {
     setSelectedFile(file);
     setViewMode('code');
@@ -124,7 +198,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
   const displayText =
     viewMode === 'diff'
       ? diffData?.diffText || '# 当前分支暂无未提交的代码变更'
-      : diffData?.activeFileContent || '# 点击上方文件名以只读查看源码';
+      : diffData?.activeFileContent || '# 点击上方文件以只读查看源码';
   const language = viewMode === 'diff' ? 'diff' : languageForFile(displayFile || 'code.txt');
 
   useEffect(() => {
@@ -192,26 +266,19 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
 
   if (!repoPath) {
     return (
-      <div className="dsb-ws-pane" style={{ gap: 10 }}>
-        <div className="bt-empty" style={{ textAlign: 'left', padding: 14 }}>
-          <div style={{ fontWeight: 600, marginBottom: 6 }}>尚未绑定本地代码仓</div>
-          <div style={{ fontSize: 12, opacity: 0.85, lineHeight: 1.5 }}>
-            当前课题群未配置 <code>repoPath</code>，系统不会生成假分支或模拟代码。
-            请在「详情 → 科研课题配置」或 Chief 的立项访谈卡片中填写本地 Git 仓库路径后刷新查看。
-          </div>
-        </div>
+      <div className="dsb-ws-pane">
+        <div className="dsb-wb-empty">尚未绑定本地代码仓</div>
       </div>
     );
   }
 
-  const mutableFiles = diffData?.mutableFiles ?? [];
   const frozenFiles = diffData?.frozenFiles?.length
     ? diffData.frozenFiles
     : (group.frozenPaths ?? []);
 
   return (
-    <div className="dsb-ws-pane" style={{ display: 'flex', flexDirection: 'column', gap: 10, height: '100%' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+    <div className="dsb-rev-root">
+      <div className="dsb-rev-topbar">
         <RxSelect
           className="bt-input"
           style={{ flex: 1, minWidth: 140 }}
@@ -232,93 +299,105 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
             ))
           )}
         </RxSelect>
-        <button
-          type="button"
-          className="bt-more"
+        <LabTactileButton
+          variant="neutral"
+          size="sm"
           onClick={() => setManualReload((n) => n + 1)}
           title="重新扫描分支与代码 Diff"
         >
           刷新
-        </button>
+        </LabTactileButton>
       </div>
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-        {diffData ? (
-          <span
-            className="bt-tag"
-            style={{
-              background: diffData.frozenIntact ? 'rgba(34,197,94,0.14)' : 'rgba(239,68,68,0.16)',
-              color: diffData.frozenIntact ? '#15803d' : '#b91c1c',
-            }}
-            title={`冻结区 SHA-256: ${diffData.frozenSha256 || '未配置冻结路径'}\n隔离目录: ${diffData.worktreePath || repoPath}`}
-          >
-            {diffData.frozenIntact
-              ? `冻结区完整 ✓ (${shortSha(diffData.frozenSha256)})`
-              : '冻结区完整性异常！'}
-          </span>
-        ) : (
-          <span className="bt-note" style={{ margin: 0 }}>{repoPath}</span>
-        )}
-        <div style={{ display: 'inline-flex', gap: 4 }}>
-          <button
-            type="button"
-            className="bt-more"
-            style={viewMode === 'diff' ? { fontWeight: 600, textDecoration: 'underline' } : undefined}
-            onClick={() => setViewMode('diff')}
-          >
-            变更 Diff
-          </button>
-          <button
-            type="button"
-            className="bt-more"
-            style={viewMode === 'code' ? { fontWeight: 600, textDecoration: 'underline' } : undefined}
-            onClick={() => setViewMode('code')}
-          >
-            单文件源码
-          </button>
-        </div>
-      </div>
-
-      {(mutableFiles.length > 0 || frozenFiles.length > 0) && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
-          {mutableFiles.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
-              <span style={{ opacity: 0.7 }}>可变区变更：</span>
-              {mutableFiles.map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  className="bt-more"
-                  style={{
-                    fontFamily: 'monospace',
-                    fontSize: 11,
-                    fontWeight: displayFile === f && viewMode === 'code' ? 600 : 400,
-                  }}
-                  onClick={() => openFileSource(f)}
-                  title={`只读查看 ${f}`}
-                >
-                  {f}
-                </button>
-              ))}
-            </div>
+      <div className="dsb-rev-meta-bar">
+        <div className="dsb-rev-meta-left">
+          {diffData && (
+            <span
+              className={`dsb-rev-frozen-pill${diffData.frozenIntact ? '' : ' is-bad'}`}
+              title={`冻结区 SHA-256: ${diffData.frozenSha256 || '未配置冻结路径'}\n隔离目录: ${diffData.worktreePath || repoPath}`}
+            >
+              {diffData.frozenIntact
+                ? `冻结区完整 ✓ (${shortSha(diffData.frozenSha256)})`
+                : '冻结区异常'}
+            </span>
           )}
-          {frozenFiles.length > 0 && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
-              <span style={{ opacity: 0.7 }}>冻结评测区（只读）：</span>
+          {changeRows.length > 0 && (
+            <span className="dsb-rev-total-pill">
+              <span className="dsb-rev-add">+{totalAdditions}</span>
+              <span className="dsb-rev-del">-{totalDeletions}</span>
+            </span>
+          )}
+        </div>
+
+        <GlassTabs<'diff' | 'code'>
+          aria-label="代码视图模式"
+          size="sm"
+          value={viewMode}
+          onValueChange={setViewMode}
+          className="dsb-wb-glass-tabs"
+          highlightClassName="dsb-wb-glass-pill"
+          options={[
+            { value: 'diff', label: '变更 Diff' },
+            { value: 'code', label: '单文件源码' },
+          ]}
+        />
+      </div>
+
+      {changeRows.length > 0 && (
+        <div className="dsb-rev-list-card" role="list" aria-label="变更文件列表">
+          {changeRows.map((item) => {
+            const { name, dir } = splitFilePath(item.path);
+            const active = displayFile === item.path && viewMode === 'code';
+            return (
+              <button
+                key={item.path}
+                type="button"
+                role="listitem"
+                className={`dsb-rev-file-row${active ? ' is-active' : ''}`}
+                onClick={() => openFileSource(item.path)}
+                title={item.path}
+              >
+                <FileTypeIcon filename={name} size={17} />
+                <span className="dsb-rev-file-name">{name}</span>
+                {dir && <span className="dsb-rev-file-dir">{dir}</span>}
+                <span className="dsb-rev-diff-stat">
+                  <span className="dsb-rev-add">+{item.additions}</span>
+                  <span className="dsb-rev-del">-{item.deletions}</span>
+                </span>
+                <span className="dsb-rev-chev" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+                    <path d="M6 4.5 9.5 8 6 11.5" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {frozenFiles.length > 0 && (
+        <div className="dsb-rev-frozen-bar">
+          <button
+            type="button"
+            className="dsb-rev-frozen-toggle"
+            onClick={() => setFrozenExpanded((v) => !v)}
+            aria-expanded={frozenExpanded}
+          >
+            <span>冻结评测区（{frozenFiles.length}）</span>
+            <span>{frozenExpanded ? '▾' : '▸'}</span>
+          </button>
+          {frozenExpanded && (
+            <div className="dsb-rev-frozen-chips">
               {frozenFiles.map((f) => (
                 <button
                   key={f}
                   type="button"
-                  className="bt-more"
-                  style={{
-                    fontFamily: 'monospace',
-                    fontSize: 11,
-                    opacity: 0.9,
-                  }}
+                  className="dsb-rev-frozen-chip"
                   onClick={() => openFileSource(f)}
-                  title={`Engineer 无写权限；点击只读查看 ${f}`}
+                  title={`只读查看 ${f}`}
                 >
-                  🔒 {f}
+                  <span>🔒</span>
+                  <span>{f}</span>
                 </button>
               ))}
             </div>
@@ -326,25 +405,15 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
         </div>
       )}
 
-      {error && (
-        <div style={{ color: '#b91c1c', fontSize: 12, padding: '6px 8px', borderRadius: 6, background: 'rgba(239,68,68,0.1)' }}>
-          {error}
+      {error && <div className="dsb-wb-err">{error}</div>}
+      {(loadingBranches || loadingDiff) && (
+        <div className="dsb-wb-loading" style={{ padding: '8px 0' }}>
+          <LabThinkingOrb state="searching" size={20} />
+          <span>正在读取分支与代码差异…</span>
         </div>
       )}
-      {(loadingBranches || loadingDiff) && (
-        <div className="bt-note" style={{ margin: 0 }}>正在读取 worktree 分支与代码差异…</div>
-      )}
 
-      <div
-        ref={containerRef}
-        style={{
-          flex: 1,
-          minHeight: 320,
-          borderRadius: 10,
-          overflow: 'hidden',
-          border: '1px solid var(--ds-line, rgba(128,128,128,0.22))',
-        }}
-      />
+      <div ref={containerRef} className="dsb-rev-editor-box" />
     </div>
   );
 }

@@ -257,8 +257,8 @@ const QUICK_DISPATCH_TEMPLATES: Array<{ label: string; botHint: string; prompt: 
   { label: '实验方案', botHint: 'architect', prompt: '基于当前调研结果设计可证伪的基线与 2 组消融实验矩阵，写入 plan/ 目录。' },
   { label: '代码实现', botHint: 'engineer', prompt: '在独立 git worktree 分支实现实验方案并完成理智自检，不改动冻结评测区。' },
   { label: '零Token真跑', botHint: 'runner', prompt: '执行当前分支的真实训练与评测命令，记录实测指标并回传结果图。' },
-  { label: '对抗审稿', botHint: 'critic', prompt: '审查最新分支 diff、冻结区完整度与实验账本，排查数据泄露或指标异常。' },
-  { label: '论文执笔', botHint: 'writer', prompt: '基于已验证账本与引用白名单，在 manuscript/ 中撰写对应章节并运行防幻觉核验。' },
+  { label: '对抗审稿', botHint: 'critic', prompt: '审查最新分支 diff、冻结区完整度与实测结果记录，排查数据泄露或指标异常。' },
+  { label: '论文执笔', botHint: 'writer', prompt: '基于已核实的实验结果记录与引用白名单，在 manuscript/ 中撰写对应章节并运行防幻觉核验。' },
 ];
 
 function ManualDispatchForm({

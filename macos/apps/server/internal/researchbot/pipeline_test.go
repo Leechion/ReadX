@@ -571,4 +571,188 @@ func TestArchitectSpecCardAndEngineerLiveExecutionPlan(t *testing.T) {
 	}
 }
 
+func TestSelectiveGroupMembershipBlocksUnauthorizedDelegationAndAdaptsChain(t *testing.T) {
+	eng, grp := newTestPipelineEngine(t)
+	ctx := context.Background()
+
+	// Configure a lean 3-Bot ideation group: only Chief + Scout + Architect (no Critic/Engineer/Runner/Writer)
+	grp.Members = []string{"chief", "scout", "architect"}
+	grp.AdminBotID = "chief"
+	grp.GoalStage = "ideation"
+	grp.PipelineStage = "hypothesis_ideation"
+	_ = eng.Store().SaveGroup(ctx, *grp)
+
+	chiefBot, _ := eng.Store().GetBot(ctx, "chief")
+	scoutBot, _ := eng.Store().GetBot(ctx, "scout")
+
+	// 1. Chief attempting to delegate_work or note_bot to Engineer (not in grp.Members) MUST be rejected!
+	if _, _, _, err := eng.executeTool(ctx, chiefBot, grp, nil, "delegate_work", map[string]any{
+		"to":   "engineer",
+		"goal": "帮忙改一段代码",
+	}); err == nil || !strings.Contains(err.Error(), "无权委派") {
+		t.Fatalf("expected delegate_work to non-member Engineer to fail with permission error, got err=%v", err)
+	}
+	if _, _, _, err := eng.executeTool(ctx, chiefBot, grp, nil, "note_bot", map[string]any{
+		"to":      "writer",
+		"message": "准备写初稿",
+	}); err == nil || !strings.Contains(err.Error(), "不在当前群聊") {
+		t.Fatalf("expected note_bot to non-member Writer to fail with permission error, got err=%v", err)
+	}
+
+	// 2. Scout finishing novelty check in a group WITHOUT Critic must smoothly route back to Chief (not dead-end on Critic!)
+	dec := nextResearchChainStep(grp, *scoutBot, "查重全部完成，均未撞车", 2)
+	if dec.nextRole != "chief" || !dec.ensurePitch {
+		t.Fatalf("expected Scout in Critic-less group to route directly to Chief pitch, got %+v", dec)
+	}
+
+	// 3. Long shell commands in toolHumanLabel must be clipped so the dynamic island never overflows
+	longCmd := "python3 -u train_physagent_ssd.py --config configs/mask_cbct_2080ti.yaml --epochs 120 --batch-size 4 --lr 2e-4 --lambda-phys 0.5 --lambda-dering 0.2 --save-dir /data/experiments/run_001"
+	lbl := toolHumanLabel("run_command", map[string]any{"command": longCmd})
+	if len([]rune(lbl)) > 42 {
+		t.Fatalf("expected toolHumanLabel to clip long command, got len=%d label=%q", len([]rune(lbl)), lbl)
+	}
+}
+
+func TestMaxTwoReviewRejectionsAndLiteratureBudgetCap(t *testing.T) {
+	eng, grp := newTestPipelineEngine(t)
+	ctx := context.Background()
+	grp.TopicGoal = "CBCT 稀疏视角重建"
+	grp.TopicLocked = true
+	grp.GoalStage = "survey_and_plan"
+	grp.PipelineStage = "hypothesis_ideation"
+	grp.PipelineMeta = &ResearchPipelineMeta{}
+	_ = eng.Store().SaveGroup(ctx, *grp)
+
+	chiefBot, _ := eng.Store().GetBot(ctx, "chief")
+	scoutBot, _ := eng.Store().GetBot(ctx, "scout")
+	archBot, _ := eng.Store().GetBot(ctx, "architect")
+	criticBot, _ := eng.Store().GetBot(ctx, "critic")
+
+	// 1. Literature tool scoping: Architect and Critic must NOT have slow external web/academic search tools in Research Groups
+	archSpecs := map[string]bool{}
+	for _, s := range ResearchBotToolSpecs(*archBot, grp) {
+		archSpecs[s.Name] = true
+	}
+	if archSpecs["academic_search"] || archSpecs["web_search"] || archSpecs["web_fetch"] {
+		t.Fatalf("expected external search tools stripped from Architect in research group")
+	}
+	if err := assertResearchToolAllowed(criticBot, grp, "academic_search", map[string]any{"query": "cbct"}); err == nil {
+		t.Fatalf("expected Critic to be blocked from calling academic_search in research group")
+	}
+	if maxExternalLiteratureCallsForTurn(*scoutBot, grp) != 6 {
+		t.Fatalf("expected Scout initial external search cap = 6, got %d", maxExternalLiteratureCallsForTurn(*scoutBot, grp))
+	}
+
+	// 2. Ideation relay: max 2 rejections, and revision rounds skip Scout completely!
+	// Rejection #1 (IdeationRound 0 -> 1)
+	dRej1 := nextResearchChainStep(grp, *criticBot, "三个方案全是缝合怪，打回重想。\n[RETHINK_IDEAS]", 4)
+	if dRej1.nextRole != "architect" || !dRej1.incIdeaRound {
+		t.Fatalf("expected 1st ideation rejection to bounce to architect with incIdeaRound, got %+v", dRej1)
+	}
+	grp.PipelineMeta.IdeationRound = 1
+	// Architect revision #1 MUST skip Scout and go straight to Critic!
+	dArchRev1 := nextResearchChainStep(grp, *archBot, "已重新构思三个正交方案", 5)
+	if dArchRev1.nextRole != "critic" {
+		t.Fatalf("expected Architect revision round (IdeationRound=1) to skip Scout and route straight to Critic, got %+v", dArchRev1)
+	}
+	// Rejection #2 (IdeationRound 1 -> 2)
+	dRej2 := nextResearchChainStep(grp, *criticBot, "还是不够犀利，再打回一次。\n[RETHINK_IDEAS]", 6)
+	if dRej2.nextRole != "architect" || !dRej2.incIdeaRound {
+		t.Fatalf("expected 2nd ideation rejection to bounce to architect with incIdeaRound, got %+v", dRej2)
+	}
+	grp.PipelineMeta.IdeationRound = 2
+	// Attempted 3rd rejection MUST be blocked and forced to converge to Chief!
+	dRej3 := nextResearchChainStep(grp, *criticBot, "我还想打回第三次。\n[RETHINK_IDEAS]", 8)
+	if dRej3.nextRole != "chief" || !dRej3.ensurePitch || dRej3.incIdeaRound {
+		t.Fatalf("expected 3rd ideation rejection to be forbidden and auto-advance to Chief pitch, got %+v", dRej3)
+	}
+
+	// 3. Experiment plan relay: max 2 rejections, zero Scout calls, auto-advance after 2!
+	grp.PipelineStage = "experiment_plan"
+	grp.PipelineMeta.PlanReviewRejects = 0
+	grp.PipelineMeta.PlanPostRejectRevisions = 0
+	pRej1 := nextResearchChainStep(grp, *criticBot, "消融设计缺关键基线，打回修改。\n[REVISE_PLAN]", 2)
+	if pRej1.nextRole != "architect" || !pRej1.incPlanReject {
+		t.Fatalf("expected 1st plan rejection to bounce to architect, got %+v", pRej1)
+	}
+	grp.PipelineMeta.PlanReviewRejects = 1
+	pRev1 := nextResearchChainStep(grp, *archBot, "已补齐防审稿基线表", 3)
+	if pRev1.nextRole != "critic" || !pRev1.incPlanRevise {
+		t.Fatalf("expected 1st plan revision to return to critic, got %+v", pRev1)
+	}
+	grp.PipelineMeta.PlanPostRejectRevisions = 1
+	pRej2 := nextResearchChainStep(grp, *criticBot, "探针判据还需量化，第二次打回。\n[REVISE_PLAN]", 4)
+	if pRej2.nextRole != "architect" || !pRej2.incPlanReject {
+		t.Fatalf("expected 2nd plan rejection to bounce to architect, got %+v", pRej2)
+	}
+	grp.PipelineMeta.PlanReviewRejects = 2
+	// Architect completing 2nd revision advances straight to Chief (survey_and_plan) without 3rd review!
+	pRev2 := nextResearchChainStep(grp, *archBot, "已量化探针判据并定稿", 5)
+	if pRev2.nextRole != "chief" || pRev2.nextStage != "result_synthesis" {
+		t.Fatalf("expected 2nd plan revision to converge directly to Chief result_synthesis, got %+v", pRev2)
+	}
+	// Even if Critic runs at PlanReviewRejects == 2, a 3rd rejection is strictly blocked!
+	pRej3 := nextResearchChainStep(grp, *criticBot, "继续打回第三次。\n[REVISE_PLAN]", 6)
+	if pRej3.nextRole != "chief" || pRej3.incPlanReject {
+		t.Fatalf("expected 3rd plan rejection to be blocked and route to Chief, got %+v", pRej3)
+	}
+
+	// 4. Synchronous delegate_work guard: block Scout literature re-calls on rejection rounds & cap Critic rejections at 2
+	grp.PipelineStage = "experiment_plan"
+	grp.PipelineMeta.IdeationRound = 0
+	grp.PipelineMeta.PlanReviewRejects = 0
+	grp.PipelineMeta.PlanPostRejectRevisions = 0
+	_ = eng.Store().SaveGroup(ctx, *grp)
+
+	var scoutTurns, archTurns, criticTurns int
+	eng.testLLM = func(callCtx context.Context, bot Bot, messages []ai.Message, onDelta func(string)) (string, string, string, error) {
+		switch canonicalResearchRole(bot) {
+		case "scout":
+			scoutTurns++
+			return "调研完成", "mock", "mock", nil
+		case "architect":
+			archTurns++
+			return "实验方案已修订完成", "mock", "mock", nil
+		case "critic":
+			criticTurns++
+			return "评审不通过，需要打回修改。\n[REVISE_PLAN]", "mock", "mock", nil
+		default:
+			return "ok", "mock", "mock", nil
+		}
+	}
+
+	parentWork, _ := eng.Coord().CreateWork(ctx, chiefBot.ID, grp.ID, "group_request", "user", "制定实验方案")
+	// Critic rejection #1
+	out1, _, _, err := eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "critic", "goal": "评审方案"})
+	if err != nil || !strings.Contains(out1, "1/2") {
+		t.Fatalf("expected 1/2 rejection counter on 1st Critic reject, got out=%q err=%v", out1, err)
+	}
+	// Chief trying to wake Scout to fill literature gaps after rejection MUST be intercepted without calling Scout LLM!
+	outScout, _, _, err := eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "scout", "goal": "补查文献缺口"})
+	if err != nil || scoutTurns != 0 || !strings.Contains(outScout, "禁止打回补文献循环") {
+		t.Fatalf("expected Scout delegation blocked during rejection round (scoutTurns=%d), got out=%q err=%v", scoutTurns, outScout, err)
+	}
+	// Architect revision #1 -> Critic rejection #2 -> Architect revision #2
+	_, _, _, _ = eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "architect", "goal": "第1次修订方案"})
+	out2, _, _, _ := eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "critic", "goal": "复审方案"})
+	if !strings.Contains(out2, "2/2") {
+		t.Fatalf("expected 2/2 rejection counter on 2nd Critic reject, got out=%q", out2)
+	}
+	outArch2, _, _, _ := eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "architect", "goal": "第2次最终修订"})
+	if !strings.Contains(outArch2, "最终修订") {
+		t.Fatalf("expected final revision convergence notice after 2nd revision, got out=%q", outArch2)
+	}
+	// Attempting a 3rd Critic review or 3rd Architect revision MUST short-circuit without invoking LLM!
+	outCrit3, _, _, _ := eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "critic", "goal": "第3次评审"})
+	if criticTurns != 2 || !strings.Contains(outCrit3, "已达最多打回 2 次上限") {
+		t.Fatalf("expected 3rd Critic delegation short-circuited (criticTurns=%d), got out=%q", criticTurns, outCrit3)
+	}
+	outArch3, _, _, _ := eng.executeTool(ctx, chiefBot, grp, &parentWork, "delegate_work", map[string]any{"to": "architect", "goal": "第3次改稿"})
+	if archTurns != 2 || !strings.Contains(outArch3, "已完成 2 轮打回修订上限") {
+		t.Fatalf("expected 3rd post-reject Architect delegation short-circuited (archTurns=%d), got out=%q", archTurns, outArch3)
+	}
+}
+
+
+
 

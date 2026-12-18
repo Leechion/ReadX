@@ -490,7 +490,11 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		}
 	}
 
-	for step := 0; step < maxAgentLoopSteps; step++ {
+	maxTurnSteps := maxAgentLoopStepsForBot(bot, room)
+	maxExtLitCalls := maxExternalLiteratureCallsForTurn(bot, room)
+	extLitCalls := 0
+
+	for step := 0; step < maxTurnSteps; step++ {
 		if turnCtx.Err() != nil {
 			stoppedContent := finalReply
 			if stoppedContent == "" {
@@ -586,6 +590,13 @@ func (e *Engine) runBotTurn(ctx context.Context, chatKind ChatKind, chatID, part
 		}
 
 		runSingleTool := func(toolName string, args map[string]any) (string, bool, bool, error) {
+			if isExternalLiteratureTool(toolName) && maxExtLitCalls > 0 {
+				if extLitCalls >= maxExtLitCalls {
+					quotaNotice := fmt.Sprintf("【文献检索配额已满（%d/%d）】本轮外部文献检索已达高效上限，严禁继续拉取外部文献补缺口！请立即基于已获取的结果与本地 survey/ 笔记直接完成落盘总结。", extLitCalls, maxExtLitCalls)
+					return quotaNotice, false, false, nil
+				}
+				extLitCalls++
+			}
 			if work != nil {
 				stageKey := ""
 				if room != nil {

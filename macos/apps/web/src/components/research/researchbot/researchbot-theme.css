@@ -9885,3 +9885,479 @@ div:has(> .dsb-solid-select-content),
 .dsb-root[data-ds-dark-theme] .dsb-rev-editor-box {
   border-color: rgba(255, 255, 255, 0.09);
 }
+
+/* ============================================================================
+ * Phase 6 Upgrades:
+ * 1) Dynamic Island / Live Run Bar strict width clamping (never overflow screen)
+ * 2) Spacious Workspace & Code Editor + 1-click Wide Drawer & Full-Screen Modal
+ * 3) Task-based Interactive Bot Squad Selection & Drawer Member Chips
+ * ============================================================================ */
+
+.dsb-root .dsb-center-wrap,
+.dsb-root .dsb-main,
+.dsb-root .bt-head-wrap,
+.dsb-root .dsb-composer-outer {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.dsb-root .dsb-center-wrap,
+.dsb-root .dsb-main {
+  overflow-x: hidden;
+}
+
+.dsb-root .dsb-composer-outer {
+  width: 100%;
+  overflow: hidden;
+}
+
+.dsb-root .dsb-live-run-bar {
+  width: 100%;
+  max-width: min(640px, 100%);
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  margin: 0 auto 6px;
+  padding: 6px 10px 6px 12px;
+  border-radius: 999px;
+}
+
+.dsb-root .dsb-live-run-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.dsb-root .dsb-live-run-text {
+  display: block;
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsb-root .dsb-live-run-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 980px) {
+  .dsb-root .dsb-live-run-hint {
+    display: none;
+  }
+}
+
+.dsb-root .dsb-island-pods {
+  width: min(560px, calc(100% - 24px));
+  max-width: 100%;
+  min-width: 0;
+}
+
+.dsb-root .bt-island-pod-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dsb-root .bt-island-pod-bar {
+  max-width: min(560px, calc(100vw - 320px));
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.dsb-root .bt-island-pod-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsb-root .dsb-inc-contract-strip {
+  max-width: calc(100% - 24px);
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* ---- Spacious Workspace & Code Viewer ---- */
+.dsb-root .bt-drawer-top.is-compact-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 2px 14px;
+}
+
+.dsb-root .dsb-drawer-compact-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--bt-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsb-root .dsb-drawer-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.dsb-root .bt-tabs.is-compact-tabs {
+  margin: 6px 12px 0;
+  justify-content: flex-start;
+  border-bottom: 0.5px solid var(--bt-line);
+  padding-bottom: 6px;
+}
+
+.dsb-root .bt-drawer-body.is-fill-pane {
+  flex: 1 1 0%;
+  min-height: 0;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+
+.dsb-root .dsb-ws-pane.is-fill {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dsb-root .dsb-ws-preview {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dsb-root .dsb-ws-preview-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--bt-card);
+  border: 0.5px solid var(--bt-line-2);
+}
+
+.dsb-root .dsb-ws-edit-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.dsb-root .dsb-ws-line-badge {
+  flex: none;
+  font-family: var(--bt-mono);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bt-hover);
+  color: var(--bt-ink-2);
+}
+
+.dsb-root .dsb-ws-editor-shell {
+  flex: 1 1 0%;
+  min-height: calc(100vh - 205px);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--bt-line-2);
+  background: var(--bt-card);
+}
+
+.dsb-root .dsb-ws-editor-shell.is-expanded {
+  min-height: calc(88vh - 140px);
+}
+
+.dsb-root .dsb-ws-monaco-host {
+  flex: 1 1 0%;
+  width: 100%;
+  min-height: calc(100vh - 210px);
+  height: 100%;
+}
+
+.dsb-root .dsb-ws-editor-shell.is-expanded .dsb-ws-monaco-host {
+  min-height: calc(88vh - 145px);
+}
+
+.dsb-root textarea.bt-input.dsb-ws-editor,
+.dsb-root .dsb-ws-editor {
+  flex: 1 1 0% !important;
+  width: 100%;
+  height: 100% !important;
+  min-height: calc(100vh - 210px) !important;
+  padding: 12px 14px !important;
+  border: 0 !important;
+  border-radius: 10px;
+  background: var(--bt-card);
+  color: var(--bt-ink);
+  font-family: var(--bt-mono);
+  font-size: 13px;
+  line-height: 1.62;
+  tab-size: 2;
+  resize: none;
+  outline: none;
+}
+
+.dsb-root .dsb-ws-wide-pill,
+.dsb-root .dsb-ws-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 0.5px solid var(--bt-line-2);
+  background: var(--bt-card);
+  color: var(--bt-ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.dsb-root .dsb-ws-wide-pill:hover,
+.dsb-root .dsb-ws-expand-btn:hover,
+.dsb-root .dsb-ws-wide-pill.is-on {
+  border-color: var(--bt-accent);
+  color: var(--bt-accent);
+  background: color-mix(in srgb, var(--bt-accent) 8%, var(--bt-card));
+}
+
+/* ---- Full-Screen Centered Code / Workspace Modal ---- */
+.dsb-root .dsb-ws-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.dsb-root .dsb-ws-modal-shell {
+  width: min(1280px, 92vw);
+  height: min(900px, 90vh);
+  border-radius: 18px;
+  border: 1px solid var(--bt-line-2);
+  background: var(--bt-main);
+  color: var(--bt-ink);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dsb-root .dsb-ws-modal-top {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 0.5px solid var(--bt-line);
+  background: var(--bt-card);
+}
+
+.dsb-root .dsb-ws-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13.5px;
+}
+
+.dsb-root .dsb-ws-modal-title span {
+  color: var(--bt-ink-2);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsb-root .dsb-ws-modal-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ---- Interactive Task-Based Bot Selection in GroupInceptionModal & DetailsDrawer ---- */
+.dsb-root .dsb-knoll-team-card-head {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.dsb-root .dsb-knoll-team-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dsb-root .dsb-knoll-team-sub {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.dsb-root .dsb-knoll-squad-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dsb-root .dsb-knoll-preset-chip {
+  border: 1px solid #d1fae5;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.dsb-root .dsb-knoll-preset-chip:hover {
+  border-color: #10b981;
+  color: #059669;
+}
+
+.dsb-root .dsb-knoll-preset-chip.is-active {
+  background: #059669;
+  border-color: #059669;
+  color: #ffffff;
+}
+
+.dsb-root .dsb-knoll-squad-card.is-selectable {
+  position: relative;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.dsb-root .dsb-knoll-squad-card.is-selectable.is-locked {
+  cursor: default;
+}
+
+.dsb-root .dsb-knoll-squad-card.is-selectable.is-selected {
+  border-color: #6ee7b7;
+  background: #ffffff;
+}
+
+.dsb-root .dsb-knoll-squad-card.is-selectable.is-excluded {
+  opacity: 0.46;
+  background: #f1f5f9;
+  border-style: dashed;
+  border-color: #cbd5e1;
+}
+
+.dsb-root .dsb-knoll-squad-card.is-selectable:not(:disabled):hover {
+  border-color: #10b981;
+  opacity: 0.92;
+}
+
+.dsb-root .dsb-knoll-chief-tag {
+  font-style: normal;
+  font-size: 9.5px;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #d1fae5;
+  color: #065f46;
+}
+
+.dsb-root .dsb-knoll-squad-check {
+  margin-left: auto;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: transparent;
+  background: #ffffff;
+}
+
+.dsb-root .dsb-knoll-squad-check.is-on {
+  border-color: #059669;
+  background: #059669;
+  color: #ffffff;
+}
+
+.dsb-root .dsb-drawer-member-editor {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 0.5px solid var(--bt-line-2);
+  background: var(--bt-card);
+}
+
+.dsb-root .dsb-drawer-member-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsb-root .dsb-drawer-member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--bt-line-2);
+  background: var(--bt-main);
+  color: var(--bt-ink-2);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0.65;
+  transition: all 0.14s ease;
+}
+
+.dsb-root .dsb-drawer-member-chip.is-on {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--bt-accent, #059669) 48%, var(--bt-line-2));
+  background: color-mix(in srgb, var(--bt-accent, #059669) 10%, var(--bt-card));
+  color: var(--bt-ink);
+  font-weight: 500;
+}
+
+.dsb-root .dsb-drawer-member-chip em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--bt-accent);
+}

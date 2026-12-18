@@ -187,7 +187,7 @@ func pipelineStageGoal(stage string, g *Group) string {
 	case "experiment_exec":
 		return "由 @Engineer 根据 plan/experiment_plan.md 先列出可视化实验计划（update_experiment_plan），在隔离分支按步骤逐项实现并完成自检，再交给 @Runner 跑真实指标并请 @Critic 复核。"
 	case "result_synthesis":
-		return "由 Chief 汇总真实实验账本并生成对比三线表，确认结果扎实后交给 @Writer 动笔。"
+		return "由 Chief 汇总真实实验结果（results/experiment_results.md）并整理对比三线表，确认结果扎实后交给 @Writer 动笔或向用户交付。"
 	case "manuscript_draft":
 		return "由 @Writer 基于真实引用和实验数据写完 manuscript/manuscript.md 并做防幻觉核验，再和 @Critic 磨到满意，最后由 @Chief 收官总结。"
 	default:

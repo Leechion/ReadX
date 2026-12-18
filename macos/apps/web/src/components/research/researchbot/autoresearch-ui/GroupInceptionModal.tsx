@@ -15,6 +15,7 @@ import type {
   DSPathMode,
   DSRosterSnapshot,
   DocumentSummary,
+  ResearchBot,
 } from '@cbct/shared';
 import { api, type ResearchIdea } from '../../../../api/client';
 import { BotMark } from '../CharacterMark';
@@ -284,33 +285,6 @@ function SolidSelect({
         </SelectList>
       </SelectContent>
     </Select>
-  );
-}
-
-function SolidSwitch({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  label: string;
-}) {
-  const id = useId();
-  return (
-    <label htmlFor={id} className="dsb-solid-switch-wrap">
-      <button
-        id={id}
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        className={`dsb-solid-switch ${checked ? 'is-on' : ''}`}
-        onClick={() => onChange(!checked)}
-      >
-        <span className="dsb-solid-switch-thumb" />
-      </button>
-      <span className="dsb-solid-switch-label">{label}</span>
-    </label>
   );
 }
 
@@ -693,7 +667,17 @@ export function GroupInceptionModal({
   const [seedIdeaContext, setSeedIdeaContext] = useState<string>('');
   const [goalStage, setGoalStage] = useState<'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft'>('manuscript_draft');
   const [autoPilot, setAutoPilot] = useState<'full_auto' | 'milestone_gate'>('full_auto');
-  const [ensureResearchTeam, setEnsureResearchTeam] = useState(true);
+  const [squadCustomized, setSquadCustomized] = useState(false);
+  const [researchRoleKeys, setResearchRoleKeys] = useState<string[]>([
+    'chief',
+    'scout',
+    'architect',
+    'engineer',
+    'runner',
+    'critic',
+    'writer',
+  ]);
+  const [extraResearchBotIds, setExtraResearchBotIds] = useState<string[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     snapshot.bots.map((b) => b.id),
   );
@@ -1116,6 +1100,96 @@ export function GroupInceptionModal({
     }
   };
 
+  const recommendedSquadKeysForTask = useCallback(
+    (
+      gs: 'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft',
+      pm: DSPathMode,
+    ): string[] => {
+      switch (gs) {
+        case 'ideation':
+        case 'survey_and_plan':
+          return ['chief', 'scout', 'architect', 'critic'];
+        case 'experiment_only':
+          return pm === 'none'
+            ? ['chief', 'scout', 'architect', 'engineer', 'critic']
+            : ['chief', 'scout', 'architect', 'engineer', 'runner', 'critic'];
+        case 'manuscript_draft':
+        default:
+          return pm === 'none'
+            ? ['chief', 'scout', 'architect', 'critic', 'writer']
+            : ['chief', 'scout', 'architect', 'engineer', 'runner', 'critic', 'writer'];
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!squadCustomized) {
+      setResearchRoleKeys(recommendedSquadKeysForTask(goalStage, pathMode));
+    }
+  }, [goalStage, pathMode, squadCustomized, recommendedSquadKeysForTask]);
+
+  const canonicalBotByRoleKey = useMemo(() => {
+    const out: Record<string, ResearchBot | undefined> = {};
+    for (const item of RESEARCH_SQUAD_ROLES) {
+      out[item.key] = snapshot.bots.find(
+        (b) =>
+          b.name.trim().toLowerCase() === item.key ||
+          b.id.trim().toLowerCase() === item.key ||
+          (item.key === 'scout' && b.id.trim().toLowerCase() === 'scholar'),
+      );
+    }
+    return out;
+  }, [snapshot.bots]);
+
+  const customExtraBots = useMemo(() => {
+    const canonicalIds = new Set(
+      Object.values(canonicalBotByRoleKey)
+        .filter((b): b is ResearchBot => Boolean(b))
+        .map((b) => b.id),
+    );
+    const canonicalNames = new Set(RESEARCH_SQUAD_ROLES.map((r) => r.key));
+    return snapshot.bots.filter(
+      (b) => !canonicalIds.has(b.id) && !canonicalNames.has(b.id.trim().toLowerCase()) && !canonicalNames.has(b.name.trim().toLowerCase()),
+    );
+  }, [snapshot.bots, canonicalBotByRoleKey]);
+
+  const toggleResearchRole = (roleKey: string) => {
+    if (roleKey === 'chief') return; // Chief stays as group coordinator
+    setSquadCustomized(true);
+    setResearchRoleKeys((prev) =>
+      prev.includes(roleKey) ? prev.filter((k) => k !== roleKey) : [...prev, roleKey],
+    );
+  };
+
+  const toggleExtraResearchBot = (botId: string) => {
+    setSquadCustomized(true);
+    setExtraResearchBotIds((prev) =>
+      prev.includes(botId) ? prev.filter((x) => x !== botId) : [...prev, botId],
+    );
+  };
+
+  const applySquadPreset = (keys: string[] | 'auto') => {
+    if (keys === 'auto') {
+      setSquadCustomized(false);
+      setResearchRoleKeys(recommendedSquadKeysForTask(goalStage, pathMode));
+      return;
+    }
+    setSquadCustomized(true);
+    setResearchRoleKeys(keys.includes('chief') ? keys : ['chief', ...keys]);
+  };
+
+  const resolvedResearchMembers = useMemo(() => {
+    const orderedKeys = RESEARCH_SQUAD_ROLES.map((r) => r.key).filter(
+      (k) => k === 'chief' || researchRoleKeys.includes(k),
+    );
+    const ids = orderedKeys.map((k) => canonicalBotByRoleKey[k]?.id ?? k);
+    for (const extraId of extraResearchBotIds) {
+      if (!ids.includes(extraId)) ids.push(extraId);
+    }
+    return ids;
+  }, [researchRoleKeys, extraResearchBotIds, canonicalBotByRoleKey]);
+
   const handleCreate = async () => {
     if (busy) return;
     if (groupKind === 'research' && !topicGoal.trim()) {
@@ -1146,12 +1220,20 @@ export function GroupInceptionModal({
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const chiefActualId = canonicalBotByRoleKey.chief?.id ?? 'chief';
+      const finalMembers = groupKind === 'research' ? resolvedResearchMembers : selectedIds;
+
       const res = await api.researchbotCreateGroup({
         name: name.trim(),
         notice: notice.trim(),
         mode: groupKind === 'research' ? 'admin' : mode,
-        adminBotId: groupKind === 'research' ? 'chief' : selectedIds.includes(adminBotId) ? adminBotId : selectedIds[0],
-        members: selectedIds,
+        adminBotId:
+          groupKind === 'research'
+            ? chiefActualId
+            : selectedIds.includes(adminBotId)
+              ? adminBotId
+              : selectedIds[0],
+        members: finalMembers,
         ...(groupKind === 'research'
           ? {
               topicGoal: topicGoal.trim(),
@@ -1172,7 +1254,7 @@ export function GroupInceptionModal({
               evalCmd: evalCmd.trim() || pf?.inferredEvalCmd || '',
               goalStage,
               autoPilot,
-              ensureResearchTeam,
+              ensureResearchTeam: true,
               autoStart,
             }
           : {}),
@@ -1726,34 +1808,124 @@ export function GroupInceptionModal({
                       </div>
                     )}
 
-                    <div className={`dsb-knoll-team-card ${ensureResearchTeam ? 'is-on' : ''}`}>
+                    <div className="dsb-knoll-team-card is-on">
                       <div className="dsb-knoll-team-card-head">
-                        <span className="dsb-knoll-team-card-title">自动编组完整 7-Bot 科研团队</span>
-                        <SolidSwitch
-                          checked={ensureResearchTeam}
-                          onChange={setEnsureResearchTeam}
-                          label=""
-                        />
+                        <div className="dsb-knoll-team-head-copy">
+                          <span className="dsb-knoll-team-card-title">
+                            按任务选 Bot 入群（已选 {resolvedResearchMembers.length} 位）
+                          </span>
+                          <span className="dsb-knoll-team-sub">
+                            点击自由增减成员；未进群的 Bot 总管无权委派
+                          </span>
+                        </div>
+                        <div className="dsb-knoll-squad-presets">
+                          <button
+                            type="button"
+                            className={`dsb-knoll-preset-chip ${!squadCustomized ? 'is-active' : ''}`}
+                            onClick={() => applySquadPreset('auto')}
+                            title="随目标终点自动匹配最精简参群阵容"
+                          >
+                            按目标推荐
+                          </button>
+                          <button
+                            type="button"
+                            className={`dsb-knoll-preset-chip ${squadCustomized && researchRoleKeys.length === 4 && researchRoleKeys.includes('architect') ? 'is-active' : ''}`}
+                            onClick={() => applySquadPreset(['chief', 'scout', 'architect', 'critic'])}
+                          >
+                            构思方案 (4)
+                          </button>
+                          <button
+                            type="button"
+                            className={`dsb-knoll-preset-chip ${squadCustomized && researchRoleKeys.length === 5 && researchRoleKeys.includes('engineer') && !researchRoleKeys.includes('writer') ? 'is-active' : ''}`}
+                            onClick={() => applySquadPreset(['chief', 'architect', 'engineer', 'runner', 'critic'])}
+                          >
+                            代码实测 (5)
+                          </button>
+                          <button
+                            type="button"
+                            className={`dsb-knoll-preset-chip ${squadCustomized && researchRoleKeys.length === 4 && researchRoleKeys.includes('writer') ? 'is-active' : ''}`}
+                            onClick={() => applySquadPreset(['chief', 'scout', 'writer', 'critic'])}
+                          >
+                            论文执笔 (4)
+                          </button>
+                          <button
+                            type="button"
+                            className={`dsb-knoll-preset-chip ${squadCustomized && researchRoleKeys.length === 7 ? 'is-active' : ''}`}
+                            onClick={() =>
+                              applySquadPreset([
+                                'chief',
+                                'scout',
+                                'architect',
+                                'engineer',
+                                'runner',
+                                'critic',
+                                'writer',
+                              ])
+                            }
+                          >
+                            全员 (7)
+                          </button>
+                        </div>
                       </div>
                       <div className="dsb-knoll-squad-grid">
                         {RESEARCH_SQUAD_ROLES.map((item) => {
-                          const matchedBot = snapshot.bots.find(
-                            (b) =>
-                              b.name.trim().toLowerCase() === item.key ||
-                              b.id.trim().toLowerCase().includes(item.key),
-                          );
+                          const matchedBot = canonicalBotByRoleKey[item.key];
+                          const isChief = item.key === 'chief';
+                          const checked = isChief || researchRoleKeys.includes(item.key);
                           return (
-                            <div key={item.key} className="dsb-knoll-squad-card">
+                            <button
+                              key={item.key}
+                              type="button"
+                              aria-pressed={checked}
+                              disabled={isChief}
+                              onClick={() => toggleResearchRole(item.key)}
+                              className={`dsb-knoll-squad-card is-selectable ${checked ? 'is-selected' : 'is-excluded'} ${isChief ? 'is-locked' : ''}`}
+                              title={
+                                isChief
+                                  ? 'Chief 作为课题总管固定入群（仅可调度已勾选进群的成员）'
+                                  : checked
+                                    ? `已选 ${item.name} 入群（点击移出本群）`
+                                    : `${item.name} 未进群，总管无权委派（点击加入本群）`
+                              }
+                            >
                               {matchedBot ? (
                                 <BotMark bot={matchedBot} size={22} badge={false} />
                               ) : (
                                 <span className="dsb-knoll-squad-dot" aria-hidden="true" />
                               )}
                               <div className="dsb-knoll-squad-meta">
-                                <span className="dsb-knoll-squad-name">{item.name}</span>
+                                <span className="dsb-knoll-squad-name">
+                                  {item.name}
+                                  {isChief && <em className="dsb-knoll-chief-tag">总管</em>}
+                                </span>
                                 <span className="dsb-knoll-squad-role">{item.role}</span>
                               </div>
-                            </div>
+                              <span className={`dsb-knoll-squad-check ${checked ? 'is-on' : ''}`} aria-hidden="true">
+                                {checked ? <Icon name="check" size={10} strokeWidth={2.8} /> : null}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {customExtraBots.map((bot) => {
+                          const checked = extraResearchBotIds.includes(bot.id);
+                          return (
+                            <button
+                              key={bot.id}
+                              type="button"
+                              aria-pressed={checked}
+                              onClick={() => toggleExtraResearchBot(bot.id)}
+                              className={`dsb-knoll-squad-card is-selectable ${checked ? 'is-selected' : 'is-excluded'}`}
+                              title={checked ? `已选 ${bot.name} 入群` : `${bot.name} 未进群，总管无权委派`}
+                            >
+                              <BotMark bot={bot} size={22} badge={false} />
+                              <div className="dsb-knoll-squad-meta">
+                                <span className="dsb-knoll-squad-name">{bot.name}</span>
+                                <span className="dsb-knoll-squad-role">{bot.role || '自定义成员'}</span>
+                              </div>
+                              <span className={`dsb-knoll-squad-check ${checked ? 'is-on' : ''}`} aria-hidden="true">
+                                {checked ? <Icon name="check" size={10} strokeWidth={2.8} /> : null}
+                              </span>
+                            </button>
                           );
                         })}
                       </div>
@@ -2142,7 +2314,7 @@ export function GroupInceptionModal({
                   <div className="dsb-knoll-step-pane">
                     <div className="dsb-knoll-summary-grid">
                       <div className="dsb-knoll-summary-card" onClick={() => activateStep('topic')}>
-                        <span>01 · 课题目标</span>
+                        <span>01 · 课题与参群 ({resolvedResearchMembers.length} Bot)</span>
                         <strong>{topicGoal.trim() || '未填写课题目标'}</strong>
                       </div>
                       <div className="dsb-knoll-summary-card" onClick={() => activateStep('refs')}>

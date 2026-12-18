@@ -104,26 +104,48 @@ export function WorkbenchPanel({
   const [openFileDirty, setOpenFileDirty] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
 
+  const prevOwnerIdRef = useRef(ownerId);
+  const filesReqSeqRef = useRef(0);
+
   const loadFiles = useCallback(
     async (dir: string) => {
       if (!ownerId) return;
+      const seq = ++filesReqSeqRef.current;
       setFilesLoading(true);
       setFilesError('');
       try {
         const res = await api.researchbotListFiles(ownerId, dir);
+        if (seq !== filesReqSeqRef.current) return;
         setFilesRoot(res.root || '');
         setCurrentDir(res.path || '.');
         setEntries(res.files || []);
       } catch (err) {
+        if (seq !== filesReqSeqRef.current) return;
         setFilesError(err instanceof Error ? err.message : '读取目录失败');
       } finally {
-        setFilesLoading(false);
+        if (seq === filesReqSeqRef.current) {
+          setFilesLoading(false);
+        }
       }
     },
     [ownerId],
   );
 
   useEffect(() => {
+    if (prevOwnerIdRef.current !== ownerId) {
+      prevOwnerIdRef.current = ownerId;
+      filesReqSeqRef.current += 1;
+      setOpenFilePath('');
+      setOpenFileContent('');
+      setOpenFileDirty(false);
+      setFilesError('');
+      setEntries([]);
+      setFilesRoot('');
+      if (currentDir !== '.') {
+        setCurrentDir('.');
+        return;
+      }
+    }
     if (activeTab === 'files' && ownerId) {
       void loadFiles(currentDir || '.');
     }

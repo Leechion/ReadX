@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type * as Monaco from 'monaco-editor';
 import {
   isDSResearchGroup,
   type ResearchBot,
@@ -23,11 +24,156 @@ import { getCuratedBatchModelGroups, getEffectiveProviderModels, hasUserCuratedM
 import type { SettingsPageId } from './ResearchBotSidebar';
 import { LabEffortSlider, LabElasticResizer, LabTactileButton } from './leibox/LabLeiBoxKit';
 import { LabCodeTab } from '../autoresearch/LabCodeTab';
-import { ExperimentLedgerPanel } from './autoresearch-ui/ExperimentLedgerPanel';
 import { ManuscriptReaderTab } from './autoresearch-ui/ManuscriptReaderTab';
 import { defaultEffortForLevels, modelRefEfforts, pickEffortForLevels } from './modelEfforts';
 
-export type DrawerTabId = 'details' | 'workspace' | 'ledger' | 'code' | 'manuscript';
+export type DrawerTabId = 'details' | 'workspace' | 'code' | 'manuscript';
+
+function detectEditorLanguage(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.tex') || lower.endsWith('.bib')) return 'latex';
+  if (lower.endsWith('.md')) return 'markdown';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx')) return 'javascript';
+  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'shell';
+  if (lower.endsWith('.css')) return 'css';
+  if (lower.endsWith('.html')) return 'html';
+  return 'plaintext';
+}
+
+function currentMonacoTheme(): 'vs-dark' | 'vs' {
+  if (typeof document === 'undefined') return 'vs';
+  return document.documentElement.dataset.theme === 'dark' ||
+    document.documentElement.classList.contains('dark')
+    ? 'vs-dark'
+    : 'vs';
+}
+
+function WorkspaceCodeEditor({
+  filePath,
+  value,
+  expanded,
+  onChange,
+  onSave,
+}: {
+  filePath: string;
+  value: string;
+  expanded?: boolean;
+  onChange: (next: string) => void;
+  onSave?: () => void;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const modelRef = useRef<Monaco.editor.ITextModel | null>(null);
+  const monacoRef = useRef<typeof Monaco | null>(null);
+  const onChangeRef = useRef(onChange);
+  const onSaveRef = useRef(onSave);
+  onChangeRef.current = onChange;
+  onSaveRef.current = onSave;
+  const [ready, setReady] = useState(false);
+
+  const language = detectEditorLanguage(filePath);
+
+  useEffect(() => {
+    let cancelled = false;
+    let themeObs: MutationObserver | null = null;
+    setReady(false);
+
+    const mount = async () => {
+      try {
+        if (!hostRef.current) return;
+        const monaco = await import('monaco-editor');
+        if (cancelled || !hostRef.current) return;
+        monacoRef.current = monaco;
+
+        editorRef.current?.dispose();
+        modelRef.current?.dispose();
+
+        const model = monaco.editor.createModel(value, language);
+        modelRef.current = model;
+        const ed = monaco.editor.create(hostRef.current, {
+          model,
+          theme: currentMonacoTheme(),
+          automaticLayout: true,
+          minimap: { enabled: Boolean(expanded) },
+          fontSize: expanded ? 13.5 : 13,
+          lineHeight: 21,
+          lineNumbers: 'on',
+          wordWrap: 'on',
+          scrollBeyondLastLine: false,
+          tabSize: 2,
+          padding: { top: 10, bottom: 14 },
+        });
+        editorRef.current = ed;
+
+        ed.onDidChangeModelContent(() => {
+          const cur = model.getValue();
+          onChangeRef.current(cur);
+        });
+        ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+          onSaveRef.current?.();
+        });
+
+        themeObs = new MutationObserver(() => {
+          monacoRef.current?.editor.setTheme(currentMonacoTheme());
+        });
+        themeObs.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-theme', 'class'],
+        });
+        setReady(true);
+      } catch {
+        setReady(false);
+      }
+    };
+
+    void mount();
+    return () => {
+      cancelled = true;
+      themeObs?.disconnect();
+      editorRef.current?.dispose();
+      editorRef.current = null;
+      modelRef.current?.dispose();
+      modelRef.current = null;
+    };
+    // Re-mount only when switching file path or modal state
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filePath, language, expanded]);
+
+  useEffect(() => {
+    const model = modelRef.current;
+    if (model && model.getValue() !== value) {
+      model.setValue(value);
+    }
+  }, [value]);
+
+  return (
+    <div className={`dsb-ws-editor-shell ${expanded ? 'is-expanded' : ''}`}>
+      <div
+        ref={hostRef}
+        className="dsb-ws-monaco-host"
+        style={{ display: ready ? 'block' : 'none' }}
+      />
+      {!ready && (
+        <textarea
+          className="bt-input dsb-ws-editor"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+              e.preventDefault();
+              onSave?.();
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
 
 export function DetailsDrawer({
   snapshot,
@@ -37,7 +183,7 @@ export function DetailsDrawer({
   usageSummary,
   activeTab,
   onChangeTab,
-  width = 420,
+  width = 480,
   onResizeWidth,
   manuscriptInitialFile = '',
   workspaceInitialFile = null,
@@ -79,6 +225,8 @@ export function DetailsDrawer({
     setInternalTab(next);
     onChangeTab?.(next);
   };
+  const isContentTab = tab === 'workspace' || tab === 'code' || tab === 'manuscript';
+
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState('');
   const [editingRole, setEditingRole] = useState(false);
@@ -94,6 +242,7 @@ export function DetailsDrawer({
   const [workRoot, setWorkRoot] = useState('');
   const [curRelPath, setCurRelPath] = useState('');
   const [editingFile, setEditingFile] = useState<{ path: string; content: string; savedContent: string } | null>(null);
+  const [wsExpandedModal, setWsExpandedModal] = useState(false);
   const [wsCreateKind, setWsCreateKind] = useState<'file' | 'dir' | null>(null);
   const [wsCreateName, setWsCreateName] = useState('');
   const [wsRenameFrom, setWsRenameFrom] = useState('');
@@ -103,17 +252,28 @@ export function DetailsDrawer({
   const [schedTitle, setSchedTitle] = useState('');
   const [schedPrompt, setSchedPrompt] = useState('');
   const [draftRepoPath, setDraftRepoPath] = useState('');
-  const [draftFrozenPaths, setDraftFrozenPaths] = useState('');
-  const [draftTrainCmd, setDraftTrainCmd] = useState('');
-  const [draftEvalCmd, setDraftEvalCmd] = useState('');
   const [draftGoalStage, setDraftGoalStage] = useState('full');
   const [savingResearchCfg, setSavingResearchCfg] = useState(false);
   const [researchCfgMsg, setResearchCfgMsg] = useState('');
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
+  const [editingGroupMembers, setEditingGroupMembers] = useState(false);
+  const [savingMembers, setSavingMembers] = useState(false);
 
   const ownerId = activeGroup?.id ?? activeBot?.id ?? 'chief';
   const ownerScope = activeGroup ? 'group' : 'bot';
+
+  useEffect(() => {
+    if (!wsExpandedModal) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        setWsExpandedModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [wsExpandedModal]);
 
   const loadWorkspaceFiles = async (targetPath = curRelPath) => {
     try {
@@ -124,6 +284,14 @@ export function DetailsDrawer({
     } catch (err) {
       setWsStatus(err instanceof Error ? err.message : '加载工作区失败');
     }
+  };
+
+  const saveActiveWorkspaceFile = async () => {
+    if (!editingFile || editingFile.content === editingFile.savedContent) return;
+    await api.researchbotWriteFile(ownerId, editingFile.path, editingFile.content);
+    setEditingFile((prev) => (prev ? { ...prev, savedContent: prev.content } : null));
+    setWsStatus('✓ 已保存');
+    await loadWorkspaceFiles(curRelPath);
   };
 
   const pickAndSaveWorkDir = async () => {
@@ -144,16 +312,13 @@ export function DetailsDrawer({
   };
 
   useEffect(() => {
-    if (!isResearchGroup && (tab === 'code' || tab === 'ledger' || tab === 'manuscript')) {
+    if (!isResearchGroup && (tab === 'code' || tab === 'manuscript')) {
       setTab('details');
     }
   }, [isResearchGroup, tab]);
 
   useEffect(() => {
     setDraftRepoPath(activeGroup?.repoPath ?? '');
-    setDraftFrozenPaths((activeGroup?.frozenPaths ?? []).join(', '));
-    setDraftTrainCmd(activeGroup?.trainCmd ?? '');
-    setDraftEvalCmd(activeGroup?.evalCmd ?? '');
     const rawGoal = (activeGroup?.goalStage || 'manuscript_draft').toLowerCase();
     const normGoal =
       rawGoal === 'ideation' || rawGoal === 'idea'
@@ -165,19 +330,21 @@ export function DetailsDrawer({
             : 'manuscript_draft';
     setDraftGoalStage(normGoal);
     setResearchCfgMsg('');
-  }, [activeGroup?.id, activeGroup?.repoPath, activeGroup?.trainCmd, activeGroup?.evalCmd, activeGroup?.goalStage, activeGroup?.frozenPaths]);
+  }, [activeGroup?.id, activeGroup?.repoPath, activeGroup?.goalStage]);
 
   useEffect(() => {
     setRenaming(false);
     setEditingRole(false);
     setEditingInst(false);
     setEditingFile(null);
+    setWsExpandedModal(false);
     setCurRelPath('');
     setWsCreateKind(null);
     setWsRenameFrom('');
     setWsStatus('');
     setConfirmDeleteGroup(false);
     setDeletingGroup(false);
+    setEditingGroupMembers(false);
     let alive = true;
     void api
       .researchbotMemories(ownerScope, ownerId)
@@ -297,13 +464,26 @@ export function DetailsDrawer({
 
   const formatTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
 
+  const maxDrawerWidth = () =>
+    typeof window !== 'undefined' ? Math.max(680, Math.min(1080, window.innerWidth - 240)) : 960;
+
+  const isWideDrawer = width >= 760;
+  const toggleWideDrawer = () => {
+    if (!onResizeWidth) return;
+    if (isWideDrawer) {
+      onResizeWidth(520);
+    } else {
+      onResizeWidth(Math.min(maxDrawerWidth(), 880));
+    }
+  };
+
   const startDrawerResize = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !onResizeWidth) return;
     e.preventDefault();
     const startX = e.clientX;
     const startW = width;
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(320, Math.min(680, startW + (startX - ev.clientX)));
+      const next = Math.max(340, Math.min(maxDrawerWidth(), startW + (startX - ev.clientX)));
       onResizeWidth(next);
     };
     const onUp = () => {
@@ -314,143 +494,216 @@ export function DetailsDrawer({
     window.addEventListener('pointerup', onUp);
   };
 
+  const renderWorkspaceFileEditor = (inModal: boolean) => {
+    if (!editingFile) return null;
+    const lineCount = editingFile.content ? editingFile.content.split('\n').length : 1;
+    const dirty = editingFile.content !== editingFile.savedContent;
+    return (
+      <div className={`dsb-ws-preview ${inModal ? 'is-modal' : ''}`}>
+        <div className="dsb-ws-preview-head">
+          <div className="dsb-ws-edit-meta">
+            <span className="dsb-ws-edit-name" title={editingFile.path}>
+              {editingFile.path}
+              {dirty ? ' *' : ''}
+            </span>
+            <span className="dsb-ws-line-badge">{lineCount} 行</span>
+          </div>
+          <div className="dsb-ws-root-actions">
+            <LabTactileButton
+              variant="primary"
+              size="sm"
+              disabled={!dirty}
+              onClick={() => void saveActiveWorkspaceFile()}
+            >
+              保存
+            </LabTactileButton>
+            <button
+              type="button"
+              className="dsb-ws-expand-btn"
+              onClick={() => setWsExpandedModal((v) => !v)}
+              title={inModal ? '退出大窗编辑 (Esc)' : '在居中大窗口中查看与编辑代码'}
+            >
+              {inModal ? '↙ 收起大窗' : '⤢ 大窗编辑'}
+            </button>
+            <button
+              type="button"
+              className="bt-more"
+              onClick={() => {
+                setWsExpandedModal(false);
+                setEditingFile(null);
+              }}
+            >
+              返回列表
+            </button>
+          </div>
+        </div>
+        <WorkspaceCodeEditor
+          filePath={editingFile.path}
+          value={editingFile.content}
+          expanded={inModal}
+          onChange={(next) => setEditingFile((prev) => (prev ? { ...prev, content: next } : null))}
+          onSave={() => void saveActiveWorkspaceFile()}
+        />
+      </div>
+    );
+  };
+
   return (
-    <aside className="dsb-details" style={isResearchGroup ? { width: `${width}px` } : undefined}>
+    <aside className="dsb-details" style={{ width: `${width}px` }}>
       {onResizeWidth && (
         <div className="dsb-details-resizer">
           <LabElasticResizer
             onPointerDown={startDrawerResize}
-            onDoubleClick={() => onResizeWidth(420)}
-            title="拖拽调整右侧抽屉宽度（最高 680px），双击重置"
+            onDoubleClick={() => onResizeWidth(isContentTab ? 660 : 480)}
+            title="拖拽自由调整右侧面板宽度，双击恢复推荐宽度"
           />
         </div>
       )}
       {/* Top Action Strip */}
-      <div className="bt-drawer-top">
-        {activeGroup && onDeleteGroup && (
+      <div className={`bt-drawer-top ${isContentTab ? 'is-compact-top' : ''}`}>
+        {isContentTab && (
+          <span className="dsb-drawer-compact-title" title={activeGroup?.name ?? activeBot?.name}>
+            {activeGroup?.name ?? activeBot?.name}
+          </span>
+        )}
+        <div className="dsb-drawer-top-actions">
+          {isContentTab && onResizeWidth && (
+            <button
+              type="button"
+              className={`dsb-ws-wide-pill ${isWideDrawer ? 'is-on' : ''}`}
+              onClick={toggleWideDrawer}
+              title={isWideDrawer ? '恢复标准抽屉宽度' : '一键拉宽右侧代码/文档面板'}
+            >
+              {isWideDrawer ? '⇄ 标准宽' : '⇄ 宽屏'}
+            </button>
+          )}
+          {activeGroup && onDeleteGroup && (
+            <button
+              type="button"
+              className={`bt-round dsb-drawer-del-icon ${confirmDeleteGroup ? 'is-active' : ''}`}
+              onClick={() => setConfirmDeleteGroup((v) => !v)}
+              title="删除当前课题群"
+              aria-label="删除课题群"
+            >
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45">
+                <path d="M2.8 4.2h10.4M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3M4.3 4.2l.6 8.6c.04.6.54 1 1.14 1h3.92c.6 0 1.1-.4 1.14-1l.6-8.6" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M6.7 7v4.2M9.3 7v4.2" strokeLinecap="round" />
+              </svg>
+            </button>
+          )}
           <button
             type="button"
-            className={`bt-round dsb-drawer-del-icon ${confirmDeleteGroup ? 'is-active' : ''}`}
-            onClick={() => setConfirmDeleteGroup((v) => !v)}
-            title="删除当前课题群"
-            aria-label="删除课题群"
+            className="bt-round"
+            onClick={() =>
+              onOpenSettings(activeGroup ? 'groups' : 'bots', activeGroup?.id ?? activeBot?.id)
+            }
+            title="打开详细设置"
+            aria-label="设置"
           >
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45">
-              <path d="M2.8 4.2h10.4M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3M4.3 4.2l.6 8.6c.04.6.54 1 1.14 1h3.92c.6 0 1.1-.4 1.14-1l.6-8.6" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M6.7 7v4.2M9.3 7v4.2" strokeLinecap="round" />
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+              <circle cx="8" cy="8" r="2.3" />
+              <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" strokeLinecap="round" />
             </svg>
           </button>
-        )}
-        <button
-          type="button"
-          className="bt-round"
-          onClick={() =>
-            onOpenSettings(activeGroup ? 'groups' : 'bots', activeGroup?.id ?? activeBot?.id)
-          }
-          title="打开详细设置"
-          aria-label="设置"
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
-            <circle cx="8" cy="8" r="2.3" />
-            <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" strokeLinecap="round" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          className="bt-round"
-          onClick={onClose}
-          title="关闭详情"
-          aria-label="关闭"
-        >
-          ×
-        </button>
-      </div>
-
-      {/* Centered Identity Header */}
-      <div className="bt-drawer-id">
-        {activeGroup ? (
-          <div className="bt-pile">
-            {activeGroup.members
-              .map((mid) => botsById[mid])
-              .filter((b): b is ResearchBot => Boolean(b))
-              .slice(0, 4)
-              .map((m) => (
-                <span key={m.id} className="bt-pile-face">
-                  <BotMark bot={m} size={42} badge={false} />
-                </span>
-              ))}
-          </div>
-        ) : activeBot ? (
-          <BotMark bot={activeBot} size={64} main={activeBot.isMain} badge={false} pokeable />
-        ) : null}
-
-        {renaming ? (
-          <input
-            className="bt-drawer-name-input"
-            autoFocus
-            value={draftName}
-            onChange={(e) => setDraftName(e.target.value)}
-            onBlur={() => void commitRename()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void commitRename();
-              if (e.key === 'Escape') setRenaming(false);
-            }}
-          />
-        ) : (
           <button
             type="button"
-            className="bt-drawer-name"
-            onClick={() => {
-              setDraftName(activeGroup?.name ?? activeBot?.name ?? '');
-              setRenaming(true);
-            }}
-            title="点击重命名"
+            className="bt-round"
+            onClick={onClose}
+            title="关闭详情"
+            aria-label="关闭"
           >
-            {activeGroup?.name ?? activeBot?.name}
+            ×
           </button>
-        )}
+        </div>
+      </div>
 
-        {activeBot ? (
-          editingRole ? (
+      {/* Centered Identity Header (collapsed on code/workspace/manuscript tabs to maximize editor height) */}
+      {!isContentTab && (
+        <div className="bt-drawer-id">
+          {activeGroup ? (
+            <div className="bt-pile">
+              {activeGroup.members
+                .map((mid) => botsById[mid])
+                .filter((b): b is ResearchBot => Boolean(b))
+                .slice(0, 4)
+                .map((m) => (
+                  <span key={m.id} className="bt-pile-face">
+                    <BotMark bot={m} size={42} badge={false} />
+                  </span>
+                ))}
+            </div>
+          ) : activeBot ? (
+            <BotMark bot={activeBot} size={64} main={activeBot.isMain} badge={false} pokeable />
+          ) : null}
+
+          {renaming ? (
             <input
-              className="bt-drawer-role-input"
+              className="bt-drawer-name-input"
               autoFocus
-              value={draftRole}
-              onChange={(e) => setDraftRole(e.target.value)}
-              onBlur={async () => {
-                setEditingRole(false);
-                if (draftRole.trim() !== activeBot.role) {
-                  await api.researchbotUpdateBot(activeBot.id, { role: draftRole.trim() });
-                  onRefresh();
-                }
-              }}
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+              onBlur={() => void commitRename()}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-                if (e.key === 'Escape') setEditingRole(false);
+                if (e.key === 'Enter') void commitRename();
+                if (e.key === 'Escape') setRenaming(false);
               }}
             />
           ) : (
             <button
               type="button"
-              className="bt-drawer-role dsb-role-btn"
+              className="bt-drawer-name"
               onClick={() => {
-                setDraftRole(activeBot.role || '');
-                setEditingRole(true);
+                setDraftName(activeGroup?.name ?? activeBot?.name ?? '');
+                setRenaming(true);
               }}
+              title="点击重命名"
             >
-              {activeBot.role || '添加职责标签'}
+              {activeGroup?.name ?? activeBot?.name}
             </button>
-          )
-        ) : activeGroup ? (
-          <span className="bt-drawer-role">{(activeGroup.members ?? []).length} 位成员</span>
-        ) : null}
-      </div>
+          )}
+
+          {activeBot ? (
+            editingRole ? (
+              <input
+                className="bt-drawer-role-input"
+                autoFocus
+                value={draftRole}
+                onChange={(e) => setDraftRole(e.target.value)}
+                onBlur={async () => {
+                  setEditingRole(false);
+                  if (draftRole.trim() !== activeBot.role) {
+                    await api.researchbotUpdateBot(activeBot.id, { role: draftRole.trim() });
+                    onRefresh();
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                  if (e.key === 'Escape') setEditingRole(false);
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                className="bt-drawer-role dsb-role-btn"
+                onClick={() => {
+                  setDraftRole(activeBot.role || '');
+                  setEditingRole(true);
+                }}
+              >
+                {activeBot.role || '添加职责标签'}
+              </button>
+            )
+          ) : activeGroup ? (
+            <span className="bt-drawer-role">{(activeGroup.members ?? []).length} 位参群成员</span>
+          ) : null}
+        </div>
+      )}
 
       {activeGroup && onDeleteGroup && confirmDeleteGroup && (
         <div className="dsb-drawer-del-banner" role="alertdialog" aria-label="确认删除课题群">
           <div className="dsb-group-del-inline-text">
             确认永久删除课题群「{activeGroup.name}」？
-            <small>将清空该课题群的对话记录、实验账本与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
+            <small>将清空该课题群的对话记录与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
           </div>
           <div className="dsb-group-del-inline-actions">
             <button
@@ -481,8 +734,8 @@ export function DetailsDrawer({
         </div>
       )}
 
-      {/* Tabs: 详情 / (科研课题群) 实验账本 / 代码 / 初稿 / 工作区 */}
-      <div className="bt-tabs" role="tablist">
+      {/* Tabs: 详情 / (科研课题群) 代码 / 初稿 / 工作区 */}
+      <div className={`bt-tabs ${isContentTab ? 'is-compact-tabs' : ''}`} role="tablist">
         <button
           type="button"
           role="tab"
@@ -494,15 +747,6 @@ export function DetailsDrawer({
         </button>
         {isResearchGroup && activeGroup && (
           <>
-            <button
-              type="button"
-              role="tab"
-              className="bt-tab"
-              aria-selected={tab === 'ledger'}
-              onClick={() => setTab('ledger')}
-            >
-              实验账本
-            </button>
             <button
               type="button"
               role="tab"
@@ -534,13 +778,8 @@ export function DetailsDrawer({
         </button>
       </div>
 
-      <div className="bt-drawer-body">
-        {tab === 'ledger' && activeGroup ? (
-          <ExperimentLedgerPanel
-            group={activeGroup}
-            onOpenCodeBranch={() => setTab('code')}
-          />
-        ) : tab === 'code' && activeGroup ? (
+      <div className={`bt-drawer-body ${isContentTab ? 'is-fill-pane' : ''}`}>
+        {tab === 'code' && activeGroup ? (
           <LabCodeTab group={activeGroup} />
         ) : tab === 'manuscript' && activeGroup ? (
           <ManuscriptReaderTab
@@ -551,74 +790,69 @@ export function DetailsDrawer({
             onRefresh={onRefresh}
           />
         ) : tab === 'workspace' ? (
-          <div className="dsb-ws-pane">
-            <div className="dsb-ws-root-card">
-              <div className="dsb-ws-root-path" title={workRoot}>
-                {workRoot || '默认隔离工作区'}
-              </div>
-              <div className="dsb-ws-root-actions">
-                <button
-                  type="button"
-                  className="bt-more"
-                  onClick={() => void pickAndSaveWorkDir()}
-                >
-                  选择文件夹
-                </button>
-                {(activeGroup?.workDir || activeBot?.workDir) && (
+          <div className="dsb-ws-pane is-fill">
+            {!editingFile && (
+              <div className="dsb-ws-root-card">
+                <div className="dsb-ws-root-path" title={workRoot}>
+                  {workRoot || '默认隔离工作区'}
+                </div>
+                <div className="dsb-ws-root-actions">
                   <button
                     type="button"
                     className="bt-more"
-                    onClick={async () => {
-                      if (activeGroup) await api.researchbotUpdateGroup(activeGroup.id, { workDir: '' });
-                      else if (activeBot) await api.researchbotUpdateBot(activeBot.id, { workDir: '' });
-                      setCurRelPath('');
-                      setEditingFile(null);
-                      onRefresh();
-                      await loadWorkspaceFiles('.');
-                    }}
+                    onClick={() => void pickAndSaveWorkDir()}
                   >
-                    恢复默认
+                    选择文件夹
                   </button>
-                )}
-              </div>
-            </div>
-
-            {editingFile ? (
-              <div className="dsb-ws-preview">
-                <div className="dsb-ws-preview-head">
-                  <span className="dsb-ws-edit-name">
-                    {editingFile.path}
-                    {editingFile.content !== editingFile.savedContent ? ' *' : ''}
-                  </span>
-                  <div className="dsb-ws-root-actions">
-                    <LabTactileButton
-                      variant="primary"
-                      size="sm"
-                      disabled={editingFile.content === editingFile.savedContent}
-                      onClick={async () => {
-                        await api.researchbotWriteFile(ownerId, editingFile.path, editingFile.content);
-                        setEditingFile({ ...editingFile, savedContent: editingFile.content });
-                        setWsStatus('已保存');
-                        await loadWorkspaceFiles(curRelPath);
-                      }}
-                    >
-                      保存
-                    </LabTactileButton>
+                  {(activeGroup?.workDir || activeBot?.workDir) && (
                     <button
                       type="button"
                       className="bt-more"
-                      onClick={() => setEditingFile(null)}
+                      onClick={async () => {
+                        if (activeGroup) await api.researchbotUpdateGroup(activeGroup.id, { workDir: '' });
+                        else if (activeBot) await api.researchbotUpdateBot(activeBot.id, { workDir: '' });
+                        setCurRelPath('');
+                        setEditingFile(null);
+                        onRefresh();
+                        await loadWorkspaceFiles('.');
+                      }}
                     >
-                      返回列表
+                      恢复默认
                     </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {editingFile ? (
+              wsExpandedModal ? (
+                <div
+                  className="dsb-ws-modal-mask"
+                  onMouseDown={(e) => {
+                    if (e.target === e.currentTarget) setWsExpandedModal(false);
+                  }}
+                >
+                  <div className="dsb-ws-modal-shell" role="dialog" aria-modal="true" aria-label="工作区代码大窗编辑">
+                    <div className="dsb-ws-modal-top">
+                      <div className="dsb-ws-modal-title">
+                        <strong>{activeGroup?.name ?? activeBot?.name}</strong>
+                        <span>· 工作区文件编辑（支持 Cmd/Ctrl + S 保存）</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="bt-round"
+                        onClick={() => setWsExpandedModal(false)}
+                        aria-label="关闭大窗"
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div className="dsb-ws-modal-body">{renderWorkspaceFileEditor(true)}</div>
                   </div>
                 </div>
-                <textarea
-                  className="bt-input dsb-ws-editor"
-                  value={editingFile.content}
-                  onChange={(e) => setEditingFile({ ...editingFile, content: e.target.value })}
-                />
-              </div>
+              ) : (
+                renderWorkspaceFileEditor(false)
+              )
             ) : (
               <>
                 <div className="dsb-ws-toolbar">
@@ -1097,24 +1331,6 @@ export function DetailsDrawer({
                     value={draftRepoPath}
                     onChange={(e) => setDraftRepoPath(e.target.value)}
                   />
-                  <input
-                    className="bt-input"
-                    placeholder="冻结评测路径（逗号分隔，如 eval.py, data/test）"
-                    value={draftFrozenPaths}
-                    onChange={(e) => setDraftFrozenPaths(e.target.value)}
-                  />
-                  <input
-                    className="bt-input"
-                    placeholder="训练命令（如 python train.py --batch_size 32）"
-                    value={draftTrainCmd}
-                    onChange={(e) => setDraftTrainCmd(e.target.value)}
-                  />
-                  <input
-                    className="bt-input"
-                    placeholder="评测命令（如 python eval.py）"
-                    value={draftEvalCmd}
-                    onChange={(e) => setDraftEvalCmd(e.target.value)}
-                  />
                   <RxSelect
                     className="bt-input"
                     value={draftGoalStage}
@@ -1135,15 +1351,8 @@ export function DetailsDrawer({
                           setSavingResearchCfg(true);
                           setResearchCfgMsg('');
                           try {
-                            const frozen = draftFrozenPaths
-                              .split(/[,\n]/)
-                              .map((s) => s.trim())
-                              .filter(Boolean);
                             await api.researchbotUpdateGroup(activeGroup.id, {
                               repoPath: draftRepoPath.trim(),
-                              frozenPaths: frozen,
-                              trainCmd: draftTrainCmd.trim(),
-                              evalCmd: draftEvalCmd.trim(),
                               goalStage: draftGoalStage,
                             });
                             setResearchCfgMsg('已保存课题配置');
@@ -1222,7 +1431,63 @@ export function DetailsDrawer({
 
             {/* 群成员 */}
             <div>
-              <div className="bt-section-title">群成员 · {(activeGroup.members ?? []).length}</div>
+              <div className="dsb-sec-between">
+                <div className="bt-section-title">群成员 · {(activeGroup.members ?? []).length}</div>
+                <button
+                  type="button"
+                  className="bt-more"
+                  onClick={() => setEditingGroupMembers((v) => !v)}
+                >
+                  {editingGroupMembers ? '完成' : '增减成员'}
+                </button>
+              </div>
+              {editingGroupMembers && (
+                <div className="dsb-inline-box dsb-drawer-member-editor">
+                  <div className="bt-note" style={{ marginBottom: 4 }}>
+                    点击勾选入群 Bot（未进群的 Bot 总管无权委派）：
+                  </div>
+                  <div className="dsb-drawer-member-chips">
+                    {snapshot.bots.map((b) => {
+                      const inGrp = (activeGroup.members ?? []).includes(b.id);
+                      const isAdmin = activeGroup.adminBotId === b.id;
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          disabled={savingMembers || (isAdmin && (activeGroup.members ?? []).length <= 1)}
+                          aria-pressed={inGrp}
+                          className={`dsb-drawer-member-chip ${inGrp ? 'is-on' : ''}`}
+                          onClick={async () => {
+                            if (savingMembers) return;
+                            const cur = activeGroup.members ?? [];
+                            if (isAdmin && isResearchGroup && inGrp) return;
+                            const next = inGrp ? cur.filter((x) => x !== b.id) : [...cur, b.id];
+                            if (next.length === 0) return;
+                            setSavingMembers(true);
+                            try {
+                              await api.researchbotUpdateGroup(activeGroup.id, { members: next });
+                              onRefresh();
+                            } finally {
+                              setSavingMembers(false);
+                            }
+                          }}
+                          title={
+                            isAdmin && isResearchGroup
+                              ? `${b.name} 为课题总管，固定在群`
+                              : inGrp
+                                ? `点击将 ${b.name} 移出本群`
+                                : `点击邀请 ${b.name} 加入本群`
+                          }
+                        >
+                          <BotMark bot={b} size={20} badge={false} />
+                          <span>{b.name}</span>
+                          <em>{inGrp ? '✓' : '+'}</em>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div className="dsb-member-list">
                 {(activeGroup.members ?? []).map((mid) => {
                   const m = botsById[mid];
@@ -1394,7 +1659,7 @@ export function DetailsDrawer({
                   <div className="dsb-group-del-inline" role="alertdialog" aria-label="确认删除当前课题群">
                     <div className="dsb-group-del-inline-text">
                       确认永久删除课题群「{activeGroup.name}」？
-                      <small>将清空该群对话记录、实验账本与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
+                      <small>将清空该群对话记录与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
                     </div>
                     <div className="dsb-group-del-inline-actions">
                       <button

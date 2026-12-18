@@ -105,6 +105,9 @@ func buildSystemPromptCore(bot Bot, room *Group, skills []InstalledSkill) string
 	}
 	if room != nil {
 		sb.WriteString(fmt.Sprintf("\n\n# Active Group Chat\nGroup: %s (id: %s, mode: %s, adminBotId: %s).", room.Name, room.ID, room.Mode, room.AdminBotID))
+		if len(room.Members) > 0 {
+			sb.WriteString(fmt.Sprintf("\nGroup Members (STRICT BOUNDARY — ONLY these Bots are in this group; you have ZERO authority to delegate_work, note_bot, or @mention any Bot NOT in this list): %s", strings.Join(room.Members, ", ")))
+		}
 		if room.Notice != "" {
 			sb.WriteString("\nGroup Notice: " + room.Notice)
 		}
@@ -117,11 +120,12 @@ func buildSystemPromptCore(bot Bot, room *Group, skills []InstalledSkill) string
 				sb.WriteString(fmt.Sprintf("\n- **研究课题**: %s", strings.TrimSpace(room.TopicGoal)))
 			}
 			if len(room.SeedPapers) > 0 {
-				sb.WriteString(fmt.Sprintf("\n- **关联种子论文**: %s（Scout 优先用 readx_read_paper 精读正文和阅读器高亮批注）", strings.Join(room.SeedPapers, ", ")))
+				sb.WriteString(fmt.Sprintf("\n- **关联种子论文**: %s（优先用 readx_read_paper 精读正文和阅读器高亮批注）", strings.Join(room.SeedPapers, ", ")))
 			}
 			if room.PipelineMeta != nil && strings.TrimSpace(room.PipelineMeta.SeedIdeaContext) != "" {
 				sb.WriteString("\n- **从 ReadX 灵感画布导入的初始灵感**:\n" + strings.TrimSpace(room.PipelineMeta.SeedIdeaContext))
 			}
+			sb.WriteString(fmt.Sprintf("\n- **本群参群 Bot 名单**: %s（未进群的 Bot 总管及群成员无权委派或 @提及；缺失角色的环节直接由群内现有成员或 Chief 承接收口）", strings.Join(room.Members, ", ")))
 			sb.WriteString(fmt.Sprintf("\n- **算力环境**: %s · 分配显卡: %s · 算力档位: %s",
 				emptyOr(room.ComputeNodeID, "local"),
 				emptyOr(room.AssignedGPUIDs, "自动"),
@@ -146,6 +150,12 @@ func buildSystemPromptCore(bot Bot, room *Group, skills []InstalledSkill) string
 				if room.PipelineMeta.IdeationPhase != "" {
 					sb.WriteString(fmt.Sprintf(" · 构思子步: %s (轮次 %d)", room.PipelineMeta.IdeationPhase, room.PipelineMeta.IdeationRound+1))
 				}
+				sb.WriteString(fmt.Sprintf("\n- **评审打回计数（硬上限最多 %d 次）**: 构思打回 %d/%d · 实验方案打回 %d/%d · 初稿打回 %d/%d",
+					MaxReviewRejections,
+					room.PipelineMeta.IdeationRound, MaxReviewRejections,
+					room.PipelineMeta.PlanReviewRejects, MaxReviewRejections,
+					room.PipelineMeta.DraftReviewRejects, MaxReviewRejections,
+				))
 				if room.PipelineMeta.SelectedIdeaTitle != "" {
 					sb.WriteString(fmt.Sprintf("\n- **已拍板创新点**: %s (%s)", room.PipelineMeta.SelectedIdeaTitle, room.PipelineMeta.SelectedIdeaID))
 				}
@@ -155,7 +165,12 @@ func buildSystemPromptCore(bot Bot, room *Group, skills []InstalledSkill) string
 			}
 			sb.WriteString("\n- **不重复打扰用户**：环境参数建群时已备好，别再弹立项表单，直接推进。")
 			sb.WriteString("\n- **零假数据底线**：没绑代码仓或还没跑通真实实验时，方案和初稿里用 [PENDING REAL RUN] 占位，绝不编造任何实验指标、代码 Diff 或未登记文献。")
-			sb.WriteString("\n- **分工边界**：Chief 控节奏/聚合/对齐目标；Scout 管 survey/ 文献深挖、撞车查重与引用登记；Architect 管 plan/ 正交构思与探针/实验方案；Engineer 改可变代码区；Runner 零 Token 跑卡记账；Critic 只读把关立项预审、代码 Diff 与审稿；Writer 管 manuscript/ 初稿与防幻觉核验。")
+			sb.WriteString("\n- **分工边界（仅限本群已入群成员）**：Chief 控节奏/汇总/对齐目标；Scout 管 survey/ 文献深挖、撞车查重与引用登记；Architect 管 plan/ 正交构思与探针/实验方案；Engineer 改可变代码区；Runner 零 Token 跑卡记录；Critic 只读把关立项预审、方案/代码复核与审稿；Writer 管 manuscript/ 初稿与防幻觉核验。")
+			sb.WriteString(fmt.Sprintf(`
+### 最高优先级效率与评审收敛铁律（强制覆盖一切已安装 Skill 的循环规则）
+1. **评审不通过最多打回 %d 次**：无论任何已安装 Skill（如 ccf-pipeline-orchestrator / ccf-idea-reviewer / nature-reviewer 等）如何规定循环轮数，每个阶段的评审打回上限严格锁定为 **%d 次**！一旦对应打回计数达到 %d/%d，Critic 与 Chief **必须立即放行收敛**（将剩余次要问题写入实验方案的风险预案或局限性说明），绝对禁止发起第 %d 次打回！
+2. **严禁“评审不过就调文献补缺口”死循环**：外部文献搜索仅用于首轮立项调研与首轮候选点查重（单轮外部检索严格 ≤6 次、聚焦 5–8 篇核心代表作）；一旦进入实验方案撰写或评审打回修订阶段，**严禁因评审意见再去调用外部文献搜索或重新唤醒 Scout 补文献缺口**，Architect 必须直接基于工作区现有 survey/ 材料快速改定方案！`,
+				MaxReviewRejections, MaxReviewRejections, MaxReviewRejections, MaxReviewRejections, MaxReviewRejections+1))
 		}
 	}
 	return sb.String()
@@ -183,8 +198,8 @@ Available tools:
 - create_group({"name": "...", "members": ["BotName1", "BotName2"], "admin"?: "...", "mode"?: "admin|everyone", "notice"?: "...", "workDir"?: "..."})  [Main Bot only]
 - update_group({"group": "<id or name>", "name"?: "...", "notice"?: "...", "mode"?: "admin|everyone", "add"?: [...], "remove"?: [...], "admin"?: "..."})
 - delete_group({"group": "<id or name>"})  [Main Bot only]
-- delegate_work({"to": "<bot name or id>", "goal": "...", "deliver_to"?: "caller|user"})
-- note_bot({"to": "<bot name or id>", "message": "..."})
+- delegate_work({"to": "<in-group bot name or id>", "goal": "...", "deliver_to"?: "caller|user"})
+- note_bot({"to": "<in-group bot name or id>", "message": "..."})
 - post_to_group({"group": "<id or name>", "message": "...", "intent"?: "request|notice"})
 - group_todo({"action": "add|toggle|remove|list", "text"?: "...", "id"?: "..."})
 - group_task({"action": "open|update|complete|cancel|show", "goal"?: "...", "id"?: "...", "status"?: "active|review|blocked", "progress"?: "...", "result"?: "..."})
@@ -212,11 +227,10 @@ Available tools:
 - veto_branch({"branch": "...", "reason": "..."})  [Critic only]
 - configure_research_pipeline({"topicTitle"?: "...", "repoPath"?: "...", "trainCmd"?: "...", "evalCmd"?: "...", "probeCmd"?: "...", "goalStage"?: "ideation|survey_and_plan|experiment_only|manuscript_draft", "selectedIdeaId"?: "...", "autoPilot"?: "full_auto|milestone_gate", "frozenPaths"?: [...]})  [Chief full access; Architect may set probeCmd]
 - advance_pipeline_stage({"stage"?: "topic_scoping|literature_survey|hypothesis_ideation|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed", "summary"?: "..."})  [Chief only]
-- aggregate_experiment_results({})  [Chief only: deterministic Go ledger aggregation + LaTeX booktabs table]
 - propose_innovation_ideas({"candidates": [{"id": "idea-1", "title": "...", "axis"?: "representation|optimization|inference", "targetFailure"?: "...", "brokenAssumption"?: "...", "coreMechanism"?: "...", "computeFootprint"?: "...", "minimalProbe"?: "...", "collisionQueries"?: [...], "noveltyStatus"?: "green|yellow|red", "closestCompetitors"?: [...], "noveltySummary"?: "...", "criticScore"?: 8.5, "criticVerdict"?: "primary|fallback|rejected", "criticComment"?: "...", "rejectionRisk"?: "..."}], "emitCard"?: true})  [Architect/Scout/Critic/Chief]
 - save_to_idea_canvas({"ideaId"?: "idea-1", "question"?: "...", "observation"?: "...", "hypothesis"?: "...", "method"?: "...", "experiment"?: "...", "status"?: "Idea"})  [Chief/Architect/Scout]
 - register_verified_citation({"citeKey": "...", "title": "...", "authors"?: "...", "year"?: 2025, "venue"?: "...", "doi"?: "...", "arxivId"?: "...", "docKey"?: "...", "bibtex"?: "..."})  [Scout/Chief]
-- verify_manuscript_grounding({})  [Writer/Critic/Chief: checks citation whitelist + metric ledger alignment]
+- verify_manuscript_grounding({})  [Writer/Critic/Chief: checks citation whitelist + metric grounding]
 - readx_search_papers({"query": "...", "limit"?: 8})
 - readx_read_paper({"key": "...", "page"?: 1, "query"?: ""})
 - academic_search({"query": "...", "source"?: "all|arxiv|openalex|crossref", "limit"?: 8, "yearFrom"?: 2022})
@@ -469,17 +483,17 @@ func toolHumanLabel(tool string, args map[string]any) string {
 	case "list_bots":
 		return "查看团队名册"
 	case "create_bot":
-		return "创建 Bot " + asString(args, "name")
+		return "创建 Bot " + firstLineClip(asString(args, "name"), 24)
 	case "update_bot":
 		return "更新 Bot 配置"
 	case "create_group":
-		return "创建群聊 " + asString(args, "name")
+		return "创建群聊 " + firstLineClip(asString(args, "name"), 24)
 	case "update_group":
 		return "更新群聊设置"
 	case "delegate_work":
-		return "委派任务给 " + asString(args, "to")
+		return "委派任务给 " + firstLineClip(asString(args, "to"), 24)
 	case "note_bot":
-		return "发送备注给 " + asString(args, "to")
+		return "发送备注给 " + firstLineClip(asString(args, "to"), 24)
 	case "post_to_group":
 		return "在群聊发送请求"
 	case "group_todo":
@@ -497,47 +511,47 @@ func toolHumanLabel(tool string, args map[string]any) string {
 	case "request_secret":
 		return "请求密钥凭据"
 	case "list_files":
-		return "浏览目录 " + asString(args, "path")
+		return "浏览目录 " + firstLineClip(asString(args, "path"), 28)
 	case "read_file":
-		return "读取文件 " + asString(args, "path")
+		return "读取文件 " + firstLineClip(asString(args, "path"), 28)
 	case "search_code":
-		return "搜索代码 " + asString(args, "query")
+		return "搜索代码 " + firstLineClip(asString(args, "query"), 28)
 	case "write_file":
-		return "写入文件 " + asString(args, "path")
+		return "写入文件 " + firstLineClip(asString(args, "path"), 28)
 	case "patch_file":
-		return "修改文件 " + asString(args, "path")
+		return "修改文件 " + firstLineClip(asString(args, "path"), 28)
 	case "mkdir":
-		return "新建目录 " + asString(args, "path")
+		return "新建目录 " + firstLineClip(asString(args, "path"), 28)
 	case "rename_file":
-		return "重命名 " + asString(args, "from")
+		return "重命名 " + firstLineClip(asString(args, "from"), 28)
 	case "delete_file":
-		return "删除路径 " + asString(args, "path")
+		return "删除路径 " + firstLineClip(asString(args, "path"), 28)
 	case "run_command":
-		return "执行命令 " + asString(args, "command")
+		return "执行命令 " + firstLineClip(asString(args, "command"), 30)
 	case "readx_search_papers":
 		return "检索 ReadX 文献库"
 	case "readx_read_paper":
 		return "精读 ReadX 论文"
 	case "academic_search":
-		return "全网学术检索 " + asString(args, "query")
+		return "全网学术检索 " + firstLineClip(asString(args, "query"), 28)
 	case "web_search":
-		return "全网搜索 " + asString(args, "query")
+		return "全网搜索 " + firstLineClip(asString(args, "query"), 28)
 	case "web_fetch":
-		return "抓取网页 " + asString(args, "url")
+		return "抓取网页 " + firstLineClip(asString(args, "url"), 30)
 	case "create_worktree":
-		return "创建隔离分支 " + asString(args, "branch")
+		return "创建隔离分支 " + firstLineClip(asString(args, "branch"), 26)
 	case "read_branch_diff":
-		return "核查代码 Diff " + asString(args, "branch")
+		return "核查代码 Diff " + firstLineClip(asString(args, "branch"), 24)
 	case "veto_branch":
-		return "审稿一票否决 " + asString(args, "branch")
+		return "审稿一票否决 " + firstLineClip(asString(args, "branch"), 24)
 	case "configure_research_pipeline":
 		return "对齐科研配置与算力"
 	case "advance_pipeline_stage":
-		return "推进科研阶段 " + asString(args, "stage")
+		return "推进科研阶段 " + firstLineClip(asString(args, "stage"), 24)
 	case "aggregate_experiment_results":
-		return "确定性聚合实验账本"
+		return "汇总实验结果"
 	case "register_verified_citation":
-		return "登记真实引用 " + asString(args, "citeKey")
+		return "登记真实引用 " + firstLineClip(asString(args, "citeKey"), 24)
 	case "verify_manuscript_grounding":
 		return "核验初稿引用与数值"
 	case "propose_innovation_ideas":
@@ -549,14 +563,14 @@ func toolHumanLabel(tool string, args map[string]any) string {
 			for _, item := range rawSteps {
 				if m, ok := item.(map[string]any); ok && NormalizePlanStepStatus(asString(m, "status")) == "in_progress" {
 					if t := asString(m, "title"); t != "" {
-						return "实验计划 · " + firstLineClip(t, 34)
+						return "实验计划 · " + firstLineClip(t, 28)
 					}
 				}
 			}
 		}
 		return "更新实验计划"
 	case "read_skill":
-		return "加载科研 Skill " + asString(args, "skill")
+		return "加载科研 Skill " + firstLineClip(asString(args, "skill"), 24)
 	default:
 		return tool
 	}
@@ -898,17 +912,17 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		if deliverTo == "" {
 			deliverTo = "caller"
 		}
+		if room != nil {
+			if latestRoom, gErr := e.store.GetGroup(ctx, room.ID); gErr == nil && latestRoom != nil {
+				room = latestRoom
+			}
+		}
 		targetBot, err := e.store.GetBot(ctx, toRef)
 		if err != nil || targetBot == nil {
 			return "", nil, false, fmt.Errorf("未找到目标 Bot: %s", toRef)
 		}
-		if targetBot.PresenceStatus == "dnd" {
-			roomID := ""
-			if room != nil {
-				roomID = room.ID
-			}
-			_ = e.coord.EnqueueNote(ctx, bot.ID, bot.Name, targetBot.ID, roomID, "[勿扰期间委派待办] "+goalText)
-			return fmt.Sprintf("%s 当前处于勿扰模式，委派任务已存入其静默收件箱，切回 Online 后自动处理", targetBot.Name), nil, false, nil
+		if room != nil && !isGroupMember(room, targetBot.ID) {
+			return "", nil, false, fmt.Errorf("权限拦截：%s 不在当前群聊「%s」成员名单中，总管与群成员无权委派未进群的 Bot（本群当前成员：%s）", targetBot.Name, room.Name, strings.Join(room.Members, ", "))
 		}
 		parentWorkID := ""
 		roomID := ""
@@ -917,6 +931,37 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		}
 		if room != nil {
 			roomID = room.ID
+		}
+		targetRole := canonicalResearchRole(*targetBot)
+		if room != nil && room.IsResearchGroup() {
+			if room.PipelineMeta == nil {
+				room.PipelineMeta = &ResearchPipelineMeta{}
+			}
+			if targetRole == "scout" {
+				scoutDelegations := 0
+				if parentWorkID != "" && e.coord != nil {
+					if works, wErr := e.coord.ListWorks(ctx); wErr == nil {
+						for _, w := range works {
+							if w.ParentWorkID == parentWorkID && strings.EqualFold(w.BotID, targetBot.ID) {
+								scoutDelegations++
+							}
+						}
+					}
+				}
+				if room.PipelineMeta.PlanReviewRejects > 0 || room.PipelineMeta.IdeationRound > 0 || strings.TrimSpace(room.PipelineStage) == "experiment_plan" || scoutDelegations >= 2 {
+					return "【效率护栏：禁止打回补文献循环】当前已进入方案制定或评审打回修订阶段（或已完成首轮调研与查重），严禁因评审不通过再次调用 Scout 检索外部文献补缺口！请直接让 Architect 基于工作区已有的 survey/literature_review.md 与 survey/novelty_check.md 原位修改方案，或立即收敛定稿。", nil, false, nil
+				}
+			}
+			if targetRole == "critic" && room.PipelineMeta.PlanReviewRejects >= MaxReviewRejections {
+				return fmt.Sprintf("【评审收敛护栏：已达最多打回 %d 次上限】本阶段评审打回已满 %d/%d 次，系统强制收敛放行（[APPROVE] / [IDEA_READY]），禁止开启第 %d 轮打回评审！请立即采纳当前版本向用户汇总交付（如有细微备注写入方案风险预案即可）。", MaxReviewRejections, room.PipelineMeta.PlanReviewRejects, MaxReviewRejections, MaxReviewRejections+1), nil, false, nil
+			}
+			if targetRole == "architect" && room.PipelineMeta.PlanReviewRejects >= MaxReviewRejections && room.PipelineMeta.PlanPostRejectRevisions >= MaxReviewRejections {
+				return fmt.Sprintf("【评审收敛护栏：已完成 %d 轮打回修订上限】当前实验方案已完成全部 %d 次打回修订（plan/experiment_plan.md），禁止继续循环改稿，请立即收敛向用户汇报交付！", MaxReviewRejections, MaxReviewRejections), nil, false, nil
+			}
+		}
+		if targetBot.PresenceStatus == "dnd" {
+			_ = e.coord.EnqueueNote(ctx, bot.ID, bot.Name, targetBot.ID, roomID, "[勿扰期间委派待办] "+goalText)
+			return fmt.Sprintf("%s 当前处于勿扰模式，委派任务已存入其静默收件箱，切回 Online 后自动处理", targetBot.Name), nil, false, nil
 		}
 		childWork, _, err := e.coord.CreateDelegatedWork(ctx, parentWorkID, bot.ID, targetBot.ID, roomID, deliverTo, goalText)
 		if err != nil {
@@ -1033,8 +1078,32 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		}
 		_, _, _ = e.coord.SettleWork(ctx, childWork.WorkID, "done", reply, "")
 		postResultToGroup(ctx, *targetBot, childWork, room, reply)
+		convergenceNote := ""
+		if room != nil && room.IsResearchGroup() {
+			if refreshed, gErr := e.store.GetGroup(ctx, room.ID); gErr == nil && refreshed != nil {
+				room = refreshed
+			}
+			if room.PipelineMeta == nil {
+				room.PipelineMeta = &ResearchPipelineMeta{}
+			}
+			if targetRole == "critic" && isCriticReviewRejected(reply) {
+				room.PipelineMeta.PlanReviewRejects++
+				_ = e.store.SaveGroup(ctx, *room)
+				if room.PipelineMeta.PlanReviewRejects >= MaxReviewRejections {
+					convergenceNote = fmt.Sprintf("\n\n[系统评审计数：当前评审不通过打回 %d/%d 次（已达最多打回 %d 次硬上限）！你最多只能再让 Architect 基于本地已有文献做最后 1 次快速修订并直接定稿交付，严禁再次送 Critic 复审或调用 Scout 查文献！]", room.PipelineMeta.PlanReviewRejects, MaxReviewRejections, MaxReviewRejections)
+				} else {
+					convergenceNote = fmt.Sprintf("\n\n[系统评审计数：当前评审不通过打回 %d/%d 次（上限 %d 次）。请直接让 Architect 基于现有本地 survey/ 材料快速修订核心硬伤，严禁唤醒 Scout 重查文献补缺口！]", room.PipelineMeta.PlanReviewRejects, MaxReviewRejections, MaxReviewRejections)
+				}
+			} else if targetRole == "architect" && room.PipelineMeta.PlanReviewRejects > 0 {
+				room.PipelineMeta.PlanPostRejectRevisions++
+				_ = e.store.SaveGroup(ctx, *room)
+				if room.PipelineMeta.PlanReviewRejects >= MaxReviewRejections && room.PipelineMeta.PlanPostRejectRevisions >= MaxReviewRejections {
+					convergenceNote = fmt.Sprintf("\n\n[系统收敛指令：已完成第 %d 次打回后的最终修订（累计打回已满 %d/%d 次上限）。严禁继续调用 Critic 复审或调用 Scout 查文献，请立即采纳当前版本向用户交付！]", room.PipelineMeta.PlanPostRejectRevisions, room.PipelineMeta.PlanReviewRejects, MaxReviewRejections)
+				}
+			}
+		}
 		e.publishRoster(ctx)
-		return fmt.Sprintf("[Work #%s (%s) 返回结果]\n%s", childWork.WorkRef, targetBot.Name, reply), nil, false, nil
+		return fmt.Sprintf("[Work #%s (%s) 返回结果]\n%s%s", childWork.WorkRef, targetBot.Name, reply, convergenceNote), nil, false, nil
 
 	case "note_bot":
 		toRef := asString(args, "to")
@@ -1042,6 +1111,9 @@ func (e *Engine) executeTool(ctx context.Context, bot *Bot, room *Group, work *W
 		targetBot, _ := e.store.GetBot(ctx, toRef)
 		if targetBot == nil {
 			return "", nil, false, fmt.Errorf("未找到目标 Bot: %s", toRef)
+		}
+		if room != nil && !isGroupMember(room, targetBot.ID) {
+			return "", nil, false, fmt.Errorf("权限拦截：%s 不在当前群聊「%s」成员名单中，无权向未进群的 Bot 发送备注", targetBot.Name, room.Name)
 		}
 		roomID := ""
 		if room != nil {

@@ -104,7 +104,7 @@ export function ReadXLabWorkspace({
   const [sidebarWidth, setSidebarWidth] = useState(258);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabId>('details');
-  const [drawerWidth, setDrawerWidth] = useState(420);
+  const [drawerWidth, setDrawerWidth] = useState(480);
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabId>('files');
   const [workbenchWidth, setWorkbenchWidth] = useState(480);
@@ -112,9 +112,25 @@ export function ReadXLabWorkspace({
   const [workspaceInitialFile, setWorkspaceInitialFile] = useState<{ path: string; seq: number } | null>(null);
   const [quickPromptDraft, setQuickPromptDraft] = useState<{ text: string; seq: number } | null>(null);
 
+  const ensureComfortableCodeDrawerWidth = (nextTab: DrawerTabId) => {
+    if (nextTab === 'workspace' || nextTab === 'code' || nextTab === 'manuscript') {
+      setDrawerWidth((prev) => {
+        if (prev >= 620) return prev;
+        const maxAvail = typeof window !== 'undefined' ? Math.max(480, window.innerWidth - 340) : 680;
+        return Math.min(maxAvail, 680);
+      });
+    }
+  };
+
+  const handleChangeDrawerTab = (nextTab: DrawerTabId) => {
+    setDrawerTab(nextTab);
+    ensureComfortableCodeDrawerWidth(nextTab);
+  };
+
   const openDrawerTab = (nextTab: DrawerTabId, filePath?: string) => {
     setWorkbenchOpen(false);
     setDrawerTab(nextTab);
+    ensureComfortableCodeDrawerWidth(nextTab);
     if (nextTab === 'manuscript' && filePath) {
       setManuscriptInitialFile(filePath);
     } else if (nextTab === 'workspace' && filePath) {
@@ -353,7 +369,7 @@ export function ReadXLabWorkspace({
             activeGroup={store.activeGroup}
             usageSummary={store.usageSummary}
             activeTab={drawerTab}
-            onChangeTab={setDrawerTab}
+            onChangeTab={handleChangeDrawerTab}
             width={drawerWidth}
             onResizeWidth={setDrawerWidth}
             manuscriptInitialFile={manuscriptInitialFile}

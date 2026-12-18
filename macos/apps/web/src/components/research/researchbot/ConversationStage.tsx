@@ -356,18 +356,24 @@ export function ConversationStage({
 
   const isAnyWorking = activeSessionActivities.length > 0 || activeGroupWorks.length > 0;
 
-  const workingSummaryLabel = useMemo(() => {
+  const { workingSummaryLabel, workingFullLabel } = useMemo(() => {
+    const normalizeOneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
+    const clip = (s: string, max = 42) => (s.length > max ? `${s.slice(0, max)}…` : s);
     if (activeSessionActivities.length > 0) {
       const act = activeSessionActivities[0]!;
       const bName = botsById[act.botId]?.name ?? act.botId;
-      return `${bName}${act.doing ? ` · ${act.doing}` : ' · 思考中'}`;
+      const doing = act.doing ? normalizeOneLine(act.doing) : '思考中';
+      const full = `${bName} · ${doing}`;
+      return { workingSummaryLabel: `${bName} · ${clip(doing, 36)}`, workingFullLabel: full };
     }
     if (activeGroupWorks.length > 0) {
       const w = activeGroupWorks[0]!;
       const bName = botsById[w.botId]?.name ?? w.botId;
-      return `${bName}${w.goal ? ` · ${w.goal.slice(0, 36)}` : ' · 执行中'}`;
+      const goal = w.goal ? normalizeOneLine(w.goal) : '执行中';
+      const full = `${bName} · ${goal}`;
+      return { workingSummaryLabel: `${bName} · ${clip(goal, 34)}`, workingFullLabel: full };
     }
-    return '';
+    return { workingSummaryLabel: '', workingFullLabel: '' };
   }, [activeSessionActivities, activeGroupWorks, botsById]);
 
   const lastMsg = messages[messages.length - 1];
@@ -895,13 +901,13 @@ export function ConversationStage({
       {/* Bottom Composer Capsule */}
       <div className="dsb-composer-outer">
         {isAnyWorking && (
-          <div className="dsb-live-run-bar" role="status" aria-live="polite">
+          <div className="dsb-live-run-bar" role="status" aria-live="polite" title={workingFullLabel || undefined}>
             <div className="dsb-live-run-left">
               <LabThinkingOrb state="working" size={20} />
               <span className="dsb-live-run-text">
                 <strong>正在推进：</strong>
-                {workingSummaryLabel || '团队成员执行中'}
-                <span className="dsb-live-run-hint">· 可直接发消息插话转向</span>
+                <span className="dsb-live-run-summary">{workingSummaryLabel || '团队成员执行中'}</span>
+                <span className="dsb-live-run-hint">· 可发消息插话</span>
               </span>
             </div>
             <button

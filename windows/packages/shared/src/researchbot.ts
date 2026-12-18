@@ -845,7 +845,7 @@ export function isDSResearchGroup(group?: DSGroup | null, botsById?: Record<stri
   }
   const memberSet = new Set((group.members ?? []).map((m) => m.toLowerCase()));
   const coreIds = ['chief', 'scout', 'architect', 'engineer', 'runner', 'critic', 'writer'];
-  if (coreIds.filter((id) => memberSet.has(id)).length >= 3) return true;
+  if (coreIds.filter((id) => memberSet.has(id)).length >= 2) return true;
   if (botsById) {
     let matched = 0;
     for (const mid of group.members ?? []) {
@@ -856,7 +856,7 @@ export function isDSResearchGroup(group?: DSGroup | null, botsById?: Record<stri
         matched += 1;
       }
     }
-    if (matched >= 3) return true;
+    if (matched >= 2) return true;
   }
   return /(科研|实验|课题|lab|research)/i.test(group.name || '');
 }

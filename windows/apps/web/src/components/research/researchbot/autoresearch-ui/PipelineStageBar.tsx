@@ -9,7 +9,7 @@ import type {
 import { api } from '../../../../api/client';
 import { LabBorderBeam, LabThinkingOrb } from '../leibox/LabLeiBoxKit';
 
-export type DrawerTargetTab = 'details' | 'workspace' | 'ledger' | 'code' | 'manuscript';
+export type DrawerTargetTab = 'details' | 'workspace' | 'code' | 'manuscript';
 
 interface StageDef {
   id: string;
@@ -21,10 +21,10 @@ interface StageDef {
 
 const ALL_STAGES: StageDef[] = [
   { id: 'topic_scoping', num: '1', label: '确立选题', matches: ['topic_scoping'], drawerTab: 'details' },
-  { id: 'literature_survey', num: '2', label: '调研文献', matches: ['literature_survey'], drawerTab: 'details' },
-  { id: 'hypothesis_ideation', num: '3', label: '构思查重', matches: ['hypothesis_ideation'], drawerTab: 'details' },
+  { id: 'literature_survey', num: '2', label: '调研文献', matches: ['literature_survey'], drawerTab: 'workspace' },
+  { id: 'hypothesis_ideation', num: '3', label: '构思查重', matches: ['hypothesis_ideation'], drawerTab: 'workspace' },
   { id: 'experiment', num: '4', label: '方案实测', matches: ['experiment_plan', 'experiment_exec'], drawerTab: 'code' },
-  { id: 'result_synthesis', num: '5', label: '结果汇总', matches: ['result_synthesis'], drawerTab: 'ledger' },
+  { id: 'result_synthesis', num: '5', label: '结果汇总', matches: ['result_synthesis'], drawerTab: 'workspace' },
   { id: 'manuscript_draft', num: '6', label: '初稿编写', matches: ['manuscript_draft', 'completed'], drawerTab: 'manuscript' },
 ];
 
@@ -40,7 +40,7 @@ export function stagesForGoalStage(goalStage?: string): StageDef[] {
     case 'experiment_plan':
       return [
         ...ALL_STAGES.slice(0, 3),
-        { id: 'experiment_plan', num: '4', label: '实验方案', matches: ['experiment_plan', 'completed'], drawerTab: 'details' },
+        { id: 'experiment_plan', num: '4', label: '实验方案', matches: ['experiment_plan', 'completed'], drawerTab: 'workspace' },
       ];
     case 'experiment_only':
     case 'full':

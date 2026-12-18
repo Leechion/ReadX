@@ -83,6 +83,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
   const [selectedFile, setSelectedFile] = useState('');
   const [frozenExpanded, setFrozenExpanded] = useState(false);
   const [manualReload, setManualReload] = useState(0);
+  const [expandedModal, setExpandedModal] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -90,6 +91,18 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
   const monacoRef = useRef<typeof Monaco | null>(null);
 
   const repoPath = (group.repoPath || '').trim();
+
+  useEffect(() => {
+    if (!expandedModal) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        setExpandedModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [expandedModal]);
 
   useEffect(() => {
     if (!group.id || !repoPath) {
@@ -228,8 +241,8 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
         theme: currentMonacoTheme(),
         readOnly: true,
         automaticLayout: true,
-        minimap: { enabled: false },
-        fontSize: 12,
+        minimap: { enabled: expandedModal },
+        fontSize: expandedModal ? 13.5 : 12,
         lineNumbers: 'on',
         scrollBeyondLastLine: false,
         wordWrap: 'on',
@@ -262,7 +275,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
         modelRef.current = null;
       }
     };
-  }, [repoPath, displayText, language]);
+  }, [repoPath, displayText, language, expandedModal]);
 
   if (!repoPath) {
     return (
@@ -276,8 +289,8 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
     ? diffData.frozenFiles
     : (group.frozenPaths ?? []);
 
-  return (
-    <div className="dsb-rev-root">
+  const codePaneBody = (
+    <div className={`dsb-rev-root${expandedModal ? ' is-modal-pane' : ''}`}>
       <div className="dsb-rev-topbar">
         <RxSelect
           className="bt-input"
@@ -307,6 +320,14 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
         >
           刷新
         </LabTactileButton>
+        <button
+          type="button"
+          className="dsb-ws-expand-btn"
+          onClick={() => setExpandedModal((v) => !v)}
+          title={expandedModal ? '退出大窗模式 (Esc)' : '在大窗口中展开阅读代码'}
+        >
+          {expandedModal ? '↙ 收起大窗' : '⤢ 大窗查看'}
+        </button>
       </div>
 
       <div className="dsb-rev-meta-bar">
@@ -413,7 +434,37 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
         </div>
       )}
 
-      <div ref={containerRef} className="dsb-rev-editor-box" />
+      <div
+        ref={containerRef}
+        className="dsb-rev-editor-box"
+        style={expandedModal ? { minHeight: 'calc(86vh - 190px)' } : undefined}
+      />
     </div>
   );
+
+  if (expandedModal) {
+    return (
+      <div
+        className="dsb-ws-modal-mask"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) setExpandedModal(false);
+        }}
+      >
+        <div className="dsb-ws-modal-shell" role="dialog" aria-modal="true" aria-label="代码大窗预览">
+          <div className="dsb-ws-modal-top">
+            <div className="dsb-ws-modal-title">
+              <strong>{group.name}</strong>
+              <span>· {displayFile || selectedBranch || '代码变更视图'}</span>
+            </div>
+            <button type="button" className="bt-round" onClick={() => setExpandedModal(false)} aria-label="关闭大窗">
+              ×
+            </button>
+          </div>
+          <div className="dsb-ws-modal-body">{codePaneBody}</div>
+        </div>
+      </div>
+    );
+  }
+
+  return codePaneBody;
 }

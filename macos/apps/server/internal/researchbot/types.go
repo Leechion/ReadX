@@ -207,14 +207,17 @@ func (g Group) IsResearchGroup() bool {
 	if g.TopicGoal != "" || g.TopicLocked || g.RepoPath != "" || g.RemoteRepoPath != "" || g.TrainCmd != "" || g.EvalCmd != "" || g.GoalStage != "" || g.PipelineStage != "" || len(g.FrozenPaths) > 0 {
 		return true
 	}
+	hasChief := false
 	researchMembers := 0
 	for _, id := range g.Members {
-		switch id {
+		switch strings.ToLower(strings.TrimSpace(id)) {
+		case "chief":
+			hasChief = true
 		case "scout", "scholar", "architect", "engineer", "runner", "critic", "writer":
 			researchMembers++
 		}
 	}
-	return researchMembers >= 2
+	return researchMembers >= 2 || (hasChief && researchMembers >= 1)
 }
 
 type InnovationCandidate struct {
@@ -258,17 +261,20 @@ type ResearchPipelineMeta struct {
 	SelectedIdeaID       string                `json:"selectedIdeaId,omitempty"`
 	SelectedIdeaTitle    string                `json:"selectedIdeaTitle,omitempty"`
 	TriedIdeaIDs         []string              `json:"triedIdeaIds,omitempty"`
-	CandidateIdeas       []InnovationCandidate `json:"candidateIdeas,omitempty"`
-	IdeationPhase        string                `json:"ideationPhase,omitempty"` // candidates | novelty_check | critic_review | pitch_ready | selected
-	IdeationRound        int                   `json:"ideationRound,omitempty"`
-	PivotCount           int                   `json:"pivotCount,omitempty"`
-	MaxPivots            int                   `json:"maxPivots,omitempty"`
-	ProbeCmd             string                `json:"probeCmd,omitempty"`
-	ProbePassed          bool                  `json:"probePassed,omitempty"`
-	LastRunKind          string                `json:"lastRunKind,omitempty"` // probe | full
-	SeedIdeaID           string                `json:"seedIdeaId,omitempty"`
-	SeedIdeaContext      string                `json:"seedIdeaContext,omitempty"`
-	ExecutionPlan        *ExecutionPlan        `json:"executionPlan,omitempty"`
+	CandidateIdeas          []InnovationCandidate `json:"candidateIdeas,omitempty"`
+	IdeationPhase           string                `json:"ideationPhase,omitempty"` // candidates | novelty_check | critic_review | pitch_ready | selected
+	IdeationRound           int                   `json:"ideationRound,omitempty"`
+	PlanReviewRejects       int                   `json:"planReviewRejects,omitempty"`
+	PlanPostRejectRevisions int                   `json:"planPostRejectRevisions,omitempty"`
+	DraftReviewRejects      int                   `json:"draftReviewRejects,omitempty"`
+	PivotCount              int                   `json:"pivotCount,omitempty"`
+	MaxPivots               int                   `json:"maxPivots,omitempty"`
+	ProbeCmd                string                `json:"probeCmd,omitempty"`
+	ProbePassed             bool                  `json:"probePassed,omitempty"`
+	LastRunKind             string                `json:"lastRunKind,omitempty"` // probe | full
+	SeedIdeaID              string                `json:"seedIdeaId,omitempty"`
+	SeedIdeaContext         string                `json:"seedIdeaContext,omitempty"`
+	ExecutionPlan           *ExecutionPlan        `json:"executionPlan,omitempty"`
 }
 
 type ExecutionPlanStep struct {

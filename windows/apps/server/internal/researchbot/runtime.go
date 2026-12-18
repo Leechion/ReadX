@@ -1375,8 +1375,8 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 	}
 	if len(targets) == 0 {
 		if room.Mode == "everyone" {
-			// Admin first, then online members (skip focus/dnd from unmentioned group broadcasts)
-			if admin, ok := byID[room.AdminBotID]; ok && admin.PresenceStatus != "focus" && admin.PresenceStatus != "dnd" {
+			// Admin first (if in group), then online members (skip focus/dnd from unmentioned group broadcasts)
+			if admin, ok := byID[room.AdminBotID]; ok && memberSet[admin.ID] && admin.PresenceStatus != "focus" && admin.PresenceStatus != "dnd" {
 				seen[admin.ID] = true
 				targets = append(targets, admin)
 			}
@@ -1387,12 +1387,16 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 				}
 			}
 			if len(targets) == 0 {
-				if admin, ok := byID[room.AdminBotID]; ok {
+				if admin, ok := byID[room.AdminBotID]; ok && memberSet[admin.ID] {
 					targets = append(targets, admin)
+				} else if len(room.Members) > 0 {
+					if b, ok := byID[room.Members[0]]; ok {
+						targets = append(targets, b)
+					}
 				}
 			}
 		} else {
-			if admin, ok := byID[room.AdminBotID]; ok {
+			if admin, ok := byID[room.AdminBotID]; ok && (len(memberSet) == 0 || memberSet[admin.ID]) {
 				targets = append(targets, admin)
 			} else if len(room.Members) > 0 {
 				if b, ok := byID[room.Members[0]]; ok {
@@ -1450,6 +1454,14 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 			}
 			e.publishRoster(ctx)
 			if runErr == nil && e.currentGroupEpoch(room.ID) == startEpoch && strings.TrimSpace(reply) != "" {
+				if room.IsResearchGroup() && canonicalResearchRole(b) == "chief" && e.hasDelegatedChildWorks(ctx, work.WorkID) && !strings.Contains(reply, "@") {
+					if latest, gErr := e.store.GetGroup(ctx, room.ID); gErr == nil && latest != nil {
+						if NormalizeGoalStage(latest.GoalStage) == "ideation" || (latest.PipelineMeta != nil && len(latest.PipelineMeta.CandidateIdeas) > 0 && latest.PipelineMeta.SelectedIdeaID == "") {
+							e.ensureIdeaPitchCardOnLatestChiefMsg(ctx, latest, b.ID)
+						}
+					}
+					return
+				}
 				e.dispatchGroupRelayWithEpoch(context.Background(), room, b, reply, 0, startEpoch)
 			}
 		}(target)
@@ -1458,24 +1470,62 @@ func (e *Engine) DispatchGroupMessageWithOptions(ctx context.Context, groupID, p
 	return nil
 }
 
+func (e *Engine) hasDelegatedChildWorks(ctx context.Context, parentWorkID string) bool {
+	if strings.TrimSpace(parentWorkID) == "" || e.coord == nil {
+		return false
+	}
+	works, err := e.coord.ListWorks(ctx)
+	if err != nil {
+		return false
+	}
+	for _, w := range works {
+		if w.ParentWorkID == parentWorkID {
+			return true
+		}
+	}
+	return false
+}
+
 const maxGroupRelayHops = 28
 
 func isCriticApproved(reply string) bool {
 	upper := strings.ToUpper(reply)
-	if strings.Contains(upper, "[REVISE]") {
+	if strings.Contains(upper, "[REVISE]") || strings.Contains(upper, "[REVISE_PLAN]") || strings.Contains(upper, "[RETHINK_IDEAS]") || strings.Contains(upper, "[REJECT]") {
 		return false
 	}
-	if strings.Contains(upper, "[APPROVE]") {
+	if strings.Contains(upper, "[APPROVE]") || strings.Contains(upper, "[IDEA_READY]") || strings.Contains(upper, "[EXP_PASS]") {
 		return true
 	}
-	reviseSignals := []string{"退回修改", "需要修改", "请重写", "请修订", "待修改", "不通过", "暂不通过"}
+	reviseSignals := []string{"退回修改", "需要修改", "请重写", "请修订", "待修改", "不通过", "暂不通过", "打回"}
 	for _, s := range reviseSignals {
 		if strings.Contains(reply, s) {
 			return false
 		}
 	}
-	approveSignals := []string{"评审通过", "审查通过", "审稿通过", "可以交付", "同意接收", "无需继续修改", "准予通过", "我觉得行了", "可以定稿"}
+	approveSignals := []string{"评审通过", "审查通过", "审稿通过", "可以交付", "同意接收", "无需继续修改", "准予通过", "我觉得行了", "可以定稿", "方案可行", "准予立项"}
 	for _, s := range approveSignals {
+		if strings.Contains(reply, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCriticReviewRejected detects whether Critic rejected an idea set, experiment plan, or draft during review.
+func isCriticReviewRejected(reply string) bool {
+	upper := strings.ToUpper(reply)
+	if strings.Contains(upper, "[RETHINK_IDEAS]") || strings.Contains(upper, "[REVISE_PLAN]") || strings.Contains(upper, "[REVISE]") || strings.Contains(upper, "[PLAN_REJECT]") || strings.Contains(upper, "[REJECT]") {
+		return true
+	}
+	if strings.Contains(upper, "[IDEA_READY]") || strings.Contains(upper, "[APPROVE]") || strings.Contains(upper, "[EXP_PASS]") {
+		return false
+	}
+	rejectSignals := []string{
+		"评审不通过", "审查不通过", "预审不通过", "暂不通过", "不予通过", "不通过",
+		"打回修改", "打回重写", "打回重做", "退回修改", "退回重想",
+		"全部撞车", "全部淘汰", "换个切口重想", "三个方案都不行",
+	}
+	for _, s := range rejectSignals {
 		if strings.Contains(reply, s) {
 			return true
 		}
@@ -1607,7 +1657,9 @@ func (e *Engine) updateIdeationMeta(ctx context.Context, room *Group, phase stri
 	if room.PipelineMeta == nil {
 		room.PipelineMeta = &ResearchPipelineMeta{}
 	}
-	room.PipelineMeta.IdeationPhase = phase
+	if phase != "" {
+		room.PipelineMeta.IdeationPhase = phase
+	}
 	if incRound {
 		room.PipelineMeta.IdeationRound++
 	}
@@ -1616,25 +1668,52 @@ func (e *Engine) updateIdeationMeta(ctx context.Context, room *Group, phase stri
 	return room
 }
 
-type chainDecision struct {
-	nextRole      string
-	nextStage     string
-	ideationPhase string
-	incIdeaRound  bool
-	autoSelect    bool
-	triggerPivot  bool
-	ensurePitch   bool
-	taskHint      string
-	markCompleted bool
+func (e *Engine) updateReviewMeta(ctx context.Context, room *Group, incPlanReject, incPlanRevise, incDraftReject bool) *Group {
+	if room == nil {
+		return room
+	}
+	if latest, err := e.store.GetGroup(ctx, room.ID); err == nil && latest != nil {
+		room = latest
+	}
+	if room.PipelineMeta == nil {
+		room.PipelineMeta = &ResearchPipelineMeta{}
+	}
+	if incPlanReject {
+		room.PipelineMeta.PlanReviewRejects++
+	}
+	if incPlanRevise {
+		room.PipelineMeta.PlanPostRejectRevisions++
+	}
+	if incDraftReject {
+		room.PipelineMeta.DraftReviewRejects++
+	}
+	_ = e.store.SaveGroup(ctx, *room)
+	e.publishRoster(ctx)
+	return room
 }
 
-// nextResearchChainStep drives the full falsifiable research pipeline with:
-// 1. Failure-mode survey (Chief -> Scout -> Chief)
-// 2. 4-step Anti-Franken-Model Ideation sub-loop (Architect 3 orthogonal ideas -> Scout novelty collision check
-//    -> Critic pre-mortem tournament [IDEA_READY / RETHINK_IDEAS] -> Chief IdeaPitchCard & GoalStage brake)
-// 3. Minimal falsifiable probe + experiment execution (Architect plan -> Engineer -> Runner [Track A] -> Critic [EXP_PASS / FIX_BUG / PIVOT_IDEA])
-// 4. Deterministic ledger aggregation & zero-hallucination manuscript loop (Chief -> Writer <-> Critic -> Chief).
+type chainDecision struct {
+	nextRole       string
+	nextStage      string
+	ideationPhase  string
+	incIdeaRound   bool
+	incPlanReject  bool
+	incPlanRevise  bool
+	incDraftReject bool
+	autoSelect     bool
+	triggerPivot   bool
+	ensurePitch    bool
+	taskHint       string
+	markCompleted  bool
+}
+
 func nextResearchChainStep(room *Group, speaker Bot, replyText string, hop int) chainDecision {
+	return nextResearchChainStepForMembers(room, speaker, replyText, hop, nil)
+}
+
+// nextResearchChainStepForMembers drives the falsifiable research pipeline while dynamically adapting
+// to whichever specialist Bots were actually invited into room.Members (never routing to non-members).
+func nextResearchChainStepForMembers(room *Group, speaker Bot, replyText string, hop int, bots []Bot) chainDecision {
 	role := canonicalResearchRole(speaker)
 	stage := strings.TrimSpace(room.PipelineStage)
 	if stage == "" {
@@ -1645,53 +1724,150 @@ func nextResearchChainStep(room *Group, speaker Bot, replyText string, hop int) 
 	if meta == nil {
 		meta = &ResearchPipelineMeta{}
 	}
+	hasRole := func(target string) bool {
+		return groupHasCanonicalRole(room, target, bots)
+	}
+
+	architectPlanHint := "请你在 plan/experiment_plan.md 写出完整的顶会级实验方案白皮书（完整包含：一、实验动机含主流路线结构缺陷表、新范式与可证伪核心科学假设；二、实验方法含 ASCII 总体架构框图、逐模块回扣动机的设计用意与显式数学方程、闭环探针/护栏机制、适配当前硬件的分阶段显存解耦训练策略与最小证伪探针及供工程阶段逐步执行的 5–7 步工程实现清单；三、实验设计含等预算/压力测试基准、四大阵营防审稿基线表、帕累托指标与 Ab1–Ab6 消融矩阵；四、顶会论文构思含双语题目、核心贡献、Fig.1–5 图表规划与审稿防线；若已绑代码仓请调用 configure_research_pipeline 设置 probeCmd），说完核心切口后交给本群下一位同伴继续。"
+	engineerExecHint := "请先调用 read_file 通读 plan/experiment_plan.md（重点看核心模块数学机制、训练/探针配置与工程实现步骤清单，若本群无 Architect 则结合课题需求）并扫一眼工作区结构；**动手改代码前必须先调用 update_experiment_plan 列出 4–7 步实验执行计划（第 1 步设为 in_progress，其余设为 pending）**，随后在隔离分支一步一步实现并自检（严禁碰冻结评测区 frozenPaths），每完成一步实时调用 update_experiment_plan 标为 completed 并推进下一步 in_progress。若当前目录尚未放入真实数据/底座仓库，也请按计划把可运行模块与探针脚本完整写好并做语法/前向自检（写进 results/experiment_results.md，绝不编造数字），全部步骤完成后汇报交棒。"
+	writerDraftHint := "请你结合已有调研（survey/literature_review.md）、实验方案（plan/experiment_plan.md）和实验记录（results/experiment_results.md），在 manuscript/manuscript.md 写出结构扎实的论文初稿（未实测指标老老实实用 [PENDING REAL RUN] 占位，严禁编造任何未登记引用或假指标），写完跑一遍 verify_manuscript_grounding 后交棒。"
 
 	switch role {
 	case "chief":
 		switch stage {
 		case "topic_scoping":
-			return chainDecision{
-				nextRole:  "scout",
-				nextStage: "literature_survey",
-				taskHint:  "帮咱们把近一两年最核心的代表作和基线摸一遍，别光抄摘要——重点扒它们的 Limitations、消融掉点规律和用户书库里的批注痛点。整理好写进 survey/literature_review.md（带一张「隐含假设与失效边界表」），把核验过的文献都登记进引用白名单。搞定后在群里用大白话跟 @Chief 碰一下结论。",
+			if hasRole("scout") {
+				return chainDecision{
+					nextRole:  "scout",
+					nextStage: "literature_survey",
+					taskHint:  "帮咱们把近一两年最核心的代表作和基线摸一遍，别光抄摘要——重点扒它们的 Limitations、消融掉点规律和用户书库里的批注痛点。整理好写进 survey/literature_review.md（带一张「隐含假设与失效边界表」），把核验过的文献都登记进引用白名单。搞定后在群里用大白话跟 @Chief 碰一下结论。",
+				}
 			}
+			if hasRole("architect") {
+				return chainDecision{
+					nextRole:      "architect",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "candidates",
+					taskHint:      "本群未拉 Scout 入群，直接由你结合当前硬件条件，沿着 3 个正交维度（表征/先验层、优化/监督层、推理/轻量适配层）构思 3 个候选创新点（不做 A+B 模块缝合，写清打破的旧假设、算力开销与最小证伪探针），写入 plan/innovation_candidates.md 并调用 propose_innovation_ideas 登记。",
+				}
+			}
+			if hasRole("engineer") && goal != "ideation" && goal != "survey_and_plan" {
+				return chainDecision{
+					nextRole:  "engineer",
+					nextStage: "experiment_exec",
+					taskHint:  engineerExecHint,
+				}
+			}
+			if hasRole("writer") && goal == "manuscript_draft" {
+				return chainDecision{
+					nextRole:  "writer",
+					nextStage: "manuscript_draft",
+					taskHint:  writerDraftHint,
+				}
+			}
+			return chainDecision{}
+
 		case "literature_survey":
-			return chainDecision{
-				nextRole:      "architect",
-				nextStage:     "hypothesis_ideation",
-				ideationPhase: "candidates",
-				taskHint:      "Scout 的文献痛点和 Chief 的判断都齐了。请你结合当前硬件条件，沿着 3 个正交维度（表征/先验层、优化/监督层、推理/轻量适配层）构思 3 个候选创新点。记住：坚决不做 A+B 模块缝合怪，每个点子只动一个清晰的核心机制，写清打破了什么旧假设、算力开销、最小证伪探针，以及 3 组英文机制查重词。写进 plan/innovation_candidates.md 并调用 propose_innovation_ideas 登记，然后把 3 个点子和查重词交给 @Scout 去反查撞车。",
+			if hasRole("architect") {
+				return chainDecision{
+					nextRole:      "architect",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "candidates",
+					taskHint:      "Scout 的文献痛点和 Chief 的判断都齐了。请你结合当前硬件条件，沿着 3 个正交维度（表征/先验层、优化/监督层、推理/轻量适配层）构思 3 个候选创新点。记住：坚决不做 A+B 模块缝合怪，每个点子只动一个清晰的核心机制，写清打破了什么旧假设、算力开销、最小证伪探针，以及 3 组英文机制查重词。写进 plan/innovation_candidates.md 并调用 propose_innovation_ideas 登记，然后交棒给群内下一位同伴。",
+				}
 			}
+			if goal == "ideation" || goal == "survey_and_plan" {
+				return chainDecision{nextStage: "completed", markCompleted: true}
+			}
+			if hasRole("engineer") {
+				return chainDecision{
+					nextRole:  "engineer",
+					nextStage: "experiment_exec",
+					taskHint:  engineerExecHint,
+				}
+			}
+			if hasRole("writer") {
+				return chainDecision{
+					nextRole:  "writer",
+					nextStage: "manuscript_draft",
+					taskHint:  writerDraftHint,
+				}
+			}
+			return chainDecision{nextStage: "completed", markCompleted: true}
+
 		case "hypothesis_ideation":
 			// Chief just presented the IdeaPitchCard to the user.
 			// Brake cleanly when the user only asked for ideation or enabled milestone_gate!
 			if goal == "ideation" || room.AutoPilot == "milestone_gate" {
 				return chainDecision{ensurePitch: true}
 			}
-			// Full-auto deeper goal: auto-select primary surviving candidate and proceed to experiment_plan.
-			return chainDecision{
-				nextRole:      "architect",
-				nextStage:     "experiment_plan",
-				ideationPhase: "selected",
-				autoSelect:    true,
-				ensurePitch:   true,
-				taskHint:      "咱们全自动推进，默认采用评分最高的主选创新点（详情已落盘 plan/selected_idea.md）。请你在 plan/experiment_plan.md 写出完整的顶会级实验方案白皮书（完整包含：一、实验动机含主流路线结构缺陷表、新范式与可证伪核心科学假设；二、实验方法含 ASCII 总体架构框图、逐模块回扣动机的设计用意与显式数学方程、闭环探针/护栏机制、适配当前硬件的分阶段显存解耦训练策略与最小证伪探针及供 @Engineer 逐步执行的 5–7 步工程实现清单；三、实验设计含等预算/压力测试基准、四大阵营防审稿基线表、帕累托指标与 Ab1–Ab6 消融矩阵；四、顶会论文构思含双语题目、核心贡献、Fig.1–5 图表规划与审稿防线；若已绑代码仓请调用 configure_research_pipeline 设置 probeCmd），说完核心切口后交给下游继续。",
+			if hasRole("architect") {
+				return chainDecision{
+					nextRole:      "architect",
+					nextStage:     "experiment_plan",
+					ideationPhase: "selected",
+					autoSelect:    true,
+					ensurePitch:   true,
+					taskHint:      "咱们全自动推进，默认采用评分最高的主选创新点（详情已落盘 plan/selected_idea.md）。" + architectPlanHint,
+				}
 			}
+			if goal != "survey_and_plan" && hasRole("engineer") {
+				return chainDecision{
+					nextRole:    "engineer",
+					nextStage:   "experiment_exec",
+					autoSelect:  true,
+					ensurePitch: true,
+					taskHint:    engineerExecHint,
+				}
+			}
+			if goal == "manuscript_draft" && hasRole("writer") {
+				return chainDecision{
+					nextRole:    "writer",
+					nextStage:   "manuscript_draft",
+					autoSelect:  true,
+					ensurePitch: true,
+					taskHint:    writerDraftHint,
+				}
+			}
+			return chainDecision{ensurePitch: true, nextStage: "completed", markCompleted: true}
+
 		case "experiment_plan":
-			return chainDecision{
-				nextRole:  "architect",
-				nextStage: "experiment_plan",
-				taskHint:  "用户已经拍板了选定方案（详见 plan/selected_idea.md）。请你在 plan/experiment_plan.md 写出完整的顶会级实验方案白皮书（完整涵盖：一、实验动机含主流缺陷对比表与核心科学假设；二、实验方法含 ASCII 总体架构图、逐模块数学方程、硬件显存解耦训练与最小证伪探针及供 @Engineer 逐步落地的 5–7 步工程实现清单；三、实验设计含多层验证基准、防审稿基线阵营与 Ab1–Ab6 消融矩阵；四、顶会论文构思含双语题目、贡献、Fig.1–5 图表与审稿防线；若已绑代码仓请调用 configure_research_pipeline 设置 probeCmd）。",
+			if hasRole("architect") {
+				return chainDecision{
+					nextRole:  "architect",
+					nextStage: "experiment_plan",
+					taskHint:  "用户已经拍板了选定方案（详见 plan/selected_idea.md）。" + architectPlanHint,
+				}
 			}
+			if goal == "survey_and_plan" {
+				return chainDecision{nextStage: "completed", markCompleted: true}
+			}
+			if hasRole("engineer") {
+				return chainDecision{
+					nextRole:  "engineer",
+					nextStage: "experiment_exec",
+					taskHint:  engineerExecHint,
+				}
+			}
+			if goal == "manuscript_draft" && hasRole("writer") {
+				return chainDecision{
+					nextRole:  "writer",
+					nextStage: "manuscript_draft",
+					taskHint:  writerDraftHint,
+				}
+			}
+			return chainDecision{nextStage: "completed", markCompleted: true}
+
 		case "result_synthesis":
-			if goal == "experiment_only" || goal == "survey_and_plan" {
+			if goal == "experiment_only" || goal == "survey_and_plan" || !hasRole("writer") {
 				return chainDecision{nextStage: "completed", markCompleted: true}
 			}
 			return chainDecision{
 				nextRole:  "writer",
 				nextStage: "manuscript_draft",
-				taskHint:  "实验账本和三线表都已经核对完落盘了。请你结合 survey/literature_review.md、plan/experiment_plan.md 和 results/results_ledger.json（或 results/experiment_results.md），在 manuscript/manuscript.md 写出结构扎实的论文初稿。严禁编造任何未登记引用或假指标，写完跑一遍 verify_manuscript_grounding，没问题后交给 @Critic 审稿。",
+				taskHint:  writerDraftHint,
 			}
+
 		case "manuscript_draft":
 			return chainDecision{nextStage: "completed", markCompleted: true}
 		default:
@@ -1700,138 +1876,325 @@ func nextResearchChainStep(room *Group, speaker Bot, replyText string, hop int) 
 
 	case "scout":
 		if stage == "hypothesis_ideation" {
+			if hasRole("critic") {
+				return chainDecision{
+					nextRole:      "critic",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "critic_review",
+					taskHint:      "Scout 已经拿候选点子的机制词去 arXiv/OpenAlex/GitHub 反查了一遍撞车情况（见 survey/novelty_check.md）。请你切换到最苛刻的顶会审稿人视角（可先读 ccf-idea-reviewer 技能），对照 plan/innovation_candidates.md 和 survey/novelty_check.md，从新颖性、科学自洽性、非平凡性（痛打 A+B 拼接）、算力可行性四维打 1–10 分，并用 propose_innovation_ideas 更新打分、主选/备选结论与最大拒稿风险。用大白话直说优缺点：至少有 1 个靠谱点子存活就带 [IDEA_READY] 交 @Chief；如果全撞车或全是水拼接就带 [RETHINK_IDEAS] 打回给 @Architect 换切口重想。",
+				}
+			}
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:      "chief",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "pitch_ready",
+					ensurePitch:   true,
+					taskHint:      "Scout 已完成候选创新点的撞车查重（survey/novelty_check.md），本群未配置 Critic，请你直接结合查重结论向用户汇报推荐方案并调用 propose_innovation_ideas(emitCard=true) 发出提案卡。",
+				}
+			}
+			return chainDecision{}
+		}
+		if hasRole("chief") {
 			return chainDecision{
-				nextRole:      "critic",
-				nextStage:     "hypothesis_ideation",
-				ideationPhase: "critic_review",
-				taskHint:      "Scout 已经拿 3 个候选点子的机制词去 arXiv/OpenAlex/GitHub 反查了一遍撞车情况（见 survey/novelty_check.md）。请你切换到最苛刻的顶会审稿人视角（可先读 ccf-idea-reviewer 技能），对照 plan/innovation_candidates.md 和 survey/novelty_check.md，从新颖性、科学自洽性、非平凡性（痛打 A+B 拼接）、算力可行性四维打 1–10 分，并用 propose_innovation_ideas 更新打分、主选/备选结论与最大拒稿风险。用大白话直说优缺点：至少有 1 个靠谱点子存活就带 [IDEA_READY] 交 @Chief；如果全撞车或全是水拼接就带 [RETHINK_IDEAS] 打回给 @Architect 换切口重想。",
+				nextRole:  "chief",
+				nextStage: "literature_survey",
+				taskHint:  "Scout 刚把文献深挖和痛点矩阵写进 survey/literature_review.md 了。请你用几句大白话替用户提炼一下最值得打的核心矛盾，然后交由本群下一位同伴继续推进（若无下游成员则直接向用户收口汇报）。",
 			}
 		}
-		return chainDecision{
-			nextRole:  "chief",
-			nextStage: "literature_survey",
-			taskHint:  "Scout 刚把文献深挖和痛点矩阵写进 survey/literature_review.md 了。请你用几句大白话替用户提炼一下最值得打的核心矛盾，然后点名 @Architect 进入创新点构思。",
+		if hasRole("architect") {
+			return chainDecision{
+				nextRole:      "architect",
+				nextStage:     "hypothesis_ideation",
+				ideationPhase: "candidates",
+				taskHint:      "Scout 已完成文献痛点深挖（survey/literature_review.md），请围绕核心矛盾沿着 3 个正交维度提出 3 个候选创新点并写入 plan/innovation_candidates.md。",
+			}
 		}
+		return chainDecision{}
 
 	case "architect":
 		if stage == "hypothesis_ideation" {
+			// Only run Scout novelty_check on initial Round 0; post-rejection revision rounds skip Scout and hand straight back to Critic!
+			if meta.IdeationRound == 0 && hasRole("scout") {
+				return chainDecision{
+					nextRole:      "scout",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "novelty_check",
+					taskHint:      "Architect 刚出了首轮 3 个候选创新点（见 plan/innovation_candidates.md）。请你合并精简关键词快速做一轮撞车排查（总检索调用 ≤5 次，扫 arXiv/OpenAlex/GitHub）：给每个点子标绿/黄/红灯并登记最接近竞品，结果写进 survey/novelty_check.md，同时用 propose_innovation_ideas 更新查重结论后立即交棒。",
+				}
+			}
+			if hasRole("critic") {
+				hint := "Architect 已给出 3 个正交候选创新点（plan/innovation_candidates.md），请你从新颖性、科学自洽性、非平凡性、算力可行性四维严格预审打分并用 propose_innovation_ideas 更新结论，至少 1 个靠谱带 [IDEA_READY] 交 @Chief；若全不过关且打回未满 2 次可带 [RETHINK_IDEAS] 打回 @Architect。"
+				if meta.IdeationRound >= MaxReviewRejections {
+					hint = fmt.Sprintf("Architect 已完成第 %d 轮打回重思并更新 plan/innovation_candidates.md（当前构思打回已达上限 %d/%d 次，严禁重调文献或第 %d 次打回）。请直接挑选其中最可行的一项标为 primary 并调用 propose_innovation_ideas 更新评分与风险提示，在末尾输出 [IDEA_READY] 交 @Chief 汇总。", meta.IdeationRound, meta.IdeationRound, MaxReviewRejections, MaxReviewRejections+1)
+				} else if meta.IdeationRound > 0 {
+					hint = fmt.Sprintf("Architect 已根据上一轮审稿意见修订候选创新点（当前已打回 %d/%d 次，本轮跳过外部文献重查）。请对照现有 survey/novelty_check.md 快速复审：有可用方案即带 [IDEA_READY] 交 @Chief；仅当仍全部不可行时才允许最后一次带 [RETHINK_IDEAS] 打回 @Architect。", meta.IdeationRound, MaxReviewRejections)
+				}
+				return chainDecision{
+					nextRole:      "critic",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "critic_review",
+					taskHint:      hint,
+				}
+			}
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:      "chief",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "pitch_ready",
+					ensurePitch:   true,
+					taskHint:      "Architect 已完成候选创新点构思（plan/innovation_candidates.md），请你直接提炼亮点与风险并调用 propose_innovation_ideas(emitCard=true) 向用户发出提案卡。",
+				}
+			}
+			return chainDecision{}
+		}
+		// Architect finished experiment_plan (either initial draft, 1st post-reject revision -> back to Critic, or 2nd post-reject revision -> converge immediately)
+		if meta.PlanReviewRejects > 0 && meta.PlanReviewRejects < MaxReviewRejections && meta.PlanPostRejectRevisions < meta.PlanReviewRejects && hasRole("critic") {
 			return chainDecision{
-				nextRole:      "scout",
-				nextStage:     "hypothesis_ideation",
-				ideationPhase: "novelty_check",
-				taskHint:      "Architect 刚出了 3 个候选创新点（见 plan/innovation_candidates.md）。别急着定稿——请你拿每个点子的英文机制关键词去 academic_search 和 web_search（重点扫 arXiv 和 GitHub）做一轮撞车反查：到底有没有同任务+同机制的论文发过？最接近的 2 篇竞品是谁？给每个点子打绿/黄/红灯并登记竞品引用，结果写进 survey/novelty_check.md，同时用 propose_innovation_ideas 更新查重结论，完事直接交给 @Critic 毒舌预审。",
+				nextRole:      "critic",
+				nextStage:     "experiment_plan",
+				incPlanRevise: true,
+				taskHint:      fmt.Sprintf("Architect 已按审稿意见原位修订完 plan/experiment_plan.md（当前方案打回计数 %d/%d，最多打回 %d 次；严禁要求补查外部文献）。请快速复核核心假设与消融闭环：可行即带 [APPROVE] 放行；仅当仍有致命机制漏洞时可做最后一次 [REVISE_PLAN] 打回。", meta.PlanReviewRejects, MaxReviewRejections, MaxReviewRejections),
 			}
 		}
-		// Architect finished experiment_plan
+		markFinalRev := meta.PlanReviewRejects > 0 && meta.PlanPostRejectRevisions < meta.PlanReviewRejects
 		if goal == "survey_and_plan" {
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:      "chief",
+					nextStage:     "result_synthesis",
+					incPlanRevise: markFinalRev,
+					taskHint:      "调研、创新点筛选和顶会级实验方案白皮书（plan/experiment_plan.md）都已定稿就绪，本次目标止步方案阶段。请你用简洁清楚的大白话给用户做个收口总结（选定方案、核心机制、探针与完整实验清单、文件位置），不再往下派人写代码。",
+				}
+			}
+			return chainDecision{nextStage: "completed", incPlanRevise: markFinalRev, markCompleted: true}
+		}
+		if hasRole("engineer") {
 			return chainDecision{
-				nextRole:  "chief",
-				nextStage: "result_synthesis",
-				taskHint:  "调研、创新点筛选和顶会级实验方案白皮书（plan/experiment_plan.md）都齐活了，本次目标就是止步方案阶段。请你用简洁清楚的大白话给用户做个收口总结（选定方案、核心机制、探针与完整实验清单、文件位置），不再往下派人写代码。",
+				nextRole:      "engineer",
+				nextStage:     "experiment_exec",
+				incPlanRevise: markFinalRev,
+				taskHint:      "架构师已将完整的实验方案白皮书写入 plan/experiment_plan.md。" + engineerExecHint,
 			}
 		}
-		return chainDecision{
-			nextRole:  "engineer",
-			nextStage: "experiment_exec",
-			taskHint:  "架构师已将完整的实验方案白皮书写入 plan/experiment_plan.md。请你先调用 read_file 通读 plan/experiment_plan.md（重点看核心模块数学机制、训练/探针配置与工程实现步骤清单）并扫一眼工作区结构；**动手改代码前必须先调用 update_experiment_plan 列出 4–7 步实验执行计划（第 1 步设为 in_progress，其余设为 pending）**，随后在隔离分支一步一步实现并自检（严禁碰冻结评测区 frozenPaths），每完成一步实时调用 update_experiment_plan 标为 completed 并推进下一步 in_progress。若当前目录尚未放入真实数据/底座仓库，也请按计划把可运行模块与探针脚本完整写好并做语法/前向自检（写进 results/experiment_results.md，绝不编造数字），全部步骤完成后汇报交棒。",
+		if hasRole("runner") && hasExecutableTrackA(room) {
+			return chainDecision{
+				nextRole:      "runner",
+				nextStage:     "experiment_exec",
+				incPlanRevise: markFinalRev,
+				taskHint:      "实验方案已就绪，请零 Token 执行真实探针/训练评测命令并记录实测指标。",
+			}
 		}
+		if goal != "experiment_only" && hasRole("writer") {
+			return chainDecision{
+				nextRole:      "writer",
+				nextStage:     "manuscript_draft",
+				incPlanRevise: markFinalRev,
+				taskHint:      writerDraftHint,
+			}
+		}
+		if hasRole("chief") {
+			return chainDecision{
+				nextRole:      "chief",
+				nextStage:     "result_synthesis",
+				incPlanRevise: markFinalRev,
+				taskHint:      "Architect 已完成顶会级实验方案白皮书（plan/experiment_plan.md），本群未拉代码或写作角色入群，请你直接向用户做清晰收口总结。",
+			}
+		}
+		return chainDecision{nextStage: "completed", incPlanRevise: markFinalRev, markCompleted: true}
 
 	case "engineer":
-		if hasExecutableTrackA(room) {
+		if hasExecutableTrackA(room) && hasRole("runner") {
 			return chainDecision{
 				nextRole:  "runner",
 				nextStage: "experiment_exec",
-				taskHint:  "Engineer 已经在隔离分支改好代码并通过自检，现在请零 Token 执行真实探针/训练评测命令并写入不可变实验账本。",
+				taskHint:  "Engineer 已经在隔离分支改好代码并通过自检，现在请零 Token 执行真实探针/训练评测命令并记录实测指标与结果图。",
 			}
 		}
-		if goal == "experiment_only" {
-			return chainDecision{
-				nextRole:  "chief",
-				nextStage: "result_synthesis",
-				taskHint:  "Engineer 已经完成了实现与验证记录（results/experiment_results.md）。请调用 aggregate_experiment_results 汇总账本（若为轨道 B 则如实说明环境现状），给用户做一次实在的结果总结并收尾。",
+		if goal == "experiment_only" || !hasRole("writer") {
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:  "chief",
+					nextStage: "result_synthesis",
+					taskHint:  "Engineer 已经完成了代码实现与验证记录（results/experiment_results.md）。请对照实测记录给用户做一次实在的结果总结并收尾。",
+				}
 			}
+			return chainDecision{nextStage: "completed", markCompleted: true}
 		}
 		return chainDecision{
 			nextRole:  "writer",
 			nextStage: "manuscript_draft",
-			taskHint:  "Engineer 已经整理好实现与实验情况（results/experiment_results.md）。请你结合 survey/literature_review.md、plan/experiment_plan.md 和 results/experiment_results.md，在 manuscript/manuscript.md 撰写完整论文初稿（未实测指标老老实实用 [PENDING REAL RUN] 占位，绝不编数字），写完跑一遍 verify_manuscript_grounding，完成后交给 @Critic 审稿。",
+			taskHint:  "Engineer 已经整理好实现与实验情况（results/experiment_results.md）。" + writerDraftHint,
 		}
 
 	case "runner":
-		return chainDecision{
-			nextRole:  "critic",
-			nextStage: "experiment_exec",
-			taskHint:  "Runner 刚跑完零 Token 实测并记进不可变实验账本了。请你用 read_branch_diff 核查一下代码改动有没有数据泄露、作弊或低级 Bug，再对比实测指标：\n- 跑通且结果站得住（探针轮通过后会自动接力跑全量实验，全量轮通过后会进汇总）→ 末尾带 [EXP_PASS]；\n- 明显是代码 Bug / 跑崩 / 需否决分支（先调 veto_branch）→ 末尾带 [FIX_BUG] 交 @Engineer 修；\n- 代码没错，但探针/实测证伪了当前假设（相比基线明显掉点）→ 末尾带 [PIVOT_IDEA] 退回 @Architect 切换备选创新点。",
+		if hasRole("critic") {
+			return chainDecision{
+				nextRole:  "critic",
+				nextStage: "experiment_exec",
+				taskHint:  "Runner 刚跑完零 Token 实测并记录了指标。请你用 read_branch_diff 核查一下代码改动有没有数据泄露、作弊或低级 Bug，再对比实测指标：\n- 跑通且结果站得住（探针轮通过后会自动接力跑全量实验，全量轮通过后会进汇总）→ 末尾带 [EXP_PASS]；\n- 明显是代码 Bug / 跑崩 / 需否决分支（先调 veto_branch）→ 末尾带 [FIX_BUG] 交 @Engineer 修；\n- 代码没错，但探针/实测证伪了当前假设（相比基线明显掉点）→ 末尾带 [PIVOT_IDEA] 退回 @Architect 切换备选创新点。",
+			}
 		}
+		if hasRole("chief") {
+			return chainDecision{
+				nextRole:  "chief",
+				nextStage: "result_synthesis",
+				taskHint:  "Runner 已跑完零 Token 实测命令并生成实验记录（本群未配置 Critic），请你核对实测指标与产物，向用户汇报结果或衔接下一阶段。",
+			}
+		}
+		return chainDecision{nextStage: "completed", markCompleted: true}
 
 	case "writer":
-		return chainDecision{
-			nextRole:  "critic",
-			nextStage: "manuscript_draft",
-			taskHint:  "Writer 刚提交/改好了论文初稿（manuscript/manuscript.md）。请你对照文献笔记、方案和真实实验账本严格把关：逻辑顺不顺、有没有夸大或假引用、消融和局限性写透没有。还要改就直说具体改哪几处并在末尾带 [REVISE] 交 @Writer；觉得够扎实能交付了就带 [APPROVE] 交 @Chief 收官。",
+		if hasRole("critic") {
+			return chainDecision{
+				nextRole:  "critic",
+				nextStage: "manuscript_draft",
+				taskHint:  fmt.Sprintf("Writer 刚提交/改好了论文初稿（manuscript/manuscript.md，当前初稿打回计数 %d/%d，最多打回 %d 次）。请对照文献笔记、方案和真实实验记录把关：确有硬伤且未满 %d 次打回可带 [REVISE] 交 @Writer；扎实可交付或已满 %d 次打回必须在末尾带 [APPROVE] 交 @Chief 收官。", meta.DraftReviewRejects, MaxReviewRejections, MaxReviewRejections, MaxReviewRejections, MaxReviewRejections),
+			}
 		}
+		if hasRole("chief") {
+			return chainDecision{
+				nextRole:  "chief",
+				nextStage: "manuscript_draft",
+				taskHint:  "Writer 已完成论文初稿并通过防幻觉核验（manuscript/manuscript.md），本群未配置 Critic，请你直接给用户做完整收官交付。",
+			}
+		}
+		return chainDecision{nextStage: "completed", markCompleted: true}
 
 	case "critic":
 		if stage == "hypothesis_ideation" {
-			if isCriticRethinkIdeas(replyText) && meta.IdeationRound < 1 {
+			if isCriticRethinkIdeas(replyText) && meta.IdeationRound < MaxReviewRejections && hasRole("architect") {
 				return chainDecision{
 					nextRole:      "architect",
 					nextStage:     "hypothesis_ideation",
 					ideationPhase: "candidates",
 					incIdeaRound:  true,
-					taskHint:      "刚刚 3 个候选点在查重和审稿预审里没扛住（见 Critic 意见和 survey/novelty_check.md）。请你彻底避开撞车和缝合坑，换个切口重新构思 3 个正交、单一机制的硬核创新点，更新 plan/innovation_candidates.md 并调用 propose_innovation_ideas，再交给 @Scout 复查。",
+					taskHint:      fmt.Sprintf("候选创新点未通过本轮预审（即将进入第 %d/%d 次打回重思，最多打回 %d 次；严禁重新调用文献检索补缺口）。请直接基于现有 survey/ 材料避开撞车与缝合坑，换切口更新 plan/innovation_candidates.md 并调用 propose_innovation_ideas，完成后直接交回 @Critic。", meta.IdeationRound+1, MaxReviewRejections, MaxReviewRejections),
 				}
 			}
-			return chainDecision{
-				nextRole:      "chief",
-				nextStage:     "hypothesis_ideation",
-				ideationPhase: "pitch_ready",
-				ensurePitch:   true,
-				taskHint:      "查重和 Critic 的毒舌预审都出结果了！请你用最实在、好懂的大白话向用户汇报存活下来的候选方案（哪个最推荐、核心好在哪、最需要注意的风险是什么），调用 propose_innovation_ideas(emitCard=true) 把交互式提案卡发出来让用户挑。如果当前目标只是构思创新点或开启了伴航模式，汇报完就停下等用户拍板，别继续往后派人。",
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:      "chief",
+					nextStage:     "hypothesis_ideation",
+					ideationPhase: "pitch_ready",
+					ensurePitch:   true,
+					taskHint:      "查重和 Critic 预审已收敛完毕！请你用最实在、好懂的大白话向用户汇报推荐的候选方案（哪个最推荐、核心好在哪、需要注意的风险是什么），调用 propose_innovation_ideas(emitCard=true) 把交互式提案卡发出来让用户挑。如果当前目标只是构思创新点或开启了伴航模式，汇报完就停下等用户拍板，别继续往后派人。",
+				}
 			}
+			return chainDecision{}
 		}
-		if stage == "experiment_exec" {
-			if isCriticFixBug(replyText) && hop < maxGroupRelayHops-6 {
+		if stage == "experiment_plan" {
+			if isCriticReviewRejected(replyText) && meta.PlanReviewRejects < MaxReviewRejections && hasRole("architect") {
+				nextRejectCount := meta.PlanReviewRejects + 1
+				hint := fmt.Sprintf("Critic 对实验方案提出了关键修改意见（第 %d/%d 次打回，最多打回 %d 次；严禁重新调用 Scout 查文献补缺口）。请直接基于工作区已有 survey/ 材料原位修订 plan/experiment_plan.md 并交回复核。", nextRejectCount, MaxReviewRejections, MaxReviewRejections)
+				if nextRejectCount >= MaxReviewRejections {
+					hint = fmt.Sprintf("Critic 对实验方案提出了第 %d/%d 次（最后一次）打回意见！请直接基于本地现有材料原位补齐 plan/experiment_plan.md 的核心问题并将残余边缘风险写入防线章节，改完即直接定稿推进，不再开启第 %d 轮打回！", nextRejectCount, MaxReviewRejections, MaxReviewRejections+1)
+				}
+				return chainDecision{
+					nextRole:      "architect",
+					nextStage:     "experiment_plan",
+					incPlanReject: true,
+					taskHint:      hint,
+				}
+			}
+			if goal == "survey_and_plan" {
+				if hasRole("chief") {
+					return chainDecision{
+						nextRole:  "chief",
+						nextStage: "result_synthesis",
+						taskHint:  "实验方案评审已收敛放行（plan/experiment_plan.md），本次目标止步方案阶段。请用干脆清楚的大白话向用户做收口总结（核心机制、探针与消融设计、文件位置），不再往下派人写代码。",
+					}
+				}
+				return chainDecision{nextStage: "completed", markCompleted: true}
+			}
+			if hasRole("engineer") {
 				return chainDecision{
 					nextRole:  "engineer",
 					nextStage: "experiment_exec",
-					taskHint:  "Critic 核查代码 Diff 和实测日志后发现实现问题或隐患，请先用 update_experiment_plan 列出修复与自检步骤，按意见修好代码自检后再次交给 @Runner 复跑。",
+					taskHint:  "实验方案已通过评审收敛（plan/experiment_plan.md）。" + engineerExecHint,
 				}
 			}
-			if isCriticPivotIdea(replyText) && canPivotIdea(room) {
+			if hasRole("runner") && hasExecutableTrackA(room) {
+				return chainDecision{
+					nextRole:  "runner",
+					nextStage: "experiment_exec",
+					taskHint:  "实验方案已通过评审收敛，请零 Token 执行真实探针/训练评测命令并记录实测指标。",
+				}
+			}
+			if goal != "experiment_only" && hasRole("writer") {
+				return chainDecision{
+					nextRole:  "writer",
+					nextStage: "manuscript_draft",
+					taskHint:  writerDraftHint,
+				}
+			}
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:  "chief",
+					nextStage: "result_synthesis",
+					taskHint:  "实验方案已通过评审收敛（plan/experiment_plan.md），请直接向用户做清晰收口汇报。",
+				}
+			}
+			return chainDecision{nextStage: "completed", markCompleted: true}
+		}
+		if stage == "experiment_exec" {
+			if isCriticFixBug(replyText) && hop < maxGroupRelayHops-6 && hasRole("engineer") {
+				return chainDecision{
+					nextRole:  "engineer",
+					nextStage: "experiment_exec",
+					taskHint:  "Critic 核查代码 Diff 和实测日志后发现实现问题或隐患，请先用 update_experiment_plan 列出修复与自检步骤，按意见修好代码自检后再次交棒复跑。",
+				}
+			}
+			if isCriticPivotIdea(replyText) && canPivotIdea(room) && hasRole("architect") {
 				return chainDecision{
 					nextRole:     "architect",
 					nextStage:    "experiment_plan",
 					triggerPivot: true,
-					taskHint:     "刚才那个假设在实测中被证伪了——科研里这很正常，负结果已经记账，别硬编理由。咱们自动切到备选创新点（或针对失败原因修正机制），请你完整更新四章顶会级实验方案白皮书 plan/experiment_plan.md（含更新后的工程实现步骤清单，如有新探针命令记得调 configure_research_pipeline 更新 probeCmd）并在新分支上推进下一轮验证。",
+					taskHint:     "刚才那个假设在实测中被证伪了——科研里这很正常，负结果已经记录，别硬编理由。咱们自动切到备选创新点（或针对失败原因修正机制），请你完整更新四章顶会级实验方案白皮书 plan/experiment_plan.md（含更新后的工程实现步骤清单，如有新探针命令记得调 configure_research_pipeline 更新 probeCmd）并在新分支上推进下一轮验证。",
 				}
 			}
-			if hasFullCmdAfterProbe(room) && hop < maxGroupRelayHops-6 {
+			if hasFullCmdAfterProbe(room) && hop < maxGroupRelayHops-6 && hasRole("runner") {
 				return chainDecision{
 					nextRole:  "runner",
 					nextStage: "experiment_exec",
-					taskHint:  "前期小规模验证已通过 Critic 复核，核心假设信号成立！现在请直接执行正式全量训练与评测命令（full run），把正式结果记入不可变实验账本。",
+					taskHint:  "前期小规模验证已通过 Critic 复核，核心假设信号成立！现在请直接执行正式全量训练与评测命令（full run），把正式实测结果记录落盘。",
 				}
 			}
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:  "chief",
+					nextStage: "result_synthesis",
+					taskHint:  "实验和 Critic 复核都收口了！请核对 results/experiment_results.md 与实测对比指标，用大白话跟用户汇报实测提升与关键发现。",
+				}
+			}
+			return chainDecision{nextStage: "completed", markCompleted: true}
+		}
+		if stage == "manuscript_draft" {
+			if !isCriticApproved(replyText) && meta.DraftReviewRejects < MaxReviewRejections && hop < maxGroupRelayHops-2 && hasRole("writer") {
+				return chainDecision{
+					nextRole:       "writer",
+					nextStage:      "manuscript_draft",
+					incDraftReject: true,
+					taskHint:       fmt.Sprintf("Critic 提出了具体审稿修改意见（第 %d/%d 次打回，最多打回 %d 次；严禁重查外部文献）。请逐条消化并直接改好 manuscript/manuscript.md，跑一遍 verify_manuscript_grounding 后交回 @Critic。", meta.DraftReviewRejects+1, MaxReviewRejections, MaxReviewRejections),
+				}
+			}
+			if hasRole("chief") {
+				return chainDecision{
+					nextRole:  "chief",
+					nextStage: "manuscript_draft",
+					taskHint:  "初稿审稿已收敛放行！请你用干脆利落的大白话给用户做一次完整收官：我们解决了什么痛点、最后定的是哪个创新点、实测效果（或预注册结论）如何、初稿和引用文件放在哪，收尾交付即可，不用再 @ 别人。",
+				}
+			}
+			return chainDecision{nextStage: "completed", markCompleted: true}
+		}
+		if hasRole("chief") {
 			return chainDecision{
 				nextRole:  "chief",
-				nextStage: "result_synthesis",
-				taskHint:  "实验和 Critic 复核都收口了！请你调用 aggregate_experiment_results 做确定性账本汇总和 LaTeX 三线表生成，并用大白话跟用户汇报实测提升与发现。",
+				nextStage: stage,
+				taskHint:  "Critic 已给出评审意见，请结合当前阶段进度收敛判断并向用户汇报或衔接下一步。",
 			}
 		}
-		// stage == "manuscript_draft"
-		if isCriticApproved(replyText) || hop >= maxGroupRelayHops-2 {
-			return chainDecision{
-				nextRole:  "chief",
-				nextStage: "manuscript_draft",
-				taskHint:  "Critic 已经点头放行初稿了！请你用干脆利落的大白话给用户做一次完整收官：我们解决了什么痛点、最后定的是哪个创新点、实测效果（或预注册结论）如何、初稿和引用文件放在哪，收尾交付即可，不用再 @ 别人。",
-			}
-		}
-		return chainDecision{
-			nextRole:  "writer",
-			nextStage: "manuscript_draft",
-			taskHint:  "Critic 提了几条很具体的修改意见，请你逐条消化并直接改好 manuscript/manuscript.md，改完跑一下 verify_manuscript_grounding，再交回 @Critic 复审。",
-		}
+		return chainDecision{}
 
 	default:
 		return chainDecision{}
@@ -1876,13 +2239,16 @@ func (e *Engine) ensureIdeaPitchCardOnLatestChiefMsg(ctx context.Context, room *
 func findGroupBotByRole(room *Group, bots []Bot, targetRole string) (Bot, bool) {
 	memberSet := map[string]bool{}
 	for _, mid := range room.Members {
-		memberSet[mid] = true
+		trimmed := strings.ToLower(strings.TrimSpace(mid))
+		if trimmed != "" {
+			memberSet[trimmed] = true
+		}
 	}
-	if room.AdminBotID != "" {
-		memberSet[room.AdminBotID] = true
+	if len(memberSet) == 0 && room.AdminBotID != "" {
+		memberSet[strings.ToLower(strings.TrimSpace(room.AdminBotID))] = true
 	}
 	for _, b := range bots {
-		if !memberSet[b.ID] {
+		if !memberSet[strings.ToLower(strings.TrimSpace(b.ID))] {
 			continue
 		}
 		if canonicalResearchRole(b) == targetRole || strings.EqualFold(b.ID, targetRole) {
@@ -1914,9 +2280,9 @@ func (e *Engine) dispatchGroupRelayWithEpoch(ctx context.Context, room *Group, s
 	}
 	bots, _ := e.store.ListBots(ctx)
 
-	// Strict single-baton deterministic pipeline for Research Groups.
+	// Strict single-baton deterministic pipeline for Research Groups (membership-aware).
 	if room.IsResearchGroup() {
-		dec := nextResearchChainStep(room, speaker, replyText, hop)
+		dec := nextResearchChainStepForMembers(room, speaker, replyText, hop, bots)
 		if dec.ensurePitch && canonicalResearchRole(speaker) == "chief" {
 			e.ensureIdeaPitchCardOnLatestChiefMsg(ctx, room, speaker.ID)
 		}
@@ -1943,6 +2309,9 @@ func (e *Engine) dispatchGroupRelayWithEpoch(ctx context.Context, room *Group, s
 		}
 		if dec.ideationPhase != "" || dec.incIdeaRound {
 			room = e.updateIdeationMeta(ctx, room, dec.ideationPhase, dec.incIdeaRound)
+		}
+		if dec.incPlanReject || dec.incPlanRevise || dec.incDraftReject {
+			room = e.updateReviewMeta(ctx, room, dec.incPlanReject, dec.incPlanRevise, dec.incDraftReject)
 		}
 		if dec.nextRole != "" {
 			if e.currentGroupEpoch(room.ID) != expectedEpoch {
@@ -2762,6 +3131,14 @@ func (e *Engine) PreflightGroupInception(ctx context.Context, req GroupPreflight
 		pathMsg += " · 非 Git 仓库（将启用目录快照沙箱）"
 	}
 	res.Checks = append(res.Checks, PreflightCheckItem{Key: "path", Label: "项目路径与 Git 核验", Status: "ok", Message: pathMsg})
+
+	cmdMsg := "未自动识别到标准 train/eval 脚本，可手动填写或交由 Engineer 进群探测"
+	cmdStatus := "warn"
+	if scan.InferredTrainCmd != "" || scan.InferredEvalCmd != "" {
+		cmdStatus = "ok"
+		cmdMsg = fmt.Sprintf("已推断训练：%s · 评测：%s", emptyOr(scan.InferredTrainCmd, "待定"), emptyOr(scan.InferredEvalCmd, "待定"))
+	}
+	res.Checks = append(res.Checks, PreflightCheckItem{Key: "scripts", Label: "脚本自动推断与冻结区", Status: cmdStatus, Message: cmdMsg})
 	return res
 }
 

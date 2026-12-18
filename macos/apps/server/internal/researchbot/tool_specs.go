@@ -90,15 +90,6 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 			}),
 		},
 		{
-			Name:        "delegate_work",
-			Description: "Delegate a tracked work task (#W...) to another Bot.",
-			Parameters: objSchema(map[string]any{
-				"to":         strProp("Target Bot name or id"),
-				"goal":       strProp("Clear actionable goal and deliverable"),
-				"deliver_to": strProp("caller|user (optional, defaults to caller)"),
-			}, "to", "goal"),
-		},
-		{
 			Name:        "note_bot",
 			Description: "Leave a one-way FYI private note in another Bot's inbox without waking it.",
 			Parameters: objSchema(map[string]any{
@@ -281,32 +272,6 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 			}, "key"),
 		},
 		{
-			Name:        "academic_search",
-			Description: "Search academic literature across the internet (arXiv, OpenAlex, Crossref) returning real titles, authors, years, venues, DOIs, arXiv IDs, citations, and abstracts.",
-			Parameters: objSchema(map[string]any{
-				"query":    strProp("Academic search query (English keywords recommended for best coverage)"),
-				"source":   strProp("all|arxiv|openalex|crossref (default all)"),
-				"limit":    intProp("Max results to return (default 8, max 20)"),
-				"yearFrom": intProp("Optional earliest publication year filter, e.g. 2022"),
-			}, "query"),
-		},
-		{
-			Name:        "web_search",
-			Description: "Search the open web and GitHub repositories for open-source baselines, benchmarks, project pages, and technical articles.",
-			Parameters: objSchema(map[string]any{
-				"query": strProp("Web search query"),
-				"limit": intProp("Max results to return (default 8, max 15)"),
-			}, "query"),
-		},
-		{
-			Name:        "web_fetch",
-			Description: "Fetch and read the text content of a public http/https web page (e.g. arXiv abstract, GitHub README, benchmark page).",
-			Parameters: objSchema(map[string]any{
-				"url":      strProp("Public http/https URL"),
-				"maxChars": intProp("Max characters to return (default 12000)"),
-			}, "url"),
-		},
-		{
 			Name:        "read_skill",
 			Description: "Load full SKILL.md instructions or a reference file from an assigned research skill.",
 			Parameters: objSchema(map[string]any{
@@ -314,6 +279,52 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 				"file":  strProp("Optional relative path e.g. references/..."),
 			}, "skill"),
 		},
+	}
+
+	// Only Chief / Main Bot or non-research bots can delegate_work (prevents Critic/Architect from spawning back-channel Scout loops).
+	if !inResearch || role == "chief" || role == "" || bot.IsMain {
+		specs = append(specs, ai.ToolSpec{
+			Name:        "delegate_work",
+			Description: "Delegate a tracked work task (#W...) to an in-group Bot.",
+			Parameters: objSchema(map[string]any{
+				"to":         strProp("Target in-group Bot name or id"),
+				"goal":       strProp("Clear actionable goal and deliverable"),
+				"deliver_to": strProp("caller|user (optional, defaults to caller)"),
+			}, "to", "goal"),
+		})
+	}
+
+	// In Research Groups, only Scout and Chief may invoke external network literature/web searches;
+	// Architect, Critic, Writer, and Engineer work directly from local survey/ notes so plan building never stalls on endless paper fetching.
+	if !inResearch || role == "scout" || role == "chief" || role == "" {
+		specs = append(specs,
+			ai.ToolSpec{
+				Name:        "academic_search",
+				Description: "Search academic literature across the internet (arXiv, OpenAlex, Crossref) returning real titles, authors, years, venues, DOIs, arXiv IDs, citations, and abstracts.",
+				Parameters: objSchema(map[string]any{
+					"query":    strProp("Academic search query (English keywords recommended for best coverage)"),
+					"source":   strProp("all|arxiv|openalex|crossref (default all)"),
+					"limit":    intProp("Max results to return (default 8, max 20)"),
+					"yearFrom": intProp("Optional earliest publication year filter, e.g. 2022"),
+				}, "query"),
+			},
+			ai.ToolSpec{
+				Name:        "web_search",
+				Description: "Search the open web and GitHub repositories for open-source baselines, benchmarks, project pages, and technical articles.",
+				Parameters: objSchema(map[string]any{
+					"query": strProp("Web search query"),
+					"limit": intProp("Max results to return (default 8, max 15)"),
+				}, "query"),
+			},
+			ai.ToolSpec{
+				Name:        "web_fetch",
+				Description: "Fetch and read the text content of a public http/https web page (e.g. arXiv abstract, GitHub README, benchmark page).",
+				Parameters: objSchema(map[string]any{
+					"url":      strProp("Public http/https URL"),
+					"maxChars": intProp("Max characters to return (default 12000)"),
+				}, "url"),
+			},
+		)
 	}
 
 	if bot.IsMain {
@@ -484,11 +495,6 @@ func ResearchBotToolSpecs(bot Bot, room *Group) []ai.ToolSpec {
 						"stage":   strProp("topic_scoping|literature_survey|hypothesis_ideation|experiment_plan|experiment_exec|result_synthesis|manuscript_draft|completed"),
 						"summary": strProp("Stage transition summary"),
 					}),
-				},
-				ai.ToolSpec{
-					Name:        "aggregate_experiment_results",
-					Description: "Deterministically aggregate valid experiment ledger runs into results_ledger.json and LaTeX tables.",
-					Parameters:  objSchema(nil),
 				},
 			)
 		} else if role == "architect" {

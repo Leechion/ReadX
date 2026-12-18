@@ -638,16 +638,45 @@ func (s *Server) handleResearchBotGroups(w http.ResponseWriter, r *http.Request)
 			name = "新建群聊"
 		}
 	}
-	members := body.Members
+	var seededTeam []string
 	if body.EnsureResearchTeam {
-		members = eng.EnsureResearchTeamBotsForGoal(r.Context(), body.GoalStage)
+		if len(body.Members) > 0 {
+			seededTeam = eng.EnsureResearchTeamBots(r.Context())
+		} else {
+			seededTeam = eng.EnsureResearchTeamBotsForGoal(r.Context(), body.GoalStage)
+		}
+	}
+	var members []string
+	seenMember := map[string]bool{}
+	for _, raw := range body.Members {
+		m := strings.TrimSpace(raw)
+		if m != "" && !seenMember[m] {
+			seenMember[m] = true
+			members = append(members, m)
+		}
+	}
+	if len(members) == 0 && len(seededTeam) > 0 {
+		for _, m := range seededTeam {
+			if m != "" && !seenMember[m] {
+				seenMember[m] = true
+				members = append(members, m)
+			}
+		}
 	}
 	if len(members) == 0 {
 		members = []string{"chief"}
+		seenMember["chief"] = true
 	}
-	adminID := body.AdminBotID
+	adminID := strings.TrimSpace(body.AdminBotID)
 	if adminID == "" {
 		adminID = members[0]
+	} else if !seenMember[adminID] {
+		if (topicGoal != "" || strings.TrimSpace(body.GoalStage) != "") && adminID == "chief" {
+			members = append([]string{"chief"}, members...)
+			seenMember["chief"] = true
+		} else {
+			adminID = members[0]
+		}
 	}
 	mode := body.Mode
 	if mode != "everyone" {
@@ -894,12 +923,32 @@ func (s *Server) handleResearchBotGroupItem(w http.ResponseWriter, r *http.Reque
 	}
 	if arr, ok := patch["members"].([]any); ok {
 		var ms []string
+		seen := map[string]bool{}
 		for _, item := range arr {
-			if s, ok := item.(string); ok && s != "" {
-				ms = append(ms, s)
+			if s, ok := item.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if trimmed != "" && !seen[trimmed] {
+					seen[trimmed] = true
+					ms = append(ms, trimmed)
+				}
 			}
 		}
+		if len(ms) == 0 {
+			fallback := strings.TrimSpace(g.AdminBotID)
+			if fallback == "" {
+				fallback = "chief"
+			}
+			ms = []string{fallback}
+			seen[fallback] = true
+		}
 		g.Members = ms
+		if g.AdminBotID == "" || !seen[strings.TrimSpace(g.AdminBotID)] {
+			if seen["chief"] {
+				g.AdminBotID = "chief"
+			} else {
+				g.AdminBotID = ms[0]
+			}
+		}
 	}
 	if v, ok := patch["repoPath"].(string); ok {
 		cleaned := strings.TrimSpace(v)

@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import type {
+  DSChatKind,
   ResearchBot,
   DSMemoryEntry,
   DSMemorySnapshot,
-  DSMessage,
   DSRosterSnapshot,
 } from '@cbct/shared';
 import { BotMark } from './CharacterMark';
@@ -585,35 +585,46 @@ export function MemoryManagerModal({
 
 export function SideChatSheet({
   bot,
+  chatKind = 'bot',
+  chatId,
+  partId = 'main',
   onClose,
 }: {
   bot: ResearchBot;
+  chatKind?: DSChatKind;
+  chatId?: string;
+  partId?: string;
   onClose: () => void;
 }) {
-  const [msgs, setMsgs] = useState<DSMessage[]>([]);
+  const [turns, setTurns] = useState<Array<{ id: string; question: string; answer: string; elapsedMs?: number; error?: string }>>([]);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
 
-  const refresh = async () => {
-    const res = await api.researchbotMessages('side', bot.id);
-    setMsgs(res.messages ?? []);
-  };
-
-  useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [bot.id]);
-
   const send = async () => {
-    if (!text.trim() || sending) return;
+    const q = text.trim();
+    if (!q || sending) return;
+    const id = `sq_${Date.now()}`;
+    const earlier = turns
+      .filter((t) => t.answer && !t.error)
+      .map((t) => ({ question: t.question, answer: t.answer }));
+    setText('');
     setSending(true);
+    setTurns((prev) => [...prev, { id, question: q, answer: '' }]);
     try {
-      await api.researchbotSendMessage({ chatKind: 'side', chatId: bot.id, text: text.trim() });
-      setText('');
-      await refresh();
+      const res = await api.researchbotSideQuestion({
+        question: q,
+        chatKind,
+        chatId: chatId || bot.id,
+        partId,
+        botId: bot.id,
+        earlier,
+      });
+      setTurns((prev) =>
+        prev.map((t) => (t.id === id ? { ...t, answer: res.answer, elapsedMs: res.elapsedMs } : t)),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '旁路快问请求失败';
+      setTurns((prev) => prev.map((t) => (t.id === id ? { ...t, error: msg } : t)));
     } finally {
       setSending(false);
     }
@@ -624,19 +635,29 @@ export function SideChatSheet({
       <div className="bt-create-dialog" onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div className="bt-create-head">
           <BotMark bot={bot} size={24} badge={false} />
-          <span className="bt-create-title">{bot.name} · 侧边快问 (/side)</span>
+          <span className="bt-create-title">{bot.name} · 旁路快问 (/side)</span>
           <button type="button" className="bt-icon-btn" onClick={onClose} aria-label="关闭">
             ×
           </button>
         </div>
         <div className="dsb-sidechat-log">
-          {msgs.length === 0 ? (
-            <div className="bt-empty">不影响主对话的临时私密问答</div>
+          {turns.length === 0 ? (
+            <div className="bt-empty">只读快照快问 · 基于当前会话最近 60 条消息，不写入主历史、不破坏缓存</div>
           ) : (
-            msgs.map((m) => (
-              <div key={m.id} className={m.senderKind === 'user' ? 'dsb-user-row' : 'dsb-bot-msg-row'}>
-                <div className={m.senderKind === 'user' ? 'dsb-user-bubble' : 'bt-bubble'}>
-                  {m.content || (m.status === 'streaming' ? '思考中…' : '')}
+            turns.map((t) => (
+              <div key={t.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="dsb-user-row">
+                  <div className="dsb-user-bubble">{t.question}</div>
+                </div>
+                <div className="dsb-bot-msg-row">
+                  <div className="bt-bubble">
+                    {t.error ? `错误：${t.error}` : t.answer || '思考中…'}
+                    {typeof t.elapsedMs === 'number' && !t.error ? (
+                      <div style={{ marginTop: 4, fontSize: 11, opacity: 0.55 }}>
+                        只读快问 · {(t.elapsedMs / 1000).toFixed(1)}s · 未写入主历史
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             ))
@@ -651,7 +672,7 @@ export function SideChatSheet({
             onKeyDown={(e) => {
               if (e.key === 'Enter') void send();
             }}
-            placeholder={`私下问 ${bot.name} 一句…`}
+            placeholder={`基于当前上下文私下问 ${bot.name} 一句…`}
           />
           <button type="button" className="bt-send bt-soft-sm" disabled={!text.trim() || sending} onClick={() => void send()}>
             发送

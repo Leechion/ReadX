@@ -5,6 +5,7 @@ import { computeThemeVars } from './tokens';
 import { useResearchBotStore } from './useResearchBotStore';
 import { ResearchBotSidebar, type SettingsPageId } from './ResearchBotSidebar';
 import { HeaderPillIsland } from './HeaderPillIsland';
+import { LabLiveDynamicIsland } from './LabLiveDynamicIsland';
 import { ConversationStage } from './ConversationStage';
 import { DetailsDrawer, type DrawerTabId } from './DetailsDrawer';
 import { WorkbenchPanel, type WorkbenchTabId } from './WorkbenchPanel';
@@ -138,6 +139,7 @@ export function ReadXLabWorkspace({
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [sideChatOpen, setSideChatOpen] = useState(false);
+  const [liveIslandVisible, setLiveIslandVisible] = useState(false);
   const [memoryModal, setMemoryModal] = useState<{
     scope: 'team' | 'group' | 'bot';
     ownerId: string;
@@ -284,7 +286,22 @@ export function ReadXLabWorkspace({
         onSeedResearchTeam={() => void handleSeedResearchTeam()}
       />
 
-      <div className="dsb-center-wrap">
+      <div className={`dsb-center-wrap${liveIslandVisible ? ' has-live-island' : ''}`}>
+        <LabLiveDynamicIsland
+          snapshot={snap}
+          botsById={store.botsById}
+          activeChat={store.activeChat}
+          activePartId={store.activePartId}
+          activeSessionKey={store.activeSessionKey}
+          activeBot={store.activeBot}
+          activeGroup={store.activeGroup}
+          onStopBot={(botId, scope) => store.stopBotScoped(botId, scope)}
+          onVisibilityChange={setLiveIslandVisible}
+          onOpenDetails={() => {
+            setWorkbenchOpen(false);
+            setDrawerOpen(true);
+          }}
+        />
         <HeaderPillIsland
           snapshot={snap}
           botsById={store.botsById}
@@ -460,6 +477,9 @@ export function ReadXLabWorkspace({
       {sideChatOpen && (store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0]) && (
         <SideChatSheet
           bot={(store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0])!}
+          chatKind={store.activeChat?.kind ?? 'bot'}
+          chatId={store.activeChat?.id}
+          partId={store.activePartId || 'main'}
           onClose={() => setSideChatOpen(false)}
         />
       )}

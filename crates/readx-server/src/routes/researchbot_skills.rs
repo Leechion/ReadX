@@ -48,6 +48,8 @@ pub struct InstalledSkill {
     pub enabled: bool,
     pub pinned: bool,
     pub removable: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub problem: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,6 +383,7 @@ fn collect_skills_under_dir(
                 .unwrap_or_else(|| pack.to_string())
         };
         let (name, description, _) = parse_skill_markdown(&raw, &fallback_name);
+        let problem = validate_skill_spec(&name, &description);
         let id = if fallback_name == pack {
             pack.to_string()
         } else {
@@ -401,6 +404,7 @@ fn collect_skills_under_dir(
             enabled: true,
             pinned: false,
             removable,
+            problem,
         });
     }
     out
@@ -1322,6 +1326,7 @@ pub async fn skills_install_handler(
             .unwrap_or_else(|e| Err(format!("安装任务异常: {e}")));
         return match res {
             Ok((pack, count)) => {
+                let _ = rebuild_skills_lock(&state);
                 let snap = build_roster_snapshot(&state);
                 state.publish_sse("roster", snap.clone());
                 Json(json!({
@@ -1359,6 +1364,7 @@ pub async fn skills_install_handler(
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
+    let _ = rebuild_skills_lock(&state);
     let snap = build_roster_snapshot(&state);
     state.publish_sse("roster", snap.clone());
     Json(json!({
@@ -1490,9 +1496,168 @@ pub async fn skills_uninstall_handler(
     if let Err(e) = uninstall_skill_pack(&state.cfg.data_root, pack) {
         return api_err(StatusCode::BAD_REQUEST, e).into_response();
     }
+    let _ = rebuild_skills_lock(&state);
     let snap = build_roster_snapshot(&state);
     state.publish_sse("roster", snap.clone());
     Json(json!({ "skills": snap["installedSkills"] })).into_response()
+}
+
+/// 按 agentskills.io 规范校验 SKILL.md 元数据，返回问题描述（空串表示合规）。
+fn validate_skill_spec(name: &str, description: &str) -> String {
+    let mut issues = Vec::new();
+    let n = name.trim();
+    let d = description.trim();
+    if n.is_empty() {
+        issues.push("缺少 name 字段");
+    } else if n.chars().count() > 64 {
+        issues.push("name 超过 64 字符上限");
+    }
+    if d.is_empty() {
+        issues.push("缺少 description 字段");
+    } else if d.chars().count() > 1024 {
+        issues.push("description 超过 1024 字符上限");
+    }
+    issues.join("；")
+}
+
+pub fn skills_lock_path(data_root: &Path) -> PathBuf {
+    data_root.join("app").join("researchbot").join("skills-lock.json")
+}
+
+fn compute_skill_dir_sha256(skill_dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut files: Vec<PathBuf> = WalkDir::new(skill_dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .collect();
+    files.sort();
+    let mut hasher = Sha256::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(skill_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with(".git/") || rel == ".source.json" {
+            continue;
+        }
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let bytes = fs::read(&path).map_err(|e| format!("读取技能文件失败 {rel}: {e}"))?;
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn rebuild_skills_lock(state: &AppState) -> Result<Value, String> {
+    let skills = list_installed_skills(state);
+    let mut entries = serde_json::Map::new();
+    for sk in &skills {
+        let p = Path::new(&sk.skill_path);
+        let Some(dir) = p.parent() else { continue };
+        let sha = compute_skill_dir_sha256(dir).unwrap_or_default();
+        entries.insert(
+            sk.id.clone(),
+            json!({
+                "name": sk.name,
+                "pack": sk.pack,
+                "source": sk.source,
+                "sourceRepo": sk.source_repo,
+                "sha256": sha,
+                "problem": sk.problem,
+            }),
+        );
+    }
+    let lock_val = json!({
+        "version": 1,
+        "updatedAt": now_iso(),
+        "skills": entries,
+    });
+    let lock_path = skills_lock_path(&state.cfg.data_root);
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let encoded = serde_json::to_string_pretty(&lock_val).map_err(|e| e.to_string())?;
+    fs::write(&lock_path, encoded).map_err(|e| format!("写入 skills-lock.json 失败: {e}"))?;
+    Ok(lock_val)
+}
+
+pub fn verify_skills_lock(state: &AppState) -> Result<Value, String> {
+    let lock_path = skills_lock_path(&state.cfg.data_root);
+    if !lock_path.is_file() {
+        let created = rebuild_skills_lock(state)?;
+        return Ok(json!({
+            "ok": true,
+            "initialized": true,
+            "mismatches": [],
+            "missing": [],
+            "untracked": [],
+            "lock": created,
+        }));
+    }
+    let raw = fs::read_to_string(&lock_path).map_err(|e| format!("读取 skills-lock.json 失败: {e}"))?;
+    let lock: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 skills-lock.json 失败: {e}"))?;
+    let locked_map = lock.get("skills").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let skills = list_installed_skills(state);
+    let mut current_ids = HashSet::new();
+    let mut mismatches = Vec::new();
+    let mut untracked = Vec::new();
+    let mut spec_problems = Vec::new();
+
+    for sk in &skills {
+        current_ids.insert(sk.id.clone());
+        if !sk.problem.is_empty() {
+            spec_problems.push(json!({ "id": sk.id, "problem": sk.problem }));
+        }
+        let actual_sha = Path::new(&sk.skill_path)
+            .parent()
+            .and_then(|d| compute_skill_dir_sha256(d).ok())
+            .unwrap_or_default();
+        if let Some(entry) = locked_map.get(&sk.id) {
+            let expected_sha = entry.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+            if expected_sha != actual_sha {
+                mismatches.push(json!({
+                    "id": sk.id,
+                    "expectedSha256": expected_sha,
+                    "actualSha256": actual_sha,
+                }));
+            }
+        } else {
+            untracked.push(sk.id.clone());
+        }
+    }
+    let missing: Vec<String> = locked_map
+        .keys()
+        .filter(|k| !current_ids.contains(*k))
+        .cloned()
+        .collect();
+    let ok = mismatches.is_empty() && missing.is_empty() && untracked.is_empty();
+    Ok(json!({
+        "ok": ok,
+        "checkedCount": skills.len(),
+        "mismatches": mismatches,
+        "missing": missing,
+        "untracked": untracked,
+        "specProblems": spec_problems,
+    }))
+}
+
+pub async fn skills_lock_get_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match rebuild_skills_lock(&state) {
+        Ok(lock) => Json(lock).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+pub async fn skills_lock_verify_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match verify_skills_lock(&state) {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
 }
 
 /// 一键初始化 7 人科研团队（Chief/Scout/Architect/Engineer/Runner/Critic/Writer）并自动分配科研 Skill。

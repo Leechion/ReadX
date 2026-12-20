@@ -380,9 +380,19 @@ export default function App() {
       const isDark =
         document.documentElement.getAttribute('data-theme') === 'dark' ||
         document.documentElement.classList.contains('dark');
-      const colors = isDark
-        ? ['#3f3f46', '#71717a', '#d4d4d8', '#ffffff']
-        : ['#18181b', '#52525b', '#a1a1aa', '#f4f4f5'];
+      const monochromePalette = isDark
+        ? {
+            a: [0.62, 0.62, 0.66] as [number, number, number],
+            b: [0.22, 0.22, 0.24] as [number, number, number],
+            c: [0.5, 0.5, 0.5] as [number, number, number],
+            d: [0.0, 0.0, 0.0] as [number, number, number],
+          }
+        : {
+            a: [0.36, 0.36, 0.4] as [number, number, number],
+            b: [0.24, 0.24, 0.26] as [number, number, number],
+            c: [0.5, 0.5, 0.5] as [number, number, number],
+            d: [0.5, 0.5, 0.5] as [number, number, number],
+          };
 
       const work = preloadReaderScreen();
       const change = () => {
@@ -390,17 +400,36 @@ export default function App() {
           commit();
         });
       };
+      // 使用与黑白主题切换同款的 GPU `band` 通道 + 完整 `gather/snap` 画面扭曲收拢前奏，
+      // 避免 `wave` 双全屏快照在 WebView2 上造成的掉帧与卡顿。
       const started = sweepPage({
         at,
         from,
         under: null,
-        colors,
+        colors: null,
         work,
         change,
         tune: {
-          gather: 180,
-          snap: 160,
-          letGo: 200,
+          look: 'band',
+          gather: 420,
+          hold: 1.15,
+          strike: 1.35,
+          snap: 260,
+          release: 260,
+          run: 1050,
+          ripple: 1,
+          rippleRun: 760,
+          tight: 24,
+          curve: 0.14,
+          alpha: 1.1,
+          brightness: 1.15,
+          dim: 1.15,
+          swell: 0.22,
+          tones: 0,
+          soft: 1.2,
+          dusk: 0.09,
+          wake: 0,
+          palette: monochromePalette,
         },
       });
       if (!started) {

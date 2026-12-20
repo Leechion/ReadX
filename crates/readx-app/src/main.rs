@@ -417,6 +417,78 @@ struct PetOverlay {
     webview: WebView,
 }
 
+struct IslandOverlay {
+    window: tao::window::Window,
+    webview: WebView,
+    ready: bool,
+    visible: bool,
+}
+
+fn position_island_top_center(win: &tao::window::Window, logical_w: f64, logical_h: f64) {
+    let rects = enumerate_monitors();
+    let area = rects.first().copied().unwrap_or(DisplayRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    let scale = win.scale_factor().max(1.0);
+    let phys_w = (logical_w * scale).round() as i32;
+    let x = area.x + (area.width - phys_w) / 2;
+    let y = area.y;
+    win.set_inner_size(LogicalSize::new(logical_w, logical_h));
+    win.set_outer_position(PhysicalPosition::new(x, y));
+}
+
+fn spawn_island_overlay(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    web_context: &mut WebContext,
+    base_url: &str,
+    token: &str,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) -> Result<IslandOverlay> {
+    let init_w = 340.0;
+    let init_h = 48.0;
+    let mut builder = WindowBuilder::new()
+        .with_title("ReadX · Dynamic Island")
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_always_on_top(true)
+        .with_visible(false);
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder = builder
+            .with_skip_taskbar(true)
+            .with_undecorated_shadow(false);
+    }
+    let window = builder
+        .build(target)
+        .context("failed to build dynamic island window")?;
+    position_island_top_center(&window, init_w, init_h);
+    let island_url = format!("{base_url}?readxWindow=island");
+    let webview = WebViewBuilder::with_web_context(web_context)
+        .with_url(&island_url)
+        .with_transparent(true)
+        .with_initialization_script(&build_window_init_script(token, "island"))
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = proxy.send_event(UserEvent::IpcMessage {
+                role: "island".to_string(),
+                body: req.body().to_string(),
+            });
+        })
+        .build(&window)
+        .context("failed to build dynamic island WebView2")?;
+    Ok(IslandOverlay {
+        window,
+        webview,
+        ready: false,
+        visible: false,
+    })
+}
+
 fn spawn_launcher_overlay(
     target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     web_context: &mut WebContext,
@@ -684,6 +756,8 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let mut island: Option<IslandOverlay> = None;
+    let mut latest_island_state: Option<Value> = None;
 
     // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动）
     start_hooks_into_proxy(proxy.clone(), UserEvent::Hook);
@@ -715,6 +789,11 @@ fn main() -> Result<()> {
                     save_json_file(&pet_cfg_path, &pet_settings);
                     pet = None; // 关闭桌宠立即释放 WebView2 进程
                     let _ = main_webview.evaluate_script(&emit_js("pet:settings-changed", &pet_settings));
+                } else if island.as_ref().is_some_and(|i| i.window.id() == window_id) {
+                    if let Some(ref mut i) = island {
+                        i.visible = false;
+                        i.window.set_visible(false);
+                    }
                 }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } => {
@@ -1143,6 +1222,70 @@ fn main() -> Result<()> {
                     "backup:acknowledge" => {
                         let _ = std::fs::remove_file(&pending_browser_state_path);
                         reply_to(&role, &id, &json!(true), &launcher, &pet);
+                    }
+                    // ---- OS-Level Top-of-Screen Dynamic Island IPC ----
+                    "island:ready" => {
+                        if let Some(ref mut isl) = island {
+                            isl.ready = true;
+                            if let Some(ref st) = latest_island_state {
+                                let _ = isl.webview.evaluate_script(&emit_js("island:state", st));
+                                let show = st.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
+                                isl.visible = show;
+                                isl.window.set_visible(show);
+                                if show {
+                                    isl.window.set_always_on_top(true);
+                                }
+                            }
+                        }
+                    }
+                    "island:publish" => {
+                        let show = payload.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
+                        latest_island_state = Some(payload.clone());
+                        if show && island.is_none() {
+                            if let Ok(created) = spawn_island_overlay(
+                                window_target,
+                                &mut web_context,
+                                &base_url,
+                                &token,
+                                proxy.clone(),
+                            ) {
+                                island = Some(created);
+                            }
+                        }
+                        if let Some(ref mut isl) = island {
+                            if isl.ready {
+                                let _ = isl.webview.evaluate_script(&emit_js("island:state", &payload));
+                                if show != isl.visible {
+                                    isl.visible = show;
+                                    isl.window.set_visible(show);
+                                    if show {
+                                        position_island_top_center(&isl.window, 340.0, 48.0);
+                                        isl.window.set_always_on_top(true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "island:resize" => {
+                        let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(340.0).clamp(180.0, 520.0);
+                        let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(48.0).clamp(36.0, 320.0);
+                        if let Some(ref isl) = island {
+                            position_island_top_center(&isl.window, w, h);
+                        }
+                    }
+                    "island:stop" => {
+                        let _ = main_webview.evaluate_script(&emit_js(
+                            "island:command",
+                            &json!({ "type": "stop", "scope": payload }),
+                        ));
+                    }
+                    "island:focus-main" => {
+                        main_window.set_minimized(false);
+                        main_window.set_focus();
+                        let _ = main_webview.evaluate_script(&emit_js(
+                            "island:command",
+                            &json!({ "type": "focus", "action": payload }),
+                        ));
                     }
                     // ---- Capture Protocol Registration ----
                     "capture:enable" => {

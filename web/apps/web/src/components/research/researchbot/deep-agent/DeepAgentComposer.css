@@ -22,23 +22,55 @@
   text-align: left;
 }
 
+.dsb-root[data-ds-dark-theme] .da-root,
 .da-portal-layer[data-ds-dark-theme] {
-  --da-ink: #f1f5f9;
-  --da-ink-2: #cbd5e1;
-  --da-ink-3: #94a3b8;
+  --da-ink: #f4f4f5;
+  --da-ink-2: #a1a1aa;
+  --da-ink-3: #71717a;
   --da-line: rgba(255, 255, 255, 0.1);
-  --da-surface: #1b1e24;
+  --da-surface: #181a1f;
   --da-soft: rgba(255, 255, 255, 0.06);
-  --da-soft-2: rgba(255, 255, 255, 0.1);
-  --da-accent: #818cf8;
-  --da-accent-soft: rgba(129, 140, 248, 0.16);
+  --da-soft-2: rgba(255, 255, 255, 0.12);
+  --da-accent: #f4f4f5;
+  --da-accent-soft: rgba(255, 255, 255, 0.12);
 }
 
+.dsb-root[data-ds-dark-theme] .da-composer-card {
+  background: #181a1f;
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
+}
+
+.dsb-root[data-ds-dark-theme] .da-composer-card:focus-within {
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.44);
+}
+
+.dsb-root[data-ds-dark-theme] .da-att-card {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.dsb-root[data-ds-dark-theme] .da-att-preview {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.dsb-root[data-ds-dark-theme] .da-send {
+  background: #f4f4f5;
+  color: #09090b;
+}
+
+.dsb-root[data-ds-dark-theme] .da-send:disabled {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.4);
+}
+
+.dsb-root[data-ds-dark-theme] .da-effort.reasoning-effort,
 .da-portal-layer[data-ds-dark-theme] .da-effort.reasoning-effort {
-  --da-ink: #f1f5f9;
-  --da-ink-2: #cbd5e1;
-  --da-ink-3: #94a3b8;
-  --da-bg: #1b1e24;
+  --da-ink: #f4f4f5;
+  --da-ink-2: #a1a1aa;
+  --da-ink-3: #71717a;
+  --da-bg: #181a1f;
 }
 
 .da-composer-card {

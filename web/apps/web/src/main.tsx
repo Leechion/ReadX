@@ -6,18 +6,21 @@ import { ProcessingConsentDialog } from './components/ProcessingConsentDialog';
 
 const LauncherWheel = lazy(() => import('./components/LauncherWheel').then(module => ({ default: module.LauncherWheel })));
 const PetStage = lazy(() => import('./components/pet/PetStage').then(module => ({ default: module.PetStage })));
+const DesktopIslandWindow = lazy(() => import('./components/research/researchbot/DesktopIslandWindow').then(module => ({ default: module.DesktopIslandWindow })));
 const App = lazy(() => import('./App'));
 const windowMode = new URLSearchParams(window.location.search).get('readxWindow');
 const isLauncher = windowMode === 'launcher';
 const isPet = windowMode === 'pet';
+const isIsland = windowMode === 'island';
 if (isLauncher) document.documentElement.classList.add('readx-launcher-window');
 if (isPet) document.documentElement.classList.add('readx-pet-window');
+if (isIsland) document.documentElement.classList.add('readx-island-window');
 
 const container = document.getElementById('root');
 if (!container) throw new Error('缺少 #root 挂载点，index.html 被改坏了');
 
 async function mount(): Promise<void> {
-  if (!isLauncher && !isPet && window.__READX_BACKUP__) {
+  if (!isLauncher && !isPet && !isIsland && window.__READX_BACKUP__) {
     const pending = await window.__READX_BACKUP__.pendingBrowserState();
     if (pending) {
       await restoreBrowserBackup(pending);
@@ -32,8 +35,10 @@ async function mount(): Promise<void> {
   }
   createRoot(container!).render(
   <StrictMode>
-    {!isPet ? <ProcessingConsentDialog /> : null}
-    <Suspense fallback={null}>{isLauncher ? <LauncherWheel /> : isPet ? <PetStage /> : <App />}</Suspense>
+    {!isPet && !isIsland ? <ProcessingConsentDialog /> : null}
+    <Suspense fallback={null}>
+      {isLauncher ? <LauncherWheel /> : isPet ? <PetStage /> : isIsland ? <DesktopIslandWindow /> : <App />}
+    </Suspense>
   </StrictMode>,
 );
 }

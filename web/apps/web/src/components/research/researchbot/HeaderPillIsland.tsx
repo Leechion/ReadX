@@ -33,6 +33,7 @@ export function HeaderPillIsland({
   onOpenDrawerTab,
   onOpenWorkbenchTab,
   onOpenSettings,
+  onSelectChat,
   onReconnect,
   onRefresh,
 }: {
@@ -53,6 +54,22 @@ export function HeaderPillIsland({
 }) {
   const [islandExpanded, setIslandExpanded] = useState(false);
   const [overviewOpen, setOverviewOpen] = useState(false);
+  const [attnOpen, setAttnOpen] = useState(false);
+  const [attnItems, setAttnItems] = useState<Array<{
+    id: string;
+    kind: string;
+    ownerOnly: boolean;
+    chatKind: DSChatKind;
+    chatId: string;
+    partId: string;
+    chatLabel: string;
+    senderName: string;
+    title: string;
+    summary: string;
+    createdAt: string;
+  }>>([]);
+  const [attnPending, setAttnPending] = useState(0);
+  const [attnNonce, setAttnNonce] = useState(0);
   const [gitStats, setGitStats] = useState<{ additions: number; deletions: number; branch: string; hasRepo: boolean }>({
     additions: 0,
     deletions: 0,
@@ -123,6 +140,27 @@ export function HeaderPillIsland({
     return () => ac.abort();
   }, [activeGroup?.id, activeGroup?.repoPath, snapshot.works.length, overviewNonce]);
 
+  useEffect(() => {
+    const ac = new AbortController();
+    const loadAttn = () => {
+      api
+        .researchbotAttentionQueue(ac.signal)
+        .then((res) => {
+          setAttnItems(res.items ?? []);
+          setAttnPending(res.pendingApprovalCount ?? 0);
+        })
+        .catch(() => {
+          /* ignore transient poll failures */
+        });
+    };
+    loadAttn();
+    const timer = window.setInterval(loadAttn, 20000);
+    return () => {
+      ac.abort();
+      window.clearInterval(timer);
+    };
+  }, [attnNonce, snapshot.waits.length, snapshot.works.length]);
+
   const title = activeGroup ? activeGroup.name : activeBot?.name ?? 'Chief';
   const showPod = Boolean(
     connectionState === 'reconnecting' ||
@@ -178,6 +216,84 @@ export function HeaderPillIsland({
         </button>
 
         <div className="dsb-head-overview-anchor">
+          <GlassDropdownMenu
+            open={attnOpen}
+            onOpenChange={(next) => {
+              setAttnOpen(next);
+              if (next) setAttnNonce((n) => n + 1);
+            }}
+            over="edge"
+            tempo="quick"
+          >
+            <GlassDropdownMenuTrigger asChild>
+              <button
+                type="button"
+                className={`dsb-overview-trigger dsb-attn-trigger${attnOpen ? ' is-open' : ''}${attnPending > 0 ? ' has-pending' : ''}`}
+                title="跨会话待办队列（审批 / 提问 / 等待 / 异常）"
+              >
+                <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <path d="M8 2.2a3.8 3.8 0 0 0-3.8 3.8v2.6L2.8 11h10.4l-1.4-2.4V6A3.8 3.8 0 0 0 8 2.2Z" strokeLinejoin="round" />
+                  <path d="M6.4 12.2a1.7 1.7 0 0 0 3.2 0" strokeLinecap="round" />
+                </svg>
+                <span>待办</span>
+                {attnItems.length > 0 && (
+                  <span className={`dsb-attn-badge${attnPending > 0 ? ' is-urgent' : ''}`}>
+                    {attnItems.length}
+                  </span>
+                )}
+              </button>
+            </GlassDropdownMenuTrigger>
+            <GlassDropdownMenuContent
+              align="end"
+              sideOffset={8}
+              className="dsb-overview-card dsb-ov-leibox-menu dsb-attn-menu"
+            >
+              <div className="dsb-ov-header">
+                <span className="dsb-ov-title">待办队列</span>
+                <button
+                  type="button"
+                  className="dsb-ov-more"
+                  title="刷新待办队列"
+                  aria-label="刷新待办"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAttnNonce((n) => n + 1);
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <path d="M13 8a5 5 0 1 1-1.35-3.4" strokeLinecap="round" />
+                    <path d="M13 3.2v2.4h-2.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </button>
+              </div>
+              {attnItems.length === 0 ? (
+                <div className="dsb-attn-empty">当前没有待处理的审批、提问或异常</div>
+              ) : (
+                <div className="dsb-attn-list">
+                  {attnItems.slice(0, 12).map((item) => (
+                    <GlassDropdownMenuItem
+                      key={item.id}
+                      className="dsb-attn-item"
+                      onSelect={() => {
+                        setAttnOpen(false);
+                        onSelectChat?.(item.chatKind, item.chatId);
+                      }}
+                    >
+                      <div className="dsb-attn-item-top">
+                        <span className={`dsb-attn-kind is-${item.kind}`}>
+                          {item.kind === 'approval' ? '审批' : item.kind === 'ask_user' ? '提问' : item.kind === 'error' ? '异常' : '等待'}
+                        </span>
+                        <span className="dsb-attn-chat">{item.chatLabel || item.senderName}</span>
+                      </div>
+                      <div className="dsb-attn-title">{item.title}</div>
+                      {item.summary && <div className="dsb-attn-summary">{item.summary}</div>}
+                    </GlassDropdownMenuItem>
+                  ))}
+                </div>
+              )}
+            </GlassDropdownMenuContent>
+          </GlassDropdownMenu>
+
           <GlassDropdownMenu
             open={overviewOpen}
             onOpenChange={(next) => {

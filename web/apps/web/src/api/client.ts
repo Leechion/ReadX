@@ -2762,6 +2762,70 @@ export const api = {
       '/v1/researchbot/skills/auto-assign',
       { method: 'POST', body: {} },
     ),
+  researchbotAttentionQueue: (signal?: AbortSignal) =>
+    request<{
+      count: number;
+      pendingApprovalCount: number;
+      items: Array<{
+        id: string;
+        kind: 'approval' | 'ask_user' | 'wait' | 'error' | string;
+        priority: number;
+        ownerOnly: boolean;
+        messageId?: string;
+        widgetId?: string;
+        waitId?: string;
+        workId?: string;
+        chatKind: DSChatKind;
+        chatId: string;
+        partId: string;
+        chatLabel: string;
+        senderId: string;
+        senderName: string;
+        title: string;
+        summary: string;
+        createdAt: string;
+      }>;
+    }>('/v1/researchbot/attention-queue', { signal }),
+  researchbotSideQuestion: (body: {
+    question: string;
+    chatKind: DSChatKind;
+    chatId: string;
+    partId?: string;
+    botId?: string;
+    earlier?: Array<{ question: string; answer: string }>;
+  }) =>
+    request<{ ok: boolean; answer: string; elapsedMs: number; snapshotChars: number; persisted: boolean }>(
+      '/v1/researchbot/side-question',
+      { method: 'POST', body },
+    ),
+  researchbotCompactionStatus: (chatKind?: DSChatKind, chatId?: string, partId = 'main', signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (chatKind) qs.set('chatKind', chatKind);
+    if (chatId) qs.set('chatId', chatId);
+    if (partId) qs.set('partId', partId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<Record<string, unknown>>(`/v1/researchbot/compaction/status${suffix}`, { signal });
+  },
+  researchbotTriggerCompaction: (body: { chatKind: DSChatKind; chatId: string; partId?: string; reason?: string }) =>
+    request<Record<string, unknown>>('/v1/researchbot/compaction/trigger', { method: 'POST', body }),
+  researchbotMemoryReviewStatus: (signal?: AbortSignal) =>
+    request<Record<string, unknown>>('/v1/researchbot/memory-review/status', { signal }),
+  researchbotMemoryReviewRun: (body: { chatKind?: DSChatKind; chatId?: string; partId?: string; botId?: string }) =>
+    request<Record<string, unknown>>('/v1/researchbot/memory-review/run', { method: 'POST', body }),
+  researchbotAutomationStatus: (signal?: AbortSignal) =>
+    request<Record<string, unknown>>('/v1/researchbot/automation/status', { signal }),
+  researchbotToggleAutomation: (botId: string, allowAutomation: boolean) =>
+    request<Record<string, unknown>>(`/v1/researchbot/bots/${encodeURIComponent(botId)}/automation`, {
+      method: 'PUT',
+      body: { allowAutomation },
+    }),
+  researchbotRecoveryStatus: (signal?: AbortSignal) =>
+    request<Record<string, unknown>>('/v1/researchbot/recovery/status', { signal }),
+  listExternalThemes: (signal?: AbortSignal) =>
+    request<{
+      themesDir: string;
+      themes: Array<{ id: string; name: string; appearance: 'light' | 'dark'; colors: Record<string, string> }>;
+    }>('/v1/themes', { signal }),
   researchbotSubscribe: async (
     onEvent: (event: DSSSEEvent) => void,
     signal: AbortSignal,

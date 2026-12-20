@@ -1,7 +1,21 @@
+pub mod acp_driver;
+pub mod agent_data;
+pub mod agent_tools;
+pub mod attention_side;
 pub mod auth;
+pub mod automation;
+pub mod boot_recovery;
+pub mod channel_coord;
+pub mod check_script;
 pub mod cjk_pdf;
+pub mod compaction;
+pub mod finish_check;
+pub mod lab_prompt;
 pub mod lee_pipeline;
+pub mod memory_review;
 pub mod ocr;
+pub mod themes;
+pub mod tool_idempotency;
 pub mod routes;
 pub mod rpr_engine;
 pub mod state;
@@ -648,8 +662,105 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(researchbot_skills::skills_uninstall_handler),
         )
         .route(
+            "/researchbot/skills/lock",
+            get(researchbot_skills::skills_lock_get_handler),
+        )
+        .route(
+            "/researchbot/skills/lock/verify",
+            post(researchbot_skills::skills_lock_verify_handler),
+        )
+        .route(
+            "/researchbot/context-budget",
+            get(crate::agent_tools::context_budget_get),
+        )
+        .route(
+            "/researchbot/groups/{id}/task-owner",
+            get(crate::channel_coord::group_task_owner_get)
+                .put(crate::channel_coord::group_task_owner_put),
+        )
+        .route(
+            "/researchbot/mailbox",
+            get(crate::channel_coord::mailbox_list_get),
+        )
+        .route(
+            "/researchbot/providers/detect",
+            get(crate::acp_driver::providers_detect_get),
+        )
+        .route(
+            "/researchbot/acp/run",
+            post(crate::acp_driver::acp_run_post),
+        )
+        .route(
+            "/researchbot/agent-data/tables",
+            get(crate::agent_data::agent_data_tables_get),
+        )
+        .route(
+            "/researchbot/agent-data/query",
+            post(crate::agent_data::agent_data_query_post),
+        )
+        .route(
+            "/researchbot/agent-data/exec",
+            post(crate::agent_data::agent_data_exec_post),
+        )
+        .route(
+            "/researchbot/agent-data/tables/{name}",
+            delete(crate::agent_data::agent_data_table_delete),
+        )
+        .route(
             "/researchbot/presets/research-team",
             post(researchbot_skills::seed_research_team_handler),
+        )
+        .route(
+            "/researchbot/compaction/status",
+            get(crate::compaction::compaction_status_get),
+        )
+        .route(
+            "/researchbot/compaction/trigger",
+            post(crate::compaction::compaction_trigger_post),
+        )
+        .route(
+            "/researchbot/memory-review/status",
+            get(crate::memory_review::memory_review_status_get),
+        )
+        .route(
+            "/researchbot/memory-review/run",
+            post(crate::memory_review::memory_review_run_post),
+        )
+        .route(
+            "/researchbot/finish-check",
+            post(crate::finish_check::finish_check_post),
+        )
+        .route(
+            "/researchbot/attention-queue",
+            get(crate::attention_side::attention_queue_get),
+        )
+        .route(
+            "/researchbot/side-question",
+            post(crate::attention_side::side_question_post),
+        )
+        .route(
+            "/researchbot/automation/status",
+            get(crate::automation::automation_status_get),
+        )
+        .route(
+            "/researchbot/bots/{id}/automation",
+            put(crate::automation::automation_bot_toggle_put),
+        )
+        .route(
+            "/researchbot/automation/attention",
+            get(crate::automation::automation_attention_get),
+        )
+        .route(
+            "/researchbot/automation/bots/{id}/message",
+            post(crate::automation::automation_bot_message_post),
+        )
+        .route(
+            "/researchbot/recovery/status",
+            get(crate::boot_recovery::recovery_status_get),
+        )
+        .route(
+            "/themes",
+            get(crate::themes::themes_list_get),
         )
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
@@ -788,6 +899,9 @@ pub async fn start_server(
 ) -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::task::JoinHandle<()>)> {
     let state = AppState::open(cfg)?;
     researchbot_skills::ensure_initial_bot_skill_assignments(&state);
+    let _ = boot_recovery::run_boot_recovery(&state);
+    boot_recovery::spawn_retention_pruner(state.clone());
+    memory_review::spawn_memory_review_idle_watcher(state.clone());
     researchbot_ext::spawn_schedule_runner(state.clone());
     let router = build_router(state.clone());
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;

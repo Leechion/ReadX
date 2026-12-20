@@ -67,13 +67,13 @@ export function turnGlassTheme(
     return;
   }
   void loadThemeSweep().then(({ sweepFrom, sweepPage }) => {
-    const { at, keep, above } = sweepFrom(control, 'center');
+    const { at, keep, above } = sweepFrom(control, 'bottom-left');
     if (
       !sweepPage({
         at,
         keep,
         above,
-        from: 'top',
+        from: 'bottom-left',
         colors: null,
         tune: { ...THEME_TURN, palette: THEME_PALETTE[next] },
         work: Promise.resolve(),

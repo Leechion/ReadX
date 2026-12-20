@@ -325,9 +325,85 @@ pub(crate) fn list_readx_synced_providers(state: &AppState) -> Vec<ProviderRecor
     out
 }
 
+pub(crate) fn provider_channel_key(kind: &str, base_url: &str, api_key: &str) -> String {
+    let k = kind.trim().to_lowercase();
+    let raw_base = base_url.trim().trim_end_matches('/');
+    let base = if raw_base.is_empty() {
+        default_base_url_for_kind(&k)
+    } else {
+        raw_base
+    }
+    .trim_end_matches('/')
+    .to_lowercase();
+    let key_fp = if kind_needs_no_key(&k, &base) {
+        String::new()
+    } else {
+        api_key.trim().to_string()
+    };
+    format!("{k}|{base}|{key_fp}")
+}
+
+fn provider_sort_ts(ts: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(ts.trim())
+        .map(|dt| dt.timestamp_nanos_opt().unwrap_or_else(|| dt.timestamp().saturating_mul(1_000_000_000)))
+        .unwrap_or(i64::MIN)
+}
+
+fn canonical_provider_rank(r: &ProviderRecord) -> (bool, i64, &str, usize, i64, &str) {
+    (
+        r.enabled,
+        provider_sort_ts(&r.updated_at),
+        r.updated_at.as_str(),
+        r.models.len(),
+        provider_sort_ts(&r.created_at),
+        r.id.as_str(),
+    )
+}
+
+fn is_better_canonical_provider(candidate: &ProviderRecord, current: &ProviderRecord) -> bool {
+    canonical_provider_rank(candidate) > canonical_provider_rank(current)
+}
+
+/// 按规范化渠道指纹 `(kind, base_url, api_key)` 对数据库供应商记录去重。
+/// 同一渠道保留最新更新（优先已启用）的那条作为代表记录，并将其余重复 ID 放入 `alias_ids`，
+/// 以保持既有 bot `model_ref` 在后端与前端上下文查询上的兼容性。
+pub(crate) fn dedup_provider_records(records: Vec<ProviderRecord>) -> Vec<(ProviderRecord, Vec<String>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<ProviderRecord>> = std::collections::HashMap::new();
+    for rec in records {
+        let key = provider_channel_key(&rec.kind, &rec.base_url, &rec.api_key);
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(rec);
+    }
+
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(items) = groups.remove(&key) else { continue };
+        let mut iter = items.into_iter();
+        let Some(mut best) = iter.next() else { continue };
+        let mut aliases = Vec::new();
+        for item in iter {
+            if is_better_canonical_provider(&item, &best) {
+                aliases.push(best.id);
+                best = item;
+            } else {
+                aliases.push(item.id);
+            }
+        }
+        out.push((best, aliases));
+    }
+    out
+}
+
 pub(crate) fn provider_record_to_json(rec: &ProviderRecord) -> Value {
+    provider_record_to_json_with_aliases(rec, &[])
+}
+
+pub(crate) fn provider_record_to_json_with_aliases(rec: &ProviderRecord, alias_ids: &[String]) -> Value {
     let has_key = !rec.api_key.trim().is_empty() || kind_needs_no_key(&rec.kind, &rec.base_url);
-    json!({
+    let mut obj = json!({
         "id": rec.id,
         "name": rec.name,
         "kind": rec.kind,
@@ -341,18 +417,36 @@ pub(crate) fn provider_record_to_json(rec: &ProviderRecord) -> Value {
         "readOnly": rec.read_only,
         "createdAt": rec.created_at,
         "updatedAt": rec.updated_at,
-    })
+    });
+    if !alias_ids.is_empty() {
+        obj["aliasIds"] = json!(alias_ids);
+    }
+    obj
 }
 
 fn load_providers(state: &AppState) -> Vec<Value> {
-    let mut all = list_db_provider_records(state);
-    let mut seen_ids: std::collections::HashSet<String> = all.iter().map(|r| r.id.clone()).collect();
+    let deduped = dedup_provider_records(list_db_provider_records(state));
+    let mut seen_ids: std::collections::HashSet<String> = deduped.iter().map(|(r, _)| r.id.clone()).collect();
+    let mut seen_enabled_channels: std::collections::HashSet<String> = deduped
+        .iter()
+        .filter(|(r, _)| r.enabled)
+        .map(|(r, _)| provider_channel_key(&r.kind, &r.base_url, &r.api_key))
+        .collect();
+    let mut out: Vec<Value> = deduped
+        .iter()
+        .map(|(rec, aliases)| provider_record_to_json_with_aliases(rec, aliases))
+        .collect();
     for synced in list_readx_synced_providers(state) {
+        let ch_key = provider_channel_key(&synced.kind, &synced.base_url, &synced.api_key);
+        if seen_enabled_channels.contains(&ch_key) {
+            continue;
+        }
         if seen_ids.insert(synced.id.clone()) {
-            all.push(synced);
+            seen_enabled_channels.insert(ch_key);
+            out.push(provider_record_to_json(&synced));
         }
     }
-    all.iter().map(provider_record_to_json).collect()
+    out
 }
 
 pub fn build_roster_snapshot(state: &AppState) -> Value {
@@ -1637,4 +1731,58 @@ pub fn group_work_dir(state: &AppState, group_id: &str) -> PathBuf {
         }
     }
     state.cfg.data_root.clone()
+}
+
+#[cfg(test)]
+mod provider_dedup_tests {
+    use super::*;
+
+    fn mk(id: &str, kind: &str, base: &str, key: &str, models: usize, enabled: bool, updated: &str) -> ProviderRecord {
+        ProviderRecord {
+            id: id.into(),
+            name: "Test".into(),
+            kind: kind.into(),
+            base_url: base.into(),
+            api_key: key.into(),
+            models: (0..models).map(|i| json!({ "id": format!("m{i}") })).collect(),
+            default_model: "m0".into(),
+            enabled,
+            read_only: false,
+            created_at: updated.into(),
+            updated_at: updated.into(),
+        }
+    }
+
+    #[test]
+    fn dedups_identical_magpie_channels_keeping_newest_and_aliases() {
+        let rows = vec![
+            mk("prv_1", "magpie", "http://127.0.0.1:3425/v1", "", 4, true, "2026-12-16T14:24:51.543Z"),
+            mk("prv_2", "magpie", "http://127.0.0.1:3425/v1/", "", 5, true, "2026-12-16T17:05:08.283Z"),
+            mk("prv_3", "magpie", "", "", 4, true, "2026-12-19T17:19:18.758+00:00"),
+            mk("prv_4", "magpie", "http://127.0.0.1:3425/v1", "", 4, false, "2026-12-20T00:00:00Z"),
+        ];
+        let deduped = dedup_provider_records(rows);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].0.id, "prv_3");
+        assert_eq!(deduped[0].0.models.len(), 4);
+        assert_eq!(deduped[0].1.len(), 3);
+        assert!(deduped[0].1.contains(&"prv_1".to_string()));
+        assert!(deduped[0].1.contains(&"prv_2".to_string()));
+        assert!(deduped[0].1.contains(&"prv_4".to_string()));
+    }
+
+    #[test]
+    fn keeps_distinct_api_keys_separate_and_merges_trailing_slash() {
+        let rows = vec![
+            mk("a", "openai", "https://api.example.com/v1", "sk-1", 2, true, "2026-12-18T00:00:00Z"),
+            mk("b", "openai", "https://api.example.com/v1/", "sk-1", 3, true, "2026-12-19T00:00:00Z"),
+            mk("c", "openai", "https://api.example.com/v1", "sk-2", 2, true, "2026-12-19T00:00:00Z"),
+        ];
+        let deduped = dedup_provider_records(rows);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].0.id, "b");
+        assert_eq!(deduped[0].1, vec!["a".to_string()]);
+        assert_eq!(deduped[1].0.id, "c");
+        assert!(deduped[1].1.is_empty());
+    }
 }

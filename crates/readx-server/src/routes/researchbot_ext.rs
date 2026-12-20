@@ -260,23 +260,24 @@ pub(crate) fn probe_local_hardware() -> Value {
 }
 
 pub fn agent_tool_definitions() -> Vec<Value> {
-    vec![
-        json!({ "type": "function", "function": { "name": "list_files", "description": "列出课题工作区目录文件", "parameters": { "type": "object", "properties": { "subdir": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "read_file", "description": "读取课题工作区内文本文件", "parameters": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "write_file", "description": "写入工作区文件（拒绝修改冻结评测区）", "parameters": { "type": "object", "required": ["path", "content"], "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "run_terminal", "description": "在本地工作区或绑定的 SSH 算力节点执行命令", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "git_diff", "description": "查看工作区 Git 变更统计与冻结区 SHA-256 完整性", "parameters": { "type": "object", "properties": {} } } }),
-        json!({ "type": "function", "function": { "name": "search_library", "description": "检索本地 ReadX 文献库论文片段", "parameters": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "ensure_worktree", "description": "为实验分支创建隔离 Git worktree 并锁定冻结评测区为只读", "parameters": { "type": "object", "required": ["branch"], "properties": { "branch": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "run_experiment", "description": "零 Token 执行训练/评测命令（自动 OOM 折半 batch 重试、提取指标并写入不可变实验账本）", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" }, "branch": { "type": "string" }, "roleTag": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "aggregate_experiment_results", "description": "确定性汇总不可变实验账本（剔除否决/异常分支、计算相对基线 Δ 并生成 booktabs LaTeX 三线表）", "parameters": { "type": "object", "properties": {} } } }),
-        json!({ "type": "function", "function": { "name": "veto_branch", "description": "Critic 审核实验分支（approved 通过 / vetoed 一票否决）", "parameters": { "type": "object", "required": ["branch"], "properties": { "branch": { "type": "string" }, "status": { "type": "string" }, "reason": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "propose_innovation_ideas", "description": "登记或更新候选创新点评分并同步 plan/innovation_candidates.md", "parameters": { "type": "object", "required": ["ideas"], "properties": { "ideas": { "type": "array", "items": { "type": "object" } } } } } }),
-        json!({ "type": "function", "function": { "name": "register_verified_citation", "description": "登记核验通过的文献引用到白名单与 survey/references.bib", "parameters": { "type": "object", "required": ["citeKey", "title"], "properties": { "citeKey": { "type": "string" }, "title": { "type": "string" }, "authors": { "type": "string" }, "year": { "type": "integer" }, "venue": { "type": "string" }, "doi": { "type": "string" }, "bibtex": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "verify_manuscript_grounding", "description": "运行论文初稿防幻觉双闸门核验（引用白名单 + 实测账本数值对齐）", "parameters": { "type": "object", "properties": {} } } }),
-        json!({ "type": "function", "function": { "name": "delegate_work", "description": "向同群其他专家智能体委派子任务并登记 calls/waits（自动 BFS 死锁检测）", "parameters": { "type": "object", "required": ["calleeBotId", "goal"], "properties": { "calleeBotId": { "type": "string" }, "goal": { "type": "string" } } } } }),
-        json!({ "type": "function", "function": { "name": "read_skill", "description": "加载已分配给当前 Bot 的科研 Skill 完整 SKILL.md 工作流或其 references/scripts 支持文件", "parameters": { "type": "object", "required": ["skill"], "properties": { "skill": { "type": "string", "description": "Skill 名称或 ID（如 nature-academic-search 或 ccfa-skills/ccf-paper-reviewer）" }, "file": { "type": "string", "description": "可选相对路径，默认 SKILL.md，也可填 references/..." } } } } }),
-    ]
+    crate::agent_tools::direct_tool_definitions()
+}
+
+fn is_skill_confinement_path(raw_path: &str) -> bool {
+    let norm = raw_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
+    let protected_prefixes = [
+        ".agents/skills",
+        ".claude/skills",
+        ".gemini/skills",
+        ".cursor/skills",
+        ".opencode/skills",
+    ];
+    if norm == "skills-lock.json" || norm.ends_with("/skills-lock.json") {
+        return true;
+    }
+    protected_prefixes
+        .iter()
+        .any(|p| norm == *p || norm.starts_with(&format!("{p}/")) || norm.contains(&format!("/{p}/")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,6 +316,9 @@ fn execute_agent_tool(
         }
         "write_file" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if is_skill_confinement_path(path) {
+                return (false, format!("拒绝写入受保护的 Skill 目录或锁文件：{path}（请通过技能管理器安装/更新）"));
+            }
             if crate::routes::researchbot_lab::is_path_frozen(path, frozen_paths) {
                 return (false, format!("拒绝写入冻结评测区文件：{path}"));
             }
@@ -447,19 +451,30 @@ fn execute_agent_tool(
                 return (false, "delegate_work 需要 calleeBotId 与 goal".into());
             }
             let res = state.db_lock().and_then(|conn| {
-                crate::routes::researchbot_lab::create_delegated_work_record(
+                let created = crate::routes::researchbot_lab::create_delegated_work_record(
                     &conn,
                     work_id.unwrap_or(""),
                     bot_id,
                     callee,
                     chat_id,
                     goal,
-                )
+                )?;
+                let idem_key = format!("delegate:{}:{}:{}:{}", chat_id, bot_id, callee, created.2);
+                let _ = crate::channel_coord::enqueue_idempotent_mailbox(
+                    &conn,
+                    &idem_key,
+                    chat_id,
+                    bot_id,
+                    callee,
+                    true,
+                    &json!({ "goal": goal, "workId": created.0, "ref": created.1, "callId": created.2 }),
+                );
+                Ok(created)
             });
             match res {
                 Ok((child_id, child_ref, call_id)) => {
                     state.publish_sse("roster", build_roster_snapshot(state));
-                    (true, format!("已成功委派给 `{callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已登记等待队列并通过死锁检测。"))
+                    (true, format!("已成功委派给 `{callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已写入幂等邮箱并通过死锁检测。"))
                 }
                 Err(e) => (false, e.to_string()),
             }
@@ -470,6 +485,58 @@ fn execute_agent_tool(
             crate::routes::researchbot_skills::execute_read_skill_tool(
                 state, bot_id, skill_ref, rel_file,
             )
+        }
+        "tool_search" => crate::agent_tools::execute_tool_search(&args),
+        "tool_describe" => crate::agent_tools::execute_tool_describe(&args),
+        "tool_call" => {
+            let target = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if target.is_empty() || target == "tool_call" {
+                return (false, "tool_call 需要合法的目标工具名 name（不可递归调用 tool_call）".into());
+            }
+            let inner_args = match args.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => "{}".into(),
+            };
+            execute_agent_tool(
+                state, bot_id, chat_kind, chat_id, work_id, work_dir, frozen_paths, compute_node, target, &inner_args,
+            )
+        }
+        "routine_no_update" => {
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("无新进展").trim();
+            (true, format!("[[no-update]] {reason}"))
+        }
+        "list_agent_tables" => match crate::agent_data::list_agent_tables(&state.cfg.data_root) {
+            Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
+            Err(e) => (false, e),
+        },
+        "query_agent_data" => {
+            let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::agent_data::query_agent_data(&state.cfg.data_root, sql) {
+                Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => (false, e),
+            }
+        }
+        "exec_agent_data" => {
+            let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = args.get("description").and_then(|v| v.as_str());
+            match crate::agent_data::exec_agent_data(&state.cfg.data_root, bot_id, sql, desc, false) {
+                Ok(v) => (true, serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => (false, e),
+            }
+        }
+        "acp_run_cli" => {
+            let driver = args.get("driver").and_then(|v| v.as_str()).unwrap_or("claude");
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let timeout = args.get("timeoutSecs").and_then(|v| v.as_u64());
+            let wd = work_dir.to_path_buf();
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => match handle.block_on(crate::acp_driver::run_acp_cli_turn(driver, prompt, &wd, timeout)) {
+                    Ok((out, ms)) => (true, format!("[ACP:{driver} {ms}ms]\n{out}")),
+                    Err(e) => (false, e),
+                },
+                Err(e) => (false, format!("无法获取异步运行时执行 ACP CLI: {e}")),
+            }
         }
         _ => (false, format!("未知工具：{name}")),
     }
@@ -529,11 +596,14 @@ pub async fn run_autonomous_bot_turn_with_work(
     let tools = agent_tool_definitions();
     let skills_section =
         crate::routes::researchbot_skills::build_skills_prompt_section(&state, &bot_id);
-    let full_system_prompt = if skills_section.is_empty() {
-        system_prompt
-    } else {
-        format!("{system_prompt}{skills_section}")
-    };
+    let deferred_tools_section = crate::agent_tools::deferred_catalog_prompt_summary();
+    let full_system_prompt = crate::lab_prompt::build_lab_system_prompt(
+        &bot_id,
+        &bot_name,
+        &system_prompt,
+        &skills_section,
+        &deferred_tools_section,
+    );
     let mut messages = vec![
         json!({ "role": "system", "content": full_system_prompt }),
     ];
@@ -581,6 +651,51 @@ pub async fn run_autonomous_bot_turn_with_work(
         "activity",
         json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "work", "doing": "思考与规划中..." }),
     );
+
+    // ACP CLI 引擎直通模式：切换引擎不清空 SQLite 历史，将历史上下文注入 CLI 单轮执行
+    let is_acp = cfg.provider.eq_ignore_ascii_case("acp")
+        || cfg.model.to_ascii_lowercase().starts_with("acp:");
+    if is_acp {
+        let driver = if cfg.model.to_ascii_lowercase().starts_with("acp:") {
+            cfg.model[4..].trim().to_string()
+        } else if !cfg.model.trim().is_empty() {
+            cfg.model.trim().to_string()
+        } else {
+            "claude".to_string()
+        };
+        let mut acp_prompt = String::new();
+        for msg in &messages {
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if !content.is_empty() {
+                acp_prompt.push_str(&format!("[{role}]\n{content}\n\n"));
+            }
+        }
+        let (ok, reply, elapsed_ms) = match crate::acp_driver::run_acp_cli_turn(&driver, &acp_prompt, &work_dir, Some(180)).await {
+            Ok((out, ms)) => (true, out, ms),
+            Err(e) => (false, format!("ACP CLI ({driver}) 执行失败：{e}"), started.elapsed().as_millis()),
+        };
+        let trace = json!({
+            "id": format!("acp_{}", &Uuid::new_v4().simple().to_string()[..8]),
+            "tool": "acp_run_cli",
+            "label": format!("ACP CLI ({driver})"),
+            "args": json!({ "driver": driver }).to_string(),
+            "status": if ok { "ok" } else { "error" },
+            "summary": reply.chars().take(160).collect::<String>(),
+            "detail": reply.chars().take(2400).collect::<String>(),
+            "elapsedMs": elapsed_ms as i64,
+        });
+        traces.push(trace.clone());
+        state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
+        if let Ok(mut map) = state.bot_cancels.lock() {
+            map.remove(&bot_id);
+        }
+        state.publish_sse(
+            "activity",
+            json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "idle" }),
+        );
+        return (reply, String::new(), traces, started.elapsed().as_millis());
+    }
 
     let mut stagnated = false;
     for step in 0..8 {
@@ -644,11 +759,30 @@ pub async fn run_autonomous_bot_turn_with_work(
             let cn_c = compute_node.clone();
             let tname = tc.name.clone();
             let targs = tc.arguments.clone();
-            let (ok, output) = tokio::task::spawn_blocking(move || {
-                execute_agent_tool(&st_c, &bid_c, &ck_c, &cid_c, wid_c.as_deref(), &wd_c, &fr_c, cn_c.as_ref(), &tname, &targs)
-            })
-            .await
-            .unwrap_or((false, "工具执行线程异常".into()));
+            let turn_id_s = format!("step-{step}");
+            let idem_key = if crate::tool_idempotency::is_side_effect_tool(&tname) {
+                Some(crate::tool_idempotency::tool_call_idempotency_key(&session_key, &turn_id_s, &tc.id))
+            } else {
+                None
+            };
+            let cached_idem = idem_key.as_ref().and_then(|k| {
+                st_c.db_lock().ok().and_then(|conn| crate::tool_idempotency::lookup_idempotent_result(&conn, k))
+            });
+            let (ok, output) = if let Some(hit) = cached_idem {
+                hit
+            } else {
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_agent_tool(&st_c, &bid_c, &ck_c, &cid_c, wid_c.as_deref(), &wd_c, &fr_c, cn_c.as_ref(), &tname, &targs)
+                })
+                .await
+                .unwrap_or((false, "工具执行线程异常".into()));
+                if let Some(ref k) = idem_key {
+                    if let Ok(conn) = state.db_lock() {
+                        crate::tool_idempotency::store_idempotent_result(&conn, k, &tc.name, res.0, &res.1);
+                    }
+                }
+                res
+            };
 
             let elapsed = t0.elapsed().as_millis() as i64;
             let tool_label = if tc.name == "read_skill" {
@@ -682,6 +816,37 @@ pub async fn run_autonomous_bot_turn_with_work(
     if final_content.is_empty() {
         final_content = format!("{} 已完成 {} 次工具调用。", bot_name, traces.len());
     }
+
+    // 独立 FinishCheck 完成度核验（仅在执行了工具且非取消/停滞/安静/失败回合触发，最多自动续跑 1 次）
+    if !cancel.load(Ordering::Relaxed)
+        && !stagnated
+        && !traces.is_empty()
+        && !final_content.starts_with("模型调用失败：")
+        && !crate::channel_coord::is_quiet_turn(&final_content, &traces)
+    {
+        let fc = crate::finish_check::run_finish_check(&state, &cfg, &user_prompt, &final_content, &traces).await;
+        if fc.verdict == "continue" {
+            if let Some(missing) = fc.missing.as_deref() {
+                state.publish_sse(
+                    "finish_check.continue",
+                    json!({ "botId": bot_id, "sessionKey": session_key, "missing": missing }),
+                );
+                messages.push(json!({ "role": "assistant", "content": final_content }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!("[FinishCheck] 仍缺少：{missing}。请立即补齐并给出最终结论；若无法完成请说明原因。"),
+                }));
+                if let Ok(cont_turn) = state.ai_client.chat_with_tools(&cfg, &messages, &tools).await {
+                    total_in += cont_turn.prompt_tokens;
+                    total_out += cont_turn.completion_tokens;
+                    if !cont_turn.content.trim().is_empty() {
+                        final_content = cont_turn.content;
+                    }
+                }
+            }
+        }
+    }
+
     if total_in > 0 || total_out > 0 {
         if let Ok(conn) = state.db_lock() {
             let _ = conn.execute(
@@ -698,6 +863,36 @@ pub async fn run_autonomous_bot_turn_with_work(
         "activity",
         json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "idle" }),
     );
+
+    // 触发后台预压缩（65% 水位 / 90% TTL 到期）与记忆复盘游标推进（每 20 轮自动复盘）
+    crate::compaction::observe_after_turn(
+        state.clone(),
+        bot_id.clone(),
+        chat_kind.clone(),
+        chat_id.clone(),
+        part_id.clone(),
+        session_key.clone(),
+        None,
+    );
+    let should_review = state
+        .db_lock()
+        .ok()
+        .map(|c| crate::memory_review::record_turn_for_review(&c, &session_key, &bot_id).1)
+        .unwrap_or(false);
+    if should_review {
+        let st_rev = state.clone();
+        let bid_rev = bot_id.clone();
+        let ck_rev = chat_kind.clone();
+        let cid_rev = chat_id.clone();
+        let pid_rev = part_id.clone();
+        let sk_rev = session_key.clone();
+        tokio::spawn(async move {
+            let _ = crate::memory_review::run_memory_review_session(
+                st_rev, &bid_rev, &ck_rev, &cid_rev, &pid_rev, &sk_rev,
+            )
+            .await;
+        });
+    }
     (final_content, final_reasoning, traces, started.elapsed().as_millis())
 }
 
@@ -708,18 +903,18 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
             ticker.tick().await;
             let now = chrono::Utc::now();
             let now_str = now.to_rfc3339();
-            let due: Vec<(String, String, String, String, i64)> = {
+            let due: Vec<(String, String, String, String, i64, String)> = {
                 let Ok(conn) = state.db_lock() else { continue };
                 let Ok(mut stmt) = conn.prepare(
-                    "SELECT id, target_kind, target_id, prompt, interval_sec FROM researchbot_schedules
+                    "SELECT id, target_kind, target_id, prompt, interval_sec, COALESCE(check_script, '') FROM researchbot_schedules
                      WHERE active = 1 AND (next_run_at = '' OR next_run_at <= ?1)",
                 ) else { continue };
-                stmt.query_map(params![now_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                stmt.query_map(params![now_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
                     .ok()
                     .map(|it| it.flatten().collect())
                     .unwrap_or_default()
             };
-            for (sched_id, target_kind, target_id, prompt, interval_sec) in due {
+            for (sched_id, target_kind, target_id, prompt, interval_sec, check_script) in due {
                 let next_at = (now + chrono::Duration::seconds(interval_sec.max(60))).to_rfc3339();
                 if let Ok(conn) = state.db_lock() {
                     let _ = conn.execute(
@@ -728,7 +923,35 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                     );
                 }
                 let st = state.clone();
+                let scheduled_for = now_str.clone();
                 tokio::spawn(async move {
+                    let wd = st.cfg.data_root.clone();
+                    let mut effective_prompt = prompt;
+                    if !check_script.trim().is_empty() {
+                        match crate::check_script::run_check_script(&wd, &check_script, &target_id, &sched_id, &scheduled_for).await {
+                            Ok(crate::check_script::CheckScriptOutcome::Skip { reason }) => {
+                                let ts = now_iso();
+                                if let Ok(conn) = st.db_lock() {
+                                    let _ = conn.execute(
+                                        "UPDATE researchbot_schedules SET last_status = 'skipped_check', updated_at = ?1 WHERE id = ?2",
+                                        params![ts, sched_id],
+                                    );
+                                }
+                                st.publish_sse(
+                                    "schedule.skipped",
+                                    json!({ "scheduleId": sched_id, "reason": reason, "at": ts }),
+                                );
+                                return;
+                            }
+                            Ok(crate::check_script::CheckScriptOutcome::Wake { output }) if !output.trim().is_empty() => {
+                                effective_prompt = format!("{effective_prompt}\n\n[CheckScript 输出]\n{}", readx_ai::truncate_context_chars(&output, 4000));
+                            }
+                            Err(e) => {
+                                effective_prompt = format!("{effective_prompt}\n\n[CheckScript 异常]\n{e}");
+                            }
+                            _ => {}
+                        }
+                    }
                     let cfg = crate::routes::researchbot::resolve_bot_ai_config_for(&st, Some(&target_id));
                     if !readx_ai::is_config_ready(&cfg) {
                         if let Ok(conn) = st.db_lock() {
@@ -739,7 +962,6 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                         }
                         return;
                     }
-                    let wd = st.cfg.data_root.clone();
                     let part_id = crate::routes::researchbot::resolve_chat_part_id(
                         &st,
                         &target_kind,
@@ -748,9 +970,9 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                     );
                     let (reply, reasoning, traces, ms) = run_autonomous_bot_turn(
                         st.clone(), cfg, target_id.clone(), target_id.clone(),
-                        "你是 ReadX Lab 定时科研智能体，请按计划汇报进展。".into(),
+                        crate::lab_prompt::build_lab_schedule_prompt(),
                         target_kind.clone(), target_id.clone(), part_id.clone(),
-                        prompt, wd, vec![], None,
+                        effective_prompt, wd, vec![], None,
                     ).await;
                     let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
                     let created = now_iso();
@@ -766,28 +988,45 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                             .ok()
                         })
                         .unwrap_or(1);
-                    let status = if reply.starts_with("模型调用失败：") { "error" } else { "done" };
+                    let quiet = crate::channel_coord::is_quiet_turn(&reply, &traces);
+                    let status = if reply.starts_with("模型调用失败：") {
+                        "error"
+                    } else if quiet {
+                        "quiet"
+                    } else {
+                        "done"
+                    };
                     if let Ok(conn) = st.db_lock() {
+                        if !quiet {
+                            let _ = conn.execute(
+                                "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, thinking, content, tool_calls_json, status, duration_ms, created_at)
+                                 VALUES(?1, ?2, ?3, ?4, ?5, 'bot', ?4, ?4, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                params![msg_id, seq, target_kind, target_id, part_id, reasoning, reply, serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into()), status, ms as i64, created],
+                            );
+                        }
                         let _ = conn.execute(
-                            "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, thinking, content, tool_calls_json, status, duration_ms, created_at)
-                             VALUES(?1, ?2, ?3, ?4, ?5, 'bot', ?4, ?4, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            params![msg_id, seq, target_kind, target_id, part_id, reasoning, reply, serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into()), status, ms as i64, created],
-                        );
-                        let _ = conn.execute(
-                            "UPDATE researchbot_schedules SET last_status = 'done', updated_at = ?1 WHERE id = ?2",
-                            params![created, sched_id],
+                            "UPDATE researchbot_schedules SET last_status = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![status, created, sched_id],
                         );
                     }
-                    st.publish_sse(
-                        "message",
-                        json!({
-                            "id": msg_id, "seq": seq, "chatKind": target_kind, "chatId": target_id, "partId": part_id,
-                            "senderKind": "bot", "senderId": target_id, "senderName": target_id,
-                            "thinking": reasoning, "content": reply, "toolCalls": traces, "widgets": [],
-                            "attachments": [], "reactions": [], "usage": null, "status": status,
-                            "durationMs": ms as i64, "createdAt": created,
-                        }),
-                    );
+                    if !quiet {
+                        st.publish_sse(
+                            "message",
+                            json!({
+                                "id": msg_id, "seq": seq, "chatKind": target_kind, "chatId": target_id, "partId": part_id,
+                                "senderKind": "bot", "senderId": target_id, "senderName": target_id,
+                                "thinking": reasoning, "content": reply, "toolCalls": traces, "widgets": [],
+                                "attachments": [], "reactions": [], "usage": null, "status": status,
+                                "quiet": false,
+                                "durationMs": ms as i64, "createdAt": created,
+                            }),
+                        );
+                    } else {
+                        st.publish_sse(
+                            "schedule.quiet",
+                            json!({ "scheduleId": sched_id, "targetKind": target_kind, "targetId": target_id, "quiet": true, "at": created }),
+                        );
+                    }
                 });
             }
         }
@@ -802,19 +1041,23 @@ pub async fn schedules_save(State(state): State<Arc<AppState>>, Json(body): Json
     let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
     let rrule = body.get("rrule").and_then(|v| v.as_str()).unwrap_or("");
     let interval_sec = body.get("intervalSec").and_then(|v| v.as_i64()).unwrap_or(3600).max(60);
+    let check_script = body.get("checkScript").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if !check_script.is_empty() && !crate::check_script::is_valid_check_script_name(&check_script) {
+        return api_err(StatusCode::BAD_REQUEST, "checkScript 只允许纯文件名").into_response();
+    }
     let active = if body.get("active").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 };
     let now = chrono::Utc::now();
     let now_s = now.to_rfc3339();
     let next_at = (now + chrono::Duration::seconds(interval_sec)).to_rfc3339();
     if let Ok(conn) = state.db_lock() {
         let _ = conn.execute(
-            "INSERT INTO researchbot_schedules(id, target_kind, target_id, title, prompt, rrule, interval_sec, next_run_at, active, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, prompt=excluded.prompt, rrule=excluded.rrule, interval_sec=excluded.interval_sec, active=excluded.active, updated_at=excluded.updated_at",
-            params![id, target_kind, target_id, title, prompt, rrule, interval_sec, next_at, active, now_s],
+            "INSERT INTO researchbot_schedules(id, target_kind, target_id, title, prompt, rrule, interval_sec, next_run_at, active, created_at, updated_at, check_script)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, prompt=excluded.prompt, rrule=excluded.rrule, interval_sec=excluded.interval_sec, active=excluded.active, check_script=excluded.check_script, updated_at=excluded.updated_at",
+            params![id, target_kind, target_id, title, prompt, rrule, interval_sec, next_at, active, now_s, check_script],
         );
     }
-    Json(json!({ "ok": true, "id": id, "snapshot": build_roster_snapshot(&state) }))
+    Json(json!({ "ok": true, "id": id, "snapshot": build_roster_snapshot(&state) })).into_response()
 }
 
 pub async fn schedules_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
@@ -1216,12 +1459,6 @@ pub async fn works_action(State(state): State<Arc<AppState>>, Path(work_id): Pat
 }
 
 pub async fn providers_save(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
-    let id = body
-        .get("id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]));
     let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Custom Provider").trim();
     let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("openai").trim();
     let base_url_raw = body
@@ -1236,6 +1473,25 @@ pub async fn providers_save(State(state): State<Arc<AppState>>, Json(body): Json
         base_url_raw
     };
     let api_key = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let explicit_id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let id = if let Some(eid) = explicit_id {
+        eid.to_string()
+    } else {
+        let ch_key = crate::routes::researchbot::provider_channel_key(kind, base_url, api_key);
+        crate::routes::researchbot::dedup_provider_records(
+            crate::routes::researchbot::list_db_provider_records(&state),
+        )
+        .into_iter()
+        .find(|(rec, _)| {
+            crate::routes::researchbot::provider_channel_key(&rec.kind, &rec.base_url, &rec.api_key) == ch_key
+        })
+        .map(|(rec, _)| rec.id)
+        .unwrap_or_else(|| format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]))
+    };
     let models_val = body.get("models").cloned().unwrap_or_else(|| json!([]));
     let models_json = models_val.to_string();
     let enabled = if body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 };
@@ -1262,12 +1518,30 @@ pub async fn providers_save(State(state): State<Arc<AppState>>, Json(body): Json
 }
 
 pub async fn providers_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    let raw_rows = crate::routes::researchbot::list_db_provider_records(&state);
+    let mut ids_to_delete: Vec<String> = vec![id.clone()];
+    if let Some(target) = raw_rows.iter().find(|r| r.id == id) {
+        let ch_key = crate::routes::researchbot::provider_channel_key(
+            &target.kind,
+            &target.base_url,
+            &target.api_key,
+        );
+        for row in &raw_rows {
+            if crate::routes::researchbot::provider_channel_key(&row.kind, &row.base_url, &row.api_key) == ch_key
+                && !ids_to_delete.contains(&row.id)
+            {
+                ids_to_delete.push(row.id.clone());
+            }
+        }
+    }
     if let Ok(conn) = state.db_lock() {
-        let _ = conn.execute("DELETE FROM researchbot_providers WHERE id = ?1", params![id]);
+        for del_id in &ids_to_delete {
+            let _ = conn.execute("DELETE FROM researchbot_providers WHERE id = ?1", params![del_id]);
+        }
     }
     let snap = build_roster_snapshot(&state);
     state.publish_sse("roster", snap.clone());
-    Json(json!({ "ok": true, "snapshot": snap }))
+    Json(json!({ "ok": true, "deletedIds": ids_to_delete, "snapshot": snap }))
 }
 
 fn magpie_items_to_provider_models(items: &[readx_ai::MagpieModelInfo]) -> Vec<Value> {
@@ -1433,10 +1707,12 @@ pub async fn providers_test(State(state): State<Arc<AppState>>, Json(body): Json
 }
 
 pub async fn providers_sync_global(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let existing = crate::routes::researchbot::list_db_provider_records(&state);
+    let existing = crate::routes::researchbot::dedup_provider_records(
+        crate::routes::researchbot::list_db_provider_records(&state),
+    );
     let mut existing_by_ch: HashMap<String, crate::routes::researchbot::ProviderRecord> = HashMap::new();
-    for rec in existing {
-        let k = format!("{}|{}", rec.kind.to_lowercase(), rec.base_url.trim().trim_end_matches('/'));
+    for (rec, _) in existing {
+        let k = crate::routes::researchbot::provider_channel_key(&rec.kind, &rec.base_url, &rec.api_key);
         existing_by_ch.insert(k, rec);
     }
 
@@ -1448,7 +1724,7 @@ pub async fn providers_sync_global(State(state): State<Arc<AppState>>) -> impl I
     if magpie_st.available {
         if let Ok(items) = readx_ai::fetch_magpie_models(state.ai_client.http_client(), &magpie_st.base_url, "").await {
             let models_json = serde_json::to_string(&magpie_items_to_provider_models(&items)).unwrap_or_else(|_| "[]".into());
-            let ch_key = format!("magpie|{}", magpie_st.base_url.trim_end_matches('/'));
+            let ch_key = crate::routes::researchbot::provider_channel_key("magpie", &magpie_st.base_url, "");
             if let Ok(conn) = state.db_lock() {
                 if let Some(prev) = existing_by_ch.get(&ch_key) {
                     let _ = conn.execute(
@@ -1473,7 +1749,7 @@ pub async fn providers_sync_global(State(state): State<Arc<AppState>>) -> impl I
         if bp.id == "readx-default" {
             continue;
         }
-        let ch_key = format!("{}|{}", bp.kind.to_lowercase(), bp.base_url.trim().trim_end_matches('/'));
+        let ch_key = crate::routes::researchbot::provider_channel_key(&bp.kind, &bp.base_url, &bp.api_key);
         let mut models = bp.models.clone();
         if bp.kind == "workbuddy" {
             let auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root);

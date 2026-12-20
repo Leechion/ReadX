@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { formatBadgeLabel, isSectionFormat, statusLabel } from '@cbct/shared';
 import type { Category, DocumentMeta, DocumentProcessingJob, SearchHit, SearchResponse } from '../../api/client';
@@ -6,7 +6,7 @@ import type { WorkspacePhase } from '../../hooks/useWorkspace';
 import { categoryDot } from '../../categories';
 import { LibraryCard } from '../LibraryCard';
 import { LibraryTrashButton } from '../LibraryTrashButton';
-import { ShelfCover } from '../ShelfCover';
+import { RxShelfGlassFolder } from '../leibox';
 import { jobStatus } from '../processingJobs';
 import { Icon } from '../ui/Icon';
 import { Button, Chip, EmptyState, IconButton, ProgressBar, Skeleton } from '../ui/Primitives';
@@ -26,43 +26,113 @@ function ShelfOverview({
   onToggleTrash: (key: string) => Promise<unknown>;
   onSetShelves: (key: string, categories: string[]) => Promise<unknown>;
 }) {
+  const [openShelfName, setOpenShelfName] = useState<string | null>(null);
+
   const groups = categories.map((shelf) => ({
     name: shelf.name,
     color: shelf.color,
     docs: documents.filter((doc) => (meta[doc.key]?.categories ?? []).includes(shelf.name)),
   }));
 
-  if (!documents.length) return <EmptyState title="书架里还没有论文" description="在全部文档中给论文选择所属书架，按研究领域整理阅读。" />;
+  useEffect(() => {
+    if (openShelfName && !groups.some((g) => g.name === openShelfName)) {
+      setOpenShelfName(null);
+    }
+  }, [openShelfName, groups]);
+
+  useEffect(() => {
+    if (!openShelfName) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenShelfName(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openShelfName]);
+
+  if (!documents.length && !categories.length) {
+    return <EmptyState title="书架里还没有论文" description="在全部文档中给论文选择所属书架，按研究领域整理阅读。" />;
+  }
+
+  const activeGroup = openShelfName ? groups.find((g) => g.name === openShelfName) ?? null : null;
+
+  if (activeGroup) {
+    const accent = categoryDot(activeGroup.color);
+    return (
+      <div className="rx-shelf-expanded">
+        <div className="rx-shelf-expanded__head">
+          <button
+            type="button"
+            className="rx-shelf-back-btn"
+            onClick={() => setOpenShelfName(null)}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+              <path d="M9.8 3.6 5.4 8l4.4 4.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span>全部书架</span>
+          </button>
+          <div className="rx-shelf-expanded__title-wrap">
+            <span className="rx-shelf-expanded__dot" style={{ background: accent }} />
+            <h3 className="rx-shelf-expanded__title">{activeGroup.name}</h3>
+            <span className="rx-shelf-expanded__count">{activeGroup.docs.length} 篇</span>
+          </div>
+        </div>
+        {activeGroup.docs.length ? (
+          <div className="book-grid p-0">
+            {activeGroup.docs.map((doc) => (
+              <LibraryCard
+                key={`${activeGroup.name}-${doc.id}`}
+                doc={doc}
+                meta={meta[doc.key]}
+                categories={categories}
+                selected={doc.id === selectedId}
+                onSelect={() => onSelect(doc.id)}
+                onOpenProcessing={() => onOpenProcessing(doc)}
+                onRetranslate={() => onRetranslate(doc)}
+                onOpenReproduction={onOpenReproduction}
+                onToggleTrash={() => onToggleTrash(doc.key)}
+                onSetShelves={(names) => onSetShelves(doc.key, names)}
+              />
+            ))}
+          </div>
+        ) : (
+          <EmptyState title="这个书架还没有论文" description="在全部文档中把论文归入此书架即可在这里看到。" />
+        )}
+      </div>
+    );
+  }
 
   return (
-    <div className="space-y-5">
-      {!categories.length ? <p className="rounded-lg border border-line bg-surface px-3 py-2 text-xs text-ink-soft">先在左侧点击「管理书架」，再用论文卡片上的「归入书架」整理同领域论文。</p> : null}
-      {groups.map((shelf, index) => (
-        <section key={shelf.name} className="shelf-collection">
-          <ShelfCover name={shelf.name} color={shelf.color} documents={shelf.docs} index={index} />
-          <div className="shelf-collection-body">
-            {shelf.docs.length ? (
-              <div className="book-grid p-0">
-                {shelf.docs.map((doc) => (
-                  <LibraryCard
-                    key={`${shelf.name}-${doc.id}`}
-                    doc={doc}
-                    meta={meta[doc.key]}
-                    categories={categories}
-                    selected={doc.id === selectedId}
-                    onSelect={() => onSelect(doc.id)}
-                    onOpenProcessing={() => onOpenProcessing(doc)}
-                    onRetranslate={() => onRetranslate(doc)}
-                    onOpenReproduction={onOpenReproduction}
-                    onToggleTrash={() => onToggleTrash(doc.key)}
-                    onSetShelves={(names) => onSetShelves(doc.key, names)}
+    <div className="space-y-4">
+      {!categories.length ? (
+        <p className="rounded-lg border border-line bg-surface px-3 py-2 text-xs text-ink-soft">
+          先在左侧点击「管理书架」，再用论文卡片上的「归入书架」整理同领域论文。
+        </p>
+      ) : (
+        <div className="rx-shelf-folder-grid" role="list" aria-label="书架文件夹">
+          {groups.map((shelf) => {
+            const accent = categoryDot(shelf.color);
+            return (
+              <button
+                key={shelf.name}
+                type="button"
+                role="listitem"
+                className="rx-shelf-folder-tile"
+                onClick={() => setOpenShelfName(shelf.name)}
+                aria-label={`打开书架 ${shelf.name}，共 ${shelf.docs.length} 篇论文`}
+              >
+                <div className="rx-shelf-folder-tile__stage">
+                  <RxShelfGlassFolder
+                    titles={shelf.docs.map((d) => d.title || d.translatedTitle || d.key)}
+                    count={shelf.docs.length}
+                    accent={accent}
                   />
-                ))}
-              </div>
-            ) : <p className="text-xs text-ink-faint">这个书架还没有论文。</p>}
-          </div>
-        </section>
-      ))}
+                </div>
+                <span className="rx-shelf-folder-tile__name">{shelf.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

@@ -14,7 +14,9 @@ export function modelRefEfforts(
   if (slash <= 0) return undefined;
   const providerId = ref.slice(0, slash);
   const modelId = ref.slice(slash + 1);
-  const provider = (snapshot.providers ?? []).find((p) => p.id === providerId);
+  const provider = (snapshot.providers ?? []).find(
+    (p) => p.id === providerId || Boolean(p.aliasIds?.includes(providerId)),
+  );
   const model = provider?.models?.find((m) => m.id === modelId);
   const levels = normalizeReasoningLevels(model?.efforts);
   return levels.length ? levels : undefined;
@@ -34,7 +36,9 @@ export function modelRefContextLength(
   if (slash <= 0) return DEFAULT_CTX;
   const providerId = ref.slice(0, slash);
   const modelId = ref.slice(slash + 1);
-  const provider = (snapshot.providers ?? []).find((p) => p.id === providerId);
+  const provider = (snapshot.providers ?? []).find(
+    (p) => p.id === providerId || Boolean(p.aliasIds?.includes(providerId)),
+  );
   const model = provider?.models?.find((m) => m.id === modelId);
   if (model && typeof model.contextLength === 'number' && model.contextLength > 0) {
     return model.contextLength;

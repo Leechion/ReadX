@@ -3039,13 +3039,12 @@ pub fn spawn_group_research_relay(
             let is_main = bot["isMain"].as_bool().unwrap_or(false);
             let speaker_role = canonical_research_role(&bot_id, &bot_name, is_main);
             let base_instr = bot["instructions"].as_str().unwrap_or("你是 ReadX Lab 科研智能体。");
-            let sys_prompt = format!(
-                "{base_instr}\n\n[当前科研课题阶段：{} | 目标：{} | 模式：{}]\n\
-                 你是团队角色「{speaker_role}」。你可以调用内置科研工具（文件读写、隔离 worktree、run_experiment 零 Token 实测、aggregate_experiment_results 账本汇总、propose_innovation_ideas、register_verified_citation、verify_manuscript_grounding、delegate_work 跨成员委派）。\
-                 严格杜绝编造未实测指标或幽灵引用。",
+            let sys_prompt = crate::lab_prompt::build_lab_relay_context_block(
+                base_instr,
                 pipeline_stage_label(&g.pipeline_stage),
                 goal_stage_label(&g.goal_stage),
-                g.auto_pilot
+                &g.auto_pilot,
+                speaker_role,
             );
 
             let work_id = state

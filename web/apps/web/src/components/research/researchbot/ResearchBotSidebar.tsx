@@ -371,7 +371,7 @@ export function ResearchBotSidebar({
             setCtxMenu({ kind: 'group', id: g.id, x: e.clientX, y: e.clientY });
           }}
         >
-          <RoomCluster group={g} botsById={botsById} size={railMode ? 42 : 36} />
+          <RoomCluster group={g} botsById={botsById} size={railMode ? 36 : 36} />
           {!railMode && (
             <span className="bt-row-body">
               <span className="bt-row-name">
@@ -493,7 +493,7 @@ export function ResearchBotSidebar({
             setCtxMenu({ kind: 'bot', id: b.id, x: e.clientX, y: e.clientY });
           }}
         >
-          <BotMark bot={b} size={railMode ? 42 : 36} state={markState} main={b.isMain} />
+          <BotMark bot={b} size={railMode ? 36 : 36} state={markState} main={b.isMain} />
           {!railMode && (
             <span className="bt-row-body">
               <span className="bt-row-name">
@@ -548,17 +548,7 @@ export function ResearchBotSidebar({
             <button type="button" className="bt-round" onClick={onToggleRail} title="展开侧栏" aria-label="展开侧栏">
               ◧
             </button>
-            {currentTopic ? (
-              <button
-                type="button"
-                className="bt-row"
-                aria-current={activeChat.kind === 'group' && activeChat.id === currentTopic.id ? 'page' : undefined}
-                onClick={() => onSelectChat('group', currentTopic.id)}
-                title={currentTopic.name}
-              >
-                <RoomCluster group={currentTopic} botsById={botsById} size={40} />
-              </button>
-            ) : (
+            {!currentTopic && (
               <button
                 type="button"
                 className="bt-round"
@@ -845,7 +835,10 @@ export function ResearchBotSidebar({
             title="ReadX Lab 设置总控台"
             aria-label="ReadX Lab 设置"
           >
-            <ReadXBrandIcon size={22} />
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
           </button>
           {!railMode && (
             <button

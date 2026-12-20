@@ -151,12 +151,18 @@ export function RoomCluster({
   const columns = compact ? 4 : members.length;
   const rows = Math.ceil(members.length / Math.max(1, columns));
   const mini = compact
-    ? Math.max(9, Math.min(Math.round(size * 0.44), Math.floor(size / (1 + 0.68 * Math.max(0, rows - 1)))))
+    ? Math.max(
+        8,
+        Math.min(
+          Math.round(size * 0.42),
+          Math.floor(size / (1 + 0.68 * Math.max(0, rows - 1))),
+          Math.floor(size / (1 + 0.68 * Math.max(0, columns - 1))),
+        ),
+      )
     : Math.round(size * 0.52);
   const step = mini * (compact ? 0.68 : 1);
   const gridHeight = mini + Math.max(0, rows - 1) * step;
-  const gridWidth = mini + Math.max(0, columns - 1) * step;
-  const clusterWidth = Math.max(size, gridWidth);
+  const clusterWidth = size;
   const coords: Array<[number, number]> = members.map((_, idx) => {
     const row = Math.floor(idx / Math.max(1, columns));
     const column = idx % Math.max(1, columns);

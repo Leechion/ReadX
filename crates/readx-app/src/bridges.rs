@@ -138,6 +138,17 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     onSettingsChanged: function(cb) {{ return onChannel('pet:settings-changed', cb); }}
   }};
 
+  // 2.5 屏幕顶部灵动岛桥（主窗口 & 灵动岛独立置顶窗通用）
+  window.__READX_ISLAND__ = {{
+    ready: function() {{ postHost('island:ready', null); }},
+    publish: function(state) {{ postHost('island:publish', state || null); }},
+    resize: function(width, height) {{ postHost('island:resize', {{ width: width, height: height }}); }},
+    stop: function(scope) {{ postHost('island:stop', scope || {{}}); }},
+    focusMain: function(action) {{ postHost('island:focus-main', action || {{}}); }},
+    onState: function(cb) {{ return onChannel('island:state', cb); }},
+    onCommand: function(cb) {{ return onChannel('island:command', cb); }}
+  }};
+
   if ({is_main}) {{
     // 3. 同步文件夹选择与坚果云密码桥
     window.__READX_SYNC__ = {{

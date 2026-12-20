@@ -146,8 +146,8 @@ import { WaveRenderer, type DotBuffer } from './glass-wave-renderer'
  * its type (a ring for `center`, a front for a side; see glass-wave-model.ts), and `letGo` how long
  * the page takes to let go of its lean as the wave leaves (ms).
  */
-export type SweepFrom = 'top' | 'bottom' | 'left' | 'right' | 'center'
-const FROM: SweepFrom[] = ['top', 'bottom', 'left', 'right', 'center']
+export type SweepFrom = 'top' | 'bottom' | 'left' | 'right' | 'center' | 'bottom-left'
+const FROM: SweepFrom[] = ['top', 'bottom', 'left', 'right', 'center', 'bottom-left']
 /** What crosses the screen once the page has been struck: the wave. `band` is the band that plays where there is no WebGL2, not a look to choose. */
 export type SweepLook = 'wave' | 'band'
 /** Any of the wave's own numbers (`glass-wave-model.ts`), over the defaults of its type. Lengths are in points: they grow with the screen. */
@@ -248,7 +248,7 @@ uniform float uProgress;    // 0..1 along the travel
 uniform float uAlpha;
 uniform float uTight;
 uniform vec2  uTravel;      // where the crest starts and ends, in screens from the side it leaves
-uniform float uFrom;        // 0 top, 1 bottom, 2 left, 3 right, 4 a ring from uOrigin
+uniform float uFrom;        // 0 top, 1 bottom, 2 left, 3 right, 4 a ring from uOrigin, 5 bottom-left to top-right
 uniform vec2  uOrigin;      // where the ring opens, in pixels from the top left corner
 uniform float uEdge;        // how far in from the edges its colour is left, in pixels (0: none)
 uniform float uWake;        // how long the wake behind the front is, in pixels (0: a crest)
@@ -311,9 +311,23 @@ void main() {
   float cross = s.x;
   float unit = uRes.y;   // what d is measured in, in pixels
   float d;
-  if (uFrom > 3.5) {
+  if (uFrom > 3.5 && uFrom < 4.5) {
     // A ring: how far out from where it opened, in screen heights.
     d = distance(s * uRes, uOrigin) / uRes.y - pos;
+  } else if (uFrom > 4.5) {
+    // Diagonal band: from the bottom-left corner (0, 1) to the top-right corner (1, 0).
+    float L = length(uRes);
+    vec2 dir = vec2(uRes.x, -uRes.y) / L;
+    vec2 perp = vec2(uRes.y, uRes.x) / L;
+    vec2 rel = s * uRes - vec2(0.0, uRes.y);
+    float axis = dot(rel, dir) / L;
+    cross = dot(rel, perp) / L + 0.5;
+    unit = L;
+    float c = (cross - uCenter) / 0.5;
+    float cc = clamp(c, -1.0, 1.0);
+    d = axis - pos + uCurve * cc * cc;
+    float bend = 2.0 * uCurve * cc / 0.5 * (1.0 - smoothstep(1.0, 1.5, abs(c)));
+    d /= sqrt(1.0 + bend * bend);
   } else {
     // A band: away from the side it leaves, down the screen from the top.
     bool sideways = uFrom > 1.5;
@@ -339,7 +353,7 @@ void main() {
     // then the deep one thinning out; ahead of it, a faint dark haze.
     float far = d * unit;
     vec2 at = s * uRes;
-    float turn = uFrom > 3.5 ? atan(at.y - uOrigin.y, at.x - uOrigin.x) / (2.0 * PI) : cross;
+    float turn = (uFrom > 3.5 && uFrom < 4.5) ? atan(at.y - uOrigin.y, at.x - uOrigin.x) / (2.0 * PI) : cross;
     float uneven = 1.0 + uTones * (sin(turn * 2.0 * PI * 3.0 + uTime * 0.6) * 0.18 + sin(turn * 2.0 * PI * 7.0 - uTime * 0.4) * 0.08);
     float b = max(-far, 0.0) / (uWake * uneven);
     float a = max(far, 0.0) / (uWake * 0.3);
@@ -397,7 +411,7 @@ void main() {
   float ripple = sin(cross * 12.0 + uv.y * 3.0 + uTime * 0.40) * 0.015;
   float t = N.y * 0.08 + uv.y * 0.90 + cross * 0.16 + ripple + uHue + uTime * 0.04;
   // Several tones at once: the colours run across the band, front to back, and drift along it.
-  float along = uFrom > 3.5 ? atan(s.y * uRes.y - uOrigin.y, s.x * uRes.x - uOrigin.x) / (2.0 * PI) : cross;
+  float along = (uFrom > 3.5 && uFrom < 4.5) ? atan(s.y * uRes.y - uOrigin.y, s.x * uRes.x - uOrigin.x) / (2.0 * PI) : cross;
   t += uTones * (d * 2.4 + sin(along * 2.0 * PI * 2.0 + uTime * 0.30) * 0.14 + sin(along * 2.0 * PI * 5.0 - uTime * 0.22) * 0.06);
   // Neighbouring hues run into one another instead of standing in lanes (less so with tones on: they would run into one).
   float near = mix(0.18, 0.05, clamp(uTones, 0.0, 1.0));
@@ -1114,8 +1128,8 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
   const taken = pulled
   pulled = null
   const engine = canSweep() && !playing ? getGlassEngine() : null
-  // The wave, where it can be drawn (WebGL2); the band where it cannot.
-  const w = engine && S.look === 'wave' ? waveOf() : null
+  // The wave, where it can be drawn (WebGL2); the band where it cannot (or for diagonal sweeps).
+  const w = engine && S.look === 'wave' && from !== 'bottom-left' ? waveOf() : null
   if (engine && w) return turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors: given?.length ? given : null, taken, engine, w })
   const b = engine && bandOf()
   if (!engine || !b) {
@@ -1146,8 +1160,14 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
   // screen's height, left and right: its width), a ring in screen heights out from the point.
   const colors = given?.length ? given : null
   const ring = from === 'center'
+  const diag = from === 'bottom-left'
   const sideways = from === 'left' || from === 'right'
   const far = from === 'bottom' || from === 'right'
+  const diagLen = Math.hypot(W, H)
+  const dirX = W / diagLen
+  const dirY = -H / diagLen
+  const perpX = H / diagLen
+  const perpY = W / diagLen
   /** How long the band is still seen behind its crest: until its edge is under a hundredth. */
   const waked = S.wake > 0 && !!colors
   // (With a wake it goes on until the colour on the last edge has gone: that colour ages by how far behind the front it is.)
@@ -1158,10 +1178,15 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
   // The crest's travel: a band starts off the screen and goes on past the other side, its
   // trailing ends with it; a ring opens from nothing and goes on past the farthest corner.
   const travel = ring ? { start: 0, end: reach + tail } : { start: -0.2, end: 1 + tail + S.curve }
-  const center = clamp(sideways ? point.y / H : point.x / W)
+  const center = diag ? 0.5 : clamp(sideways ? point.y / H : point.x / W)
   /** A place of the screen, from how far across the band it is and how far along its travel. */
-  const place = (across: number, along: number): [number, number] => {
-    const a = far ? 1 - along : along
+  const place = (across: number, alongPos: number): [number, number] => {
+    if (diag) {
+      const aPx = alongPos * diagLen
+      const pPx = (across - 0.5) * diagLen
+      return [dirX * aPx + perpX * pPx, H + dirY * aPx + perpY * pPx]
+    }
+    const a = far ? 1 - alongPos : alongPos
     return sideways ? [a * W, across * H] : [across * W, a * H]
   }
   /** What is still ahead of the band at `k` of its travel, as a polygon of the screen (moved by dx, dy for a layer that is not at its corner). */
@@ -1179,22 +1204,24 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
       }
       return `polygon(evenodd, ${points.join(', ')})`
     }
+    const uMin = diag ? -0.75 : -0.02
+    const uMax = diag ? 1.75 : 1.02
     for (let i = 0; i <= 32; i++) {
-      const u = -0.02 + (1.04 * i) / 32
+      const u = uMin + ((uMax - uMin) * i) / 32
       const cc = clamp((u - center) / 0.5, -1, 1)
       add(...place(u, pos - S.curve * cc * cc))
     }
-    add(...place(1.02, pos + 3))
-    add(...place(-0.02, pos + 3))
+    add(...place(uMax, pos + 3))
+    add(...place(uMin, pos + 3))
     return `polygon(${points.join(', ')})`
   }
   /**
    * The old page runs into the new one under the band (`soft`): this far either side of the
    * crest, in CSS px. glimm's own: 1.2 half-widths of the band, a half-width being half the
-   * travel over the root of `tight`. A band from a side only: a ring cuts.
+   * travel over the root of `tight`. A band from a side only: a ring or diagonal sweep cuts cleanly.
    */
-  const along = sideways ? W : H
-  const zone = ring ? 0 : (Math.max(0, S.soft) * 0.5 * along) / Math.sqrt(S.tight)
+  const along = diag ? diagLen : sideways ? W : H
+  const zone = ring || diag ? 0 : (Math.max(0, S.soft) * 0.5 * along) / Math.sqrt(S.tight)
   const veil = zone > 0 ? veilOf({ zone, along, lag: S.curve * along, center, sideways, far }) : null
   /** The band's front has left the screen from here on: nothing of the old page is left. */
   const gone = ((ring ? reach : 1 + S.curve + zone / along) - travel.start) / (travel.end - travel.start)
@@ -1506,7 +1533,7 @@ export function sweepFrom(control: Element, from: SweepFrom = SWEEP.from): Pick<
   for (const marked of document.querySelectorAll('[data-sweep-above]')) above = Math.max(above, marked.getBoundingClientRect().bottom)
   /** The line the lean stays under: the bottom of what is marked above the control. */
   const over = above < middle.y ? above : 0
-  const at = from === 'top' ? { x: middle.x, y: over } : from === 'bottom' ? { x: middle.x, y: innerHeight } : from === 'left' ? { x: 0, y: middle.y } : from === 'right' ? { x: innerWidth, y: middle.y } : middle
+  const at = from === 'top' ? { x: middle.x, y: over } : from === 'bottom' ? { x: middle.x, y: innerHeight } : from === 'bottom-left' ? { x: 0, y: innerHeight } : from === 'left' ? { x: 0, y: middle.y } : from === 'right' ? { x: innerWidth, y: middle.y } : middle
   // (A ring's lean ends short of that line. A side's is as wide as the screen is short, and is cut at the line.)
   const reach = from === 'center' && above < middle.y ? (middle.y - above) / GATHER.reach : Infinity
   const under = (ended && control.querySelector('[data-glass-slide="disc"]')) || control

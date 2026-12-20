@@ -356,20 +356,6 @@ export function ConversationStage({
 
   const isAnyWorking = activeSessionActivities.length > 0 || activeGroupWorks.length > 0;
 
-  const workingSummaryLabel = useMemo(() => {
-    if (activeSessionActivities.length > 0) {
-      const act = activeSessionActivities[0]!;
-      const bName = botsById[act.botId]?.name ?? act.botId;
-      return `${bName}${act.doing ? ` · ${act.doing}` : ' · 思考中'}`;
-    }
-    if (activeGroupWorks.length > 0) {
-      const w = activeGroupWorks[0]!;
-      const bName = botsById[w.botId]?.name ?? w.botId;
-      return `${bName}${w.goal ? ` · ${w.goal.slice(0, 36)}` : ' · 执行中'}`;
-    }
-    return '';
-  }, [activeSessionActivities, activeGroupWorks, botsById]);
-
   const lastMsg = messages[messages.length - 1];
   const lastMsgId = lastMsg?.id ?? '';
   const lastMsgStreamSig = lastMsg
@@ -897,28 +883,6 @@ export function ConversationStage({
 
       {/* Bottom Composer Capsule */}
       <div className="dsb-composer-outer">
-        {isAnyWorking && (
-          <div className="dsb-live-run-bar" role="status" aria-live="polite">
-            <div className="dsb-live-run-left">
-              <LabThinkingOrb state="working" size={20} />
-              <span className="dsb-live-run-text">
-                <strong>正在推进：</strong>
-                {workingSummaryLabel || '团队成员执行中'}
-                <span className="dsb-live-run-hint">· 可直接发消息插话转向</span>
-              </span>
-            </div>
-            <button
-              type="button"
-              className="dsb-live-stop-btn"
-              disabled={stopping}
-              onClick={() => void handleStop()}
-              title="立即停止当前正在运行的任务与自动接力"
-            >
-              <span className="dsb-pipe-stop-sq" aria-hidden="true" />
-              <span>{stopping ? '正在中断…' : '立即中断'}</span>
-            </button>
-          </div>
-        )}
         {replyTarget && (
           <div className="dsb-reply-bar">
             <span>

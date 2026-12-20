@@ -372,6 +372,7 @@ export interface DSProvider {
   defaultModel?: string;
   enabled: boolean;
   readOnly?: boolean;
+  aliasIds?: string[];
 }
 
 export interface DSLocalAgentInfo {

@@ -1,0 +1,1640 @@
+use crate::state::{api_err, now_iso, AppState};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use axum::Json;
+use futures_util::stream::Stream;
+use readx_core::models::AiProviderConfig;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use uuid::Uuid;
+
+fn parse_json_or(s: &str, fallback: Value) -> Value {
+    serde_json::from_str(s).unwrap_or(fallback)
+}
+
+pub(crate) fn load_bots(state: &AppState) -> Vec<Value> {
+    let Ok(conn) = state.db_lock() else { return vec![] };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort,
+                instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id,
+                pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at,
+                presence_status, skill_ids_json
+         FROM researchbot_bots ORDER BY pinned DESC, pin_order ASC, is_main DESC, created_at ASC",
+    ) else {
+        return vec![];
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "name": r.get::<_, String>(1)?,
+            "role": r.get::<_, String>(2)?,
+            "shape": r.get::<_, String>(3)?,
+            "color": r.get::<_, String>(4)?,
+            "avatarImage": r.get::<_, String>(5)?,
+            "isMain": r.get::<_, i64>(6)? != 0,
+            "engine": r.get::<_, String>(7)?,
+            "modelRef": r.get::<_, String>(8)?,
+            "effort": r.get::<_, String>(9)?,
+            "instructions": r.get::<_, String>(10)?,
+            "permissionPreset": r.get::<_, String>(11)?,
+            "workDir": r.get::<_, String>(12)?,
+            "extraDirs": parse_json_or(&r.get::<_, String>(13)?, json!([])),
+            "privateMode": r.get::<_, i64>(14)? != 0,
+            "sectionId": r.get::<_, String>(15)?,
+            "pinned": r.get::<_, i64>(16)? != 0,
+            "pinOrder": r.get::<_, i64>(17)?,
+            "hidden": r.get::<_, i64>(18)? != 0,
+            "currentPartId": r.get::<_, String>(19)?,
+            "parts": parse_json_or(&r.get::<_, String>(20)?, json!([])),
+            "createdAt": r.get::<_, String>(21)?,
+            "updatedAt": r.get::<_, String>(22)?,
+            "presenceStatus": r.get::<_, Option<String>>(23)?.unwrap_or_else(|| "online".into()),
+            "skillIds": parse_json_or(&r.get::<_, Option<String>>(24)?.unwrap_or_else(|| "[]".into()), json!([])),
+        }))
+    }) else {
+        return vec![];
+    };
+    rows.flatten().collect()
+}
+
+pub(crate) fn load_groups(state: &AppState) -> Vec<Value> {
+    let Ok(conn) = state.db_lock() else { return vec![] };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, named, notice, avatar_image, mode, admin_bot_id, members_json,
+                permission_preset, work_dir, extra_dirs_json, section_id, pinned, pin_order, hidden,
+                goal_json, past_goals_json, todos_json, tasks_json, current_part_id, parts_json,
+                created_at, updated_at, repo_path, frozen_paths_json, train_cmd, eval_cmd, goal_stage,
+                pipeline_stage, auto_pilot, pipeline_meta_json, topic_goal, topic_locked, seed_papers_json,
+                compute_node_id, assigned_gpu_ids, compute_tier, path_mode, remote_repo_path,
+                remote_data_mount, frozen_baseline_sha256
+         FROM researchbot_groups ORDER BY pinned DESC, pin_order ASC, created_at ASC",
+    ) else {
+        return vec![];
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "name": r.get::<_, String>(1)?,
+            "named": r.get::<_, i64>(2)? != 0,
+            "notice": r.get::<_, String>(3)?,
+            "avatarImage": r.get::<_, String>(4)?,
+            "mode": r.get::<_, String>(5)?,
+            "adminBotId": r.get::<_, String>(6)?,
+            "members": parse_json_or(&r.get::<_, String>(7)?, json!([])),
+            "permissionPreset": r.get::<_, String>(8)?,
+            "workDir": r.get::<_, String>(9)?,
+            "extraDirs": parse_json_or(&r.get::<_, String>(10)?, json!([])),
+            "sectionId": r.get::<_, String>(11)?,
+            "pinned": r.get::<_, i64>(12)? != 0,
+            "pinOrder": r.get::<_, i64>(13)?,
+            "hidden": r.get::<_, i64>(14)? != 0,
+            "goal": parse_json_or(&r.get::<_, String>(15)?, Value::Null),
+            "pastGoals": parse_json_or(&r.get::<_, String>(16)?, json!([])),
+            "todos": parse_json_or(&r.get::<_, String>(17)?, json!([])),
+            "tasks": parse_json_or(&r.get::<_, String>(18)?, json!([])),
+            "currentPartId": r.get::<_, String>(19)?,
+            "parts": parse_json_or(&r.get::<_, String>(20)?, json!([])),
+            "createdAt": r.get::<_, String>(21)?,
+            "updatedAt": r.get::<_, String>(22)?,
+            "repoPath": r.get::<_, Option<String>>(23)?.unwrap_or_default(),
+            "frozenPaths": parse_json_or(&r.get::<_, Option<String>>(24)?.unwrap_or_else(|| "[]".into()), json!([])),
+            "trainCmd": r.get::<_, Option<String>>(25)?.unwrap_or_default(),
+            "evalCmd": r.get::<_, Option<String>>(26)?.unwrap_or_default(),
+            "goalStage": r.get::<_, Option<String>>(27)?.unwrap_or_default(),
+            "pipelineStage": r.get::<_, Option<String>>(28)?.unwrap_or_else(|| "topic_scoping".into()),
+            "autoPilot": r.get::<_, Option<String>>(29)?.unwrap_or_else(|| "full_auto".into()),
+            "pipelineMeta": parse_json_or(&r.get::<_, Option<String>>(30)?.unwrap_or_else(|| "{}".into()), json!({})),
+            "topicGoal": r.get::<_, Option<String>>(31)?.unwrap_or_default(),
+            "topicLocked": r.get::<_, Option<i64>>(32)?.unwrap_or(0) != 0,
+            "seedPapers": parse_json_or(&r.get::<_, Option<String>>(33)?.unwrap_or_else(|| "[]".into()), json!([])),
+            "computeNodeId": r.get::<_, Option<String>>(34)?.unwrap_or_else(|| "local".into()),
+            "assignedGpuIds": r.get::<_, Option<String>>(35)?.unwrap_or_default(),
+            "computeTier": r.get::<_, Option<String>>(36)?.unwrap_or_default(),
+            "pathMode": r.get::<_, Option<String>>(37)?.unwrap_or_default(),
+            "remoteRepoPath": r.get::<_, Option<String>>(38)?.unwrap_or_default(),
+            "remoteDataMount": r.get::<_, Option<String>>(39)?.unwrap_or_default(),
+            "frozenBaselineSha256": r.get::<_, Option<String>>(40)?.unwrap_or_default(),
+        }))
+    }) else {
+        return vec![];
+    };
+    rows.flatten().collect()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub models: Vec<Value>,
+    pub default_model: String,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+pub(crate) fn mask_api_key(key: &str) -> String {
+    let k = key.trim();
+    if k.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = k.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+pub(crate) fn kind_needs_no_key(kind: &str, base_url: &str) -> bool {
+    let k = kind.trim().to_lowercase();
+    matches!(k.as_str(), "magpie" | "ollama" | "workbuddy" | "codex" | "claude" | "kimi")
+        || base_url.contains("127.0.0.1")
+        || base_url.contains("localhost")
+}
+
+pub(crate) fn default_base_url_for_kind(kind: &str) -> &'static str {
+    match kind.trim().to_lowercase().as_str() {
+        "magpie" => readx_ai::MAGPIE_DEFAULT_BASE_URL,
+        "deepseek" => "https://api.deepseek.com/v1",
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" => "https://api.anthropic.com/v1",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "ollama" => "http://127.0.0.1:11434/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        _ => "",
+    }
+}
+
+pub(crate) fn list_db_provider_records(state: &AppState) -> Vec<ProviderRecord> {
+    let Ok(conn) = state.db_lock() else { return vec![] };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, kind, base_url, api_key, models_json, enabled, created_at, updated_at
+         FROM researchbot_providers ORDER BY created_at ASC",
+    ) else {
+        return vec![];
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        let models_raw: String = r.get(5)?;
+        let models: Vec<Value> = serde_json::from_str(&models_raw).unwrap_or_default();
+        let default_model = models
+            .first()
+            .and_then(|m| m.get("id").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string();
+        Ok(ProviderRecord {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            kind: r.get(2)?,
+            base_url: r.get(3)?,
+            api_key: r.get(4)?,
+            models,
+            default_model,
+            enabled: r.get::<_, i64>(6)? != 0,
+            read_only: false,
+            created_at: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    }) else {
+        return vec![];
+    };
+    rows.flatten().collect()
+}
+
+pub(crate) fn list_readx_synced_providers(state: &AppState) -> Vec<ProviderRecord> {
+    let cfg = crate::routes::ai::load_cfg(state);
+    let mut out = Vec::new();
+    let prov = if cfg.provider.trim().is_empty() {
+        "openai".to_string()
+    } else {
+        cfg.provider.trim().to_lowercase()
+    };
+    let pub_base = if prov == "magpie" && cfg.base_url.trim().is_empty() {
+        readx_ai::MAGPIE_DEFAULT_BASE_URL.to_string()
+    } else {
+        cfg.base_url.trim().trim_end_matches('/').to_string()
+    };
+    let mut default_ch_key = String::new();
+    if readx_ai::is_config_ready(&cfg) {
+        default_ch_key = format!("{}|{}", prov, pub_base);
+        let model_id = if cfg.model.trim().is_empty() {
+            if prov == "magpie" {
+                readx_ai::MAGPIE_DEFAULT_MODEL.to_string()
+            } else {
+                "default-model".to_string()
+            }
+        } else {
+            cfg.model.trim().to_string()
+        };
+        out.push(ProviderRecord {
+            id: "readx-default".into(),
+            name: format!("ReadX 全局 AI ({prov})"),
+            kind: prov.clone(),
+            base_url: pub_base.clone(),
+            api_key: cfg.api_key.clone(),
+            models: vec![json!({ "id": model_id, "name": model_id })],
+            default_model: model_id,
+            enabled: true,
+            read_only: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+    }
+
+    // 同步 app/config.json 中已保存的历史 HTTP 渠道（如 openai|https://api.llm.ustc.edu.cn）
+    let mut chans: Vec<(String, String, String, String)> = cfg
+        .connections
+        .iter()
+        .filter_map(|(dest, key)| {
+            let (k, b) = dest.split_once('|')?;
+            let kind = k.trim().to_lowercase();
+            let base = b.trim().trim_end_matches('/').to_string();
+            let key_trim = key.trim().to_string();
+            if !matches!(kind.as_str(), "openai" | "anthropic") || base.is_empty() {
+                return None;
+            }
+            let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+            if (key_trim.is_empty() || key_trim.contains("在这里填入")) && !is_local {
+                return None;
+            }
+            Some((dest.clone(), kind, base, key_trim))
+        })
+        .collect();
+    chans.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, kind, base, key) in chans {
+        let ch_key = format!("{kind}|{base}");
+        if !default_ch_key.is_empty() && ch_key == default_ch_key {
+            continue;
+        }
+        let hash = readx_core::models::sha256_hex(&ch_key);
+        let id = format!("readx-ch-{}", &hash[..8]);
+        let host = reqwest::Url::parse(&base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| base.clone());
+        out.push(ProviderRecord {
+            id,
+            name: format!("{host} (ReadX)"),
+            kind,
+            base_url: base,
+            api_key: key,
+            models: Vec::new(),
+            default_model: String::new(),
+            enabled: true,
+            read_only: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        });
+    }
+
+    // 若已登录 WorkBuddy 但当前全局未切在 workbuddy，补充一个 readx-wb 渠道
+    if prov != "workbuddy" {
+        let wb_path = readx_core::workbuddy_auth_path(&state.cfg.data_root);
+        if readx_ai::load_workbuddy_credential(&wb_path)
+            .map(|c| !c.access_token.trim().is_empty())
+            .unwrap_or(false)
+        {
+            out.push(ProviderRecord {
+                id: "readx-wb".into(),
+                name: "WorkBuddy 国内版 (ReadX)".into(),
+                kind: "workbuddy".into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                models: Vec::new(),
+                default_model: String::new(),
+                enabled: true,
+                read_only: true,
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn provider_record_to_json(rec: &ProviderRecord) -> Value {
+    let has_key = !rec.api_key.trim().is_empty() || kind_needs_no_key(&rec.kind, &rec.base_url);
+    json!({
+        "id": rec.id,
+        "name": rec.name,
+        "kind": rec.kind,
+        "baseUrl": rec.base_url,
+        "hasKey": has_key,
+        "hasApiKey": has_key,
+        "apiKeyMasked": mask_api_key(&rec.api_key),
+        "models": rec.models,
+        "defaultModel": rec.default_model,
+        "enabled": rec.enabled,
+        "readOnly": rec.read_only,
+        "createdAt": rec.created_at,
+        "updatedAt": rec.updated_at,
+    })
+}
+
+fn load_providers(state: &AppState) -> Vec<Value> {
+    let mut all = list_db_provider_records(state);
+    let mut seen_ids: std::collections::HashSet<String> = all.iter().map(|r| r.id.clone()).collect();
+    for synced in list_readx_synced_providers(state) {
+        if seen_ids.insert(synced.id.clone()) {
+            all.push(synced);
+        }
+    }
+    all.iter().map(provider_record_to_json).collect()
+}
+
+pub fn build_roster_snapshot(state: &AppState) -> Value {
+    let bots = load_bots(state);
+    let groups = load_groups(state);
+    let providers = load_providers(state);
+    let main_bot_ids: Vec<String> = bots
+        .iter()
+        .filter(|b| b["isMain"].as_bool().unwrap_or(false))
+        .filter_map(|b| b["id"].as_str().map(|s| s.to_string()))
+        .collect();
+
+    let (sections, prefs, schedules, secrets, works, calls, waits, compute_nodes, previews) = state
+        .db_lock()
+        .ok()
+        .map(|conn| {
+            let sections: Vec<Value> = conn
+                .prepare("SELECT id, name, color, collapsed, sort_order, created_at FROM researchbot_sections ORDER BY sort_order ASC")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "name": r.get::<_, String>(1)?,
+                            "color": r.get::<_, String>(2)?,
+                            "collapsed": r.get::<_, i64>(3)? != 0,
+                            "sortOrder": r.get::<_, i64>(4)?,
+                            "createdAt": r.get::<_, String>(5)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let prefs: Value = conn
+                .query_row("SELECT value_json FROM researchbot_prefs WHERE key = 'team_prefs'", [], |r| r.get::<_, String>(0))
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| {
+                    json!({
+                        "appearance": {
+                            "theme": "readx",
+                            "mode": "system",
+                            "layout": "bubble",
+                            "density": "standard",
+                            "avatarMotion": "normal",
+                            "effects": "full",
+                            "messageWidth": 80,
+                            "fontSize": 14,
+                            "showThinking": true,
+                        },
+                        "enterToSend": true,
+                        "defaultPermission": "workspace",
+                        "memorySizeTeam": 4000,
+                        "memorySizeGroup": 12000,
+                        "memorySizeBot": 8000,
+                        "backgroundAfterSec": 45,
+                    })
+                });
+
+            let schedules: Vec<Value> = conn
+                .prepare("SELECT id, target_kind, target_id, title, prompt, rrule, interval_sec, next_run_at, last_run_at, last_status, active, created_at, updated_at FROM researchbot_schedules")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "targetKind": r.get::<_, String>(1)?,
+                            "targetId": r.get::<_, String>(2)?,
+                            "title": r.get::<_, String>(3)?,
+                            "prompt": r.get::<_, String>(4)?,
+                            "rrule": r.get::<_, String>(5)?,
+                            "intervalSec": r.get::<_, i64>(6)?,
+                            "nextRunAt": r.get::<_, String>(7)?,
+                            "lastRunAt": r.get::<_, String>(8)?,
+                            "lastStatus": r.get::<_, String>(9)?,
+                            "active": r.get::<_, i64>(10)? != 0,
+                            "createdAt": r.get::<_, String>(11)?,
+                            "updatedAt": r.get::<_, String>(12)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let secrets: Vec<Value> = conn
+                .prepare("SELECT name, masked, delivery, created_at, updated_at FROM researchbot_secrets")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "name": r.get::<_, String>(0)?,
+                            "masked": r.get::<_, String>(1)?,
+                            "delivery": r.get::<_, String>(2)?,
+                            "createdAt": r.get::<_, String>(3)?,
+                            "updatedAt": r.get::<_, String>(4)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let works: Vec<Value> = conn
+                .prepare("SELECT work_id, work_ref, bot_id, room_id, parent_work_id, caller_bot_id, kind, deliver_to, goal, status, pause_reason, result_summary, error_message, created_at, updated_at, finished_at FROM researchbot_works ORDER BY updated_at DESC LIMIT 80")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "workId": r.get::<_, String>(0)?,
+                            "workRef": r.get::<_, String>(1)?,
+                            "botId": r.get::<_, String>(2)?,
+                            "roomId": r.get::<_, String>(3)?,
+                            "parentWorkId": r.get::<_, String>(4)?,
+                            "callerBotId": r.get::<_, String>(5)?,
+                            "kind": r.get::<_, String>(6)?,
+                            "deliverTo": r.get::<_, String>(7)?,
+                            "goal": r.get::<_, String>(8)?,
+                            "status": r.get::<_, String>(9)?,
+                            "pauseReason": r.get::<_, String>(10)?,
+                            "resultSummary": r.get::<_, String>(11)?,
+                            "errorMessage": r.get::<_, String>(12)?,
+                            "createdAt": r.get::<_, String>(13)?,
+                            "updatedAt": r.get::<_, String>(14)?,
+                            "finishedAt": r.get::<_, String>(15)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let calls: Vec<Value> = conn
+                .prepare("SELECT call_id, parent_work_id, child_work_id, caller_bot_id, callee_bot_id, room_id, goal, status, question, answer, result_summary, created_at, updated_at, settled_at FROM researchbot_calls ORDER BY created_at DESC LIMIT 50")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "callId": r.get::<_, String>(0)?,
+                            "parentWorkId": r.get::<_, String>(1)?,
+                            "childWorkId": r.get::<_, String>(2)?,
+                            "callerBotId": r.get::<_, String>(3)?,
+                            "calleeBotId": r.get::<_, String>(4)?,
+                            "roomId": r.get::<_, String>(5)?,
+                            "goal": r.get::<_, String>(6)?,
+                            "status": r.get::<_, String>(7)?,
+                            "question": r.get::<_, String>(8)?,
+                            "answer": r.get::<_, String>(9)?,
+                            "resultSummary": r.get::<_, String>(10)?,
+                            "createdAt": r.get::<_, String>(11)?,
+                            "updatedAt": r.get::<_, String>(12)?,
+                            "settledAt": r.get::<_, String>(13)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let waits: Vec<Value> = conn
+                .prepare("SELECT wait_id, work_id, blocker_kind, blocker_id, bot_id, room_id, reason, status, created_at, resolved_at FROM researchbot_waits ORDER BY created_at DESC LIMIT 50")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "waitId": r.get::<_, String>(0)?,
+                            "workId": r.get::<_, String>(1)?,
+                            "blockerKind": r.get::<_, String>(2)?,
+                            "blockerId": r.get::<_, String>(3)?,
+                            "botId": r.get::<_, String>(4)?,
+                            "roomId": r.get::<_, String>(5)?,
+                            "reason": r.get::<_, String>(6)?,
+                            "status": r.get::<_, String>(7)?,
+                            "createdAt": r.get::<_, String>(8)?,
+                            "resolvedAt": r.get::<_, String>(9)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let nodes: Vec<Value> = conn
+                .prepare("SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, host_fingerprint, env_init_cmd, last_hardware_json, last_probed_at, created_at, updated_at FROM researchbot_compute_nodes")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "name": r.get::<_, String>(1)?,
+                            "kind": r.get::<_, String>(2)?,
+                            "host": r.get::<_, String>(3)?,
+                            "port": r.get::<_, i64>(4)?,
+                            "sshUser": r.get::<_, String>(5)?,
+                            "proxyJump": r.get::<_, String>(6)?,
+                            "authKind": r.get::<_, String>(7)?,
+                            "authRef": r.get::<_, String>(8)?,
+                            "hostFingerprint": r.get::<_, String>(9)?,
+                            "envInitCmd": r.get::<_, String>(10)?,
+                            "lastHardware": parse_json_or(&r.get::<_, String>(11)?, Value::Null),
+                            "lastProbedAt": r.get::<_, String>(12)?,
+                            "createdAt": r.get::<_, String>(13)?,
+                            "updatedAt": r.get::<_, String>(14)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+
+            let mut previews = serde_json::Map::new();
+            if let Ok(mut s) = conn.prepare(
+                "SELECT chat_kind, chat_id, content FROM researchbot_messages
+                 WHERE rowid IN (SELECT MAX(rowid) FROM researchbot_messages GROUP BY chat_kind, chat_id)",
+            ) {
+                if let Ok(rows) = s.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    for (ck, cid, txt) in rows.flatten() {
+                        let snippet: String = txt.chars().take(60).collect();
+                        previews.insert(format!("{ck}:{cid}"), json!(snippet));
+                    }
+                }
+            }
+
+            (sections, prefs, schedules, secrets, works, calls, waits, nodes, Value::Object(previews))
+        })
+        .unwrap_or_else(|| (vec![], json!({}), vec![], vec![], vec![], vec![], vec![], vec![], json!({})));
+
+    let activities: Vec<Value> = state
+        .active_bot_activities
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+
+    json!({
+        "bots": bots,
+        "groups": groups,
+        "sections": sections,
+        "mainBotIds": main_bot_ids,
+        "prefs": prefs,
+        "providers": providers,
+        "localAgents": [],
+        "installedSkills": crate::routes::researchbot_skills::list_installed_skills_json(state),
+        "schedules": schedules,
+        "secrets": secrets,
+        "works": works,
+        "calls": calls,
+        "waits": waits,
+        "activities": activities,
+        "computeNodes": compute_nodes,
+        "previews": previews,
+    })
+}
+
+pub async fn get_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(build_roster_snapshot(&state))
+}
+
+pub async fn events_sse(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.sse_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(ev) => {
+            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+            Some(Ok(Event::default()
+                .id(ev.seq.to_string())
+                .event(ev.kind)
+                .data(data)))
+        }
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(20)))
+}
+
+pub async fn bots_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({ "bots": load_bots(&state) }))
+}
+
+pub async fn bots_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let id = format!("bot_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = now_iso();
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Bot");
+    let role = body.get("role").and_then(|v| v.as_str()).unwrap_or("");
+    let shape = body.get("shape").and_then(|v| v.as_str()).unwrap_or("whale");
+    let color = body.get("color").and_then(|v| v.as_str()).unwrap_or("deepseek");
+    let instructions = body.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
+    let model_ref = body.get("modelRef").and_then(|v| v.as_str()).unwrap_or("");
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_bots(id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort, instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id, pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, '', 0, '', ?6, 'medium', ?7, 'workspace', '', '[]', 0, '', 0, 0, 0, 'part_1', '[]', ?8, ?8)",
+            params![id, name, role, shape, color, model_ref, instructions, now],
+        );
+    }
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "id": id, "bots": snap["bots"] }))
+}
+
+pub async fn bot_patch(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let now = now_iso();
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+    };
+    for (jkey, col) in [
+        ("name", "name"),
+        ("role", "role"),
+        ("shape", "shape"),
+        ("color", "color"),
+        ("modelRef", "model_ref"),
+        ("effort", "effort"),
+        ("instructions", "instructions"),
+        ("permissionPreset", "permission_preset"),
+        ("workDir", "work_dir"),
+        ("presenceStatus", "presence_status"),
+    ] {
+        if let Some(v) = body.get(jkey).and_then(|x| x.as_str()) {
+            let sql = format!("UPDATE researchbot_bots SET {col}=?1, updated_at=?2 WHERE id=?3");
+            if let Err(e) = conn.execute(&sql, params![v, now, id]) {
+                tracing::error!(target: "readx::db", "bot_patch 更新 {col} 失败: {e}");
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("更新成员失败: {e}")).into_response();
+            }
+        }
+    }
+    drop(conn);
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap);
+    Json(json!({ "ok": true, "id": id })).into_response()
+}
+
+pub async fn bot_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+    };
+    if let Err(e) = conn.execute("DELETE FROM researchbot_bots WHERE id = ?1", params![id]) {
+        tracing::error!(target: "readx::db", "bot_delete 失败: {e}");
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("删除成员失败: {e}")).into_response();
+    }
+    drop(conn);
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap);
+    Json(json!({ "deleted": true })).into_response()
+}
+
+pub async fn bot_stop(Path(id): Path<String>, State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut cancelled = false;
+    if let Ok(map) = state.bot_cancels.lock() {
+        if let Some(flag) = map.get(&id) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            cancelled = true;
+        }
+    }
+    if let Ok(mut m) = state.active_bot_activities.lock() {
+        m.remove(&id);
+    }
+    Json(json!({ "ok": true, "stopped": true, "cancelled": cancelled, "id": id }))
+}
+
+pub async fn groups_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let id = format!("grp_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = now_iso();
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("新课题组");
+    let work_dir = body.get("workDir").and_then(|v| v.as_str()).unwrap_or("");
+    let members = body.get("members").cloned().unwrap_or_else(|| json!(["chief"]));
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+    };
+    if let Err(e) = conn.execute(
+        "INSERT INTO researchbot_groups(id, name, named, notice, avatar_image, mode, admin_bot_id, members_json, permission_preset, work_dir, extra_dirs_json, section_id, pinned, pin_order, hidden, goal_json, past_goals_json, todos_json, tasks_json, current_part_id, parts_json, created_at, updated_at)
+         VALUES(?1, ?2, 1, '', '', 'admin', 'chief', ?3, 'workspace', ?4, '[]', '', 0, 0, 0, 'null', '[]', '[]', '[]', 'part_1', '[]', ?5, ?5)",
+        params![id, name, members.to_string(), work_dir, now],
+    ) {
+        tracing::error!(target: "readx::db", "groups_post 失败: {e}");
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("创建课题组失败: {e}")).into_response();
+    }
+    drop(conn);
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap);
+    Json(json!({ "id": id, "ok": true })).into_response()
+}
+
+pub async fn group_patch(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let now = now_iso();
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+    };
+    for (jkey, col) in [
+        ("name", "name"),
+        ("notice", "notice"),
+        ("workDir", "work_dir"),
+        ("repoPath", "repo_path"),
+        ("trainCmd", "train_cmd"),
+        ("evalCmd", "eval_cmd"),
+        ("topicGoal", "topic_goal"),
+        ("pipelineStage", "pipeline_stage"),
+        ("autoPilot", "auto_pilot"),
+    ] {
+        if let Some(v) = body.get(jkey).and_then(|x| x.as_str()) {
+            let sql = format!("UPDATE researchbot_groups SET {col}=?1, updated_at=?2 WHERE id=?3");
+            if let Err(e) = conn.execute(&sql, params![v, now, id]) {
+                tracing::error!(target: "readx::db", "group_patch 更新 {col} 失败: {e}");
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("更新课题组失败: {e}")).into_response();
+            }
+        }
+    }
+    drop(conn);
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap);
+    Json(json!({ "ok": true, "id": id })).into_response()
+}
+
+pub async fn group_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+    };
+    if let Err(e) = conn.execute("DELETE FROM researchbot_groups WHERE id = ?1", params![id]) {
+        tracing::error!(target: "readx::db", "group_delete 失败: {e}");
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("删除课题组失败: {e}")).into_response();
+    }
+    drop(conn);
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap);
+    Json(json!({ "deleted": true })).into_response()
+}
+
+pub(crate) fn normalize_reactions(raw: &str) -> Vec<Value> {
+    let parsed: Vec<Value> = serde_json::from_str(raw).unwrap_or_default();
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for item in parsed {
+        let Some(emoji) = item.get("emoji").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mut users: Vec<String> = if let Some(arr) = item.get("users").and_then(|v| v.as_array()) {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                .collect()
+        } else {
+            let by = item.get("by").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("user");
+            vec![by.to_string()]
+        };
+        if users.is_empty() {
+            continue;
+        }
+        if let Some((_, existing)) = out.iter_mut().find(|(e, _)| e == emoji) {
+            for u in users.drain(..) {
+                if !existing.contains(&u) {
+                    existing.push(u);
+                }
+            }
+        } else {
+            users.sort();
+            users.dedup();
+            out.push((emoji.to_string(), users));
+        }
+    }
+    out.into_iter().map(|(emoji, users)| json!({ "emoji": emoji, "users": users })).collect()
+}
+
+pub(crate) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "seq": r.get::<_, i64>(1)?,
+        "chatKind": r.get::<_, String>(2)?,
+        "chatId": r.get::<_, String>(3)?,
+        "partId": r.get::<_, String>(4)?,
+        "senderKind": r.get::<_, String>(5)?,
+        "senderId": r.get::<_, String>(6)?,
+        "senderName": r.get::<_, String>(7)?,
+        "recipientId": r.get::<_, String>(8)?,
+        "workId": r.get::<_, String>(9)?,
+        "replyToMsgId": r.get::<_, String>(10)?,
+        "thinking": r.get::<_, String>(11)?,
+        "content": r.get::<_, String>(12)?,
+        "toolCalls": parse_json_or(&r.get::<_, String>(13)?, json!([])),
+        "widgets": parse_json_or(&r.get::<_, String>(14)?, json!([])),
+        "attachments": parse_json_or(&r.get::<_, String>(15)?, json!([])),
+        "reactions": normalize_reactions(&r.get::<_, String>(16)?),
+        "usage": parse_json_or(&r.get::<_, String>(17)?, Value::Null),
+        "status": r.get::<_, String>(18)?,
+        "durationMs": r.get::<_, i64>(19)?,
+        "createdAt": r.get::<_, String>(20)?,
+    }))
+}
+
+pub async fn messages_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let ck = q.get("chatKind").cloned().unwrap_or_else(|| "bot".into());
+    let cid = q.get("chatId").cloned().unwrap_or_default();
+    let pid = q.get("partId").cloned().unwrap_or_default();
+    let limit: i64 = q.get("limit").and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(200);
+
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let mut msgs = Vec::new();
+    let sql = if pid.is_empty() {
+        "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at
+         FROM researchbot_messages WHERE chat_kind = ?1 AND chat_id = ?2 ORDER BY seq ASC, created_at ASC LIMIT ?3"
+    } else {
+        "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at
+         FROM researchbot_messages WHERE chat_kind = ?1 AND chat_id = ?2 AND part_id = ?3 ORDER BY seq ASC, created_at ASC LIMIT ?4"
+    };
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        let iter = if pid.is_empty() {
+            stmt.query_map(params![ck, cid, limit], row_to_message)
+        } else {
+            stmt.query_map(params![ck, cid, pid, limit], row_to_message)
+        };
+        if let Ok(rows) = iter {
+            for m in rows.flatten() {
+                msgs.push(m);
+            }
+        }
+    }
+    Json(json!({ "messages": msgs })).into_response()
+}
+
+fn bare_bot_id(chat_id: &str) -> &str {
+    chat_id.rsplit_once("::").map(|(_, b)| b).unwrap_or(chat_id)
+}
+
+pub(crate) fn resolve_chat_part_id(
+    state: &AppState,
+    chat_kind: &str,
+    chat_id: &str,
+    explicit: Option<&str>,
+) -> String {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    if chat_kind == "work" {
+        return "main".to_string();
+    }
+    if let Ok(conn) = state.db_lock() {
+        let found: Option<String> = if chat_kind == "group" {
+            conn.query_row(
+                "SELECT current_part_id FROM researchbot_groups WHERE id = ?1",
+                params![chat_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        } else {
+            let bid = bare_bot_id(chat_id);
+            conn.query_row(
+                "SELECT current_part_id FROM researchbot_bots WHERE id = ?1",
+                params![bid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        };
+        if let Some(p) = found.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return p;
+        }
+    }
+    "part_1".to_string()
+}
+
+pub async fn messages_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let chat_kind = body.get("chatKind").and_then(|v| v.as_str()).unwrap_or("bot").to_string();
+    let chat_id = body.get("chatId").and_then(|v| v.as_str()).unwrap_or("chief").to_string();
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "消息不能为空").into_response();
+    }
+    let part_id = resolve_chat_part_id(
+        &state,
+        &chat_kind,
+        &chat_id,
+        body.get("partId").and_then(|v| v.as_str()),
+    );
+    let reply_to_msg_id = body.get("replyToMsgId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let attachments_val = body.get("attachments").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([]));
+    let attachments_json = serde_json::to_string(&attachments_val).unwrap_or_else(|_| "[]".into());
+    let user_msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let now = now_iso();
+
+    let next_seq: i64 = state
+        .db_lock()
+        .ok()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2",
+                params![chat_kind, chat_id],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(1);
+
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'user', 'user', '用户', '', '', ?6, '', ?7, '[]', '[]', ?8, '[]', 'null', 'done', 0, ?9)",
+            params![user_msg_id, next_seq, chat_kind, chat_id, part_id, reply_to_msg_id, text, attachments_json, now],
+        );
+    }
+    let user_msg = json!({
+        "id": user_msg_id,
+        "seq": next_seq,
+        "chatKind": chat_kind,
+        "chatId": chat_id,
+        "partId": part_id,
+        "senderKind": "user",
+        "senderId": "user",
+        "senderName": "用户",
+        "replyToMsgId": reply_to_msg_id,
+        "thinking": "",
+        "content": text,
+        "toolCalls": [],
+        "widgets": [],
+        "attachments": attachments_val,
+        "reactions": [],
+        "usage": null,
+        "status": "done",
+        "durationMs": 0,
+        "createdAt": now,
+    });
+    state.publish_sse("message", user_msg.clone());
+
+    // 科研课题群走完整多智能体单棒接力状态机（含 @Role 路由、里程碑伴航、零 Token Runner 与 Critic 闭环）
+    if chat_kind == "group" {
+        crate::routes::researchbot_lab::spawn_group_research_relay(
+            state.clone(),
+            chat_id.clone(),
+            part_id.clone(),
+            text.clone(),
+            None,
+        );
+        return Json(json!({ "message": user_msg })).into_response();
+    }
+
+    // 私聊 Bot：立即下发 streaming 占位气泡，异步调用自主工具循环并通过 SSE 推送最终回复
+    let st_bg = state.clone();
+    let ck_bg = chat_kind.clone();
+    let cid_bg = chat_id.clone();
+    let pid_bg = part_id.clone();
+    let prompt_bg = text.clone();
+    tokio::spawn(async move {
+        let target_bot_id = bare_bot_id(&cid_bg).to_string();
+        let (bot_id, bot_name, bot_instructions) = {
+            let bots = load_bots(&st_bg);
+            let target = if ck_bg == "bot" || ck_bg == "side" {
+                bots.iter().find(|b| b["id"].as_str() == Some(target_bot_id.as_str()))
+            } else {
+                bots.iter().find(|b| b["isMain"].as_bool().unwrap_or(false))
+            }
+            .or_else(|| bots.first());
+            match target {
+                Some(b) => (
+                    b["id"].as_str().unwrap_or("chief").to_string(),
+                    b["name"].as_str().unwrap_or("Chief").to_string(),
+                    b["instructions"].as_str().unwrap_or("你是 ReadX Lab 科研智能体。").to_string(),
+                ),
+                None => ("chief".into(), "Chief".into(), "你是 ReadX Lab 科研总管。".into()),
+            }
+        };
+
+        let cfg = resolve_bot_ai_config_for(&st_bg, Some(&bot_id));
+        let reply_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let start_ts = now_iso();
+        let seq: i64 = st_bg
+            .db_lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2",
+                    params![ck_bg, cid_bg],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(next_seq + 1);
+        if let Ok(conn) = st_bg.db_lock() {
+            let _ = conn.execute(
+                "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'bot', ?6, ?7, '', '', '', '', '', '[]', '[]', '[]', '[]', 'null', 'streaming', 0, ?8)",
+                params![reply_id, seq, ck_bg, cid_bg, pid_bg, bot_id, bot_name, start_ts],
+            );
+        }
+        st_bg.publish_sse(
+            "message",
+            json!({
+                "id": reply_id,
+                "seq": seq,
+                "chatKind": ck_bg,
+                "chatId": cid_bg,
+                "partId": pid_bg,
+                "senderKind": "bot",
+                "senderId": bot_id,
+                "senderName": bot_name,
+                "thinking": "",
+                "content": "",
+                "toolCalls": [],
+                "widgets": [],
+                "attachments": [],
+                "reactions": [],
+                "usage": null,
+                "status": "streaming",
+                "durationMs": 0,
+                "createdAt": start_ts,
+            }),
+        );
+
+        let (work_dir, frozen_paths, compute_node_id) = if let Some((gid, _)) = cid_bg.split_once("::") {
+            let wd = group_work_dir(&st_bg, gid);
+            let (frozen, cnode): (Vec<String>, Option<String>) = st_bg
+                .db_lock()
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT frozen_paths_json, compute_node_id FROM researchbot_groups WHERE id = ?1",
+                        params![gid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .map(|(fj, cn)| {
+                    (
+                        serde_json::from_str::<Vec<String>>(&fj).unwrap_or_default(),
+                        if cn.is_empty() || cn == "local" { None } else { Some(cn) },
+                    )
+                })
+                .unwrap_or_default();
+            (wd, frozen, cnode)
+        } else {
+            (st_bg.cfg.data_root.clone(), vec![], None)
+        };
+
+        let (content, thinking, traces, elapsed_u128) = crate::routes::researchbot_ext::run_autonomous_bot_turn(
+            st_bg.clone(),
+            cfg,
+            bot_id.clone(),
+            bot_name.clone(),
+            bot_instructions,
+            ck_bg.clone(),
+            cid_bg.clone(),
+            pid_bg.clone(),
+            prompt_bg,
+            work_dir,
+            frozen_paths,
+            compute_node_id,
+        )
+        .await;
+        let status = if content.starts_with("模型调用失败：") { "error" } else { "done" };
+        let elapsed = elapsed_u128 as i64;
+        let traces_json = serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into());
+        if let Ok(conn) = st_bg.db_lock() {
+            let _ = conn.execute(
+                "UPDATE researchbot_messages SET thinking=?1, content=?2, tool_calls_json=?3, status=?4, duration_ms=?5 WHERE id=?6",
+                params![thinking, content, traces_json, status, elapsed, reply_id],
+            );
+        }
+        st_bg.publish_sse(
+            "message",
+            json!({
+                "id": reply_id,
+                "seq": seq,
+                "chatKind": ck_bg,
+                "chatId": cid_bg,
+                "partId": pid_bg,
+                "senderKind": "bot",
+                "senderId": bot_id,
+                "senderName": bot_name,
+                "thinking": thinking,
+                "content": content,
+                "toolCalls": traces,
+                "widgets": [],
+                "attachments": [],
+                "reactions": [],
+                "usage": null,
+                "status": status,
+                "durationMs": elapsed,
+                "createdAt": start_ts,
+            }),
+        );
+    });
+
+    Json(json!({ "message": user_msg })).into_response()
+}
+
+/// 按 Bot 的 `model_ref`（如 `prv_f89a95e456c48e1a/workbuddy/deepseek-v4.1-flash`）精准路由供应商与模型；
+/// 完整兼容免 Key 的 `magpie` / `workbuddy` / `ollama` 及 ReadX 同步渠道。
+pub(crate) fn resolve_bot_ai_config_for(state: &AppState, bot_id: Option<&str>) -> AiProviderConfig {
+    let wb_auth = readx_core::workbuddy_auth_path(&state.cfg.data_root)
+        .display()
+        .to_string();
+
+    // 1. 读取目标 Bot 的 model_ref 与 effort（若空则回落 team_prefs.defaultBotModel）
+    let mut model_ref = String::new();
+    let mut effort = String::new();
+    if let Ok(conn) = state.db_lock() {
+        if let Some(bid) = bot_id {
+            if let Ok(Some((mr, eff))) = conn
+                .query_row(
+                    "SELECT model_ref, effort FROM researchbot_bots WHERE id = ?1",
+                    params![bid],
+                    |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default())),
+                )
+                .optional()
+            {
+                model_ref = mr.trim().to_string();
+                effort = eff.trim().to_string();
+            }
+        }
+        if model_ref.is_empty() {
+            if let Ok(Some(prefs_raw)) = conn
+                .query_row(
+                    "SELECT value_json FROM researchbot_prefs WHERE key = 'team_prefs'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(&prefs_raw) {
+                    if let Some(def_m) = v.get("defaultBotModel").and_then(|x| x.as_str()) {
+                        model_ref = def_m.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 若 model_ref 形如 `prvID/modelID`（modelID 自身可含 `/`），查 DB 与同步渠道
+    if let Some((prv_id, model_id)) = model_ref.split_once('/') {
+        if prv_id != "readx-default" && prv_id != "cli" && !prv_id.is_empty() && !model_id.is_empty() {
+            let mut all = list_db_provider_records(state);
+            all.extend(list_readx_synced_providers(state));
+            if let Some(matched) = all.into_iter().find(|r| r.id == prv_id && r.enabled) {
+                let base_url = if matched.base_url.trim().is_empty() {
+                    default_base_url_for_kind(&matched.kind).to_string()
+                } else {
+                    matched.base_url.trim().to_string()
+                };
+                return AiProviderConfig {
+                    provider: matched.kind,
+                    base_url,
+                    api_key: matched.api_key,
+                    model: model_id.to_string(),
+                    reasoning_effort: effort,
+                    temperature: 0.3,
+                    connections: Default::default(),
+                    workbuddy_auth_path: wb_auth,
+                };
+            }
+        }
+    }
+
+    // 3. 回落到 ReadX 全局 AI 配置（支持 workbuddy / magpie / openai / anthropic）
+    let mut cfg = crate::routes::ai::load_cfg(state);
+    if let Some(rest) = model_ref.strip_prefix("readx-default/") {
+        if !rest.trim().is_empty() {
+            cfg.model = rest.trim().to_string();
+        }
+    }
+    if !effort.is_empty() {
+        cfg.reasoning_effort = effort;
+    }
+    if readx_ai::is_config_ready(&cfg) {
+        return cfg;
+    }
+
+    // 4. 最终兜底：选第一个已启用且可用的 Lab 供应商（含免 Key 的 magpie / ollama）
+    for rec in list_db_provider_records(state) {
+        if !rec.enabled {
+            continue;
+        }
+        if !rec.api_key.trim().is_empty() || kind_needs_no_key(&rec.kind, &rec.base_url) {
+            let base_url = if rec.base_url.trim().is_empty() {
+                default_base_url_for_kind(&rec.kind).to_string()
+            } else {
+                rec.base_url.trim().to_string()
+            };
+            let model = if !rec.default_model.is_empty() {
+                rec.default_model
+            } else if rec.kind.eq_ignore_ascii_case("magpie") {
+                readx_ai::MAGPIE_DEFAULT_MODEL.to_string()
+            } else {
+                cfg.model.clone()
+            };
+            return AiProviderConfig {
+                provider: rec.kind,
+                base_url,
+                api_key: rec.api_key,
+                model,
+                reasoning_effort: cfg.reasoning_effort,
+                temperature: cfg.temperature,
+                connections: Default::default(),
+                workbuddy_auth_path: wb_auth,
+            };
+        }
+    }
+
+    cfg
+}
+
+pub async fn providers_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({ "providers": load_providers(&state) }))
+}
+
+pub async fn prefs_put(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_prefs(key, value_json, updated_at) VALUES('team_prefs', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![body.to_string(), now_iso()],
+        );
+    }
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap);
+    Json(json!({ "ok": true, "prefs": body }))
+}
+
+pub async fn memories_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let scope_filter = q.get("scope").map(|s| s.trim()).unwrap_or("");
+    let owner_filter = q.get("ownerId").map(|s| s.trim()).unwrap_or("");
+    let mut entries = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut md_lines = Vec::new();
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, scope, owner_id, content, kind, enabled, created_at, updated_at FROM researchbot_memories ORDER BY updated_at DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            }) {
+                for (id, scope, owner_id, content, kind, enabled, created_at, updated_at) in rows.flatten() {
+                    if !scope_filter.is_empty() && scope != scope_filter {
+                        continue;
+                    }
+                    if !owner_filter.is_empty() && owner_id != owner_filter {
+                        continue;
+                    }
+                    if enabled && !content.trim().is_empty() {
+                        md_lines.push(content.trim().to_string());
+                    }
+                    entries.push(json!({
+                        "id": id, "scope": scope, "ownerId": owner_id, "content": content,
+                        "kind": kind, "enabled": enabled, "createdAt": created_at, "updatedAt": updated_at,
+                    }));
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, scope, owner_id, markdown, note, created_at FROM researchbot_memory_snapshots ORDER BY created_at DESC LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (id, scope, owner_id, markdown, note, created_at) in rows.flatten() {
+                    if !scope_filter.is_empty() && scope != scope_filter {
+                        continue;
+                    }
+                    if !owner_filter.is_empty() && owner_id != owner_filter {
+                        continue;
+                    }
+                    snapshots.push(json!({
+                        "id": id, "scope": scope, "ownerId": owner_id,
+                        "markdown": markdown, "note": note, "createdAt": created_at,
+                    }));
+                }
+            }
+        }
+    }
+    Json(json!({
+        "entries": entries,
+        "markdown": md_lines.join("\n\n"),
+        "snapshots": snapshots,
+    }))
+}
+
+pub async fn usage_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut input_tokens = 0i64;
+    let mut cache_read = 0i64;
+    let mut output_tokens = 0i64;
+    let mut calls = 0i64;
+    let mut by_bot = Vec::new();
+    let mut by_model = Vec::new();
+    let bot_names: HashMap<String, String> = load_bots(&state)
+        .into_iter()
+        .map(|b| {
+            (
+                b["id"].as_str().unwrap_or("").to_string(),
+                b["name"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+
+    if let Ok(conn) = state.db_lock() {
+        if let Ok((i, cr, o, c)) = conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(calls),0) FROM researchbot_usage",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+        ) {
+            input_tokens = i;
+            cache_read = cr;
+            output_tokens = o;
+            calls = c;
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT bot_id, COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(calls),0)
+             FROM researchbot_usage GROUP BY bot_id ORDER BY SUM(input_tokens)+SUM(output_tokens) DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+            }) {
+                for (bid, inp, cr, outp, c) in rows.flatten() {
+                    let hit = if inp + cr > 0 { ((cr as f64 / (inp + cr) as f64) * 100.0).round() as i64 } else { 0 };
+                    let bname = bot_names.get(&bid).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| bid.clone());
+                    by_bot.push(json!({
+                        "botId": bid, "botName": bname,
+                        "inputTokens": inp, "cacheReadTokens": cr, "outputTokens": outp,
+                        "calls": c, "cacheHitRate": hit,
+                    }));
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT provider, model, COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(calls),0)
+             FROM researchbot_usage GROUP BY provider, model ORDER BY SUM(input_tokens)+SUM(output_tokens) DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
+            }) {
+                for (prov, model, inp, cr, outp, c) in rows.flatten() {
+                    let hit = if inp + cr > 0 { ((cr as f64 / (inp + cr) as f64) * 100.0).round() as i64 } else { 0 };
+                    by_model.push(json!({
+                        "provider": prov, "model": model,
+                        "inputTokens": inp, "cacheReadTokens": cr, "outputTokens": outp,
+                        "calls": c, "cacheHitRate": hit,
+                    }));
+                }
+            }
+        }
+    }
+    let total_hit = if input_tokens + cache_read > 0 {
+        ((cache_read as f64 / (input_tokens + cache_read) as f64) * 100.0).round() as i64
+    } else {
+        0
+    };
+    Json(json!({
+        "inputTokens": input_tokens,
+        "cacheReadTokens": cache_read,
+        "outputTokens": output_tokens,
+        "calls": calls,
+        "cacheHitRate": total_hit,
+        "byBot": by_bot,
+        "byModel": by_model,
+    }))
+}
+
+pub async fn group_diff(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let work_dir = group_work_dir(&state, &id);
+    let inspect = readx_lab::inspect_git_diff_stats(&work_dir);
+    let total_additions: usize = inspect.files.iter().map(|e| e.added).sum();
+    let total_deletions: usize = inspect.files.iter().map(|e| e.deleted).sum();
+    let files: Vec<Value> = inspect
+        .files
+        .iter()
+        .map(|e| {
+            json!({
+                "path": e.path,
+                "status": e.status,
+                "additions": e.added,
+                "deletions": e.deleted,
+                "frozen": false,
+            })
+        })
+        .collect();
+    Json(json!({
+        "groupId": id,
+        "repoPath": work_dir.display().to_string(),
+        "branch": "main",
+        "worktreePath": work_dir.display().to_string(),
+        "totalAdditions": total_additions,
+        "totalDeletions": total_deletions,
+        "frozenIntact": true,
+        "frozenSha256": "",
+        "frozenFiles": [],
+        "files": files,
+        "patch": "",
+        "isGitRepo": inspect.is_repo,
+        "error": inspect.error,
+    }))
+}
+
+pub async fn group_terminal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let cmd = body.get("command").or_else(|| body.get("cmd")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let wd = group_work_dir(&state, &id);
+    let res = tokio::task::spawn_blocking(move || readx_lab::run_workspace_terminal(&wd, &cmd)).await;
+    match res {
+        Ok(Ok(r)) => Json(json!({
+            "command": r.command,
+            "exitCode": r.exit_code,
+            "stdout": r.stdout,
+            "stderr": r.stderr,
+            "durationMs": r.elapsed_ms,
+        }))
+        .into_response(),
+        Ok(Err(e)) => api_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+pub async fn files_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let dir = q
+        .get("dir")
+        .or_else(|| q.get("workDir"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| state.cfg.data_root.clone());
+    let list = readx_lab::list_workspace_files(&dir, 200);
+    let entries: Vec<Value> = list
+        .into_iter()
+        .map(|p| json!({ "path": p, "name": p, "isDir": false }))
+        .collect();
+    Json(json!({ "root": dir.display().to_string(), "entries": entries, "files": entries }))
+}
+
+pub async fn files_read(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let dir = q
+        .get("dir")
+        .or_else(|| q.get("workDir"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| state.cfg.data_root.clone());
+    let path = q.get("path").cloned().unwrap_or_default();
+    match readx_lab::read_workspace_file_safe(&dir, &path) {
+        Ok(content) => Json(json!({ "path": path, "content": content })).into_response(),
+        Err(e) => api_err(StatusCode::NOT_FOUND, e.to_string()).into_response(),
+    }
+}
+
+pub async fn files_write(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let dir = body
+        .get("dir")
+        .or_else(|| body.get("workDir"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| state.cfg.data_root.clone());
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    match readx_lab::write_workspace_file_safe(&dir, path, content) {
+        Ok(_) => Json(json!({ "ok": true, "path": path })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+pub async fn skills_list() -> impl IntoResponse {
+    Json(json!({ "skills": [], "installed": [] }))
+}
+
+pub async fn compute_nodes_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let snap = build_roster_snapshot(&state);
+    Json(json!({ "nodes": snap["computeNodes"], "computeNodes": snap["computeNodes"] }))
+}
+
+pub async fn autoresearch_hardware() -> impl IntoResponse {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let hw = json!({
+        "tier": "cuda-mid",
+        "accelerator": "gpu",
+        "cpuCores": cpus,
+        "os": std::env::consts::OS,
+        "summary": format!("{} ({} 核 CPU)", std::env::consts::OS, cpus),
+        "gpus": [],
+    });
+    Json(json!({
+        "hardware": hw,
+        "tier": "cuda-mid",
+        "accelerator": "gpu",
+        "cpuCores": cpus,
+        "os": std::env::consts::OS,
+        "summary": format!("{} ({} 核 CPU)", std::env::consts::OS, cpus),
+        "gpus": [],
+    }))
+}
+
+pub async fn group_empty_list() -> impl IntoResponse {
+    Json(json!({ "worktrees": [], "runs": [], "items": [], "ok": true }))
+}
+
+pub async fn ok_noop() -> impl IntoResponse {
+    Json(json!({ "ok": true }))
+}
+
+pub fn group_work_dir(state: &AppState, group_id: &str) -> PathBuf {
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(Some(wd)) = conn
+            .query_row(
+                "SELECT work_dir FROM researchbot_groups WHERE id = ?1",
+                params![group_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            let p = PathBuf::from(wd);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    state.cfg.data_root.clone()
+}

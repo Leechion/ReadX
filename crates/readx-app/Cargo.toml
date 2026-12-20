@@ -1,0 +1,26 @@
+[package]
+name = "readx-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "readx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+readx-server = { path = "../readx-server" }
+rfd.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wry.workspace = true
+zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

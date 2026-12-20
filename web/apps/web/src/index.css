@@ -1,0 +1,16 @@
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/inter/wght-italic.css';
+@import '@fontsource-variable/noto-sans-sc';
+@import 'tailwindcss';
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *, .dark, .dark *));
+
+@import './styles/tokens.css';
+@import './styles/base.css';
+@import './styles/ui.css';
+@import './styles/skin.css';
+@import './styles/components/assistant.css';
+@import './styles/components/dialog-base.css';
+@import './styles/screens/library.css';
+@import './styles/screens/reader.css';
+@import './styles/screens/workspaces.css';
+@import './styles/liquid-glass.css';

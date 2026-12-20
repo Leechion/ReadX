@@ -1,0 +1,1763 @@
+//! ReadX Lab（ResearchBot）深度纯 Rust 引擎：
+//! - 多轮自主工具调用 Agent 循环（list_files / read_file / write_file / run_terminal / git_diff / search_library）
+//! - 远端 SSH 算力节点 CRUD、实时 GPU/CPU/内存探测与远端命令执行
+//! - 后台 Tokio 定时任务（researchbot_schedules）调度器
+//! - 完整 CRUD：Groups / Sections / Messages / Parts / Works / Providers / Memories / Secrets / Files / Skills
+
+use crate::routes::researchbot::{build_roster_snapshot, normalize_reactions, row_to_message};
+use crate::state::{api_err, now_iso, AppState};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use readx_core::models::AiProviderConfig;
+use readx_core::resolve_safe_in_dir;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path as StdPath, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub(crate) fn hide_console(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+#[derive(Debug, Clone)]
+pub struct SshNodeConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub port: i64,
+    pub ssh_user: String,
+    pub proxy_jump: String,
+    pub auth_kind: String,
+    pub auth_ref: String,
+    pub env_init_cmd: String,
+}
+
+fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeConfig> {
+    let conn = state.db_lock().ok()?;
+    conn.query_row(
+        "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd
+         FROM researchbot_compute_nodes WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(SshNodeConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                host: r.get(3)?,
+                port: r.get(4)?,
+                ssh_user: r.get(5)?,
+                proxy_jump: r.get(6)?,
+                auth_kind: r.get(7)?,
+                auth_ref: r.get(8)?,
+                env_init_cmd: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn run_ssh_command(node: &SshNodeConfig, remote_cmd: &str) -> Result<(i32, String, String, u128), String> {
+    if node.kind == "local" || node.host.trim().is_empty() {
+        return Err("本地节点无需 SSH 执行".into());
+    }
+    let started = Instant::now();
+    let mut cmd = Command::new("ssh");
+    hide_console(&mut cmd);
+    cmd.args([
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-p", &node.port.max(1).to_string(),
+    ]);
+    if !node.proxy_jump.trim().is_empty() {
+        cmd.args(["-J", node.proxy_jump.trim()]);
+    }
+    if node.auth_kind == "key_path" && !node.auth_ref.trim().is_empty() {
+        cmd.args(["-i", node.auth_ref.trim()]);
+    }
+    let target = if node.ssh_user.trim().is_empty() {
+        node.host.trim().to_string()
+    } else {
+        format!("{}@{}", node.ssh_user.trim(), node.host.trim())
+    };
+    let wrapped = if node.env_init_cmd.trim().is_empty() {
+        remote_cmd.to_string()
+    } else {
+        format!("{} && {}", node.env_init_cmd.trim(), remote_cmd)
+    };
+    cmd.arg(&target).arg(&wrapped);
+    let out = cmd.output().map_err(|e| format!("启动 ssh 失败（请确认已安装 OpenSSH 客户端）: {e}"))?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        started.elapsed().as_millis(),
+    ))
+}
+
+pub async fn compute_nodes_save(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("node-{}", Uuid::new_v4().simple()));
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("SSH 算力节点").trim();
+    let kind = if body.get("kind").and_then(|v| v.as_str()) == Some("local") { "local" } else { "remote_ssh" };
+    let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let port = body.get("port").and_then(|v| v.as_i64()).unwrap_or(22).clamp(1, 65535);
+    let ssh_user = body.get("sshUser").or_else(|| body.get("ssh_user")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let proxy_jump = body.get("proxyJump").or_else(|| body.get("proxy_jump")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let auth_kind = body.get("authKind").or_else(|| body.get("auth_kind")).and_then(|v| v.as_str()).unwrap_or("key_path");
+    let auth_ref = body.get("authRef").or_else(|| body.get("auth_ref")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let env_init = body.get("envInitCmd").or_else(|| body.get("env_init_cmd")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let now = now_iso();
+
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_compute_nodes(id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, host=excluded.host, port=excluded.port,
+               ssh_user=excluded.ssh_user, proxy_jump=excluded.proxy_jump, auth_kind=excluded.auth_kind,
+               auth_ref=excluded.auth_ref, env_init_cmd=excluded.env_init_cmd, updated_at=excluded.updated_at",
+            params![id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init, now],
+        );
+    }
+    Json(json!({
+        "node": {
+            "id": id, "name": name, "kind": kind, "host": host, "port": port,
+            "sshUser": ssh_user, "proxyJump": proxy_jump, "authKind": auth_kind,
+            "authRef": auth_ref, "envInitCmd": env_init, "updatedAt": now,
+        }
+    }))
+}
+
+pub async fn compute_nodes_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if id == "local" {
+        return api_err(StatusCode::BAD_REQUEST, "不能删除本机默认节点").into_response();
+    }
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute("DELETE FROM researchbot_compute_nodes WHERE id = ?1", params![id]);
+    }
+    Json(json!({ "ok": true, "deleted": id })).into_response()
+}
+
+pub async fn compute_node_probe(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(node) = load_compute_node(&state, &id) else {
+        return api_err(StatusCode::NOT_FOUND, "算力节点不存在").into_response();
+    };
+    let hw = if node.kind == "local" {
+        tokio::task::spawn_blocking(probe_local_hardware).await.unwrap_or_else(|_| json!({ "ok": false }))
+    } else {
+        let n = node.clone();
+        tokio::task::spawn_blocking(move || {
+            let probe_script = "echo HOST=$(hostname); echo OS=$(uname -srm); echo CPU=$(nproc 2>/dev/null || echo 1); free -m 2>/dev/null | awk '/Mem:/{print \"MEM=\" $2 \"/\" $7}'; nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU=/'";
+            match run_ssh_command(&n, probe_script) {
+                Ok((code, stdout, _, elapsed_ms)) if code == 0 => {
+                    let mut gpus = Vec::new();
+                    let mut cpus = 1u64;
+                    let mut os_name = String::new();
+                    let mut mem_mb = 0u64;
+                    for line in stdout.lines() {
+                        if let Some(rest) = line.strip_prefix("GPU=") {
+                            let p: Vec<&str> = rest.split(',').map(str::trim).collect();
+                            if p.len() >= 5 {
+                                gpus.push(json!({
+                                    "index": p[0].parse::<i64>().unwrap_or(0),
+                                    "name": p[1],
+                                    "memoryTotalMb": p[2].parse::<i64>().unwrap_or(0),
+                                    "memoryFreeMb": p[3].parse::<i64>().unwrap_or(0),
+                                    "utilizationPct": p[4].parse::<i64>().unwrap_or(0),
+                                }));
+                            }
+                        } else if let Some(rest) = line.strip_prefix("CPU=") {
+                            cpus = rest.trim().parse().unwrap_or(1);
+                        } else if let Some(rest) = line.strip_prefix("OS=") {
+                            os_name = rest.trim().to_string();
+                        } else if let Some(rest) = line.strip_prefix("MEM=") {
+                            mem_mb = rest.split('/').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        }
+                    }
+                    json!({
+                        "ok": true,
+                        "tier": if !gpus.is_empty() { "ssh-remote-cuda" } else { "ssh-remote-cpu" },
+                        "os": os_name, "cpuCores": cpus, "ramMb": mem_mb,
+                        "gpus": gpus, "gpuCount": gpus.len(), "latencyMs": elapsed_ms,
+                    })
+                }
+                Ok((code, _, stderr, elapsed_ms)) => json!({ "ok": false, "exitCode": code, "error": stderr.trim(), "latencyMs": elapsed_ms }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| json!({ "ok": false }))
+    };
+
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "UPDATE researchbot_compute_nodes SET last_hardware_json = ?1, last_probed_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&hw).unwrap_or_else(|_| "{}".into()), now, id],
+        );
+    }
+    Json(json!({ "id": id, "probedAt": now, "hardware": hw, "ok": hw["ok"] })).into_response()
+}
+
+pub(crate) fn probe_local_hardware() -> Value {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut gpus = Vec::new();
+    if let Ok(out) = hide_console(&mut Command::new("nvidia-smi"))
+        .args(["--query-gpu=index,name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let p: Vec<&str> = line.split(',').map(str::trim).collect();
+                if p.len() >= 5 {
+                    gpus.push(json!({
+                        "index": p[0].parse::<i64>().unwrap_or(0),
+                        "name": p[1],
+                        "memoryTotalMb": p[2].parse::<i64>().unwrap_or(0),
+                        "memoryFreeMb": p[3].parse::<i64>().unwrap_or(0),
+                        "utilizationPct": p[4].parse::<i64>().unwrap_or(0),
+                    }));
+                }
+            }
+        }
+    }
+    json!({
+        "ok": true,
+        "tier": if !gpus.is_empty() { "cuda-local" } else { "cpu-only" },
+        "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+        "cpuCores": cpus, "gpus": gpus, "gpuCount": gpus.len(),
+    })
+}
+
+pub fn agent_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({ "type": "function", "function": { "name": "list_files", "description": "列出课题工作区目录文件", "parameters": { "type": "object", "properties": { "subdir": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "read_file", "description": "读取课题工作区内文本文件", "parameters": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "write_file", "description": "写入工作区文件（拒绝修改冻结评测区）", "parameters": { "type": "object", "required": ["path", "content"], "properties": { "path": { "type": "string" }, "content": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "run_terminal", "description": "在本地工作区或绑定的 SSH 算力节点执行命令", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "git_diff", "description": "查看工作区 Git 变更统计与冻结区 SHA-256 完整性", "parameters": { "type": "object", "properties": {} } } }),
+        json!({ "type": "function", "function": { "name": "search_library", "description": "检索本地 ReadX 文献库论文片段", "parameters": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "ensure_worktree", "description": "为实验分支创建隔离 Git worktree 并锁定冻结评测区为只读", "parameters": { "type": "object", "required": ["branch"], "properties": { "branch": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "run_experiment", "description": "零 Token 执行训练/评测命令（自动 OOM 折半 batch 重试、提取指标并写入不可变实验账本）", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" }, "branch": { "type": "string" }, "roleTag": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "aggregate_experiment_results", "description": "确定性汇总不可变实验账本（剔除否决/异常分支、计算相对基线 Δ 并生成 booktabs LaTeX 三线表）", "parameters": { "type": "object", "properties": {} } } }),
+        json!({ "type": "function", "function": { "name": "veto_branch", "description": "Critic 审核实验分支（approved 通过 / vetoed 一票否决）", "parameters": { "type": "object", "required": ["branch"], "properties": { "branch": { "type": "string" }, "status": { "type": "string" }, "reason": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "propose_innovation_ideas", "description": "登记或更新候选创新点评分并同步 plan/innovation_candidates.md", "parameters": { "type": "object", "required": ["ideas"], "properties": { "ideas": { "type": "array", "items": { "type": "object" } } } } } }),
+        json!({ "type": "function", "function": { "name": "register_verified_citation", "description": "登记核验通过的文献引用到白名单与 survey/references.bib", "parameters": { "type": "object", "required": ["citeKey", "title"], "properties": { "citeKey": { "type": "string" }, "title": { "type": "string" }, "authors": { "type": "string" }, "year": { "type": "integer" }, "venue": { "type": "string" }, "doi": { "type": "string" }, "bibtex": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "verify_manuscript_grounding", "description": "运行论文初稿防幻觉双闸门核验（引用白名单 + 实测账本数值对齐）", "parameters": { "type": "object", "properties": {} } } }),
+        json!({ "type": "function", "function": { "name": "delegate_work", "description": "向同群其他专家智能体委派子任务并登记 calls/waits（自动 BFS 死锁检测）", "parameters": { "type": "object", "required": ["calleeBotId", "goal"], "properties": { "calleeBotId": { "type": "string" }, "goal": { "type": "string" } } } } }),
+        json!({ "type": "function", "function": { "name": "read_skill", "description": "加载已分配给当前 Bot 的科研 Skill 完整 SKILL.md 工作流或其 references/scripts 支持文件", "parameters": { "type": "object", "required": ["skill"], "properties": { "skill": { "type": "string", "description": "Skill 名称或 ID（如 nature-academic-search 或 ccfa-skills/ccf-paper-reviewer）" }, "file": { "type": "string", "description": "可选相对路径，默认 SKILL.md，也可填 references/..." } } } } }),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_agent_tool(
+    state: &AppState,
+    bot_id: &str,
+    chat_kind: &str,
+    chat_id: &str,
+    work_id: Option<&str>,
+    work_dir: &StdPath,
+    frozen_paths: &[String],
+    compute_node: Option<&SshNodeConfig>,
+    name: &str,
+    args_str: &str,
+) -> (bool, String) {
+    let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+    match name {
+        "list_files" => {
+            let sub = args.get("subdir").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let dir = if sub.is_empty() {
+                work_dir.to_path_buf()
+            } else {
+                match resolve_safe_in_dir(work_dir, sub) {
+                    Ok(p) => p,
+                    Err(e) => return (false, format!("目录非法: {e}")),
+                }
+            };
+            (true, readx_lab::list_workspace_files(&dir, 120).join("\n"))
+        }
+        "read_file" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match readx_lab::read_workspace_file_safe(work_dir, path) {
+                Ok(txt) => (true, readx_ai::truncate_context_chars(&txt, 10_000)),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "write_file" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if crate::routes::researchbot_lab::is_path_frozen(path, frozen_paths) {
+                return (false, format!("拒绝写入冻结评测区文件：{path}"));
+            }
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            match readx_lab::write_workspace_file_safe(work_dir, path, content) {
+                Ok(_) => (true, format!("已写入 {path}（{} 字节）", content.len())),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "run_terminal" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if cmd.is_empty() {
+                return (false, "命令不能为空".into());
+            }
+            if let Some(node) = compute_node.filter(|n| n.kind == "remote_ssh" && !n.host.is_empty()) {
+                match run_ssh_command(node, cmd) {
+                    Ok((code, stdout, stderr, ms)) => (code == 0, format!("[SSH {} exit={} {}ms]\n{}\n{}", node.name, code, ms, stdout, stderr)),
+                    Err(e) => (false, e),
+                }
+            } else {
+                let extra_env = resolve_secret_env(state);
+                match readx_lab::run_workspace_terminal_with_env(
+                    work_dir,
+                    cmd,
+                    Duration::from_secs(60),
+                    &extra_env,
+                ) {
+                    Ok(r) => (r.exit_code == 0, format!("[local exit={} {}ms]\n{}\n{}", r.exit_code, r.elapsed_ms, r.stdout, r.stderr)),
+                    Err(e) => (false, e.to_string()),
+                }
+            }
+        }
+        "git_diff" | "read_branch_diff" => {
+            let st = readx_lab::inspect_git_diff_stats(work_dir);
+            let (intact, sha, _) = crate::routes::researchbot_lab::verify_worktree_frozen_intact(work_dir, work_dir, frozen_paths);
+            if !st.is_repo {
+                return (true, format!("当前工作区不是 Git 仓库（冻结区 SHA256={sha}，完整={intact}）"));
+            }
+            let summary: Vec<String> = st.files.iter().map(|f| format!("{} {} (+{} -{})", f.status, f.path, f.added, f.deleted)).collect();
+            let body = if summary.is_empty() { "工作区干净".into() } else { summary.join("\n") };
+            (true, format!("冻结区完整={intact} SHA256={sha}\n{body}"))
+        }
+        "search_library" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if q.is_empty() {
+                return (false, "检索词不能为空".into());
+            }
+            let pattern = format!("%{q}%");
+            let mut hits = Vec::new();
+            if let Ok(conn) = state.db_lock() {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT d.title, p.page, substr(p.text, 1, 240) FROM document_pages p JOIN documents d ON d.id = p.document_id
+                     WHERE p.text LIKE ?1 OR d.title LIKE ?1 LIMIT 8",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![pattern], |r| {
+                        Ok(format!("《{}》P.{}: {}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                    }) {
+                        hits.extend(rows.flatten());
+                    }
+                }
+            }
+            (true, if hits.is_empty() { "本地文库未命中相关片段".into() } else { hits.join("\n---\n") })
+        }
+        "ensure_worktree" => {
+            let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("exp-1");
+            let base = crate::routes::researchbot_lab::group_worktree_base_dir(state, chat_id);
+            match crate::routes::researchbot_lab::ensure_worktree(work_dir, &base, br, frozen_paths) {
+                Ok((wt, is_git)) => (true, format!("已就绪隔离分支 `{br}`（git={is_git}）路径：{}，冻结评测区已设为只读", wt.display())),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "run_experiment" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("exp-main");
+            let role_tag = args.get("roleTag").and_then(|v| v.as_str()).unwrap_or("proposed");
+            match crate::routes::researchbot_lab::run_experiment_and_record(
+                state, chat_id, br, role_tag, cmd, work_dir, work_dir, frozen_paths, 3,
+            ) {
+                Ok(res) => (res["success"].as_bool().unwrap_or(false), serde_json::to_string_pretty(&res).unwrap_or_default()),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "aggregate_experiment_results" => {
+            if chat_kind != "group" {
+                return (false, "仅科研课题群支持实验账本汇总".into());
+            }
+            match crate::routes::researchbot_lab::aggregate_experiment_results(state, chat_id) {
+                Ok((agg, _)) => (true, serde_json::to_string_pretty(&agg).unwrap_or_default()),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "veto_branch" => {
+            let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+            let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("vetoed");
+            let reason = args.get("reason").or_else(|| args.get("note")).and_then(|v| v.as_str()).unwrap_or("");
+            match crate::routes::researchbot_lab::review_experiment_run(state, chat_id, br, status, reason) {
+                Ok(n) => (true, format!("已更新 {n} 条分支 `{br}` 的审核状态为 `{status}`（{reason}）")),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "propose_innovation_ideas" => {
+            match crate::routes::researchbot_lab::submit_innovation_ideas(state, chat_id, &args) {
+                Ok((msg, _)) => (true, msg),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "register_verified_citation" => {
+            match crate::routes::researchbot_lab::register_verified_citation(state, chat_id, &args) {
+                Ok(msg) => (true, msg),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "verify_manuscript_grounding" => {
+            match crate::routes::researchbot_lab::verify_manuscript_grounding(state, chat_id) {
+                Ok((passed, issues, _)) => (
+                    passed,
+                    if passed {
+                        "防幻觉双闸门核验全部通过（引用白名单与实测数值完全一致）！".into()
+                    } else {
+                        format!("核验发现 {} 项问题：\n- {}", issues.len(), issues.join("\n- "))
+                    },
+                ),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "delegate_work" => {
+            let callee = args.get("calleeBotId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if callee.is_empty() || goal.is_empty() {
+                return (false, "delegate_work 需要 calleeBotId 与 goal".into());
+            }
+            let res = state.db_lock().and_then(|conn| {
+                crate::routes::researchbot_lab::create_delegated_work_record(
+                    &conn,
+                    work_id.unwrap_or(""),
+                    bot_id,
+                    callee,
+                    chat_id,
+                    goal,
+                )
+            });
+            match res {
+                Ok((child_id, child_ref, call_id)) => {
+                    state.publish_sse("roster", build_roster_snapshot(state));
+                    (true, format!("已成功委派给 `{callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已登记等待队列并通过死锁检测。"))
+                }
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "read_skill" => {
+            let skill_ref = args.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+            let rel_file = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+            crate::routes::researchbot_skills::execute_read_skill_tool(
+                state, bot_id, skill_ref, rel_file,
+            )
+        }
+        _ => (false, format!("未知工具：{name}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_autonomous_bot_turn(
+    state: Arc<AppState>,
+    cfg: AiProviderConfig,
+    bot_id: String,
+    bot_name: String,
+    system_prompt: String,
+    chat_kind: String,
+    chat_id: String,
+    part_id: String,
+    user_prompt: String,
+    work_dir: PathBuf,
+    frozen_paths: Vec<String>,
+    compute_node_id: Option<String>,
+) -> (String, String, Vec<Value>, u128) {
+    run_autonomous_bot_turn_with_work(
+        state, cfg, bot_id, bot_name, system_prompt, chat_kind, chat_id, part_id, user_prompt,
+        work_dir, frozen_paths, compute_node_id, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_autonomous_bot_turn_with_work(
+    state: Arc<AppState>,
+    cfg: AiProviderConfig,
+    bot_id: String,
+    bot_name: String,
+    system_prompt: String,
+    chat_kind: String,
+    chat_id: String,
+    part_id: String,
+    user_prompt: String,
+    work_dir: PathBuf,
+    frozen_paths: Vec<String>,
+    compute_node_id: Option<String>,
+    work_id: Option<String>,
+) -> (String, String, Vec<Value>, u128) {
+    let started = Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.bot_cancels.lock() {
+        if let Some(prev) = map.insert(bot_id.clone(), cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let compute_node = compute_node_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && *id != "local")
+        .and_then(|id| load_compute_node(&state, id));
+
+    let tools = agent_tool_definitions();
+    let skills_section =
+        crate::routes::researchbot_skills::build_skills_prompt_section(&state, &bot_id);
+    let full_system_prompt = if skills_section.is_empty() {
+        system_prompt
+    } else {
+        format!("{system_prompt}{skills_section}")
+    };
+    let mut messages = vec![
+        json!({ "role": "system", "content": full_system_prompt }),
+    ];
+    // 加载当前会话（chat_kind, chat_id, part_id）最近 16 条已完成消息作为多轮上下文
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT sender_kind, sender_name, content FROM (
+                SELECT seq, created_at, sender_kind, sender_name, content
+                FROM researchbot_messages
+                WHERE chat_kind = ?1 AND chat_id = ?2 AND part_id = ?3
+                  AND status = 'done' AND content != '' AND sender_kind IN ('user', 'bot')
+                ORDER BY seq DESC, created_at DESC LIMIT 16
+             ) ORDER BY seq ASC, created_at ASC",
+        ) {
+            let mut history: Vec<(String, String, String)> = stmt
+                .query_map(params![chat_kind, chat_id, part_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+            if history.last().is_some_and(|(sk, _, c)| sk == "user" && c.trim() == user_prompt.trim()) {
+                history.pop();
+            }
+            for (sk, sname, c) in history {
+                let role = if sk == "user" { "user" } else { "assistant" };
+                let body = if role == "assistant" && chat_kind == "group" && !sname.is_empty() {
+                    format!("[{sname}] {}", readx_ai::truncate_context_chars(&c, 3000))
+                } else {
+                    readx_ai::truncate_context_chars(&c, 3000)
+                };
+                messages.push(json!({ "role": role, "content": body }));
+            }
+        }
+    }
+    messages.push(json!({ "role": "user", "content": user_prompt }));
+    let mut traces = Vec::new();
+    let mut final_content = String::new();
+    let mut final_reasoning = String::new();
+    let mut total_in = 0i64;
+    let mut total_out = 0i64;
+    let session_key = format!("{chat_kind}:{chat_id}:{part_id}");
+
+    state.publish_sse(
+        "activity",
+        json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "work", "doing": "思考与规划中..." }),
+    );
+
+    let mut stagnated = false;
+    for step in 0..8 {
+        if cancel.load(Ordering::Relaxed) {
+            final_content = "已按用户指令停止当前智能体执行。".into();
+            break;
+        }
+        let turn = match state.ai_client.chat_with_tools(&cfg, &messages, &tools).await {
+            Ok(t) => t,
+            Err(e) => {
+                final_content = format!("模型调用失败：{e}");
+                break;
+            }
+        };
+        total_in += turn.prompt_tokens;
+        total_out += turn.completion_tokens;
+        if !turn.reasoning.is_empty() {
+            if !final_reasoning.is_empty() {
+                final_reasoning.push('\n');
+            }
+            final_reasoning.push_str(&turn.reasoning);
+        }
+        if turn.tool_calls.is_empty() {
+            final_content = turn.content;
+            break;
+        }
+        let assistant_tcs: Vec<Value> = turn
+            .tool_calls
+            .iter()
+            .map(|tc| json!({ "id": tc.id, "type": "function", "function": { "name": tc.name, "arguments": tc.arguments } }))
+            .collect();
+        messages.push(json!({ "role": "assistant", "content": turn.content, "tool_calls": assistant_tcs }));
+
+        for tc in turn.tool_calls {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            // 3 步停滞自动检测（防止相同工具调用死循环）
+            if let Some(ref wid) = work_id {
+                let sig = format!("{}:{}", tc.name, tc.arguments.chars().take(80).collect::<String>());
+                if let Ok(conn) = state.db_lock() {
+                    if crate::routes::researchbot_lab::record_work_progress(&conn, wid, &sig) {
+                        stagnated = true;
+                        final_content = format!("检测到连续 3 步重复调用 `{}` 无新进展，已自动暂停任务等待用户决策。", tc.name);
+                        break;
+                    }
+                }
+            }
+            let t0 = Instant::now();
+            state.publish_sse(
+                "activity",
+                json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "work", "doing": format!("执行工具 {} (第 {} 步)", tc.name, step + 1) }),
+            );
+            let st_c = state.clone();
+            let bid_c = bot_id.clone();
+            let ck_c = chat_kind.clone();
+            let cid_c = chat_id.clone();
+            let wid_c = work_id.clone();
+            let wd_c = work_dir.clone();
+            let fr_c = frozen_paths.clone();
+            let cn_c = compute_node.clone();
+            let tname = tc.name.clone();
+            let targs = tc.arguments.clone();
+            let (ok, output) = tokio::task::spawn_blocking(move || {
+                execute_agent_tool(&st_c, &bid_c, &ck_c, &cid_c, wid_c.as_deref(), &wd_c, &fr_c, cn_c.as_ref(), &tname, &targs)
+            })
+            .await
+            .unwrap_or((false, "工具执行线程异常".into()));
+
+            let elapsed = t0.elapsed().as_millis() as i64;
+            let tool_label = if tc.name == "read_skill" {
+                let sk = serde_json::from_str::<Value>(&tc.arguments)
+                    .ok()
+                    .and_then(|v| v.get("skill").and_then(|s| s.as_str()).map(String::from))
+                    .unwrap_or_default();
+                format!("加载科研 Skill {sk}")
+            } else {
+                tc.name.clone()
+            };
+            let trace = json!({
+                "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
+                "status": if ok { "ok" } else { "error" },
+                "summary": output.chars().take(160).collect::<String>(),
+                "detail": output.chars().take(2400).collect::<String>(),
+                "elapsedMs": elapsed,
+            });
+            traces.push(trace.clone());
+            state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
+            messages.push(json!({
+                "role": "tool", "tool_call_id": tc.id,
+                "content": readx_ai::truncate_context_chars(&output, 6000),
+            }));
+        }
+        if stagnated {
+            break;
+        }
+    }
+
+    if final_content.is_empty() {
+        final_content = format!("{} 已完成 {} 次工具调用。", bot_name, traces.len());
+    }
+    if total_in > 0 || total_out > 0 {
+        if let Ok(conn) = state.db_lock() {
+            let _ = conn.execute(
+                "INSERT INTO researchbot_usage(id, bot_id, room_id, provider, model, input_tokens, cache_read_tokens, output_tokens, calls, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 1, ?8)",
+                params![Uuid::new_v4().to_string(), bot_id, chat_id, cfg.provider, cfg.model, total_in, total_out, now_iso()],
+            );
+        }
+    }
+    if let Ok(mut map) = state.bot_cancels.lock() {
+        map.remove(&bot_id);
+    }
+    state.publish_sse(
+        "activity",
+        json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "idle" }),
+    );
+    (final_content, final_reasoning, traces, started.elapsed().as_millis())
+}
+
+pub fn spawn_schedule_runner(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            ticker.tick().await;
+            let now = chrono::Utc::now();
+            let now_str = now.to_rfc3339();
+            let due: Vec<(String, String, String, String, i64)> = {
+                let Ok(conn) = state.db_lock() else { continue };
+                let Ok(mut stmt) = conn.prepare(
+                    "SELECT id, target_kind, target_id, prompt, interval_sec FROM researchbot_schedules
+                     WHERE active = 1 AND (next_run_at = '' OR next_run_at <= ?1)",
+                ) else { continue };
+                stmt.query_map(params![now_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                    .ok()
+                    .map(|it| it.flatten().collect())
+                    .unwrap_or_default()
+            };
+            for (sched_id, target_kind, target_id, prompt, interval_sec) in due {
+                let next_at = (now + chrono::Duration::seconds(interval_sec.max(60))).to_rfc3339();
+                if let Ok(conn) = state.db_lock() {
+                    let _ = conn.execute(
+                        "UPDATE researchbot_schedules SET last_run_at = ?1, next_run_at = ?2, last_status = 'running', updated_at = ?1 WHERE id = ?3",
+                        params![now_str, next_at, sched_id],
+                    );
+                }
+                let st = state.clone();
+                tokio::spawn(async move {
+                    let cfg = crate::routes::researchbot::resolve_bot_ai_config_for(&st, Some(&target_id));
+                    if !readx_ai::is_config_ready(&cfg) {
+                        if let Ok(conn) = st.db_lock() {
+                            let _ = conn.execute(
+                                "UPDATE researchbot_schedules SET last_status = 'skipped_no_key', updated_at = ?1 WHERE id = ?2",
+                                params![now_iso(), sched_id],
+                            );
+                        }
+                        return;
+                    }
+                    let wd = st.cfg.data_root.clone();
+                    let part_id = crate::routes::researchbot::resolve_chat_part_id(
+                        &st,
+                        &target_kind,
+                        &target_id,
+                        None,
+                    );
+                    let (reply, reasoning, traces, ms) = run_autonomous_bot_turn(
+                        st.clone(), cfg, target_id.clone(), target_id.clone(),
+                        "你是 ReadX Lab 定时科研智能体，请按计划汇报进展。".into(),
+                        target_kind.clone(), target_id.clone(), part_id.clone(),
+                        prompt, wd, vec![], None,
+                    ).await;
+                    let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                    let created = now_iso();
+                    let seq: i64 = st
+                        .db_lock()
+                        .ok()
+                        .and_then(|c| {
+                            c.query_row(
+                                "SELECT COALESCE(MAX(seq), 0) + 1 FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2",
+                                params![target_kind, target_id],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(1);
+                    let status = if reply.starts_with("模型调用失败：") { "error" } else { "done" };
+                    if let Ok(conn) = st.db_lock() {
+                        let _ = conn.execute(
+                            "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, thinking, content, tool_calls_json, status, duration_ms, created_at)
+                             VALUES(?1, ?2, ?3, ?4, ?5, 'bot', ?4, ?4, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            params![msg_id, seq, target_kind, target_id, part_id, reasoning, reply, serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into()), status, ms as i64, created],
+                        );
+                        let _ = conn.execute(
+                            "UPDATE researchbot_schedules SET last_status = 'done', updated_at = ?1 WHERE id = ?2",
+                            params![created, sched_id],
+                        );
+                    }
+                    st.publish_sse(
+                        "message",
+                        json!({
+                            "id": msg_id, "seq": seq, "chatKind": target_kind, "chatId": target_id, "partId": part_id,
+                            "senderKind": "bot", "senderId": target_id, "senderName": target_id,
+                            "thinking": reasoning, "content": reply, "toolCalls": traces, "widgets": [],
+                            "attachments": [], "reactions": [], "usage": null, "status": status,
+                            "durationMs": ms as i64, "createdAt": created,
+                        }),
+                    );
+                });
+            }
+        }
+    });
+}
+
+pub async fn schedules_save(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let id = body.get("id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or_else(|| format!("sched-{}", Uuid::new_v4().simple()));
+    let target_kind = if body.get("targetKind").and_then(|v| v.as_str()) == Some("group") { "group" } else { "bot" };
+    let target_id = body.get("targetId").and_then(|v| v.as_str()).unwrap_or("chief");
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("定时任务");
+    let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+    let rrule = body.get("rrule").and_then(|v| v.as_str()).unwrap_or("");
+    let interval_sec = body.get("intervalSec").and_then(|v| v.as_i64()).unwrap_or(3600).max(60);
+    let active = if body.get("active").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 };
+    let now = chrono::Utc::now();
+    let now_s = now.to_rfc3339();
+    let next_at = (now + chrono::Duration::seconds(interval_sec)).to_rfc3339();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_schedules(id, target_kind, target_id, title, prompt, rrule, interval_sec, next_run_at, active, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, prompt=excluded.prompt, rrule=excluded.rrule, interval_sec=excluded.interval_sec, active=excluded.active, updated_at=excluded.updated_at",
+            params![id, target_kind, target_id, title, prompt, rrule, interval_sec, next_at, active, now_s],
+        );
+    }
+    Json(json!({ "ok": true, "id": id, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn schedules_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute("DELETE FROM researchbot_schedules WHERE id = ?1", params![id]);
+    }
+    Json(json!({ "ok": true, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn group_preflight(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let work_dir = body.get("workDir").or_else(|| body.get("repoPath")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let dir_ok = !work_dir.is_empty() && StdPath::new(work_dir).is_dir();
+    let is_git = dir_ok && readx_lab::inspect_git_diff_stats(StdPath::new(work_dir)).is_repo;
+    let node_id = body.get("computeNodeId").and_then(|v| v.as_str()).unwrap_or("local");
+    let node_ok = node_id == "local" || load_compute_node(&state, node_id).is_some();
+    Json(json!({
+        "ok": dir_ok && node_ok,
+        "checks": [
+            { "name": "工作区目录", "ok": dir_ok, "detail": if dir_ok { work_dir } else { "目录不存在或未填写" } },
+            { "name": "Git 仓库状态", "ok": is_git, "detail": if is_git { "有效 Git 仓库" } else { "非 Git 仓库" } },
+            { "name": "算力节点", "ok": node_ok, "detail": node_id },
+        ]
+    }))
+}
+
+pub async fn group_todos(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let mut todos: Vec<Value> = state
+        .db_lock()
+        .ok()
+        .and_then(|c| c.query_row("SELECT todos_json FROM researchbot_groups WHERE id = ?1", params![id], |r| r.get::<_, String>(0)).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("add");
+    match action {
+        "toggle" => {
+            let tid = body.get("id").or_else(|| body.get("todoId")).and_then(|v| v.as_str()).unwrap_or("");
+            for t in &mut todos {
+                if t.get("id").and_then(|v| v.as_str()) == Some(tid) {
+                    let cur = t.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+                    t["done"] = json!(!cur);
+                }
+            }
+        }
+        "delete" | "remove" => {
+            let tid = body.get("id").or_else(|| body.get("todoId")).and_then(|v| v.as_str()).unwrap_or("");
+            todos.retain(|t| t.get("id").and_then(|v| v.as_str()) != Some(tid));
+        }
+        _ => {
+            if let Some(arr) = body.get("todos").and_then(|v| v.as_array()) {
+                todos = arr.clone();
+            } else {
+                let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !text.is_empty() {
+                    todos.push(json!({ "id": format!("todo-{}", Uuid::new_v4().simple()), "text": text, "done": false, "createdAt": now_iso() }));
+                }
+            }
+        }
+    }
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "UPDATE researchbot_groups SET todos_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&todos).unwrap_or_else(|_| "[]".into()), now_iso(), id],
+        );
+    }
+    Json(json!({ "ok": true, "todos": todos, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn group_goal(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let now = now_iso();
+    let goal_val = body.get("goal").cloned().unwrap_or_else(|| {
+        json!({
+            "id": format!("goal-{}", Uuid::new_v4().simple()),
+            "revision": 1,
+            "status": body.get("status").and_then(|v| v.as_str()).unwrap_or("running"),
+            "title": body.get("title").and_then(|v| v.as_str()).unwrap_or("科研目标"),
+            "objective": body.get("objective").or_else(|| body.get("brief")).and_then(|v| v.as_str()).unwrap_or(""),
+            "current": 0,
+            "stages": body.get("stages").cloned().unwrap_or_else(|| json!([])),
+            "createdAt": now, "updatedAt": now,
+        })
+    });
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "UPDATE researchbot_groups SET goal_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&goal_val).unwrap_or_else(|_| "null".into()), now, id],
+        );
+    }
+    Json(json!({ "ok": true, "goal": goal_val, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn group_worktrees(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    let wd = crate::routes::researchbot::group_work_dir(&state, &id);
+    let mut branches = Vec::new();
+    if let Ok(out) = hide_console(&mut Command::new("git"))
+        .current_dir(&wd)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+    {
+        if out.status.success() {
+            let mut cur_path = String::new();
+            let mut cur_branch = String::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(p) = line.strip_prefix("worktree ") {
+                    if !cur_path.is_empty() {
+                        branches.push(json!({ "path": cur_path, "branch": cur_branch }));
+                    }
+                    cur_path = p.trim().to_string();
+                    cur_branch.clear();
+                } else if let Some(b) = line.strip_prefix("branch ") {
+                    cur_branch = b.trim().trim_start_matches("refs/heads/").to_string();
+                }
+            }
+            if !cur_path.is_empty() {
+                branches.push(json!({ "path": cur_path, "branch": cur_branch }));
+            }
+        }
+    }
+    Json(json!({ "worktrees": branches, "branches": branches }))
+}
+
+pub async fn group_runs(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    let mut runs = Vec::new();
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, branch, role_tag, command, exit_code, success, runtime_sec, metrics_json, review_status, created_at
+             FROM researchbot_experiment_runs WHERE group_id = ?1 ORDER BY created_at DESC LIMIT 50",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![id], |r| {
+                let metrics: Value = serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(json!({}));
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "groupId": id,
+                    "branch": r.get::<_, String>(1)?, "roleTag": r.get::<_, String>(2)?,
+                    "command": r.get::<_, String>(3)?, "exitCode": r.get::<_, i64>(4)?,
+                    "success": r.get::<_, i64>(5)? != 0, "runtimeSec": r.get::<_, f64>(6)?,
+                    "metrics": metrics, "reviewStatus": r.get::<_, String>(8)?,
+                    "createdAt": r.get::<_, String>(9)?,
+                }))
+            }) {
+                runs.extend(rows.flatten());
+            }
+        }
+    }
+    Json(json!({ "runs": runs }))
+}
+
+pub async fn group_artifact(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let rel = q.get("path").map(|s| s.trim()).unwrap_or("");
+    let wd = crate::routes::researchbot::group_work_dir(&state, &id);
+    let Ok(target) = resolve_safe_in_dir(&wd, rel) else {
+        return api_err(StatusCode::BAD_REQUEST, "非法产物路径").into_response();
+    };
+    let Ok(bytes) = std::fs::read(&target) else {
+        return api_err(StatusCode::NOT_FOUND, "产物文件不存在").into_response();
+    };
+    let ct = mime_guess::from_path(&target).first_or_octet_stream().as_ref().to_string();
+    let mut r = Response::new(Body::from(bytes));
+    if let Ok(v) = HeaderValue::from_str(&ct) {
+        r.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    r
+}
+
+pub async fn group_manuscript(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    let wd = crate::routes::researchbot::group_work_dir(&state, &id);
+    let files: Vec<Value> = readx_lab::list_workspace_files(&wd, 200)
+        .into_iter()
+        .filter(|p| p.ends_with(".tex") || p.ends_with(".bib") || p.ends_with(".md"))
+        .map(|p| json!({ "path": p }))
+        .collect();
+    Json(json!({ "groupId": id, "workDir": wd.display().to_string(), "files": files }))
+}
+
+pub async fn group_manuscript_import_latex(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    let wd = crate::routes::researchbot::group_work_dir(&state, &id);
+    let new_proj_id = Uuid::new_v4().to_string();
+    let dst = state.cfg.latex_projects_dir().join(&new_proj_id).join("src");
+    let _ = std::fs::create_dir_all(&dst);
+    let mut copied = 0usize;
+    let mut main_file = "main.tex".to_string();
+    for rel in readx_lab::list_workspace_files(&wd, 200) {
+        if rel.ends_with(".tex") || rel.ends_with(".bib") || rel.ends_with(".sty") || rel.ends_with(".png") || rel.ends_with(".pdf") {
+            if let (Ok(src_f), Ok(dst_f)) = (resolve_safe_in_dir(&wd, &rel), resolve_safe_in_dir(&dst, &rel)) {
+                if let Some(p) = dst_f.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                if std::fs::copy(&src_f, &dst_f).is_ok() {
+                    copied += 1;
+                    if rel.ends_with("main.tex") {
+                        main_file = rel;
+                    }
+                }
+            }
+        }
+    }
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO latex_projects(id, title, main_file, engine, auto_compile, created_at, updated_at, last_build_id, last_success_build_id, ai_auto_fix)
+             VALUES(?1, ?2, ?3, 'xelatex', 0, ?4, ?4, '', '', 0)",
+            params![new_proj_id, format!("Lab 手稿 ({id})"), main_file, now],
+        );
+    }
+    Json(json!({ "ok": true, "projectId": new_proj_id, "copiedFiles": copied, "mainFile": main_file }))
+}
+
+pub async fn group_pipeline(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let stage = body.get("stage").or_else(|| body.get("pipelineStage")).and_then(|v| v.as_str()).unwrap_or("literature_survey");
+    let auto_pilot = body.get("autoPilot").and_then(|v| v.as_str()).unwrap_or("full_auto");
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "UPDATE researchbot_groups SET pipeline_stage = ?1, auto_pilot = ?2, updated_at = ?3 WHERE id = ?4",
+            params![stage, auto_pilot, now, id],
+        );
+    }
+    state.publish_sse("group.pipeline", json!({ "groupId": id, "stage": stage, "autoPilot": auto_pilot }));
+    Json(json!({ "ok": true, "stage": stage, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn sections_save(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let id = body.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("sec-{}", Uuid::new_v4().simple()));
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("未命名分组");
+    let color = body.get("color").and_then(|v| v.as_str()).unwrap_or("gray");
+    let collapsed = if body.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 };
+    let sort_order = body.get("sortOrder").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_sections(id, name, color, collapsed, sort_order, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, color=excluded.color, collapsed=excluded.collapsed, sort_order=excluded.sort_order",
+            params![id, name, color, collapsed, sort_order, now_iso()],
+        );
+    }
+    Json(json!({ "ok": true, "id": id, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn sections_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute("DELETE FROM researchbot_sections WHERE id = ?1", params![id]);
+    }
+    Json(json!({ "ok": true, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn messages_search(State(state): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
+    let needle = q.get("q").map(|s| s.trim()).unwrap_or("");
+    if needle.is_empty() {
+        return Json(json!({ "messages": [] }));
+    }
+    let pat = format!("%{needle}%");
+    let mut out = Vec::new();
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, chat_kind, chat_id, part_id, sender_name, content, created_at FROM researchbot_messages
+             WHERE content LIKE ?1 ORDER BY created_at DESC LIMIT 50",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![pat], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "chatKind": r.get::<_, String>(1)?, "chatId": r.get::<_, String>(2)?,
+                    "partId": r.get::<_, String>(3)?, "senderName": r.get::<_, String>(4)?,
+                    "content": r.get::<_, String>(5)?, "createdAt": r.get::<_, String>(6)?,
+                }))
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+    }
+    Json(json!({ "messages": out }))
+}
+
+pub async fn message_reaction(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let emoji = body.get("emoji").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("👍");
+    let mut updated_msg: Option<Value> = None;
+    if let Ok(conn) = state.db_lock() {
+        let raw: String = conn
+            .query_row("SELECT reactions_json FROM researchbot_messages WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap_or_else(|_| "[]".into());
+        let mut next: Vec<Value> = Vec::new();
+        let mut found = false;
+        for item in normalize_reactions(&raw) {
+            let item_emoji = item.get("emoji").and_then(|e| e.as_str()).unwrap_or("");
+            let mut users: Vec<String> = item
+                .get("users")
+                .and_then(|u| u.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(ToString::to_string)).collect())
+                .unwrap_or_default();
+            if item_emoji == emoji {
+                found = true;
+                if let Some(pos) = users.iter().position(|u| u == "user") {
+                    users.remove(pos);
+                } else {
+                    users.push("user".into());
+                }
+                if !users.is_empty() {
+                    next.push(json!({ "emoji": emoji, "users": users }));
+                }
+            } else if !users.is_empty() {
+                next.push(json!({ "emoji": item_emoji, "users": users }));
+            }
+        }
+        if !found {
+            next.push(json!({ "emoji": emoji, "users": ["user"] }));
+        }
+        let _ = conn.execute(
+            "UPDATE researchbot_messages SET reactions_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&next).unwrap_or_else(|_| "[]".into()), id],
+        );
+        updated_msg = conn
+            .query_row(
+                "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at FROM researchbot_messages WHERE id = ?1",
+                params![id],
+                row_to_message,
+            )
+            .optional()
+            .ok()
+            .flatten();
+    }
+    if let Some(msg) = updated_msg {
+        state.publish_sse("message", msg.clone());
+        return Json(json!({ "ok": true, "message": msg }));
+    }
+    Json(json!({ "ok": true }))
+}
+
+pub async fn parts_new(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let chat_kind = body.get("chatKind").and_then(|v| v.as_str()).unwrap_or("bot");
+    let raw_chat_id = body.get("chatId").and_then(|v| v.as_str()).unwrap_or("chief");
+    let target_id = if chat_kind == "group" {
+        raw_chat_id
+    } else {
+        raw_chat_id.rsplit_once("::").map(|(_, b)| b).unwrap_or(raw_chat_id)
+    };
+    let part_id = format!("part_{}", Uuid::new_v4().simple().to_string().chars().take(8).collect::<String>());
+    let part_obj = json!({ "id": part_id, "title": body.get("title").and_then(|v| v.as_str()).unwrap_or("新话题"), "createdAt": now_iso() });
+    let table = if chat_kind == "group" { "researchbot_groups" } else { "researchbot_bots" };
+    let conn = match state.db_lock() {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+    };
+    let sql_sel = format!("SELECT parts_json FROM {table} WHERE id = ?1");
+    let raw: String = conn
+        .query_row(&sql_sel, params![target_id], |r| r.get(0))
+        .unwrap_or_else(|_| "[]".into());
+    let mut parts: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+    parts.push(part_obj.clone());
+    let sql_upd = format!("UPDATE {table} SET current_part_id = ?1, parts_json = ?2, updated_at = ?3 WHERE id = ?4");
+    if let Err(e) = conn.execute(
+        &sql_upd,
+        params![
+            part_id,
+            serde_json::to_string(&parts).unwrap_or_else(|_| "[]".into()),
+            now_iso(),
+            target_id
+        ],
+    ) {
+        tracing::error!(target: "readx::db", "parts_new 更新 {table} 失败: {e}");
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("新建话题失败: {e}")).into_response();
+    }
+    drop(conn);
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "ok": true, "part": part_obj, "snapshot": snap })).into_response()
+}
+
+pub async fn works_create(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let work_id = format!("work-{}", Uuid::new_v4().simple());
+    let bot_id = body.get("botId").and_then(|v| v.as_str()).unwrap_or("chief");
+    let room_id = body.get("roomId").and_then(|v| v.as_str()).unwrap_or("");
+    let goal = body.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_works(work_id, work_ref, bot_id, room_id, kind, deliver_to, goal, status, created_at, updated_at)
+             VALUES(?1, ?1, ?2, ?3, 'user', 'user', ?4, 'queued', ?5, ?5)",
+            params![work_id, bot_id, room_id, goal, now],
+        );
+    }
+    Json(json!({
+        "work": { "workId": work_id, "botId": bot_id, "roomId": room_id, "goal": goal, "status": "queued", "createdAt": now },
+        "snapshot": build_roster_snapshot(&state),
+    }))
+}
+
+pub async fn works_action(State(state): State<Arc<AppState>>, Path(work_id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let next_status = match action { "cancel" | "stop" => "stopped", "resume" => "working", "done" => "done", _ => "paused" };
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute("UPDATE researchbot_works SET status = ?1, updated_at = ?2 WHERE work_id = ?3", params![next_status, now, work_id]);
+        if action == "drop_wait" {
+            let wid = body.get("waitId").and_then(|v| v.as_str()).unwrap_or("");
+            let _ = conn.execute("UPDATE researchbot_waits SET status = 'dropped', resolved_at = ?1 WHERE wait_id = ?2", params![now, wid]);
+        }
+    }
+    Json(json!({ "ok": true, "workId": work_id, "status": next_status, "snapshot": build_roster_snapshot(&state) }))
+}
+
+pub async fn providers_save(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]));
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("Custom Provider").trim();
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("openai").trim();
+    let base_url_raw = body
+        .get("baseUrl")
+        .or_else(|| body.get("baseURL"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let base_url = if base_url_raw.is_empty() && kind.eq_ignore_ascii_case("magpie") {
+        readx_ai::MAGPIE_DEFAULT_BASE_URL
+    } else {
+        base_url_raw
+    };
+    let api_key = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let models_val = body.get("models").cloned().unwrap_or_else(|| json!([]));
+    let models_json = models_val.to_string();
+    let enabled = if body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1 } else { 0 };
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_providers(id, name, kind, base_url, api_key, models_json, enabled, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, base_url=excluded.base_url,
+               api_key=CASE WHEN length(excluded.api_key)>0 THEN excluded.api_key ELSE researchbot_providers.api_key END,
+               models_json=CASE WHEN length(excluded.models_json)>2 THEN excluded.models_json ELSE researchbot_providers.models_json END,
+               enabled=excluded.enabled, updated_at=excluded.updated_at",
+            params![id, name, kind, base_url, api_key, models_json, enabled, now],
+        );
+    }
+    let saved_provider = crate::routes::researchbot::list_db_provider_records(&state)
+        .into_iter()
+        .find(|r| r.id == id)
+        .map(|r| crate::routes::researchbot::provider_record_to_json(&r))
+        .unwrap_or_else(|| json!({ "id": id, "name": name, "kind": kind, "baseUrl": base_url, "models": models_val, "enabled": enabled != 0 }));
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "ok": true, "id": id, "provider": saved_provider, "snapshot": snap }))
+}
+
+pub async fn providers_delete(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute("DELETE FROM researchbot_providers WHERE id = ?1", params![id]);
+    }
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "ok": true, "snapshot": snap }))
+}
+
+fn magpie_items_to_provider_models(items: &[readx_ai::MagpieModelInfo]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|m| {
+            let label = if !m.display_name.is_empty() {
+                m.display_name.clone()
+            } else if !m.label.is_empty() {
+                m.label.clone()
+            } else {
+                m.id.clone()
+            };
+            json!({
+                "id": m.id,
+                "name": label,
+                "efforts": m.reasoning_levels,
+                "contextLength": m.context_length,
+                "maxOutputTokens": m.max_output_tokens,
+                "ownedBy": m.owned_by,
+                "free": m.free,
+            })
+        })
+        .collect()
+}
+
+fn find_provider_record_any(state: &AppState, provider_id: &str) -> Option<crate::routes::researchbot::ProviderRecord> {
+    if provider_id.trim().is_empty() {
+        return None;
+    }
+    crate::routes::researchbot::list_db_provider_records(state)
+        .into_iter()
+        .chain(crate::routes::researchbot::list_readx_synced_providers(state))
+        .find(|r| r.id == provider_id.trim())
+}
+
+/// POST /v1/researchbot/providers/models — 拉取并可选持久化 Lab 供应商模型目录（支持 Magpie / WorkBuddy / OpenAI / Anthropic）
+pub async fn providers_models(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let provider_id = body.get("providerId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let save_models = body.get("saveModels").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut kind = body.get("kind").or_else(|| body.get("provider")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut base_url = body.get("baseUrl").or_else(|| body.get("baseURL")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut api_key = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+
+    let rec = find_provider_record_any(&state, &provider_id);
+    if let Some(ref r) = rec {
+        if kind.is_empty() {
+            kind = r.kind.clone();
+        }
+        if base_url.is_empty() {
+            base_url = r.base_url.clone();
+        }
+        if api_key.is_empty() {
+            api_key = r.api_key.clone();
+        }
+    }
+    if base_url.is_empty() {
+        base_url = crate::routes::researchbot::default_base_url_for_kind(&kind).to_string();
+    }
+    if api_key.is_empty() && matches!(kind.as_str(), "openai" | "anthropic") && !base_url.is_empty() {
+        api_key = crate::routes::ai::saved_connection_key(&state, &kind, &base_url);
+    }
+
+    let (names, provider_models, catalog_opt): (Vec<String>, Vec<Value>, Option<Value>) = if kind.eq_ignore_ascii_case("magpie") {
+        match readx_ai::fetch_magpie_models(state.ai_client.http_client(), &base_url, &api_key).await {
+            Ok(items) => {
+                let names = items.iter().map(|m| m.id.clone()).collect();
+                let pms = magpie_items_to_provider_models(&items);
+                let cat = serde_json::to_value(&items).ok();
+                (names, pms, cat)
+            }
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    } else if kind.eq_ignore_ascii_case("workbuddy") {
+        let auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root);
+        match readx_ai::fetch_workbuddy_models(state.ai_client.http_client(), &auth_path).await {
+            Ok(names) => {
+                let pms = names.iter().map(|id| json!({ "id": id, "name": id })).collect();
+                (names, pms, None)
+            }
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        }
+    } else {
+        match crate::routes::ai::fetch_http_models(state.ai_client.http_client(), &kind, &base_url, &api_key).await {
+            Ok(names) => {
+                let pms = names.iter().map(|id| json!({ "id": id, "name": id })).collect();
+                (names, pms, None)
+            }
+            Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg).into_response(),
+        }
+    };
+
+    if save_models && !provider_id.is_empty() && rec.as_ref().is_some_and(|r| !r.read_only) && !provider_models.is_empty() {
+        if let Ok(conn) = state.db_lock() {
+            let _ = conn.execute(
+                "UPDATE researchbot_providers SET models_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![serde_json::to_string(&provider_models).unwrap_or_else(|_| "[]".into()), now_iso(), provider_id],
+            );
+        }
+    }
+
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    let mut payload = json!({ "models": names, "snapshot": snap });
+    if let Some(cat) = catalog_opt {
+        payload["modelCatalog"] = cat;
+    }
+    Json(payload).into_response()
+}
+
+/// POST /v1/researchbot/providers/test — 实测指定 Lab 供应商连通性（支持 providerId / baseUrl / Magpie / WorkBuddy）
+pub async fn providers_test(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let provider_id = body.get("providerId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut kind = body.get("kind").or_else(|| body.get("provider")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut base_url = body.get("baseUrl").or_else(|| body.get("baseURL")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut api_key = body.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+
+    if let Some(rec) = find_provider_record_any(&state, &provider_id) {
+        if kind.is_empty() {
+            kind = rec.kind.clone();
+        }
+        if base_url.is_empty() {
+            base_url = rec.base_url.clone();
+        }
+        if api_key.is_empty() {
+            api_key = rec.api_key.clone();
+        }
+        if model.is_empty() {
+            model = rec.default_model.clone();
+        }
+    }
+    if base_url.is_empty() {
+        base_url = crate::routes::researchbot::default_base_url_for_kind(&kind).to_string();
+    }
+    if api_key.is_empty() && matches!(kind.as_str(), "openai" | "anthropic") && !base_url.is_empty() {
+        api_key = crate::routes::ai::saved_connection_key(&state, &kind, &base_url);
+    }
+    if model.is_empty() && kind.eq_ignore_ascii_case("magpie") {
+        model = readx_ai::MAGPIE_DEFAULT_MODEL.to_string();
+    }
+
+    let cfg = AiProviderConfig {
+        provider: if kind.is_empty() { "openai".into() } else { kind },
+        base_url,
+        api_key: api_key.clone(),
+        model,
+        reasoning_effort: String::new(),
+        temperature: 0.0,
+        connections: Default::default(),
+        workbuddy_auth_path: readx_core::workbuddy_auth_path(&state.cfg.data_root)
+            .display()
+            .to_string(),
+    };
+    let msgs = vec![
+        readx_ai::ChatMessage { role: "system".into(), content: "You are a connectivity probe.".into() },
+        readx_ai::ChatMessage { role: "user".into(), content: "Reply OK".into() },
+    ];
+    match state.ai_client.chat(&cfg, &msgs).await {
+        Ok(reply) => Json(json!({ "ok": true, "reply": reply.content, "latencyMs": reply.elapsed_ms })).into_response(),
+        Err(e) => Json(json!({ "ok": false, "error": readx_ai::redact_secret(&e.to_string(), &api_key) })).into_response(),
+    }
+}
+
+pub async fn providers_sync_global(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let existing = crate::routes::researchbot::list_db_provider_records(&state);
+    let mut existing_by_ch: HashMap<String, crate::routes::researchbot::ProviderRecord> = HashMap::new();
+    for rec in existing {
+        let k = format!("{}|{}", rec.kind.to_lowercase(), rec.base_url.trim().trim_end_matches('/'));
+        existing_by_ch.insert(k, rec);
+    }
+
+    let mut synced = 0usize;
+    let now = now_iso();
+
+    // 1. 探测本机 Magpie 网关（若在线则同步最新完整模型目录）
+    let magpie_st = readx_ai::probe_magpie(state.ai_client.http_client(), "").await;
+    if magpie_st.available {
+        if let Ok(items) = readx_ai::fetch_magpie_models(state.ai_client.http_client(), &magpie_st.base_url, "").await {
+            let models_json = serde_json::to_string(&magpie_items_to_provider_models(&items)).unwrap_or_else(|_| "[]".into());
+            let ch_key = format!("magpie|{}", magpie_st.base_url.trim_end_matches('/'));
+            if let Ok(conn) = state.db_lock() {
+                if let Some(prev) = existing_by_ch.get(&ch_key) {
+                    let _ = conn.execute(
+                        "UPDATE researchbot_providers SET models_json = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![models_json, now, prev.id],
+                    );
+                } else {
+                    let nid = format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                    let _ = conn.execute(
+                        "INSERT INTO researchbot_providers(id, name, kind, base_url, api_key, models_json, enabled, created_at, updated_at)
+                         VALUES(?1, 'Magpie 本机网关', 'magpie', ?2, '', ?3, 1, ?4, ?4)",
+                        params![nid, magpie_st.base_url, models_json, now],
+                    );
+                }
+                synced += 1;
+            }
+        }
+    }
+
+    // 2. 同步 ReadX 全局保存的渠道（WorkBuddy / HTTP connections）
+    for bp in crate::routes::researchbot::list_readx_synced_providers(&state) {
+        if bp.id == "readx-default" {
+            continue;
+        }
+        let ch_key = format!("{}|{}", bp.kind.to_lowercase(), bp.base_url.trim().trim_end_matches('/'));
+        let mut models = bp.models.clone();
+        if bp.kind == "workbuddy" {
+            let auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root);
+            if let Ok(names) = readx_ai::fetch_workbuddy_models(state.ai_client.http_client(), &auth_path).await {
+                models = names.into_iter().map(|id| json!({ "id": id, "name": id })).collect();
+            }
+        } else if let Ok(names) = crate::routes::ai::fetch_http_models(state.ai_client.http_client(), &bp.kind, &bp.base_url, &bp.api_key).await {
+            if !names.is_empty() {
+                models = names.into_iter().map(|id| json!({ "id": id, "name": id })).collect();
+            }
+        }
+        let models_json = serde_json::to_string(&models).unwrap_or_else(|_| "[]".into());
+        if let Ok(conn) = state.db_lock() {
+            if let Some(prev) = existing_by_ch.get(&ch_key) {
+                let _ = conn.execute(
+                    "UPDATE researchbot_providers SET models_json = ?1, api_key = CASE WHEN length(?2)>0 THEN ?2 ELSE api_key END, updated_at = ?3 WHERE id = ?4",
+                    params![models_json, bp.api_key, now, prev.id],
+                );
+            } else {
+                let nid = format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                let _ = conn.execute(
+                    "INSERT INTO researchbot_providers(id, name, kind, base_url, api_key, models_json, enabled, created_at, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+                    params![nid, bp.name, bp.kind, bp.base_url, bp.api_key, models_json, now],
+                );
+            }
+            synced += 1;
+        }
+    }
+
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "ok": true, "syncedCount": synced, "snapshot": snap }))
+}
+
+pub async fn memories_put(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("team");
+    let owner_id = body.get("ownerId").and_then(|v| v.as_str()).unwrap_or("");
+    let content = body.get("content").or_else(|| body.get("markdown")).and_then(|v| v.as_str()).unwrap_or("");
+    let now = now_iso();
+    let id = body.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("mem-{}", Uuid::new_v4().simple()));
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_memories(id, scope, owner_id, content, kind, enabled, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, 'note', 1, ?5, ?5)
+             ON CONFLICT(id) DO UPDATE SET content=excluded.content, updated_at=excluded.updated_at",
+            params![id, scope, owner_id, content, now],
+        );
+        let _ = conn.execute(
+            "INSERT INTO researchbot_memory_snapshots(id, scope, owner_id, markdown, note, created_at) VALUES(?1, ?2, ?3, ?4, 'auto', ?5)",
+            params![format!("msnap-{}", Uuid::new_v4().simple()), scope, owner_id, content, now],
+        );
+    }
+    Json(json!({ "ok": true, "id": id }))
+}
+
+pub async fn memory_patch(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(body): Json<Value>) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        if let Some(c) = body.get("content").and_then(|v| v.as_str()) {
+            let _ = conn.execute("UPDATE researchbot_memories SET content = ?1, updated_at = ?2 WHERE id = ?3", params![c, now_iso(), id]);
+        }
+        if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
+            let _ = conn.execute("UPDATE researchbot_memories SET enabled = ?1, updated_at = ?2 WHERE id = ?3", params![if en { 1 } else { 0 }, now_iso(), id]);
+        }
+    }
+    Json(json!({ "ok": true }))
+}
+
+pub async fn memory_snapshot_restore(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(Some((scope, owner_id, md))) = conn
+            .query_row("SELECT scope, owner_id, markdown FROM researchbot_memory_snapshots WHERE id = ?1", params![id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .optional()
+        {
+            let _ = conn.execute(
+                "INSERT INTO researchbot_memories(id, scope, owner_id, content, kind, enabled, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, 'restored', 1, ?5, ?5)",
+                params![format!("mem-{}", Uuid::new_v4().simple()), scope, owner_id, md, now_iso()],
+            );
+        }
+    }
+    Json(json!({ "ok": true }))
+}
+
+// ==================== Go 兼容 AES-256-GCM 密钥保险箱 (secretbox.go) ====================
+
+const SECRET_CIPHER_PREFIX: &str = "enc:v1:";
+
+fn secret_key_file_path(data_root: &StdPath) -> PathBuf {
+    data_root.join("app").join("researchbot").join("secrets.key")
+}
+
+pub(crate) fn load_or_create_secret_key(data_root: &StdPath) -> Result<[u8; 32], String> {
+    use base64::Engine;
+    let path = secret_key_file_path(data_root);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .map_err(|_| format!("密钥文件损坏: {}", path.display()))?;
+        if decoded.len() != 32 {
+            return Err(format!("密钥文件长度无效: {}", path.display()));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&decoded);
+        return Ok(key);
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let mut key = [0u8; 32];
+    ring::rand::SecureRandom::fill(&rng, &mut key).map_err(|_| "生成随机主密钥失败".to_string())?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+    std::fs::write(&path, encoded).map_err(|e| format!("写入密钥文件失败: {e}"))?;
+    Ok(key)
+}
+
+pub(crate) fn seal_secret(key: &[u8; 32], name: &str, plain: &str) -> Result<String, String> {
+    use base64::Engine;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
+    let aead = LessSafeKey::new(unbound);
+    let rng = ring::rand::SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    ring::rand::SecureRandom::fill(&rng, &mut nonce_bytes).map_err(|_| "生成随机数失败".to_string())?;
+    let mut in_out = plain.as_bytes().to_vec();
+    aead.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(name.as_bytes()),
+        &mut in_out,
+    )
+    .map_err(|_| "密钥加密失败".to_string())?;
+    let mut blob = Vec::with_capacity(NONCE_LEN + in_out.len());
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&in_out);
+    Ok(format!(
+        "{SECRET_CIPHER_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    ))
+}
+
+pub(crate) fn open_secret(key: &[u8; 32], name: &str, stored: &str) -> Result<String, String> {
+    use base64::Engine;
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+    let Some(b64) = stored.strip_prefix(SECRET_CIPHER_PREFIX) else {
+        return Ok(stored.to_string());
+    };
+    let mut raw = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| "密文格式无效".to_string())?;
+    if raw.len() < NONCE_LEN {
+        return Err("密文长度无效".into());
+    }
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&raw[..NONCE_LEN]);
+    let ct = &mut raw[NONCE_LEN..];
+    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
+    let aead = LessSafeKey::new(unbound);
+    let plain = aead
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(name.as_bytes()),
+            ct,
+        )
+        .map_err(|_| "密钥解密失败（secrets.key 不匹配或密文被篡改）".to_string())?;
+    String::from_utf8(plain.to_vec()).map_err(|_| "解密结果非有效 UTF-8".to_string())
+}
+
+pub(crate) fn resolve_secret_env(state: &AppState) -> Vec<(String, String)> {
+    let Ok(key) = load_or_create_secret_key(&state.cfg.data_root) else {
+        return Vec::new();
+    };
+    let Ok(conn) = state.db_lock() else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare("SELECT name, value FROM researchbot_secrets WHERE delivery = 'env'") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (name, stored) in rows.flatten() {
+        if let Ok(plain) = open_secret(&key, &name, &stored) {
+            if !plain.is_empty() {
+                out.push((name, plain));
+            }
+        }
+    }
+    out
+}
+
+pub async fn secrets_save(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let value = body.get("value").and_then(|v| v.as_str()).unwrap_or("");
+    let delivery = if body.get("delivery").and_then(|v| v.as_str()) == Some("file") { "file" } else { "env" };
+    if name.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "密钥名称不能为空").into_response();
+    }
+    let masked = if value.chars().count() <= 6 {
+        "***".to_string()
+    } else {
+        let chars: Vec<char> = value.chars().collect();
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[chars.len() - 3..].iter().collect();
+        format!("{head}***{tail}")
+    };
+    let sealed = match load_or_create_secret_key(&state.cfg.data_root)
+        .and_then(|k| seal_secret(&k, name, value))
+    {
+        Ok(s) => s,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_secrets(name, masked, value, delivery, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(name) DO UPDATE SET masked=excluded.masked, value=excluded.value, delivery=excluded.delivery, updated_at=excluded.updated_at",
+            params![name, masked, sealed, delivery, now],
+        );
+    }
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "ok": true, "name": name, "masked": masked, "snapshot": snap })).into_response()
+}
+
+pub async fn secrets_delete(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> impl IntoResponse {
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute("DELETE FROM researchbot_secrets WHERE name = ?1", params![name]);
+    }
+    let snap = build_roster_snapshot(&state);
+    state.publish_sse("roster", snap.clone());
+    Json(json!({ "ok": true, "snapshot": snap }))
+}
+
+#[cfg(test)]
+mod secretbox_tests {
+    use super::*;
+
+    #[test]
+    fn secretbox_roundtrip_aad_and_legacy_compat() {
+        let key = [0x42u8; 32];
+        let sealed = seal_secret(&key, "HF_TOKEN", "hf_test_secret_value").unwrap();
+        assert!(sealed.starts_with(SECRET_CIPHER_PREFIX));
+        assert_eq!(open_secret(&key, "HF_TOKEN", &sealed).unwrap(), "hf_test_secret_value");
+        // AAD 绑定密钥名：换名解密必须失败
+        assert!(open_secret(&key, "OTHER_TOKEN", &sealed).is_err());
+        // 兼容无前缀的旧明文
+        assert_eq!(open_secret(&key, "HF_TOKEN", "plain-legacy").unwrap(), "plain-legacy");
+    }
+}
+
+pub async fn files_mkdir(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let dir = body.get("dir").or_else(|| body.get("workDir")).and_then(|v| v.as_str()).map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| state.cfg.data_root.clone());
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    match resolve_safe_in_dir(&dir, path).and_then(|p| std::fs::create_dir_all(&p).map_err(Into::into)) {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+pub async fn files_rename(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let dir = body.get("dir").or_else(|| body.get("workDir")).and_then(|v| v.as_str()).map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| state.cfg.data_root.clone());
+    let from = body.get("from").and_then(|v| v.as_str()).unwrap_or("");
+    let to = body.get("to").and_then(|v| v.as_str()).unwrap_or("");
+    match (resolve_safe_in_dir(&dir, from), resolve_safe_in_dir(&dir, to)) {
+        (Ok(a), Ok(b)) => match std::fs::rename(&a, &b) {
+            Ok(_) => Json(json!({ "ok": true })).into_response(),
+            Err(e) => api_err(StatusCode::CONFLICT, e.to_string()).into_response(),
+        },
+        _ => api_err(StatusCode::BAD_REQUEST, "非法路径").into_response(),
+    }
+}
+
+pub async fn files_delete(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let dir = body.get("dir").or_else(|| body.get("workDir")).and_then(|v| v.as_str()).map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| state.cfg.data_root.clone());
+    let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    match resolve_safe_in_dir(&dir, path) {
+        Ok(p) => {
+            let res = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            match res {
+                Ok(_) => Json(json!({ "ok": true })).into_response(),
+                Err(e) => api_err(StatusCode::CONFLICT, e.to_string()).into_response(),
+            }
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}

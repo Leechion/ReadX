@@ -1,0 +1,24 @@
+# Build output
+/target/
+web/node_modules/
+web/apps/web/dist/
+web/packages/shared/dist/
+web/apps/web/public/pdfjs/
+
+# Local agent/workspace state
+/.workbuddy/
+
+# Local sample data: private config, credentials, DB and generated LaTeX build files
+readx-data/app/config.json
+readx-data/app/workbuddy-auth.json
+readx-data/app/researchbot/secrets.key
+readx-data/app/data/
+readx-data/latex-projects/*/build/
+*.bak
+
+# Local Windows runtime pack (copied from original .retain-runtime; not source)
+/resources/python/
+/resources/typst/
+/resources/node_modules/
+**/__pycache__/
+*.py[cod]

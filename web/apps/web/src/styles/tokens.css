@@ -1,0 +1,632 @@
+/* ==========================================================================
+   Design Tokens v3 — DS-Bot Minimalist Geometry × ReadX Classic Green & White
+   ========================================================================== */
+
+@font-face {
+  font-family: 'DS Bot Serif';
+  src: url('/fonts/ds-bot-serif-latin.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'DS Bot Serif';
+  src: url('/fonts/ds-bot-serif-latin-italic.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'DS Bot Serif';
+  src: url('/fonts/ds-bot-serif-sc-medium.woff2') format('woff2');
+  font-weight: 400 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'DS Bot Serif';
+  src: url('/fonts/ds-bot-serif-sc-bold.woff2') format('woff2');
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Instrument Sans';
+  src: url('/fonts/InstrumentSans.ttf') format('truetype');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'ReadX Handwriting';
+  src: url('/fonts/MaShanZheng-Regular.ttf') format('truetype');
+  font-display: swap;
+}
+
+@theme {
+  /* 字体族：本地打包 Inter Variable（英数） + Noto Sans SC Variable（思源黑体中文） */
+  --font-sans: "Inter Variable", "Noto Sans SC Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-reading: "Inter Variable", "Noto Sans SC Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-serif: "DS Bot Serif", "Noto Sans SC Variable", "Songti SC", "SimSun", Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Fira Code", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+
+  /* 颜色语义 token（高净度清透黑白液态玻璃 · 实体高锐度 + 浮层水晶玻璃） */
+  --color-canvas: #F8F8FA;
+  --color-surface: #FFFFFF;
+  --color-surface-raised: #FFFFFF;
+  --color-surface-sunk: #F2F2F5;
+  --color-surface-hover: #F4F4F7;
+  --color-sheet: #FFFFFF;
+  --color-line: rgb(0 0 0 / 0.08);
+  --color-line-strong: rgb(0 0 0 / 0.16);
+  --color-glass-bg: rgb(255 255 255 / 0.90);
+  --color-glass-bg-strong: rgb(255 255 255 / 0.96);
+  --color-glass-rim: rgb(255 255 255 / 0.98);
+  --color-glass-rim-cool: rgb(0 0 0 / 0.06);
+  --color-glass-blur: 14px;
+
+  --color-ink: #09090B;
+  --color-ink-soft: #33333A;
+  --color-ink-faint: #5A5A64;
+  --color-ink-muted: #5A5A64;
+
+  --color-accent: #111113;
+  --color-accent-hover: #27272A;
+  --color-accent-soft: rgb(0 0 0 / 0.065);
+  --color-accent-2: #3F3F46;
+  --color-accent-3: #52525B;
+  --color-on-accent: #FFFFFF;
+  --color-on-dark: #FAFAFA;
+  --pendant-safe-right: 104px;
+  --color-focus: rgb(0 0 0 / 0.28);
+
+  /* 统一输入框视觉 Token（高净度纯白锐利描边） */
+  --rx-input-bg: #FFFFFF;
+  --rx-input-bg-hover: #FFFFFF;
+  --rx-input-bg-focus: #FFFFFF;
+  --rx-input-border: rgb(0 0 0 / 0.12);
+  --rx-input-border-hover: rgb(0 0 0 / 0.24);
+  --rx-input-border-focus: #111113;
+  --rx-input-placeholder: #787882;
+  --rx-input-shadow-inset: inset 0 1px 2px rgb(0 0 0 / 0.025);
+  --rx-input-shadow-focus: 0 0 0 3px rgb(0 0 0 / 0.08), 0 2px 10px rgb(0 0 0 / 0.05);
+  --rx-input-radius: 12px;
+  --rx-textarea-radius: 16px;
+
+  --color-good: #18181B;
+  --color-good-soft: rgb(0 0 0 / 0.06);
+  --color-warn: #78350F;
+  --color-warn-soft: rgb(180 83 9 / 0.10);
+  --color-bad: #B91C1C;
+  --color-bad-soft: rgb(185 28 28 / 0.09);
+  --color-info: #27272A;
+  --color-info-soft: rgb(0 0 0 / 0.06);
+
+  /* 知识图谱实体色（极简建筑灰阶） */
+  --color-entity-1: #111113;
+  --color-entity-2: #3F3F46;
+  --color-entity-3: #71717A;
+  --color-entity-4: #A1A1AA;
+  --color-stage: #09090B;
+
+  /* 批注色板 */
+  --ann-amber: #d97706;
+  --ann-rose: #e11d48;
+  --ann-sky: #52525b;
+  --ann-green: #18181b;
+  --ann-violet: #71717a;
+  --ann-question-amber: #92400e;
+  --ann-question-rose: #9f1239;
+  --ann-question-sky: #27272a;
+  --ann-question-green: #18181b;
+  --ann-question-violet: #52525b;
+
+  /* 书封色板（极简黑白画廊四阶） */
+  --cover-1: linear-gradient(145deg, #FFFFFF 0%, #F1F1F3 100%);
+  --cover-1-ink: #111113;
+  --cover-2: linear-gradient(145deg, #F3F3F5 0%, #E5E5E9 100%);
+  --cover-2-ink: #18181B;
+  --cover-3: linear-gradient(145deg, #E8E8EC 0%, #D9D9E0 100%);
+  --cover-3-ink: #18181B;
+  --cover-4: linear-gradient(145deg, #27272A 0%, #0D0D0F 100%);
+  --cover-4-ink: #FAFAFA;
+
+  --color-sage: #F4F4F5;
+  --color-blue: #E4E4E7;
+  --color-clay: #D4D4D8;
+  --color-forest: #18181B;
+
+  /* 层级阴影（利落短阴影 + 干净高光，杜绝发灰晕影） */
+  --elev-0: none;
+  --elev-1: 0 1px 2px rgb(0 0 0 / 0.04), 0 2px 6px -2px rgb(0 0 0 / 0.04);
+  --elev-2: 0 8px 24px -6px rgb(0 0 0 / 0.09), 0 2px 6px -1px rgb(0 0 0 / 0.04), inset 0 1px 0 rgb(255 255 255 / 0.98);
+  --elev-3: 0 24px 64px -12px rgb(0 0 0 / 0.18), 0 6px 18px -4px rgb(0 0 0 / 0.08), inset 0 1px 0 rgb(255 255 255 / 0.98);
+  --shadow-sm: var(--elev-1);
+  --shadow-md: var(--elev-2);
+  --shadow-lg: var(--elev-3);
+
+  /* 间距 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* 字号阶梯（收敛成 7 档 + 2xs 角标专用） */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: 24px;
+  --text-2xl: 32px;
+
+  /* 旧字号变量别名（确保最低可读性 ≥12px） */
+  --type-xs: 12px;
+  --type-sm: 12px;
+  --type-md: 13px;
+  --type-lg: 16px;
+  --type-xl: 20px;
+  --type-2xl: 24px;
+
+  /* 圆角（对齐 DS-Bot 圆润层次） */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+  --radius-card: 14px;
+  --radius-pill: 999px;
+
+  /* 动效（DS-Bot 弹簧缓动） */
+  --ease-spring: cubic-bezier(.22, 1, .36, 1);
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 320ms;
+
+  /* 布局与阅读偏好 */
+  --rail-width: 58px;
+  --bar-height: 52px;
+  --ctl-height: 32px;
+  --reading-font: var(--font-sans);
+  --reading-font-size: 15px;
+
+  /* 摸鱼小说独立阅读主题（不跟随应用主题） */
+  --reader-paper-bg: #F4ECD8;
+  --reader-paper-ink: #3B3024;
+  --reader-paper-soft: #76674F;
+  --reader-eink-bg: #EDEDE8;
+  --reader-eink-ink: #1E1E1E;
+  --reader-eink-soft: #5A5A5A;
+  --reader-night-bg: #15120F;
+  --reader-night-ink: #B9AF9D;
+  --reader-night-soft: #8A8273;
+
+  /* 全局 z-index 层级阶梯 */
+  --z-topbar: 20;
+  --z-rail: 30;
+  --z-floating: 40;
+  --z-drawer: 50;
+  --z-toolbar: 55;
+  --z-popover: 70;
+  --z-overlay: 100;
+  --z-toast: 120;
+
+  /* 断点 */
+  --breakpoint-sm: 520px;
+  --breakpoint-md: 760px;
+  --breakpoint-lg: 900px;
+  --breakpoint-xl: 1100px;
+}
+
+@layer base {
+  :root[data-theme='dark'] {
+    --color-canvas: #0A0A0C;
+    --color-surface: #141417;
+    --color-surface-raised: #1C1C20;
+    --color-surface-sunk: #101012;
+    --color-surface-hover: rgb(255 255 255 / 0.075);
+    --color-sheet: #121215;
+    --color-line: rgb(255 255 255 / 0.10);
+    --color-line-strong: rgb(255 255 255 / 0.20);
+    --color-glass-bg: rgb(20 20 24 / 0.88);
+    --color-glass-bg-strong: rgb(24 24 28 / 0.95);
+    --color-glass-rim: rgb(255 255 255 / 0.14);
+    --color-glass-rim-cool: rgb(255 255 255 / 0.09);
+
+    --color-ink: #FAFAFA;
+    --color-ink-soft: #C4C4CC;
+    --color-ink-faint: #8E8E98;
+    --color-ink-muted: #8E8E98;
+
+    --color-accent: #FFFFFF;
+    --color-accent-hover: #E4E4E7;
+    --color-accent-soft: rgb(255 255 255 / 0.13);
+    --color-accent-2: #D4D4D8;
+    --color-accent-3: #A1A1AA;
+    --color-on-accent: #09090B;
+
+    --color-good: #F4F4F5;
+    --color-warn: #FBBF24;
+    --color-bad: #FB7185;
+    --color-info: #D4D4D8;
+
+    --color-entity-1: #FFFFFF;
+    --color-entity-2: #D4D4D8;
+    --color-entity-3: #A1A1AA;
+    --color-entity-4: #71717A;
+
+    --cover-1: linear-gradient(145deg, #27272A 0%, #18181B 100%);
+    --cover-1-ink: #FAFAFA;
+    --cover-2: linear-gradient(145deg, #323238 0%, #1E1E22 100%);
+    --cover-2-ink: #F4F4F5;
+    --cover-3: linear-gradient(145deg, #3F3F46 0%, #27272A 100%);
+    --cover-3-ink: #FAFAFA;
+    --cover-4: linear-gradient(145deg, #F4F4F5 0%, #D4D4D8 100%);
+    --cover-4-ink: #09090B;
+
+    --ann-question-amber: #fcd34d;
+    --ann-question-rose: #fda4af;
+    --ann-question-sky: #e4e4e7;
+    --ann-question-green: #f4f4f5;
+    --ann-question-violet: #d4d4d8;
+
+    --elev-1: 0 2px 12px -2px rgb(0 0 0 / 0.42), inset 0 1px 0 rgb(255 255 255 / 0.12), 0 0 0 1px var(--color-line);
+    --elev-2: 0 14px 36px -8px rgb(0 0 0 / 0.58), inset 0 1px 0 rgb(255 255 255 / 0.16), 0 0 0 1px var(--color-line-strong);
+    --elev-3: 0 32px 72px -14px rgb(0 0 0 / 0.74), inset 0 1px 0 rgb(255 255 255 / 0.20), 0 0 0 1px var(--color-line-strong);
+
+    --rx-input-bg: rgb(255 255 255 / 0.06);
+    --rx-input-bg-hover: rgb(255 255 255 / 0.10);
+    --rx-input-bg-focus: rgb(24 24 27 / 0.92);
+    --rx-input-border: rgb(255 255 255 / 0.14);
+    --rx-input-border-hover: rgb(255 255 255 / 0.28);
+    --rx-input-border-focus: #FFFFFF;
+    --rx-input-placeholder: #71717A;
+    --rx-input-shadow-inset: inset 0 1px 2px rgba(0, 0, 0, 0.36);
+    --rx-input-shadow-focus: 0 0 0 3px rgb(255 255 255 / 0.16), 0 4px 16px rgb(0 0 0 / 0.36);
+  }
+
+  :root[data-theme='paper'] {
+    --color-glass-bg: color-mix(in oklab, #FAF5E8 86%, transparent);
+    --color-glass-rim: rgb(255 255 255 / .72);
+    --color-canvas: #F3ECDD;
+    --color-surface: #FBF7EE;
+    --color-surface-raised: #FFFCF5;
+    --color-surface-sunk: #ECE3D0;
+    --color-surface-hover: #F2EBDC;
+    --color-sheet: #FFFCF5;
+    --color-line: #E0D4BC;
+    --color-line-strong: #CBBB9C;
+
+    --color-ink: #2B2219;
+    --color-ink-soft: #5F523F;
+    --color-ink-faint: #6E5F48;
+    --color-ink-muted: #6E5F48;
+
+    --color-accent: #4A6A4F;
+    --color-accent-hover: #3D5A42;
+    --color-accent-soft: #E3E7D2;
+    --color-on-accent: #FFFFFF;
+
+    --color-good: #4E7A45;
+    --color-warn: #946421;
+    --color-bad: #A8412F;
+    --color-info: #3C6283;
+
+    --rx-input-bg: #f6f2e7;
+    --rx-input-bg-hover: #efe9db;
+    --rx-input-bg-focus: #fffdf8;
+    --rx-input-border: #e2d8c5;
+    --rx-input-border-hover: #b8cfb9;
+    --rx-input-border-focus: #18181B;
+    --rx-input-placeholder: #8d806b;
+
+    --color-entity-1: #4A6A4F;
+    --color-entity-2: #3C6283;
+    --color-entity-3: #946421;
+    --color-entity-4: #6E5594;
+
+    --cover-1: #E3E7D2;
+    --cover-1-ink: #2B2219;
+    --cover-2: #DCE4E2;
+    --cover-2-ink: #253639;
+    --cover-3: #ECDCC8;
+    --cover-3-ink: #4A3828;
+    --cover-4: #3F5743;
+    --cover-4-ink: #FBF7EE;
+
+    --elev-1: 0 1px 2px rgb(60 40 20 / .06);
+    --elev-2: 0 4px 16px -4px rgb(60 40 20 / .14), 0 0 0 1px var(--color-line);
+    --elev-3: 0 24px 48px -16px rgb(60 40 20 / .3), 0 0 0 1px var(--color-line);
+  }
+
+  :root[data-density='compact'] {
+    --ctl-height: 28px;
+  }
+
+  :root[data-reading='serif'] {
+    --reading-font: var(--font-serif);
+  }
+
+  /* ========================================================================
+     角色皮肤 — 与 data-theme 正交叠加，只覆盖色板与圆角，不改结构。
+     奶娃（像素风）：像素黄身体 + 硬边像素边框与投影；猪猪侠（2008 初代）：中国红战袍 + 金黄饰件 + 粉肤色。
+     ======================================================================== */
+
+  :root[data-skin='naiwa'] {
+    --color-canvas: #FFFAEA;
+    --color-surface: #FFFDF4;
+    --color-surface-raised: #FFFFFF;
+    --color-surface-sunk: #FAEEBE;
+    --color-surface-hover: #FCF3CE;
+    --color-sheet: #FFFDF4;
+    --color-line: #E4C97A;
+    --color-line-strong: #B68A28;
+
+    --color-ink: #2A1F0D;
+    --color-ink-soft: #544324;
+    --color-ink-faint: #756039;
+    --color-ink-muted: #756039;
+
+    --color-accent: #B36900;
+    --color-accent-hover: #8F5200;
+    --color-accent-soft: #FFE48F;
+    --color-on-accent: #FFFFFF;
+
+    --color-good: #529436;
+    --color-warn: #B86F00;
+    --color-bad: #C44536;
+    --color-info: #3D7D6E;
+
+    --color-entity-1: #B36900;
+    --color-entity-2: #529436;
+    --color-entity-3: #C44536;
+    --color-entity-4: #756039;
+    --color-stage: #1A140A;
+
+    --cover-1: #FFE48F;
+    --cover-1-ink: #3E2900;
+    --cover-2: #DCEFC8;
+    --cover-2-ink: #254214;
+    --cover-3: #FFE0C2;
+    --cover-3-ink: #633217;
+    --cover-4: #B87B0E;
+    --cover-4-ink: #FFF8E3;
+
+    --elev-1: 2px 2px 0 var(--color-line);
+    --elev-2: 3px 3px 0 var(--color-line-strong), 0 0 0 1px var(--color-line-strong);
+    --elev-3: 5px 5px 0 var(--color-line-strong), 0 0 0 2px var(--color-line-strong);
+
+    --radius-xs: 0px;
+    --radius-sm: 2px;
+    --radius-md: 2px;
+    --radius-lg: 4px;
+    --radius-xl: 4px;
+    --radius-card: 4px;
+    --radius-pill: 4px;
+  }
+
+  :root[data-skin='naiwa'][data-theme='dark'] {
+    --color-canvas: #161209;
+    --color-surface: #201A0D;
+    --color-surface-raised: #292211;
+    --color-surface-sunk: #100D06;
+    --color-surface-hover: #2E2613;
+    --color-sheet: #201A0D;
+    --color-line: #473A1B;
+    --color-line-strong: #786029;
+
+    --color-ink: #FFF2CF;
+    --color-ink-soft: #DEC88E;
+    --color-ink-faint: #AC955F;
+    --color-ink-muted: #AC955F;
+
+    --color-accent: #FFD228;
+    --color-accent-hover: #FFE15E;
+    --color-accent-soft: #3F310E;
+    --color-on-accent: #241900;
+
+    --color-good: #86CC5C;
+    --color-warn: #F0B43C;
+    --color-bad: #F07E68;
+    --color-info: #78C8B4;
+
+    --color-entity-1: #FFD228;
+    --color-entity-2: #86CC5C;
+    --color-entity-3: #F07E68;
+    --color-entity-4: #C4AE76;
+
+    --cover-1: #3F310E;
+    --cover-1-ink: #FFE9A4;
+    --cover-2: #243816;
+    --cover-2-ink: #D8EFC4;
+    --cover-3: #3E2214;
+    --cover-3-ink: #FAD8C0;
+    --cover-4: #8F630E;
+    --cover-4-ink: #FFF8E3;
+
+    --elev-1: 2px 2px 0 #090703, 0 0 0 1px var(--color-line);
+    --elev-2: 3px 3px 0 #080603, 0 0 0 1px var(--color-line-strong);
+    --elev-3: 5px 5px 0 #060402, 0 0 0 2px var(--color-line-strong);
+  }
+
+  :root[data-skin='naiwa'][data-theme='paper'] {
+    --color-canvas: #F8EED2;
+    --color-surface: #FDF6E2;
+    --color-surface-raised: #FFFBEF;
+    --color-surface-sunk: #EFE1BA;
+    --color-surface-hover: #F7EBCA;
+    --color-sheet: #FFFBEF;
+    --color-line: #DEC176;
+    --color-line-strong: #AD842B;
+
+    --color-ink: #2A1F0D;
+    --color-ink-soft: #544324;
+    --color-ink-faint: #756039;
+    --color-ink-muted: #756039;
+
+    --color-accent: #A66100;
+    --color-accent-hover: #874E00;
+    --color-accent-soft: #FFE082;
+    --color-on-accent: #FFFFFF;
+
+    --cover-1: #FFE082;
+    --cover-1-ink: #3E2900;
+    --cover-2: #DAEBC2;
+    --cover-2-ink: #254214;
+    --cover-3: #F6D8BA;
+    --cover-3-ink: #633217;
+    --cover-4: #A8710E;
+    --cover-4-ink: #FFF8E3;
+  }
+
+  :root[data-skin='ggbond'] {
+    --color-canvas: #FCF3EE;
+    --color-surface: #FFF8F4;
+    --color-surface-raised: #FFFFFF;
+    --color-surface-sunk: #F7E7DF;
+    --color-surface-hover: #FBEDE6;
+    --color-sheet: #FFF8F4;
+    --color-line: #EDD6CB;
+    --color-line-strong: #DDBBA9;
+
+    --color-ink: #2E1614;
+    --color-ink-soft: #5C3A34;
+    --color-ink-faint: #7A554D;
+    --color-ink-muted: #7A554D;
+
+    --color-accent: #C8102E;
+    --color-accent-hover: #A60D26;
+    --color-accent-soft: #FBE1DC;
+    --color-on-accent: #FFFFFF;
+
+    --color-good: #2F7A5B;
+    --color-warn: #A87400;
+    --color-bad: #8E1D2B;
+    --color-info: #2F6690;
+
+    --color-entity-1: #C8102E;
+    --color-entity-2: #A87400;
+    --color-entity-3: #2F6690;
+    --color-entity-4: #8A4B3C;
+    --color-stage: #1F100E;
+
+    --cover-1: #FBE1DC;
+    --cover-1-ink: #6B0F1D;
+    --cover-2: #FFEFC2;
+    --cover-2-ink: #5C3D00;
+    --cover-3: #FAD9C6;
+    --cover-3-ink: #5C2E1E;
+    --cover-4: #B5121B;
+    --cover-4-ink: #FFF3E6;
+
+    --elev-1: 0 1px 2px rgb(70 15 15 / .08);
+    --elev-2: 0 4px 16px -4px rgb(70 15 15 / .16), 0 0 0 1px var(--color-line);
+    --elev-3: 0 24px 48px -16px rgb(70 15 15 / .3), 0 0 0 1px var(--color-line);
+
+    --radius-md: 9px;
+    --radius-lg: 14px;
+    --radius-xl: 18px;
+    --radius-card: 14px;
+  }
+
+  :root[data-skin='ggbond'][data-theme='dark'] {
+    --color-canvas: #170D0B;
+    --color-surface: #20120F;
+    --color-surface-raised: #291713;
+    --color-surface-sunk: #0F0807;
+    --color-surface-hover: #291713;
+    --color-sheet: #20120F;
+    --color-line: #3A211C;
+    --color-line-strong: #56302A;
+
+    --color-ink: #F8E8E2;
+    --color-ink-soft: #DDBFB6;
+    --color-ink-faint: #A98A82;
+    --color-ink-muted: #A98A82;
+
+    --color-accent: #FF5A4A;
+    --color-accent-hover: #FF7A6C;
+    --color-accent-soft: #3D1612;
+    --color-on-accent: #2B0906;
+
+    --color-good: #6EC0A0;
+    --color-warn: #E8B04A;
+    --color-bad: #F2786B;
+    --color-info: #7FB3DA;
+
+    --color-entity-1: #FF5A4A;
+    --color-entity-2: #E8B04A;
+    --color-entity-3: #7FB3DA;
+    --color-entity-4: #C99A8C;
+
+    --cover-1: #3D1612;
+    --cover-1-ink: #FAD9D2;
+    --cover-2: #3A2C0E;
+    --cover-2-ink: #FBE9B8;
+    --cover-3: #3A2119;
+    --cover-3-ink: #F8DCCB;
+    --cover-4: #8E0F18;
+    --cover-4-ink: #FFF3E6;
+
+    --elev-1: 0 0 0 1px var(--color-line);
+    --elev-2: 0 6px 20px -6px rgb(0 0 0 / .55), 0 0 0 1px var(--color-line-strong);
+    --elev-3: 0 28px 56px -16px rgb(0 0 0 / .65), 0 0 0 1px var(--color-line-strong);
+  }
+
+  :root[data-skin='ggbond'][data-theme='paper'] {
+    --color-canvas: #F7EAE0;
+    --color-surface: #FCF4EC;
+    --color-surface-raised: #FFF9F3;
+    --color-surface-sunk: #EFDED1;
+    --color-surface-hover: #F6E9DE;
+    --color-sheet: #FFF9F3;
+    --color-line: #E6D0C2;
+    --color-line-strong: #D4B8A6;
+
+    --color-ink: #2E1614;
+    --color-ink-soft: #5C3A34;
+    --color-ink-faint: #7A554D;
+    --color-ink-muted: #7A554D;
+
+    --color-accent: #B80F2A;
+    --color-accent-hover: #9A0C23;
+    --color-accent-soft: #F6DCD4;
+    --color-on-accent: #FFFFFF;
+
+    --cover-1: #F6DCD4;
+    --cover-1-ink: #6B0F1D;
+    --cover-2: #F7E7BC;
+    --cover-2-ink: #5C3D00;
+    --cover-3: #F3D3BE;
+    --cover-3-ink: #5C2E1E;
+    --cover-4: #A81019;
+    --cover-4-ink: #FFF3E6;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-base: 0ms;
+    --dur-slow: 0ms;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

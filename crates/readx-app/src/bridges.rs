@@ -1,0 +1,221 @@
+//! 注入到主窗口 / Alt 快捷轮盘 / 桌面宠物 WebView2 的完整前端桥接脚本
+//! 1:1 对齐 apps/desktop/src/preload.ts 暴露的全部 8 组全局桥接对象
+
+pub fn build_window_init_script(token: &str, role: &str) -> String {
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+    let role_json = serde_json::to_string(role).unwrap_or_else(|_| "\"main\"".into());
+    let is_main = role == "main";
+
+    format!(
+        r#"(function() {{
+  if (window.__CBCT_V2__) return;
+  var _token = {token_json};
+  var _role = {role_json};
+
+  Object.defineProperty(window, '__CBCT_V2__', {{
+    value: Object.freeze({{
+      apiBase: '',
+      token: _token,
+      getApiBase: function() {{ return ''; }},
+      getToken: function() {{ return _token; }}
+    }}),
+    configurable: false,
+    writable: false
+  }});
+
+  var _ipcPending = Object.create(null);
+  var _ipcSeq = 1;
+  var _listeners = Object.create(null);
+
+  window.__READX_RUST_IPC_RESOLVE__ = function(id, value) {{
+    var entry = _ipcPending[id];
+    if (!entry) return;
+    delete _ipcPending[id];
+    entry.resolve(value);
+  }};
+
+  window.__READX_RUST_EMIT__ = function(channel, payload) {{
+    var arr = _listeners[channel];
+    if (!arr || !arr.length) return;
+    for (var i = 0; i < arr.length; i++) {{
+      try {{ arr[i](payload); }} catch (_e) {{}}
+    }}
+  }};
+
+  function onChannel(channel, cb) {{
+    if (!_listeners[channel]) _listeners[channel] = [];
+    _listeners[channel].push(cb);
+    return function() {{
+      var arr = _listeners[channel];
+      if (!arr) return;
+      var idx = arr.indexOf(cb);
+      if (idx >= 0) arr.splice(idx, 1);
+    }};
+  }}
+
+  function postHost(type, payload, id) {{
+    try {{
+      window.ipc.postMessage(JSON.stringify({{ id: id || '', role: _role, type: type, payload: payload === undefined ? null : payload }}));
+    }} catch (err) {{
+      try {{ window.chrome && window.chrome.webview && window.chrome.webview.postMessage(JSON.stringify({{ id: id || '', role: _role, type: type, payload: payload === undefined ? null : payload }})); }} catch (_e2) {{}}
+    }}
+  }}
+
+  if ({is_main}) {{
+    window.addEventListener('error', function(ev) {{
+      postHost('diag:log', {{ kind: 'error', msg: String(ev.message || ev.error || ''), file: String(ev.filename || ''), line: ev.lineno || 0 }});
+    }});
+    window.addEventListener('unhandledrejection', function(ev) {{
+      postHost('diag:log', {{ kind: 'rejection', msg: String(ev.reason && ev.reason.stack ? ev.reason.stack : ev.reason) }});
+    }});
+    var _origErr = console.error;
+    console.error = function() {{
+      try {{
+        var parts = [];
+        for (var i = 0; i < arguments.length; i++) parts.push(String(arguments[i]));
+        postHost('diag:log', {{ kind: 'console.error', msg: parts.join(' ').slice(0, 800) }});
+      }} catch (_e) {{}}
+      return _origErr.apply(console, arguments);
+    }};
+    setTimeout(function() {{
+      var root = document.getElementById('root');
+      postHost('diag:log', {{
+        kind: 'dom_probe',
+        url: String(location.href),
+        hasIpc: Boolean(window.ipc && window.ipc.postMessage),
+        hasCbct: Boolean(window.__CBCT_V2__ && window.__CBCT_V2__.token),
+        rootHtmlLen: root ? root.innerHTML.length : -1,
+        rootText: root ? (root.textContent || '').slice(0, 200) : '',
+        pendingIpc: Object.keys(_ipcPending)
+      }});
+    }}, 2500);
+  }}
+
+  function invokeHost(type, payload) {{
+    return new Promise(function(resolve) {{
+      var id = String(_ipcSeq++);
+      _ipcPending[id] = {{ resolve: resolve }};
+      try {{
+        window.ipc.postMessage(JSON.stringify({{ id: id, role: _role, type: type, payload: payload === undefined ? null : payload }}));
+      }} catch (_e) {{
+        delete _ipcPending[id];
+        resolve(null);
+      }}
+    }});
+  }}
+
+  // 1. Alt 快捷轮盘桥（主窗口 & 轮盘窗口通用）
+  window.__READX_LAUNCHER__ = {{
+    ready: function() {{ postHost('launcher:ready', null); }},
+    publish: function(catalog) {{ postHost('launcher:catalog', catalog); }},
+    activate: function(target) {{ postHost('launcher:activate', target); }},
+    dismiss: function() {{ postHost('launcher:dismiss', null); }},
+    getEnabled: function() {{ return invokeHost('launcher:get-enabled', null); }},
+    setEnabled: function(enabled) {{ return invokeHost('launcher:set-enabled', Boolean(enabled)); }},
+    onEvent: function(cb) {{ return onChannel('launcher:event', cb); }},
+    onRequestCatalog: function(cb) {{ return onChannel('launcher:request-catalog', cb); }},
+    onNavigate: function(cb) {{ return onChannel('launcher:navigate', cb); }}
+  }};
+
+  // 2. 桌面宠物桥（主窗口 & 宠物窗口通用）
+  window.__READX_PET__ = {{
+    ready: function() {{ postHost('pet:ready', null); }},
+    getSettings: function() {{ return invokeHost('pet:get-settings', null); }},
+    updateSettings: function(patch) {{ return invokeHost('pet:update-settings', patch || {{}}); }},
+    moveTo: function(x, y) {{ return invokeHost('pet:move-to', {{ x: x, y: y }}); }},
+    beginDrag: function() {{ return invokeHost('pet:begin-drag', null); }},
+    stepDrag: function() {{ return invokeHost('pet:step-drag', null); }},
+    endDrag: function() {{ return invokeHost('pet:end-drag', null); }},
+    setInteractive: function(interactive) {{ postHost('pet:set-interactive', Boolean(interactive)); }},
+    showContextMenu: function() {{ postHost('pet:show-context-menu', null); }},
+    readClipboard: function() {{ return invokeHost('pet:read-clipboard', null); }},
+    navigateMain: function(target) {{ postHost('pet:navigate-main', target); }},
+    notifyLibraryUpdated: function() {{ postHost('pet:library-updated', null); }},
+    publishAppState: function(state) {{ postHost('pet:publish-app-state', state); }},
+    onHostEvent: function(cb) {{ return onChannel('pet:host-event', cb); }},
+    onNavigateMain: function(cb) {{ return onChannel('pet:navigate-main', cb); }},
+    onLibraryUpdated: function(cb) {{ return onChannel('pet:library-updated', cb); }},
+    onSettingsChanged: function(cb) {{ return onChannel('pet:settings-changed', cb); }}
+  }};
+
+  if ({is_main}) {{
+    // 3. 同步文件夹选择与坚果云密码桥
+    window.__READX_SYNC__ = {{
+      chooseFolder: function() {{ return invokeHost('sync:choose-folder', null); }},
+      getNutstorePassword: function() {{
+        return invokeHost('sync:get-nutstore-password', null).then(function(val) {{
+          if (val) return String(val);
+          try {{
+            var legacy = localStorage.getItem('readx.nutstore.password') || '';
+            if (legacy) {{
+              localStorage.removeItem('readx.nutstore.password');
+              invokeHost('sync:set-nutstore-password', legacy);
+              return legacy;
+            }}
+          }} catch (_e) {{}}
+          return '';
+        }});
+      }},
+      setNutstorePassword: function(password) {{
+        try {{ localStorage.removeItem('readx.nutstore.password'); }} catch (_e) {{}}
+        return invokeHost('sync:set-nutstore-password', password ? String(password) : '').then(function() {{}});
+      }}
+    }};
+
+    // 4. 完整 ZIP 备份与恢复桥
+    window.__READX_BACKUP__ = {{
+      prepare: function(action) {{ return invokeHost('backup:prepare', {{ action: action }}); }},
+      cancel: function() {{ return invokeHost('backup:cancel', null); }},
+      run: function(action, browserState) {{ return invokeHost('backup:run', {{ action: action, browserState: browserState || '' }}); }},
+      pendingBrowserState: function() {{ return invokeHost('backup:browser-state', null); }},
+      acknowledgeBrowserState: function() {{ return invokeHost('backup:acknowledge', null); }},
+      pendingOriginMigration: function() {{ return Promise.resolve(null); }},
+      acknowledgeOriginMigration: function() {{ return Promise.resolve(); }}
+    }};
+
+    // 5. 浏览器采集协议注册桥
+    window.__READX_CAPTURE__ = {{
+      enable: function() {{ return invokeHost('capture:enable', null); }}
+    }};
+
+    // 6. LeePDF 翻译排版引擎真实状态桥（实时查询 /v1/lee/runtime）
+    function fetchTranslatePackStatus() {{
+      return fetch('/v1/lee/runtime', {{
+        headers: {{ Authorization: 'Bearer ' + _token }}
+      }})
+        .then(function(r) {{ return r.ok ? r.json() : null; }})
+        .then(function(rt) {{
+          var ready = Boolean(rt && (rt.ready || (rt.render && rt.render.ready)));
+          return {{
+            installed: ready,
+            version: '2.1.3-rust',
+            root: (rt && rt.resourcesRoot) || '',
+            bundledWithApp: true,
+            error: ready ? '' : ((rt && (rt.pythonError || (rt.render && rt.render.error))) || '未检测到 LeePDF 引擎')
+          }};
+        }})
+        .catch(function() {{
+          return {{ installed: false, version: '2.1.3-rust', root: '', bundledWithApp: true, error: '无法连接本地引擎状态接口' }};
+        }});
+    }}
+    window.__READX_TRANSLATE_PACK__ = {{
+      getStatus: function() {{ return fetchTranslatePackStatus(); }},
+      install: function() {{ return fetchTranslatePackStatus(); }},
+      installFromFile: function() {{ return fetchTranslatePackStatus(); }},
+      onStatus: function(cb) {{ return onChannel('tp:status', cb); }},
+      onProgress: function(cb) {{ return onChannel('tp:progress', cb); }}
+    }};
+
+    // 7. 桌面更新状态桥
+    var _updStatus = {{ state: 'current', currentVersion: '2.1.3-rust', version: '2.1.3-rust', message: '当前为纯 Rust 原生版本' }};
+    window.__READX_DESKTOP_UPDATES__ = {{
+      getStatus: function() {{ return Promise.resolve(_updStatus); }},
+      check: function() {{ return Promise.resolve(_updStatus); }},
+      download: function() {{ return Promise.resolve(_updStatus); }},
+      install: function() {{ return Promise.resolve(_updStatus); }},
+      onStatus: function(cb) {{ return onChannel('upd:status', cb); }}
+    }};
+  }}
+}})();"#
+    )
+}

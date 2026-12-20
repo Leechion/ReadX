@@ -1,0 +1,218 @@
+/* ==========================================================================
+   Base Styles, Utilities, Scrollbars, Focus Rings, Annotations
+   ========================================================================== */
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    font-size: var(--text-base);
+    line-height: 1.5;
+    font-synthesis: none;
+    text-autospace: normal;
+    text-wrap: pretty;
+    -webkit-font-smoothing: subpixel-antialiased;
+    text-rendering: auto;
+    transition: background var(--dur-base) var(--ease-out), color var(--dur-base) var(--ease-out);
+  }
+
+  :root[data-theme='dark'] body {
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+  }
+
+  /* 细滚动条（DS-Bot 5px 极简滚动条） */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line-strong) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: color-mix(in oklab, var(--color-ink) 14%, transparent);
+    border: 1px solid transparent;
+    background-clip: content-box;
+    border-radius: var(--radius-pill);
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--color-ink) 28%, transparent);
+    border: 1px solid transparent;
+    background-clip: content-box;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  /* 全站文本输入框与多行文本框统一对齐 Knoll 柔雾圆角风格，彻底去除刺眼的双层绿色外框与拖拽斜线 */
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']),
+  textarea {
+    box-sizing: border-box;
+    outline: none;
+    transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  }
+
+  textarea {
+    resize: none;
+  }
+
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset'])::placeholder,
+  textarea::placeholder {
+    color: var(--rx-input-placeholder, #94a3b8);
+  }
+
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):focus,
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):focus-visible,
+  textarea:focus,
+  textarea:focus-visible {
+    outline: none;
+  }
+}
+
+.num,
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@utility card-surface {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  box-shadow: var(--elev-1);
+}
+
+@utility stage-note {
+  font-size: var(--text-xs);
+  color: var(--color-ink-faint);
+  letter-spacing: 0.01em;
+}
+
+/* 正文阅读区：两端对齐 + 首行缩进 + max-width 38em */
+.text-pane {
+  font-family: var(--reading-font);
+  font-size: var(--reading-font-size, 15px);
+  line-height: 1.8;
+  color: var(--color-ink);
+  text-align: justify;
+  hyphens: auto;
+}
+
+.text-pane p {
+  margin: 0 0 0.85em;
+  text-indent: 2em;
+  max-width: 38em;
+}
+
+.text-pane p:first-of-type {
+  text-indent: 0;
+}
+
+/* 出处跳原文：目标页短暂高亮 */
+.cite-flash {
+  animation: cite-flash 1.2s ease-out 1;
+}
+
+@keyframes cite-flash {
+  0% {
+    background: color-mix(in oklab, var(--color-accent) 22%, transparent);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+/* 批注标记（动态类名：ann-<类型>-<颜色>，只改 token 兼容，保留类名） */
+.ann-highlight-amber { fill: var(--ann-amber); fill-opacity: .32; }
+.ann-highlight-rose { fill: var(--ann-rose); fill-opacity: .3; }
+.ann-highlight-sky { fill: var(--ann-sky); fill-opacity: .28; }
+.ann-highlight-green { fill: var(--ann-green); fill-opacity: .3; }
+.ann-highlight-violet { fill: var(--ann-violet); fill-opacity: .28; }
+
+.ann-underline-amber { border-bottom: 2px solid var(--ann-amber); }
+.ann-underline-rose { border-bottom: 2px solid var(--ann-rose); }
+.ann-underline-sky { border-bottom: 2px solid var(--ann-sky); }
+.ann-underline-green { border-bottom: 2px solid var(--ann-green); }
+.ann-underline-violet { border-bottom: 2px solid var(--ann-violet); }
+
+.ann-question-amber,
+.ann-question-rose,
+.ann-question-sky,
+.ann-question-green,
+.ann-question-violet {
+  border-bottom: 1.5px dashed currentColor;
+}
+
+.ann-question-amber { color: var(--ann-question-amber); background: color-mix(in oklab, var(--ann-amber) 16%, transparent); }
+.ann-question-rose { color: var(--ann-question-rose); background: color-mix(in oklab, var(--ann-rose) 16%, transparent); }
+.ann-question-sky { color: var(--ann-question-sky); background: color-mix(in oklab, var(--ann-sky) 16%, transparent); }
+.ann-question-green { color: var(--ann-question-green); background: color-mix(in oklab, var(--ann-green) 16%, transparent); }
+.ann-question-violet { color: var(--ann-question-violet); background: color-mix(in oklab, var(--ann-violet) 16%, transparent); }
+
+.ann-focused { outline: none; border-radius: 0; }
+
+.ann-color-dot {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: var(--radius-pill);
+}
+
+.ann-color-choice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.ann-color-choice:hover:not(:disabled) {
+  opacity: 1;
+}
+
+.ann-color-choice:disabled {
+  cursor: default;
+}
+
+.ann-color-current {
+  border-color: var(--color-line-strong);
+  opacity: 1;
+}
+
+
+/* 模型品牌图标（DeepSeek / MiniMax / Qwen / GLM / Hunyuan 等） */
+.model-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.model-brand-icon.model-brand-fallback {
+  border-radius: 6px;
+  background: var(--color-surface-sunk);
+  color: var(--color-ink-soft);
+  font-weight: 700;
+  line-height: 1;
+}

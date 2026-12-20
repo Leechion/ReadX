@@ -1,0 +1,39 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="ReadX / App Icon" clip-path="url(#clip0_mono_glass)">
+<rect width="512" height="512" rx="112" fill="url(#rx_mono_bg)"/>
+<rect x="6" y="6" width="500" height="500" rx="106" stroke="url(#rx_mono_rim)" stroke-width="10"/>
+<path d="M56 120C144 46 338 38 456 92V214C330 162 168 180 56 232V120Z" fill="url(#rx_mono_sheen)" opacity="0.28"/>
+<g id="Symbol · Open book and AI sparkle">
+<path d="M110 198C155 170 212 170 254 200V354C212 325 160 322 110 344V198Z" fill="#FFFFFF"/>
+<path d="M402 198C357 170 300 170 258 200V354C300 325 352 322 402 344V198Z" fill="#E4E4E7"/>
+<path opacity="0.72" d="M143 232C173 221 204 224 226 239" stroke="#52525B" stroke-width="9" stroke-linecap="round"/>
+<path opacity="0.52" d="M143 267C173 256 204 259 226 274" stroke="#52525B" stroke-width="9" stroke-linecap="round"/>
+<path opacity="0.34" d="M143 302C173 291 204 294 226 309" stroke="#52525B" stroke-width="9" stroke-linecap="round"/>
+<path opacity="0.72" d="M369 232C339 221 308 224 286 239" stroke="#52525B" stroke-width="9" stroke-linecap="round"/>
+<path opacity="0.52" d="M369 267C339 256 308 259 286 274" stroke="#52525B" stroke-width="9" stroke-linecap="round"/>
+<path opacity="0.34" d="M369 302C339 291 308 294 286 309" stroke="#52525B" stroke-width="9" stroke-linecap="round"/>
+<path d="M256 198V357" stroke="#18181B" stroke-width="8" stroke-linecap="round"/>
+<path d="M256 93C264 111 271 118 290 126C271 134 264 141 256 160C248 141 241 134 222 126C241 118 248 111 256 93Z" fill="#FFFFFF"/>
+<path opacity="0.88" d="M305 158C308.866 158 312 154.866 312 151C312 147.134 308.866 144 305 144C301.134 144 298 147.134 298 151C298 154.866 301.134 158 305 158Z" fill="#D4D4D8"/>
+</g>
+</g>
+<defs>
+<linearGradient id="rx_mono_bg" x1="36" y1="24" x2="476" y2="492" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#27272A"/>
+<stop offset="52%" stop-color="#141416"/>
+<stop offset="100%" stop-color="#09090B"/>
+</linearGradient>
+<linearGradient id="rx_mono_rim" x1="40" y1="20" x2="460" y2="480" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58"/>
+<stop offset="50%" stop-color="#A1A1AA" stop-opacity="0.20"/>
+<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+</linearGradient>
+<linearGradient id="rx_mono_sheen" x1="256" y1="40" x2="256" y2="240" gradientUnits="userSpaceOnUse">
+<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+</linearGradient>
+<clipPath id="clip0_mono_glass">
+<rect width="512" height="512" fill="white"/>
+</clipPath>
+</defs>
+</svg>

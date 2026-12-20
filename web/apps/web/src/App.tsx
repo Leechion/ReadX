@@ -1,0 +1,1020 @@
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
+const loadReaderScreen = () => import('./components/ReaderScreen').then((module) => ({ default: module.ReaderScreen }));
+let readerPreloadPromise: Promise<unknown> | null = null;
+const preloadReaderScreen = () => {
+  readerPreloadPromise ??= loadReaderScreen().catch(() => {
+    readerPreloadPromise = null;
+  });
+  return readerPreloadPromise;
+};
+const ReaderScreen = lazy(loadReaderScreen);
+const ReproductionSection = lazy(() => import('./components/ReproductionSection').then((module) => ({ default: module.ReproductionSection })));
+import { LibraryScreen } from './components/LibraryScreen';
+import type { DocumentSummary, LauncherOpenRequest, LauncherTarget, LauncherWorkspace, PetSettings } from '@cbct/shared';
+const KnowledgeGraphSection = lazy(() => import('./components/KnowledgeGraphSection').then((module) => ({ default: module.KnowledgeGraphSection })));
+const ReadingCalendarSection = lazy(() => import('./components/ReadingCalendarSection').then((module) => ({ default: module.ReadingCalendarSection })));
+import { useAnnotations } from './hooks/useAnnotations';
+import { useDocument } from './hooks/useDocument';
+import { useLibraryMeta } from './hooks/useLibraryMeta';
+import { useTheme } from './hooks/useTheme';
+import { useWorkspace } from './hooks/useWorkspace';
+import { ActivityRail, RAIL_ITEMS, type ScreenId } from './components/ActivityRail';
+import { CommandPalette } from './components/CommandPalette';
+import { OnboardingGuide } from './components/OnboardingGuide';
+import { Icon } from './components/ui/Icon';
+import {
+  GlassStyles,
+  LiquidAmbientBackdrop,
+  RxBorderBeam,
+  WorkspaceBurnOverlay,
+  setGlassTempo,
+  sweepPage,
+  warmSweep,
+  type WorkspaceBurnDirection,
+} from './components/leibox';
+import type { SettingsTab } from './components/AISettingsDialog';
+const ImportDialog = lazy(() => import('./components/ImportDialog').then((module) => ({ default: module.ImportDialog })));
+const TranslatePackGate = lazy(() => import('./components/TranslatePackGate').then((module) => ({ default: module.TranslatePackGate })));
+const RetranslateDialog = lazy(() => import('./components/RetranslateDialog').then((module) => ({ default: module.RetranslateDialog })));
+const DocumentJobDialog = lazy(() => import('./components/DocumentJobDialog').then((module) => ({ default: module.DocumentJobDialog })));
+const AISettingsDialog = lazy(() => import('./components/AISettingsDialog').then((module) => ({ default: module.AISettingsDialog })));
+const PresentationWorkspace = lazy(() => import('./components/PresentationWorkspace').then((module) => ({ default: module.PresentationWorkspace })));
+const CompareWorkspace = lazy(() => import('./components/CompareWorkspace').then((module) => ({ default: module.CompareWorkspace })));
+const LatexStudio = lazy(() => import('./components/latex/LatexStudio').then((module) => ({ default: module.LatexStudio })));
+const loadSlackWorkspace = () => import('./components/slack/SlackWorkspace');
+const SlackWorkspace = lazy(() => loadSlackWorkspace().then((module) => ({ default: module.SlackWorkspace })));
+import { ModePendant, type WorkspaceMode } from './components/slack/ModePendant';
+import './styles/screens/pendant.css';
+import { readString, STORAGE_KEYS, writeString } from './lib/storage';
+import { ResearchWorkbench } from './components/ResearchWorkbench';
+import { FocusPendant } from './components/research/FocusPendant';
+import { useResearchWorkbench } from './hooks/useResearchWorkbench';
+import { finishFocusSession, focusSeconds, formatFocusClock, isFocusRunning, startFocusSession, toggleFocusSession } from './lib/researchWorkbench';
+import { useLauncherCatalog } from './hooks/useLauncherCatalog';
+import { api } from './api/client';
+import type { GraphIdeaPrefill } from './components/research/ResearchIdeas';
+
+type Screen = ScreenId;
+
+const MODE_KEY = STORAGE_KEYS.workspaceMode;
+
+function readReaderPopupTarget(): { documentId: string; page: number | null } | null {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('readxWindow') !== 'reader') return null;
+  const documentId = params.get('documentId') ?? '';
+  if (!/^[\w-]{1,128}$/.test(documentId)) return null;
+  const pageValue = params.get('page');
+  const page = pageValue && /^\d{1,5}$/.test(pageValue) && Number(pageValue) > 0 ? Number(pageValue) : null;
+  return { documentId, page };
+}
+
+function readWorkspaceMode(): WorkspaceMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === 'slack' ? 'slack' : 'research';
+  } catch {
+    return 'research';
+  }
+}
+
+export default function App() {
+  const researchWorkbench = useResearchWorkbench();
+  useEffect(() => {
+    setGlassTempo('quick');
+    const stopWarm = warmSweep();
+    return () => stopWarm();
+  }, []);
+  const lastPointerRef = useRef<{ x: number; y: number; ts: number } | null>(null);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      lastPointerRef.current = { x: event.clientX, y: event.clientY, ts: performance.now() };
+    };
+    window.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, []);
+  const popupTarget = useMemo(readReaderPopupTarget, []);
+  const {
+    phase,
+    allDocuments,
+    filters,
+    setFilters,
+    reload,
+  } = useWorkspace();
+  const [screen, commitScreen] = useState<Screen>(() => popupTarget ? 'reader' : 'library');
+  const [readerActivated, setReaderActivated] = useState(() => Boolean(popupTarget));
+  const [readerOpenNonce, setReaderOpenNonce] = useState(0);
+  const [latexActivated, setLatexActivated] = useState(false);
+  const currentScreen = useRef(screen);
+  currentScreen.current = screen;
+  useEffect(() => {
+    if (screen === 'reader') setReaderActivated(true);
+    else if (screen === 'latex') setLatexActivated(true);
+  }, [screen]);
+  const latexBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
+  const registerLatexBeforeLeave = useCallback((guard: (() => Promise<boolean>) | null) => {
+    latexBeforeLeave.current = guard;
+  }, []);
+  const setScreen = useCallback((next: Screen) => {
+    const guard = latexBeforeLeave.current;
+    if (currentScreen.current === 'latex' && next !== 'latex' && guard) {
+      void guard().then((saved) => { if (saved) commitScreen(next); });
+    } else {
+      commitScreen(next);
+    }
+  }, []);
+  const [selectedId, setSelectedId] = useState<string | null>(() => popupTarget?.documentId ?? null);
+  const [importFiles, setImportFiles] = useState<File[] | null>(null);
+  const [dragHover, setDragHover] = useState(false);
+  const dragDepth = useRef(0);
+  const [retranslateDocument, setRetranslateDocument] = useState<DocumentSummary | null>(null);
+  const [processingDocument, setProcessingDocument] = useState<DocumentSummary | null>(null);
+  const [settingsTarget, setSettingsTarget] = useState<{ tab: SettingsTab; focusSection?: 'ocr' } | null>(null);
+  const [onboardingReopenNonce, setOnboardingReopenNonce] = useState(0);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [activeJobCount, setActiveJobCount] = useState(0);
+  const [launcherRequest, setLauncherRequest] = useState<LauncherOpenRequest | null>(null);
+  const [launcherError, setLauncherError] = useState('');
+  const [launcherEnabled, setLauncherEnabled] = useState<boolean>(() => readString(STORAGE_KEYS.launcherWheelEnabled, '1') !== '0');
+  const [petSettings, setPetSettings] = useState<PetSettings | null>(null);
+  const [libraryView, setLibraryView] = useState<'all' | 'favorite' | 'trash' | 'shelves'>('all');
+  const [graphIdeaPrefill, setGraphIdeaPrefill] = useState<GraphIdeaPrefill | null>(null);
+  const [mode, setMode] = useState<WorkspaceMode>(readWorkspaceMode);
+  const [slackActivated, setSlackActivated] = useState(() => readWorkspaceMode() === 'slack');
+  const [burnTransition, setBurnTransition] = useState<{
+    id: number;
+    direction: WorkspaceBurnDirection;
+    ready: boolean;
+    committed: boolean;
+    origin?: { x: number; y: number } | null;
+  } | null>(null);
+  const slackStageRef = useRef<HTMLDivElement | null>(null);
+  const burnIdRef = useRef(0);
+  const changingMode = useRef(false);
+
+  useEffect(() => {
+    if (mode === 'slack') setSlackActivated(true);
+  }, [mode]);
+
+  const preloadSlackWorkspace = useCallback(() => {
+    void loadSlackWorkspace();
+  }, []);
+
+  const switchMode = useCallback((next: WorkspaceMode, origin?: { x: number; y: number }) => {
+    if (changingMode.current || next === mode) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if (next === 'slack') setSlackActivated(true);
+      setBurnTransition(null);
+      setMode(next);
+      return;
+    }
+    const id = ++burnIdRef.current;
+    changingMode.current = true;
+    if (next === 'slack') {
+      setSlackActivated(true);
+      setBurnTransition({ id, direction: 'to-slack', ready: false, committed: false, origin: origin ?? null });
+      void loadSlackWorkspace().then(() => {
+        setBurnTransition((current) => (current && current.id === id ? { ...current, ready: true } : current));
+      }).catch(() => {
+        changingMode.current = false;
+        setBurnTransition((current) => (current && current.id === id ? null : current));
+        setMode('slack');
+      });
+    } else {
+      setBurnTransition({ id, direction: 'to-research', ready: true, committed: false, origin: origin ?? null });
+    }
+  }, [mode]);
+
+  const returnToResearch = useCallback(() => {
+    burnIdRef.current += 1;
+    changingMode.current = false;
+    setBurnTransition(null);
+    setMode('research');
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MODE_KEY, mode);
+    } catch {
+      /* 隐私模式下写不了 localStorage：本次会话仍然生效。 */
+    }
+    document.documentElement.dataset.workspace = mode;
+  }, [mode]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && changingMode.current) {
+        event.preventDefault();
+        returnToResearch();
+        return;
+      }
+      if (event.ctrlKey && event.shiftKey && (event.key === 'M' || event.key === 'm')) {
+        event.preventDefault();
+        switchMode(mode === 'slack' ? 'research' : 'slack');
+        return;
+      }
+      if (mode !== 'research' || popupTarget) return;
+      const mod = event.ctrlKey || event.metaKey;
+      if (mod && !event.shiftKey && !event.altKey) {
+        const lower = event.key.toLowerCase();
+        if (lower === 'k') {
+          event.preventDefault();
+          setCommandOpen((open) => !open);
+          return;
+        }
+        if (event.key === '\\') {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent('readx-toggle-sidebar'));
+          return;
+        }
+        if (event.key === '.') {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent('readx-toggle-inspector'));
+          return;
+        }
+        const digit = Number(event.key);
+        if (digit >= 1 && digit <= 9) {
+          const target = RAIL_ITEMS[digit - 1];
+          if (target) {
+            event.preventDefault();
+            setScreen(target.id);
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, popupTarget, returnToResearch, setScreen, switchMode]);
+
+  const documents = phase.kind === 'ready' ? phase.documents.documents : [];
+  const navigationDocuments = useMemo(
+    () => (allDocuments.length ? allDocuments : documents),
+    [allDocuments, documents],
+  );
+  const selected = useMemo(
+    () => navigationDocuments.find((doc) => doc.id === selectedId) ?? null,
+    [navigationDocuments, selectedId],
+  );
+  const readerDocumentKey = (screen === 'reader' || readerActivated) ? (selected?.key ?? null) : null;
+  const detail = useDocument(readerDocumentKey);
+  const annotations = useAnnotations(readerDocumentKey);
+  const libraryMeta = useLibraryMeta();
+  const theme = useTheme();
+  const [page, setPage] = useState<number | null>(() => popupTarget?.page ?? null);
+  const [cite, setCite] = useState<{ page: number; nonce: number } | null>(
+    () => popupTarget?.page != null ? { page: popupTarget.page, nonce: 1 } : null,
+  );
+  const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
+  const [pendingFind, setPendingFind] = useState<{
+    query: string;
+    page: number;
+    nonce: number;
+  } | null>(null);
+  const lastScreen = useRef<string>('library');
+
+  useEffect(() => {
+    if (popupTarget || typeof api.documentJobs !== 'function') return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const res = await api.documentJobs(controller.signal);
+        if (controller.signal.aborted) return;
+        const count = res.jobs.filter((job) => job.status === 'running' || job.stages?.some((s) => s.status === 'running')).length;
+        setActiveJobCount(count);
+      } catch {
+        /* ignore background polling errors */
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [popupTarget]);
+
+  useEffect(() => {
+    if (popupTarget) return;
+    let running = false;
+    const syncIfConfigured = async () => {
+      if (running || document.visibilityState !== 'visible') return;
+      running = true;
+      try {
+        const settings = await api.syncSettings();
+        if (!settings.enabled) return;
+        const password = settings.provider === 'jianguoyun' ? await window.__READX_SYNC__?.getNutstorePassword() : '';
+        if (settings.provider === 'jianguoyun' && !password) return;
+        await api.syncNow({ password });
+        window.dispatchEvent(new Event('readx-sync-complete'));
+        reload();
+      } catch {
+        // Temporary cloud-folder delay is retried on next focus/interval.
+      } finally {
+        running = false;
+      }
+    };
+    void syncIfConfigured();
+    const timer = window.setInterval(() => { void syncIfConfigured(); }, 120_000);
+    window.addEventListener('focus', syncIfConfigured);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncIfConfigured);
+    };
+  }, [popupTarget, reload]);
+
+  const pages =
+    detail.phase.kind === 'ready'
+      ? detail.phase.detail.pages.map((item) => item.page)
+      : [];
+
+  useEffect(() => {
+    if (pages.length) setPage((current) => current ?? pages[0] ?? null);
+  }, [pages.join(',')]);
+
+  useEffect(() => {
+    if (screen !== 'reader' && lastScreen.current === 'reader') setCite(null);
+    lastScreen.current = screen;
+  }, [screen]);
+
+  const citePage = useCallback((target: number) => {
+    setPage(target);
+    setCite((current) => ({ page: target, nonce: (current?.nonce ?? 0) + 1 }));
+  }, []);
+
+  const citeInDocument = useCallback(
+    (target: { key: string; page: number }) => {
+      const doc = navigationDocuments.find((item) => item.key === target.key);
+      if (doc) setSelectedId(doc.id);
+      setPage(target.page);
+      setCite((current) => ({ page: target.page, nonce: (current?.nonce ?? 0) + 1 }));
+      setScreen('reader');
+    },
+    [navigationDocuments, setScreen],
+  );
+
+  const focusAnnotation = useCallback(
+    (id: string, targetPage: number | null) => {
+      setFocusedAnnotationId(id);
+      if (targetPage != null) citePage(targetPage);
+    },
+    [citePage],
+  );
+
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
+
+  const sweepIntoReader = useCallback(
+    (commitReaderState: () => void) => {
+      const commit = () => {
+        setReaderActivated(true);
+        commitReaderState();
+      };
+      // Already in reader or dedicated popup window: switch immediately without full-screen sweep.
+      if (popupTarget || screenRef.current === 'reader') {
+        commit();
+        return;
+      }
+      const now = performance.now();
+      const recent = lastPointerRef.current && now - lastPointerRef.current.ts < 850 ? lastPointerRef.current : null;
+      const at = recent
+        ? { x: recent.x, y: recent.y }
+        : { x: Math.round(window.innerWidth * 0.5), y: 0 };
+      const from = recent ? 'center' : 'top';
+      const isDark =
+        document.documentElement.getAttribute('data-theme') === 'dark' ||
+        document.documentElement.classList.contains('dark');
+      const colors = isDark
+        ? ['#3f3f46', '#71717a', '#d4d4d8', '#ffffff']
+        : ['#18181b', '#52525b', '#a1a1aa', '#f4f4f5'];
+
+      const work = preloadReaderScreen();
+      const change = () => {
+        flushSync(() => {
+          commit();
+        });
+      };
+      const started = sweepPage({
+        at,
+        from,
+        under: null,
+        colors,
+        work,
+        change,
+        tune: {
+          gather: 180,
+          snap: 160,
+          letGo: 200,
+        },
+      });
+      if (!started) {
+        commit();
+      }
+    },
+    [popupTarget],
+  );
+
+  const openDocument = useCallback((id: string) => {
+    sweepIntoReader(() => {
+      setPage(null);
+      setCite(null);
+      setFocusedAnnotationId(null);
+      setPendingFind(null);
+      setSelectedId(id);
+      setReaderOpenNonce((n) => n + 1);
+      setScreen('reader');
+    });
+  }, [setScreen, sweepIntoReader]);
+
+  const openDocumentByKey = useCallback(
+    (key: string) => {
+      const doc = navigationDocuments.find((item) => item.key === key);
+      if (doc) openDocument(doc.id);
+    },
+    [navigationDocuments, openDocument],
+  );
+
+  const openSearchHit = useCallback(
+    (key: string, target: number, query: string) => {
+      const doc = navigationDocuments.find((item) => item.key === key);
+      sweepIntoReader(() => {
+        if (doc) setSelectedId(doc.id);
+        setCite(null);
+        setFocusedAnnotationId(null);
+        setPage(target);
+        setPendingFind((current) => ({
+          query,
+          page: target,
+          nonce: (current?.nonce ?? 0) + 1,
+        }));
+        setScreen('reader');
+      });
+    },
+    [navigationDocuments, setScreen, sweepIntoReader],
+  );
+
+  const openReproduction = useCallback(
+    (key: string) => {
+      const target = navigationDocuments.find((doc) => doc.key === key);
+      if (target) setSelectedId(target.id);
+      setScreen('reproduction');
+    },
+    [navigationDocuments, setScreen],
+  );
+
+  const pickForReproduction = useCallback(
+    (key: string) => {
+      const target = navigationDocuments.find((doc) => doc.key === key);
+      if (target) setSelectedId(target.id);
+    },
+    [navigationDocuments],
+  );
+
+  const launcherDocuments = useMemo(() => navigationDocuments.filter(doc => !libraryMeta.items[doc.key]?.deleted), [navigationDocuments, libraryMeta.items]);
+  const navigateFromLauncher = useCallback((target: LauncherTarget) => {
+    void (async () => {
+      try {
+        if (currentScreen.current === 'latex' && latexBeforeLeave.current && !await latexBeforeLeave.current()) return;
+        setLauncherError('');
+        setLauncherRequest(current => ({ ...target, nonce: (current?.nonce ?? 0) + 1 }));
+        burnIdRef.current += 1;
+        changingMode.current = false;
+        setBurnTransition(null);
+        if (target.workspace === 'slack') { setSlackActivated(true); setMode('slack'); return; }
+        setMode('research');
+        if (target.workspace === 'library') {
+          if (target.id) openDocument(target.id);
+          else { setLibraryView('all'); commitScreen('library'); }
+        } else if (target.workspace === 'research') {
+          const tab = target.id?.startsWith('tab:') ? target.id.slice(4) : 'daily';
+          if (tab === 'daily' || tab === 'academics' || tab === 'deadlines' || tab === 'news') researchWorkbench.setData(current => ({ ...current, activeTab: tab }));
+          commitScreen('research');
+        } else commitScreen(target.workspace);
+      } catch (error) { setLauncherError(error instanceof Error ? error.message : '打开工作区失败'); }
+    })();
+  }, [openDocument, researchWorkbench.setData]);
+  useEffect(() => {
+    if (popupTarget) return;
+    const bridge = window.__READX_LAUNCHER__;
+    if (!bridge?.getEnabled) return;
+    let disposed = false;
+    void bridge.getEnabled().then((enabled) => {
+      if (disposed) return;
+      setLauncherEnabled(enabled);
+      writeString(STORAGE_KEYS.launcherWheelEnabled, enabled ? '1' : '0');
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, [popupTarget]);
+
+  const toggleLauncherEnabled = useCallback((next: boolean) => {
+    setLauncherEnabled(next);
+    writeString(STORAGE_KEYS.launcherWheelEnabled, next ? '1' : '0');
+    const bridge = window.__READX_LAUNCHER__;
+    if (bridge?.setEnabled) {
+      void bridge.setEnabled(next).then((confirmed) => {
+        setLauncherEnabled(confirmed);
+        writeString(STORAGE_KEYS.launcherWheelEnabled, confirmed ? '1' : '0');
+      }).catch((error) => {
+        setLauncherError(error instanceof Error ? error.message : '更新轮盘设置失败');
+      });
+    }
+  }, []);
+
+  useLauncherCatalog({
+    current: mode === 'slack' ? 'slack' : (['library', 'research', 'presentation', 'latex'].includes(screen) ? screen as LauncherWorkspace : 'library'),
+    documents: launcherDocuments, workbench: researchWorkbench.data, onNavigate: navigateFromLauncher,
+    enabled: !popupTarget && launcherEnabled,
+  });
+
+  useEffect(() => {
+    if (popupTarget) return;
+    const petBridge = window.__READX_PET__;
+    if (!petBridge) return;
+    let disposed = false;
+    void petBridge.getSettings().then((loaded) => {
+      if (!disposed) setPetSettings(loaded);
+    }).catch(() => {});
+    const offSettings = petBridge.onSettingsChanged((next) => setPetSettings(next));
+    const offLibrary = petBridge.onLibraryUpdated(() => reload());
+    const offNavigate = petBridge.onNavigateMain((target) => {
+      if (target.kind === 'focus') {
+        const now = Date.now();
+        researchWorkbench.setData((current) => {
+          if (target.action === 'start25') {
+            return { ...current, focusMode: 'countdown', focusSession: startFocusSession('countdown', 25, '', now) };
+          }
+          if (target.action === 'start45') {
+            return { ...current, focusMode: 'countdown', focusSession: startFocusSession('countdown', 45, '', now) };
+          }
+          if (target.action === 'toggle') {
+            return current.focusSession
+              ? toggleFocusSession(current, now)
+              : { ...current, focusMode: 'countdown', focusSession: startFocusSession('countdown', 25, '', now) };
+          }
+          return finishFocusSession(current, now, true);
+        });
+        return;
+      }
+      void (async () => {
+        if (currentScreen.current === 'latex' && latexBeforeLeave.current && !await latexBeforeLeave.current()) return;
+        burnIdRef.current += 1;
+        changingMode.current = false;
+        setBurnTransition(null);
+        if (target.kind === 'mode') {
+          if (target.mode === 'slack') setSlackActivated(true);
+          setMode(target.mode);
+          return;
+        }
+        setMode('research');
+        if (target.kind === 'import') {
+          commitScreen('library');
+          setImportFiles([]);
+        } else if (target.kind === 'document') {
+          if (target.id) openDocument(target.id);
+          else if (target.key) openDocumentByKey(target.key);
+          else commitScreen('library');
+        } else if (target.kind === 'screen') {
+          if (target.screen === 'library') setLibraryView('all');
+          commitScreen(target.screen);
+        }
+      })();
+    });
+    return () => {
+      disposed = true;
+      offSettings();
+      offLibrary();
+      offNavigate();
+    };
+  }, [openDocument, openDocumentByKey, popupTarget, reload, researchWorkbench.setData]);
+
+  const petRecentDocs = useMemo(() => {
+    const rank = (status: string) => (status === 'reading' ? 0 : status === 'queue' ? 1 : 2);
+    return [...launcherDocuments]
+      .sort((a, b) => rank(a.status) - rank(b.status) || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 5)
+      .map((doc) => ({ id: doc.id, key: doc.key, title: doc.translatedTitle || doc.title, status: doc.status }));
+  }, [launcherDocuments]);
+
+  useEffect(() => {
+    if (popupTarget) return;
+    const petBridge = window.__READX_PET__;
+    if (!petBridge) return;
+    const session = researchWorkbench.data.focusSession;
+    const push = () => {
+      const running = isFocusRunning(session);
+      const clock = session ? formatFocusClock(focusSeconds(session, Date.now())) : undefined;
+      petBridge.publishAppState({
+        theme: theme.resolved,
+        skin: theme.skin,
+        focusRunning: running,
+        focusClock: clock,
+        workspaceMode: mode,
+        recentDocs: petRecentDocs,
+      });
+    };
+    push();
+    if (!isFocusRunning(session)) return;
+    const timer = window.setInterval(push, 1000);
+    return () => window.clearInterval(timer);
+  }, [mode, petRecentDocs, popupTarget, researchWorkbench.data.focusSession, theme.resolved, theme.skin]);
+
+  return (
+    <div
+      className="flex h-full min-h-0 flex-col"
+      onDragEnter={(event) => {
+        if (mode !== 'research') return;
+        if (event.dataTransfer.types.includes('Files')) {
+          event.preventDefault();
+          dragDepth.current += 1;
+          setDragHover(true);
+        }
+      }}
+      onDragOver={(event) => {
+        if (mode !== 'research') return;
+        if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+      }}
+      onDragLeave={() => {
+        if (mode !== 'research') return;
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragHover(false);
+      }}
+      onDrop={(event) => {
+        if (mode !== 'research') return;
+        dragDepth.current = 0;
+        setDragHover(false);
+        if (event.dataTransfer.files.length) {
+          event.preventDefault();
+          setImportFiles(Array.from(event.dataTransfer.files));
+        }
+      }}
+    >
+      <GlassStyles />
+      <LiquidAmbientBackdrop
+        fluted={mode === 'research' && screen !== 'reader' && screen !== 'latex' && theme.skin === 'none'}
+      />
+      <Activity mode={mode === 'research' || (burnTransition !== null && !burnTransition.committed) ? 'visible' : 'hidden'}>
+        <div className="rx-shell">
+          {!popupTarget ? (
+            <ActivityRail
+              screen={screen}
+              onScreen={setScreen}
+              onImport={() => setImportFiles([])}
+              onSettings={() => setSettingsTarget({ tab: 'ai' })}
+              onReload={reload}
+              onToggleCommandPalette={() => setCommandOpen(true)}
+              theme={theme.choice}
+              onThemeChange={theme.setTheme}
+              skin={theme.skin}
+              onSkinChange={theme.setSkin}
+              connected={phase.kind === 'ready'}
+              activeJobCount={activeJobCount}
+              onOpenJobs={() => {
+                setLibraryView('all');
+                setScreen('library');
+                window.dispatchEvent(new CustomEvent('readx-open-jobs'));
+              }}
+            />
+          ) : null}
+
+          <div className="rx-workspace-slot">
+            {!popupTarget ? (
+              <Activity mode={screen === 'library' ? 'visible' : 'hidden'}>
+                <LibraryScreen
+                  phase={phase}
+                  allDocuments={navigationDocuments}
+                  filters={filters}
+                  setFilters={setFilters}
+                  selectedId={selectedId}
+                  onOpenDocument={openDocument}
+                  onRetranslate={setRetranslateDocument}
+                  onOpenProcessing={setProcessingDocument}
+                  onOpenImport={() => setImportFiles([])}
+                  onOpenAcademic={() => setScreen('research')}
+                  onOpenSettings={() => setSettingsTarget({ tab: 'ai' })}
+                  meta={libraryMeta}
+                  view={libraryView}
+                  onViewChange={(view) => {
+                    if (view === 'all' || view === 'favorite' || view === 'trash' || view === 'shelves')
+                      setLibraryView(view);
+                    setScreen(
+                      view === 'graph'
+                        ? 'graph'
+                        : view === 'calendar'
+                          ? 'calendar'
+                          : view === 'compare'
+                            ? 'compare'
+                            : 'library',
+                    );
+                  }}
+                  onOpenReproduction={openReproduction}
+                  onTrashEmptied={() => { setSelectedId(null); reload(); }}
+                  onReload={reload}
+                  onOpenAtPage={openSearchHit}
+                  skin={theme.skin}
+                />
+              </Activity>
+            ) : null}
+
+            {(readerActivated || screen === 'reader') ? (
+              <Activity mode={screen === 'reader' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
+                  <ReaderScreen
+                    key={selected?.id ?? 'empty'}
+                    detail={detail.phase}
+                    selected={selected}
+                    page={page}
+                    onPage={setPage}
+                    onBack={() => setScreen('library')}
+                    onPopout={() => {
+                      if (!selected) return;
+                      const params = new URLSearchParams({ readxWindow: 'reader', documentId: selected.id });
+                      if (page != null) params.set('page', String(page));
+                      window.open(`${window.location.origin}/?${params.toString()}`, '_blank');
+                    }}
+                    cite={cite}
+                    onCite={citePage}
+                    annotations={annotations}
+                    onFocusAnnotation={focusAnnotation}
+                    focusedAnnotationId={focusedAnnotationId}
+                    pendingFind={pendingFind}
+                    onOpenDocument={openDocumentByKey}
+                    documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
+                    openNonce={readerOpenNonce}
+                  />
+                </Suspense>
+              </Activity>
+            ) : null}
+
+            {(latexActivated || screen === 'latex') ? (
+              <Activity mode={screen === 'latex' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
+                  <LatexStudio
+                    documents={launcherDocuments}
+                    registerBeforeLeave={registerLatexBeforeLeave}
+                    launchRequest={launcherRequest?.workspace === 'latex' ? launcherRequest : null}
+                  />
+                </Suspense>
+              </Activity>
+            ) : null}
+
+            <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
+              {screen === 'presentation' ? (
+                <PresentationWorkspace documents={launcherDocuments} onBack={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null} />
+              ) : screen === 'compare' ? (
+                <CompareWorkspace
+                  documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
+                  categories={libraryMeta.categories}
+                  metaItems={libraryMeta.items}
+                  onBack={() => setScreen('library')}
+                  onOpenAtPage={openSearchHit}
+                  onOpenDocument={openDocument}
+                />
+              ) : screen === 'graph' ? (
+                <KnowledgeGraphSection
+                  phase={phase}
+                  documents={navigationDocuments}
+                  categories={libraryMeta.categories}
+                  metaItems={libraryMeta.items}
+                  onBack={() => setScreen('library')}
+                  onCite={citeInDocument}
+                  onOpenCompare={(keys) => {
+                    try { localStorage.setItem(STORAGE_KEYS.compareSelection, JSON.stringify(keys.slice(0, 4))); } catch { /* The compare view remains available for manual selection. */ }
+                    setScreen('compare');
+                  }}
+                  onCreateIdea={(draft) => {
+                    setGraphIdeaPrefill(draft);
+                    researchWorkbench.setData((current) => ({ ...current, activeTab: 'ideas' }));
+                    setScreen('research');
+                  }}
+                />
+              ) : screen === 'calendar' ? (
+                <ReadingCalendarSection
+                  phase={phase}
+                  documents={navigationDocuments}
+                  onBack={() => setScreen('library')}
+                  onOpenDocument={openDocument}
+                />
+              ) : screen === 'research' ? (
+                <ResearchWorkbench
+                  controller={researchWorkbench}
+                  documents={launcherDocuments}
+                  onOpenDocument={openDocument}
+                  onOpenAtPage={openSearchHit}
+                  onReload={reload}
+                  onOpenLibrary={() => setScreen('library')}
+                  onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
+                  launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null}
+                  ideaPrefill={graphIdeaPrefill}
+                  onConsumeIdeaPrefill={() => setGraphIdeaPrefill(null)}
+                />
+              ) : screen === 'reproduction' ? (
+                <ReproductionSection
+                  document={selected}
+                  documents={navigationDocuments}
+                  onPick={pickForReproduction}
+                  onBack={() => setScreen('library')}
+                />
+              ) : null}
+            </Suspense>
+
+            {phase.kind === 'error' ? (
+              <footer className="absolute inset-x-0 bottom-0 z-[var(--z-floating)] border-t border-bad/30 bg-bad-soft px-5 py-2">
+                <p className="text-xs leading-relaxed text-bad">
+                  {phase.message}
+                  <span className="mx-2 text-line-strong">|</span>
+                  {phase.hint}
+                </p>
+              </footer>
+            ) : null}
+          </div>
+        </div>
+
+        {importFiles !== null && (
+          <Suspense fallback={null}>
+            <ImportDialog
+              files={importFiles}
+              onClose={() => setImportFiles(null)}
+              onImported={reload}
+              onOpenDocument={openDocument}
+            />
+          </Suspense>
+        )}
+        {retranslateDocument ? (
+          <Suspense fallback={null}>
+            <RetranslateDialog
+              document={retranslateDocument}
+              onClose={() => setRetranslateDocument(null)}
+              onComplete={reload}
+              onOpenReader={() => {
+                const id = retranslateDocument.id;
+                setRetranslateDocument(null);
+                openDocument(id);
+              }}
+            />
+          </Suspense>
+        ) : null}
+        {processingDocument ? (
+          <Suspense fallback={null}>
+            <DocumentJobDialog
+              document={processingDocument}
+              jobKey={processingDocument.key}
+              importing={false}
+              pending={false}
+              onClose={() => {
+                setProcessingDocument(null);
+                reload();
+              }}
+              onOpenReader={() => {
+                const id = processingDocument.id;
+                setProcessingDocument(null);
+                openDocument(id);
+              }}
+            />
+          </Suspense>
+        ) : null}
+        {settingsTarget && (
+          <Suspense fallback={null}>
+            <AISettingsDialog
+              initialTab={settingsTarget.tab}
+              focusSection={settingsTarget.focusSection}
+              onClose={() => setSettingsTarget(null)}
+              appearance={{
+                theme: theme.choice,
+                onThemeChange: theme.setTheme,
+                skin: theme.skin,
+                onSkinChange: theme.setSkin,
+                density: theme.density,
+                readingFont: theme.readingFont,
+                readingSize: theme.readingSize,
+                onAppearanceChange: theme.setAppearance,
+              }}
+              launcherWheel={{
+                enabled: launcherEnabled,
+                onToggle: toggleLauncherEnabled,
+              }}
+              desktopPet={petSettings ? {
+                enabled: petSettings.enabled,
+                onToggle: (next) => {
+                  void window.__READX_PET__?.updateSettings({ enabled: next }).then(setPetSettings);
+                },
+              } : undefined}
+            />
+          </Suspense>
+        )}
+        {commandOpen && !popupTarget ? (
+          <CommandPalette
+            open={commandOpen}
+            onClose={() => setCommandOpen(false)}
+            documents={launcherDocuments}
+            onOpenDocument={openDocument}
+            onScreen={setScreen}
+            onImport={() => setImportFiles([])}
+            onSettings={() => setSettingsTarget({ tab: 'ai' })}
+            onOpenOnboarding={() => {
+              if (screen === 'reader' || screen === 'latex') setScreen('library');
+              setOnboardingReopenNonce((n) => n + 1);
+            }}
+            onThemeChange={theme.setTheme}
+            onSkinChange={theme.setSkin}
+          />
+        ) : null}
+        {!popupTarget && phase.kind === 'ready' ? (
+          <OnboardingGuide
+            documentCount={launcherDocuments.length}
+            hidden={
+              mode !== 'research'
+              || screen === 'reader'
+              || screen === 'latex'
+              || screen === 'presentation'
+              || Boolean(settingsTarget || commandOpen || importFiles !== null || retranslateDocument || processingDocument || dragHover)
+            }
+            reopenNonce={onboardingReopenNonce}
+            onOpenSettings={(tab, focusSection) => setSettingsTarget({ tab, focusSection })}
+            onOpenImport={() => setImportFiles([])}
+            onOpenResearch={(tab) => {
+              researchWorkbench.setData((current) => ({ ...current, activeTab: tab }));
+              setScreen('research');
+            }}
+            onOpenCompare={() => setScreen('compare')}
+            onOpenLatex={() => setScreen('latex')}
+          />
+        ) : null}
+      </Activity>
+
+      {dragHover && mode === 'research' ? (
+        <div className="rx-drop-overlay" aria-hidden="true">
+          <RxBorderBeam active borderRadius={24} strength={0.85}>
+            <div className="rx-drop-overlay-box">
+              <Icon name="import" size={28} className="text-accent" />
+              <strong>松开以导入 PDF / EPUB</strong>
+              <span>支持拖入多篇论文，自动加入书库处理队列</span>
+            </div>
+          </RxBorderBeam>
+        </div>
+      ) : null}
+
+      {researchWorkbench.data.focusSession && (screen !== 'research' || mode !== 'research') && (
+        <FocusPendant controller={researchWorkbench} onOpenWorkbench={() => {
+          researchWorkbench.setData(current => ({ ...current, activeTab: 'daily' }));
+          returnToResearch();
+          setScreen('research');
+        }} />
+      )}
+      {slackActivated ? (
+        <Activity mode={mode === 'slack' || (burnTransition !== null && !burnTransition.committed) ? 'visible' : 'hidden'}>
+          <div
+            ref={slackStageRef}
+            className={`rx-slack-stage${
+              burnTransition && !burnTransition.committed
+                ? burnTransition.direction === 'to-slack'
+                  ? ' rx-slack-stage--burn-entering'
+                  : ' rx-slack-stage--burn-leaving'
+                : ''
+            }`}
+          >
+            <Suspense fallback={<p className="p-6" role="status">加载中…</p>}>
+              <SlackWorkspace
+                active={mode === 'slack' && (!burnTransition || burnTransition.committed)}
+                onExit={() => switchMode('research')}
+                theme={theme.choice}
+                onThemeChange={theme.setTheme}
+                skin={theme.skin}
+                onSkinChange={theme.setSkin}
+                launchRequest={launcherRequest?.workspace === 'slack' ? launcherRequest : null}
+              />
+            </Suspense>
+          </div>
+        </Activity>
+      ) : null}
+
+      <ModePendant mode={mode} onMode={switchMode} onPreload={preloadSlackWorkspace} />
+      {launcherError && (
+        <div role="alert" className="fixed bottom-5 left-1/2 z-[var(--z-toast)] flex -translate-x-1/2 items-center gap-4 rounded-xl border border-bad/30 bg-surface-raised px-4 py-3 text-sm text-bad shadow-lg">
+          {launcherError}
+          <button type="button" onClick={() => setLauncherError('')} aria-label="关闭提示">×</button>
+        </div>
+      )}
+      {burnTransition ? (
+        <WorkspaceBurnOverlay
+          key={burnTransition.id}
+          direction={burnTransition.direction}
+          clipTargetRef={slackStageRef}
+          origin={burnTransition.origin}
+          ready={burnTransition.ready}
+          onCommit={() => {
+            const committedId = burnTransition.id;
+            const nextMode: WorkspaceMode = burnTransition.direction === 'to-slack' ? 'slack' : 'research';
+            changingMode.current = false;
+            setMode(nextMode);
+            setBurnTransition((current) =>
+              current && current.id === committedId ? { ...current, committed: true } : current,
+            );
+          }}
+          onComplete={() => {
+            const doneId = burnTransition.id;
+            setBurnTransition((current) => (current && current.id === doneId ? null : current));
+          }}
+        />
+      ) : null}
+      <Suspense fallback={null}>
+        <TranslatePackGate />
+      </Suspense>
+    </div>
+  );
+}

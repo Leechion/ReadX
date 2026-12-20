@@ -1,0 +1,17 @@
+.book-cover .paper-line-art {
+  position: absolute;
+  right: -8px;
+  bottom: -12px;
+  width: 68%;
+  max-width: 175px;
+  aspect-ratio: 200 / 190;
+  color: inherit;
+  opacity: .34;
+  pointer-events: none;
+}
+.paper-line-art svg { display: block; width: 100%; height: 100%; }
+.book-cover .cover-text { position: relative; z-index: 1; text-shadow: 0 1px 8px var(--paper-cover-bg); }
+.book-cover.cover-0 { --paper-cover-bg: var(--color-sage); --paper-art-bg: var(--color-sage); }
+.book-cover.cover-1 { --paper-cover-bg: var(--color-blue); --paper-art-bg: var(--color-blue); }
+.book-cover.cover-2 { --paper-cover-bg: var(--color-clay); --paper-art-bg: var(--color-clay); }
+.book-cover.cover-3 { --paper-cover-bg: var(--color-forest); --paper-art-bg: var(--color-forest); }

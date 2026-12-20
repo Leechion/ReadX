@@ -1,0 +1,23 @@
+{
+  "name": "readx-rust-web",
+  "version": "2.2.0",
+  "private": true,
+  "description": "ReadX Rust Frontend — Liquid Glass UI refactored with LeiBox",
+  "workspaces": [
+    "packages/shared",
+    "apps/web"
+  ],
+  "engines": {
+    "node": ">=22.8"
+  },
+  "dependencies": {
+    "fontkit": "2.0.4",
+    "mathjax-full": "3.2.1",
+    "pdf-lib": "1.17.1"
+  },
+  "scripts": {
+    "build": "npm run build -w @cbct/shared && npm run build -w @cbct/web",
+    "typecheck": "npm run typecheck -w @cbct/shared && npm run typecheck -w @cbct/web",
+    "dev": "npm run dev -w @cbct/web"
+  }
+}

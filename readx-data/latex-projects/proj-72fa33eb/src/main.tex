@@ -1,0 +1,26 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+
+\title{CBCT Sparse-View Paper}
+\author{ReadX Rust Studio}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Sparse-view Cone-Beam Computed Tomography (CBCT) reconstruction aims to recover high-fidelity 3D attenuation volumes from minimal X-ray projections, significantly reducing clinical radiation dose.
+\end{abstract}
+
+\section{Introduction}
+Following the Beer--Lambert law, X-ray attenuation along ray $r(t) = o + t d$ satisfies:
+\begin{equation}
+  I(r) = I_0 \exp\left(-\int_{t_n}^{t_f} \mu(r(t)) \, dt\right).
+\end{equation}
+
+\section{Method}
+We leverage native GPU acceleration in Rust to interactively inspect 3D knowledge graphs and compile manuscripts directly on disk.
+
+\end{document}

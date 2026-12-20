@@ -1,0 +1,183 @@
+/* ==========================================================================
+   角色皮肤 — 形象层
+   色板在 tokens.css；这里负责角色资产、庆祝动效与画布纹理。
+   奶娃主题采用 16-bit 像素风角色与硬边像素控件纹理。
+   ========================================================================== */
+
+.rx-char {
+  position: relative;
+  display: block;
+  flex: none;
+  pointer-events: none;
+  user-select: none;
+}
+.rx-char__asset {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  filter: drop-shadow(0 3px 3px rgb(0 0 0 / 0.12));
+  transform-origin: 50% 88%;
+  animation: rx-char-breathe 3.4s ease-in-out infinite;
+}
+.rx-char__sparks {
+  position: absolute;
+  inset: -8%;
+  width: 116%;
+  height: 116%;
+  overflow: visible;
+  display: none;
+  pointer-events: none;
+}
+.rx-char[data-mood='happy'] .rx-char__asset {
+  animation: rx-char-hop 0.48s ease-in-out infinite alternate;
+}
+.rx-char[data-mood='happy'] .rx-char__sparks {
+  display: block;
+}
+.rx-char__spark {
+  fill: #f6c927;
+  stroke: rgb(255 255 255 / 0.85);
+  stroke-width: 0.7;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: rx-char-twinkle 0.7s ease-in-out infinite alternate;
+}
+.rx-char[data-animate='false'] .rx-char__asset,
+.rx-char[data-animate='false'] .rx-char__spark {
+  animation: none;
+}
+
+@keyframes rx-char-breathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.025, 0.985); }
+}
+@keyframes rx-char-hop {
+  from { transform: translateY(0) rotate(-1deg); }
+  to { transform: translateY(-6%) rotate(1.5deg); }
+}
+@keyframes rx-char-twinkle {
+  from { transform: scale(0.55) rotate(0deg); opacity: 0.5; }
+  to { transform: scale(1.1) rotate(20deg); opacity: 1; }
+}
+
+/* 侧栏导航栏里的角色位：点击打个招呼 */
+.rx-rail-skin {
+  position: relative;
+  height: 44px;
+}
+.rx-rail-skin:hover {
+  background: var(--color-surface-hover);
+}
+.rx-rail-skin .rx-char {
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.rx-rail-skin:hover .rx-char {
+  transform: translateY(-2px) scale(1.08);
+}
+.rx-rail-skin:active .rx-char {
+  transform: scale(0.92);
+}
+
+/* 主题菜单里的角色缩略图 */
+.rx-menu-item .rx-char {
+  margin-right: 2px;
+}
+
+/* 书库上下文侧栏底部的大号角色 */
+.rx-ctx-skin {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  flex: none;
+  margin-top: auto;
+  padding: 8px 0 2px;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-md);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.rx-ctx-skin:hover {
+  transform: translateY(-3px);
+}
+.rx-ctx-skin:active {
+  transform: scale(0.97);
+}
+
+/* 挂绳上使用 2D 角色时补一根绳子 */
+.mode-pendant__cord {
+  display: block;
+  width: 4px;
+  height: 20px;
+  margin: 0 auto;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #8a6a3c, #c79a5a 55%, #9b7744);
+}
+.mode-pendant__handle .rx-char {
+  margin: 0 auto;
+}
+
+/* ---------- 奶娃：像素风奶龙错位水印与像素控件质感 ---------- */
+:root[data-skin='naiwa'] {
+  --skin-texture: url('/skins/naiwa-pattern.png');
+  --skin-texture-size: 144px 144px;
+}
+:root[data-skin='naiwa'][data-theme='dark'] {
+  --skin-texture: url('/skins/naiwa-pattern-dark.png');
+}
+
+.rx-char__asset[src*='naiwa'],
+.mode-pendant__handle img[src*='naiwa'] {
+  image-rendering: pixelated;
+  filter: drop-shadow(2px 2px 0 rgb(40 28 8 / 0.24));
+}
+
+:root[data-skin='naiwa'] .rx-card,
+:root[data-skin='naiwa'] .rx-menu,
+:root[data-skin='naiwa'] .rx-select-panel,
+:root[data-skin='naiwa'] .rx-rail-popover,
+:root[data-skin='naiwa'] .reader-tool-menu,
+:root[data-skin='naiwa'] .composer-model-menu,
+:root[data-skin='naiwa'] .composer-tools-menu,
+:root[data-skin='naiwa'] .latex-dropdown,
+:root[data-skin='naiwa'] .rx-dialog {
+  border-width: 2px;
+  border-color: var(--color-line-strong);
+  box-shadow: var(--elev-2);
+}
+
+:root[data-skin='naiwa'] .rx-btn,
+:root[data-skin='naiwa'] .rx-rail-btn[data-active='true'] {
+  box-shadow: var(--elev-1);
+}
+
+:root[data-skin='naiwa'] .rx-btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: none;
+}
+
+/* ---------- 猪猪侠（2008 初代）：胸前黄色猪鼻标志 ---------- */
+:root[data-skin='ggbond'] {
+  --skin-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='92' height='92' viewBox='0 0 92 92'%3E%3Cg fill='%23C8102E' fill-opacity='0.08' fill-rule='evenodd'%3E%3Cpath d='M10 24a12 8.5 0 1 0 24 0a12 8.5 0 1 0-24 0zM15 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0zM23.6 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0z'/%3E%3Cpath transform='translate(46 50) scale(.78)' d='M10 24a12 8.5 0 1 0 24 0a12 8.5 0 1 0-24 0zM15 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0zM23.6 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0z'/%3E%3Cpath d='M78 12l1.7 4.3 4.3 1.7-4.3 1.7L78 24l-1.7-4.3L72 18l4.3-1.7z'/%3E%3C/g%3E%3C/svg%3E");
+  --skin-texture-size: 92px 92px;
+}
+:root[data-skin='ggbond'][data-theme='dark'] {
+  --skin-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='92' height='92' viewBox='0 0 92 92'%3E%3Cg fill='%23FF5A4A' fill-opacity='0.08' fill-rule='evenodd'%3E%3Cpath d='M10 24a12 8.5 0 1 0 24 0a12 8.5 0 1 0-24 0zM15 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0zM23.6 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0z'/%3E%3Cpath transform='translate(46 50) scale(.78)' d='M10 24a12 8.5 0 1 0 24 0a12 8.5 0 1 0-24 0zM15 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0zM23.6 24a2.7 3.6 0 1 0 5.4 0a2.7 3.6 0 1 0-5.4 0z'/%3E%3Cpath d='M78 12l1.7 4.3 4.3 1.7-4.3 1.7L78 24l-1.7-4.3L72 18l4.3-1.7z'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+/* 侧栏与书库/摸鱼书架画布铺角色纹理（纹理在卡片之下，不压文字）。
+   注意：不得在列表父容器上设置可继承的 image-rendering: pixelated，以免污染书籍封面与插图缩略图。 */
+:root[data-skin='naiwa'] .rx-ctx,
+:root[data-skin='naiwa'] .rx-rail,
+:root[data-skin='naiwa'] .rx-lib-body,
+:root[data-skin='naiwa'] .slack-library,
+:root[data-skin='ggbond'] .rx-ctx,
+:root[data-skin='ggbond'] .rx-rail,
+:root[data-skin='ggbond'] .rx-lib-body,
+:root[data-skin='ggbond'] .slack-library {
+  background-image: var(--skin-texture);
+  background-size: var(--skin-texture-size);
+}

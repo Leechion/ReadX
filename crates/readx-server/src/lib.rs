@@ -1,0 +1,801 @@
+pub mod auth;
+pub mod cjk_pdf;
+pub mod lee_pipeline;
+pub mod ocr;
+pub mod routes;
+pub mod rpr_engine;
+pub mod state;
+
+use crate::auth::{require_bearer, security_headers_and_cors};
+use crate::routes::{
+    ai, documents, external, latex, latex_ext, meta, ocr as ocr_routes, reading, researchbot,
+    researchbot_ext, researchbot_lab, researchbot_skills, translate, voice_zotero,
+};
+use crate::state::{AppState, ServerConfig};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, delete, get, patch, post, put};
+use axum::{Json, Router};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+pub use state::{generate_bearer_token, resolve_data_root, resolve_static_dir};
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_v1 = Router::new()
+        // ---- Meta / Stats / Processing / Render / Sync / Shares / Discovery ----
+        .route("/meta", get(meta::meta))
+        .route("/stats", get(meta::stats))
+        .route(
+            "/processing/policy",
+            get(meta::processing_policy_get).patch(meta::processing_policy_patch),
+        )
+        .route("/processing/audit", get(meta::processing_audit))
+        .route("/processing/approve", post(meta::processing_approve))
+        .route("/render/status", get(translate::render_status))
+        .route(
+            "/ocr/settings",
+            get(meta::ocr_settings_get).put(meta::ocr_settings_put),
+        )
+        .route(
+            "/sync/settings",
+            get(meta::sync_settings_get).put(meta::sync_settings_put),
+        )
+        .route("/sync", post(external::sync_now))
+        .route("/sync/conflicts", get(meta::sync_conflicts))
+        .route("/sync/conflicts/resolve", post(meta::sync_conflict_resolve))
+        .route(
+            "/capture/inbox",
+            get(meta::capture_inbox_get).post(meta::capture_inbox_post),
+        )
+        .route(
+            "/shares/lan",
+            get(external::shares_lan_get)
+                .post(external::shares_lan_post)
+                .delete(external::shares_lan_delete),
+        )
+        .route("/shares/readonly", post(external::shares_readonly_post))
+        .route("/export/markdown-vault", get(external::export_markdown_vault))
+        .route("/discovery/daily", get(external::discovery_daily))
+        .route("/discovery/feed", get(external::discovery_feed))
+        .route("/discovery/translate-title", post(ai::ai_translate_title))
+        .route("/research/conference-brief", get(meta::conference_brief))
+        .route("/research/conference-template", get(meta::conference_brief))
+        .route("/trends", get(meta::trends))
+        .route("/duplicates", get(meta::duplicates))
+        .route("/citations", get(meta::citations_export))
+        .route("/citations/preview", get(meta::citations_preview))
+        // ---- Scholar (OpenAlex / CrossRef / PubMed) ----
+        .route("/scholar/search", post(external::scholar_search))
+        .route("/scholar/history", get(external::scholar_history))
+        .route("/scholar/sessions", get(external::scholar_history))
+        .route("/scholar/sessions/{id}", get(external::scholar_session_get))
+        .route("/scholar/records/{id}", get(external::scholar_queue_get))
+        .route(
+            "/scholar/queue",
+            get(external::scholar_queue_get).post(external::scholar_queue_post),
+        )
+        .route("/scholar/snowball", post(external::scholar_snowball))
+        // ---- Zotero (Local API + Local SQLite Read-Only Fallback + Migrations) ----
+        .route("/zotero/authorize", post(voice_zotero::zotero_authorize))
+        .route(
+            "/zotero/snapshot",
+            get(voice_zotero::zotero_snapshot_get).post(voice_zotero::zotero_snapshot_post),
+        )
+        .route(
+            "/zotero/note",
+            get(voice_zotero::zotero_note_get).post(voice_zotero::zotero_note_post),
+        )
+        .route("/zotero/draft", get(voice_zotero::zotero_draft_get))
+        .route(
+            "/zotero/migrations",
+            get(voice_zotero::zotero_migrations_get).post(voice_zotero::zotero_migrations_post),
+        )
+        .route(
+            "/zotero/migrations/{id}/archive",
+            get(voice_zotero::zotero_migration_archive),
+        )
+        .route("/zotero/mirror", patch(voice_zotero::zotero_snapshot_post))
+        .route("/zotero/reconcile", post(voice_zotero::zotero_reconcile))
+        .route(
+            "/zotero/reconcile/apply",
+            post(voice_zotero::zotero_reconcile),
+        )
+        // ---- Book Sources / Z-Library / Web Fetch / Download Tasks ----
+        .route("/book-sources", get(external::book_sources_list))
+        .route(
+            "/book-sources/zlibrary/connection",
+            get(external::zlibrary_connection_get)
+                .put(external::zlibrary_connection_put)
+                .post(external::zlibrary_connection_post)
+                .delete(external::zlibrary_connection_delete),
+        )
+        .route("/book-sources/zlibrary/probe", post(external::zlibrary_probe))
+        .route(
+            "/book-sources/zlibrary/books/{id}/cover",
+            get(meta::book_source_cover_not_found),
+        )
+        .route(
+            "/book-sources/{provider}/search",
+            get(external::book_source_search),
+        )
+        .route(
+            "/book-sources/{provider}/books/{id}",
+            get(meta::book_source_book_detail),
+        )
+        .route(
+            "/book-sources/{provider}/books/{id}/downloads",
+            post(external::book_source_download_start),
+        )
+        .route(
+            "/book-downloads/{task}",
+            get(external::book_download_status).delete(external::book_download_cancel),
+        )
+        .route(
+            "/book-downloads/{task}/file",
+            get(external::book_download_file),
+        )
+        .route("/books/search", get(external::import_search))
+        .route("/books/download", get(meta::books_download_unsupported))
+        .route("/books/fetch-web", get(external::books_fetch_web))
+        // ---- Documents / Pages / Pure Rust Translation Pipeline / QA / CJK PDF ----
+        .route("/documents", get(documents::list_documents))
+        .route("/document-jobs", get(documents::document_jobs))
+        .route("/import", post(documents::import_legacy))
+        .route("/import/files", post(documents::upload_publications))
+        .route("/import/url", post(external::import_url_pdf))
+        .route("/import/search", get(external::import_search))
+        .route(
+            "/import/zotero/collections",
+            get(voice_zotero::zotero_collections),
+        )
+        .route("/import/zotero/items", get(voice_zotero::zotero_items))
+        .route(
+            "/import/zotero/attachments/{key}/file",
+            get(voice_zotero::zotero_attachment_file),
+        )
+        .route("/documents/{key}", get(documents::get_document))
+        .route("/documents/{key}/status", patch(documents::patch_status))
+        .route(
+            "/documents/{key}/meta",
+            patch(documents::document_meta_patch),
+        )
+        .route(
+            "/documents/{key}/file",
+            get(documents::serve_publication_file),
+        )
+        .route(
+            "/documents/{key}/pdf",
+            get(documents::serve_publication_file),
+        )
+        .route(
+            "/documents/{key}/arxiv-pdf",
+            post(external::import_url_pdf),
+        )
+        .route("/documents/{key}/sections/{page}", get(documents::get_section))
+        .route(
+            "/documents/{key}/resource",
+            get(documents::get_epub_resource),
+        )
+        .route(
+            "/documents/{key}/location",
+            get(documents::get_location).put(documents::put_location),
+        )
+        .route("/documents/{key}/pages", get(documents::list_pages))
+        .route(
+            "/documents/{key}/pages/{page}",
+            get(documents::get_page).put(documents::put_page),
+        )
+        .route(
+            "/documents/{key}/pages/{page}/translated-page",
+            post(translate::translated_page_post),
+        )
+        .route(
+            "/documents/{key}/pages/{page}/paragraphs",
+            get(documents::document_paragraphs),
+        )
+        .route(
+            "/documents/{key}/pages/{page}/translation-preview",
+            get(documents::translation_preview),
+        )
+        .route(
+            "/documents/{key}/pages/{page}/translated-render",
+            get(translate::translated_page_render),
+        )
+        .route("/documents/{key}/layout", get(documents::layout_status))
+        .route("/documents/{key}/ocr", post(ocr_routes::document_ocr))
+        .route(
+            "/documents/{key}/translation-qa",
+            get(translate::translation_qa),
+        )
+        .route(
+            "/documents/{key}/translated-pdf",
+            get(translate::translated_pdf_get).post(translate::translated_pdf_post),
+        )
+        .route("/documents/{key}/job", get(documents::document_job_get))
+        .route(
+            "/documents/{key}/retranslate",
+            post(translate::retranslate_document),
+        )
+        .route(
+            "/documents/{key}/translation/resume",
+            post(translate::resume_translation),
+        )
+        .route(
+            "/documents/{key}/job/cancel",
+            post(translate::cancel_document_job),
+        )
+        .route(
+            "/documents/{key}/citations",
+            get(documents::document_citations),
+        )
+        .route(
+            "/documents/{key}/comparison-experiment-job",
+            get(documents::comparison_experiment_job_get)
+                .post(documents::comparison_experiment_job_start)
+                .delete(documents::comparison_experiment_job_cancel),
+        )
+        .route("/documents-meta", get(documents::documents_meta_list))
+        .route("/trash/empty", post(documents::trash_empty))
+        .route("/tags", get(documents::tags_list))
+        .route(
+            "/categories",
+            get(documents::categories_list).post(documents::categories_upsert),
+        )
+        .route("/category/{name}", delete(documents::category_delete))
+        .route("/search", get(documents::fulltext_search))
+        // ---- Reading / Calendar / Annotations / Glossary / Flashcards / Reproduction / Ideas / Graph ----
+        .route("/readings/{key}", get(reading::get_reading))
+        .route("/readings/{key}/{kind}", put(reading::put_reading))
+        .route("/calendar", get(reading::get_calendar))
+        .route(
+            "/annotations/{key}",
+            get(reading::list_annotations).post(reading::create_annotation),
+        )
+        .route(
+            "/annotations/{key}/export",
+            get(reading::export_annotations),
+        )
+        .route(
+            "/annotation/{id}",
+            patch(reading::patch_annotation).delete(reading::delete_annotation),
+        )
+        .route(
+            "/glossary",
+            get(reading::glossary_get)
+                .put(reading::glossary_put)
+                .delete(reading::glossary_delete),
+        )
+        .route("/glossary/import", post(reading::glossary_put))
+        .route("/flashcards", get(reading::flashcards_get))
+        .route("/flashcards/review", post(reading::flashcards_review))
+        .route("/flashcards/export", get(reading::flashcards_get))
+        .route("/reproduction/{key}", get(reading::reproduction_get))
+        .route("/reproduction/{key}/analyze", post(reading::reproduction_analyze))
+        .route("/reproduction/{key}/task", patch(reading::reproduction_patch))
+        .route(
+            "/reproduction/repo-checks",
+            post(reading::reproduction_repo_checks),
+        )
+        .route(
+            "/ideas",
+            get(reading::ideas_list).post(reading::ideas_create),
+        )
+        .route(
+            "/idea/{id}",
+            patch(reading::idea_patch).delete(reading::idea_delete),
+        )
+        .route(
+            "/idea-canvas",
+            get(reading::idea_canvas_get).put(reading::idea_canvas_put),
+        )
+        .route("/graph", get(reading::graph_list))
+        .route(
+            "/graph/overrides",
+            get(reading::graph_overrides_get).put(reading::graph_overrides_put),
+        )
+        .route("/graph/extract", post(reading::graph_extract))
+        .route("/graph/jobs", post(reading::graph_jobs_start))
+        .route(
+            "/graph/jobs/{id}",
+            get(reading::graph_jobs_get).delete(reading::graph_jobs_cancel),
+        )
+        .route("/graph/{key}", delete(reading::graph_delete_doc))
+        // ---- AI / Chat / Workflows / Vision OCR / Voice Studio ----
+        .route("/ai/status", get(ai::ai_status))
+        .route(
+            "/ai/settings",
+            get(ai::ai_settings_get).put(ai::ai_settings_put),
+        )
+        .route("/ai/test", post(ai::ai_test))
+        .route("/ai/models", post(ai::ai_models))
+        .route(
+            "/ai/workbuddy/login",
+            get(ai::workbuddy_login_get)
+                .post(ai::workbuddy_login_post)
+                .delete(ai::workbuddy_login_delete),
+        )
+        .route("/ai/chat", post(ai::ai_chat_sse))
+        .route("/ai/harness/chat", post(ai::ai_chat_sse))
+        .route("/ai/harness/approve", post(ai::ai_harness_approve))
+        .route("/ai/harness/undo", post(ai::ai_harness_undo))
+        .route("/ai/harness/sessions", get(ai::harness_sessions))
+        .route(
+            "/ai/harness/session",
+            get(ai::harness_session_get).delete(ai::harness_session_get),
+        )
+        .route("/ai/library-chat", post(ai::ai_chat_sse))
+        .route("/ai/latex-chat", post(ai::ai_chat_sse))
+        .route("/ai/latex-edit", post(ai::ai_latex_edit))
+        .route("/ai/latex-fix", post(ai::ai_latex_fix))
+        .route("/ai/latex-autofix", post(latex_ext::latex_ai_autofix))
+        .route(
+            "/ai/latex-settings",
+            get(ai::ai_latex_settings_get).put(ai::ai_latex_settings_put),
+        )
+        .route(
+            "/ai/workflows",
+            get(ai::ai_workflows_get).put(ai::ai_workflows_put),
+        )
+        .route("/ai/presentation-theme", post(ai::ai_chat_sse))
+        .route("/ai/presentation-plan", post(ai::ai_presentation_plan))
+        .route(
+            "/ai/presentation-compare-plan",
+            post(ai::ai_presentation_compare_plan),
+        )
+        .route("/ai/ocr-region", post(translate::ocr_region))
+        .route("/ai/podcast-script", post(ai::ai_podcast_script))
+        .route("/ai/generate", post(ai::ai_generate_reading))
+        .route("/ai/paper-page", post(ai::ai_paper_page))
+        .route(
+            "/voice-studio/voices",
+            get(voice_zotero::voice_studio_voices),
+        )
+        .route(
+            "/voice-studio/speech",
+            post(voice_zotero::voice_studio_speech),
+        )
+        .route(
+            "/voice-studio/recordings",
+            post(voice_zotero::voice_studio_recording),
+        )
+        // ---- LaTeX Studio (Full Pure Rust SyncTeX, Realtime SSE, Snapshots, Git, Import/Cite) ----
+        .route(
+            "/latex/projects",
+            get(latex::list_projects).post(latex::create_project),
+        )
+        .route("/latex/projects/import-url", post(latex_ext::import_url))
+        .route(
+            "/latex/projects/{id}",
+            get(latex::get_project)
+                .patch(latex::patch_project)
+                .delete(latex::delete_project),
+        )
+        .route(
+            "/latex/projects/{id}/duplicate",
+            post(latex_ext::duplicate_project),
+        )
+        .route("/latex/projects/{id}/tree", get(latex::get_tree))
+        .route("/latex/projects/{id}/index", get(latex::get_index))
+        .route(
+            "/latex/projects/{id}/file",
+            get(latex::get_file)
+                .put(latex::put_file)
+                .delete(latex::delete_file),
+        )
+        .route(
+            "/latex/projects/{id}/asset",
+            get(latex::get_asset).post(latex_ext::upload_asset),
+        )
+        .route("/latex/projects/{id}/file-ops", post(latex::file_ops))
+        .route(
+            "/latex/projects/{id}/import-zip",
+            post(latex_ext::import_zip),
+        )
+        .route("/latex/projects/{id}/export-zip", get(latex::export_zip))
+        .route(
+            "/latex/projects/{id}/cite-library",
+            post(latex_ext::cite_library),
+        )
+        .route("/latex/toolchains", get(latex::toolchains))
+        .route("/lee/runtime", get(translate::lee_runtime_status))
+        .route(
+            "/latex/realtime/runtime",
+            get(latex_ext::realtime_runtime).post(latex_ext::realtime_runtime),
+        )
+        .route(
+            "/latex/projects/{id}/realtime",
+            post(latex_ext::realtime_stream),
+        )
+        .route(
+            "/latex/projects/{id}/realtime/edit",
+            post(latex_ext::realtime_edit),
+        )
+        .route(
+            "/latex/projects/{id}/builds",
+            get(latex::list_builds).post(latex::start_build),
+        )
+        .route("/latex/builds/{id}", get(latex::get_build))
+        .route(
+            "/latex/builds/{id}/synctex/forward",
+            get(latex_ext::synctex_forward),
+        )
+        .route(
+            "/latex/builds/{id}/synctex/reverse",
+            get(latex_ext::synctex_reverse),
+        )
+        .route(
+            "/latex/builds/{id}/{action}",
+            get(latex::build_action).post(latex::build_action),
+        )
+        .route(
+            "/latex/projects/{id}/snapshots",
+            get(latex::list_snapshots).post(latex::create_snapshot),
+        )
+        .route(
+            "/latex/snapshots/{id}",
+            get(latex_ext::snapshot_get)
+                .post(latex_ext::snapshot_restore)
+                .delete(latex_ext::snapshot_delete),
+        )
+        .route(
+            "/latex/snapshots/{id}/diff",
+            get(latex_ext::snapshot_diff),
+        )
+        .route("/latex/projects/{id}/git/status", get(latex::git_status))
+        .route("/latex/projects/{id}/git/init", post(latex_ext::git_init))
+        .route(
+            "/latex/projects/{id}/git/commit",
+            post(latex_ext::git_commit),
+        )
+        .route(
+            "/latex/projects/{id}/git/remote",
+            post(latex_ext::git_remote),
+        )
+        .route("/latex/projects/{id}/git/sync", post(latex_ext::git_sync))
+        // ---- ReadX Lab (ResearchBot Agent Loop, SSH Compute, Schedules & Full CRUD) ----
+        .route("/autoresearch/hardware", get(researchbot::autoresearch_hardware))
+        .route("/researchbot/state", get(researchbot::get_state))
+        .route("/researchbot/events", get(researchbot::events_sse))
+        .route(
+            "/researchbot/bots",
+            get(researchbot::bots_get).post(researchbot::bots_post),
+        )
+        .route(
+            "/researchbot/bots/{id}",
+            patch(researchbot::bot_patch).delete(researchbot::bot_delete),
+        )
+        .route("/researchbot/bots/{id}/stop", post(researchbot::bot_stop))
+        .route("/researchbot/groups", post(researchbot::groups_post))
+        .route(
+            "/researchbot/groups/preflight",
+            post(researchbot_ext::group_preflight),
+        )
+        .route(
+            "/researchbot/groups/{id}",
+            patch(researchbot::group_patch).delete(researchbot::group_delete),
+        )
+        .route(
+            "/researchbot/groups/{id}/todos",
+            post(researchbot_ext::group_todos),
+        )
+        .route(
+            "/researchbot/groups/{id}/goal",
+            post(researchbot_ext::group_goal),
+        )
+        .route(
+            "/researchbot/groups/{id}/worktrees",
+            get(researchbot_lab::group_worktrees_v2),
+        )
+        .route("/researchbot/groups/{id}/diff", get(researchbot_lab::group_diff_v2))
+        .route(
+            "/researchbot/groups/{id}/artifact",
+            get(researchbot_ext::group_artifact),
+        )
+        .route(
+            "/researchbot/groups/{id}/runs",
+            get(researchbot_lab::group_runs_v2),
+        )
+        .route(
+            "/researchbot/groups/{id}/manuscript",
+            get(researchbot_lab::group_manuscript_v2),
+        )
+        .route(
+            "/researchbot/groups/{id}/pipeline",
+            post(researchbot_lab::group_pipeline_v2),
+        )
+        .route(
+            "/researchbot/groups/{id}/terminal",
+            post(researchbot::group_terminal),
+        )
+        .route(
+            "/researchbot/groups/{id}/manuscript/import-latex",
+            post(researchbot_ext::group_manuscript_import_latex),
+        )
+        .route(
+            "/researchbot/compute-nodes",
+            get(researchbot::compute_nodes_get).post(researchbot_ext::compute_nodes_save),
+        )
+        .route(
+            "/researchbot/compute-nodes/{id}",
+            delete(researchbot_ext::compute_nodes_delete),
+        )
+        .route(
+            "/researchbot/compute-nodes/{id}/probe",
+            post(researchbot_ext::compute_node_probe),
+        )
+        .route("/researchbot/sections", post(researchbot_ext::sections_save))
+        .route(
+            "/researchbot/sections/{id}",
+            patch(researchbot_ext::sections_save).delete(researchbot_ext::sections_delete),
+        )
+        .route(
+            "/researchbot/messages",
+            get(researchbot::messages_get).post(researchbot::messages_post),
+        )
+        .route(
+            "/researchbot/messages/search",
+            get(researchbot_ext::messages_search),
+        )
+        .route(
+            "/researchbot/messages/{id}/reaction",
+            post(researchbot_ext::message_reaction),
+        )
+        .route(
+            "/researchbot/messages/{id}/widgets/{widgetId}",
+            post(researchbot_lab::answer_widget),
+        )
+        .route("/researchbot/parts/new", post(researchbot_ext::parts_new))
+        .route("/researchbot/works", post(researchbot_lab::works_create_v2))
+        .route(
+            "/researchbot/works/{workId}/action",
+            post(researchbot_lab::works_action_v2),
+        )
+        .route(
+            "/researchbot/providers",
+            get(researchbot::providers_get).post(researchbot_ext::providers_save),
+        )
+        .route(
+            "/researchbot/providers/models",
+            post(researchbot_ext::providers_models),
+        )
+        .route(
+            "/researchbot/providers/sync-global",
+            post(researchbot_ext::providers_sync_global),
+        )
+        .route(
+            "/researchbot/providers/{id}",
+            delete(researchbot_ext::providers_delete),
+        )
+        .route(
+            "/researchbot/providers/test",
+            post(researchbot_ext::providers_test),
+        )
+        .route(
+            "/researchbot/memories",
+            get(researchbot::memories_get).put(researchbot_ext::memories_put),
+        )
+        .route(
+            "/researchbot/memories/{id}",
+            patch(researchbot_ext::memory_patch),
+        )
+        .route(
+            "/researchbot/memories/snapshots/{id}/restore",
+            post(researchbot_ext::memory_snapshot_restore),
+        )
+        .route(
+            "/researchbot/schedules",
+            post(researchbot_ext::schedules_save),
+        )
+        .route(
+            "/researchbot/schedules/{id}",
+            delete(researchbot_ext::schedules_delete),
+        )
+        .route("/researchbot/secrets", post(researchbot_ext::secrets_save))
+        .route(
+            "/researchbot/secrets/{name}",
+            delete(researchbot_ext::secrets_delete),
+        )
+        .route("/researchbot/usage", get(researchbot::usage_get))
+        .route("/researchbot/prefs", put(researchbot::prefs_put))
+        .route("/researchbot/files", get(researchbot::files_list))
+        .route("/researchbot/files/read", get(researchbot::files_read))
+        .route("/researchbot/files/write", post(researchbot::files_write))
+        .route(
+            "/researchbot/files/mkdir",
+            post(researchbot_ext::files_mkdir),
+        )
+        .route(
+            "/researchbot/files/rename",
+            post(researchbot_ext::files_rename),
+        )
+        .route(
+            "/researchbot/files/delete",
+            post(researchbot_ext::files_delete),
+        )
+        .route(
+            "/researchbot/skills",
+            get(researchbot_skills::skills_list_handler),
+        )
+        .route(
+            "/researchbot/skills/read",
+            get(researchbot_skills::skills_read_handler),
+        )
+        .route(
+            "/researchbot/skills/install",
+            post(researchbot_skills::skills_install_handler),
+        )
+        .route(
+            "/researchbot/skills/toggle",
+            post(researchbot_skills::skills_toggle_handler),
+        )
+        .route(
+            "/researchbot/skills/assign",
+            post(researchbot_skills::skills_assign_handler),
+        )
+        .route(
+            "/researchbot/skills/auto-assign",
+            post(researchbot_skills::skills_auto_assign_handler),
+        )
+        .route(
+            "/researchbot/skills/uninstall",
+            post(researchbot_skills::skills_uninstall_handler),
+        )
+        .route(
+            "/researchbot/presets/research-team",
+            post(researchbot_skills::seed_research_team_handler),
+        )
+        .fallback(api_not_found)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer,
+        ));
+
+    Router::new()
+        .route("/healthz", get(meta::healthz))
+        .nest("/v1", api_v1)
+        .fallback(any(serve_static))
+        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(middleware::from_fn(security_headers_and_cors))
+        .with_state(state)
+}
+
+async fn api_not_found() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "未知接口路径" })))
+}
+
+fn content_type_for_path(path: &Path) -> String {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8".into(),
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8".into(),
+        Some("css") => "text/css; charset=utf-8".into(),
+        Some("json") | Some("map") => "application/json; charset=utf-8".into(),
+        Some("svg") => "image/svg+xml".into(),
+        Some("wasm") => "application/wasm".into(),
+        Some("png") => "image/png".into(),
+        Some("jpg") | Some("jpeg") => "image/jpeg".into(),
+        Some("webp") => "image/webp".into(),
+        Some("gif") => "image/gif".into(),
+        Some("ico") => "image/x-icon".into(),
+        Some("woff2") => "font/woff2".into(),
+        Some("woff") => "font/woff".into(),
+        Some("ttf") => "font/ttf".into(),
+        Some("pdf") => "application/pdf".into(),
+        _ => mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .as_ref()
+            .to_string(),
+    }
+}
+
+fn safe_join_static(root: &Path, uri_path: &str) -> Option<PathBuf> {
+    let trimmed = uri_path.trim_start_matches('/');
+    let mut out = root.to_path_buf();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+async fn serve_static(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    let uri_path = req.uri().path();
+    if uri_path.starts_with("/v1/") || uri_path == "/v1" {
+        return api_not_found().await.into_response();
+    }
+
+    let Some(ref static_dir) = state.cfg.static_dir else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "前端静态资源目录未配置" })),
+        )
+            .into_response();
+    };
+
+    let candidate = if uri_path == "/" || uri_path.is_empty() {
+        Some(static_dir.join("index.html"))
+    } else {
+        safe_join_static(static_dir, uri_path)
+    };
+
+    if let Some(path) = candidate {
+        if path.is_file() {
+            return read_static_file(&path);
+        }
+    }
+
+    let last_seg = uri_path.rsplit('/').next().unwrap_or("");
+    if last_seg.contains('.') && !last_seg.ends_with(".html") {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+
+    let index_path = static_dir.join("index.html");
+    if index_path.is_file() {
+        return read_static_file(&index_path);
+    }
+
+    (StatusCode::NOT_FOUND, "index.html not found").into_response()
+}
+
+fn read_static_file(path: &Path) -> Response {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let ct = content_type_for_path(path);
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            if let Ok(val) = HeaderValue::from_str(&ct) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, val);
+            }
+            if path
+                .to_string_lossy()
+                .contains(&format!("{}assets{}", std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR))
+                || path.to_string_lossy().contains("/assets/")
+            {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            } else {
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache"),
+                );
+            }
+            resp
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to read static asset").into_response(),
+    }
+}
+
+/// 在 127.0.0.1:<port> 启动纯 Rust ReadX 后端服务与后台定时调度器。
+pub async fn start_server(
+    cfg: ServerConfig,
+    port: u16,
+) -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::task::JoinHandle<()>)> {
+    let state = AppState::open(cfg)?;
+    researchbot_skills::ensure_initial_bot_skill_assignments(&state);
+    researchbot_ext::spawn_schedule_runner(state.clone());
+    let router = build_router(state.clone());
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, router).await {
+            tracing::error!("readx-server stopped with error: {err}");
+        }
+    });
+    Ok((addr, state, handle))
+}

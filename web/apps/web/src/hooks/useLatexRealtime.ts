@@ -18,7 +18,7 @@ export function useLatexRealtime(projectId: string, mainFile: string, engine: st
   const requestLayout = useCallback(() => layoutRef.current(), []);
 
   useEffect(() => {
-    if (!enabled || engine !== 'lualatex') { setLive(null); return; }
+    if (!enabled || !['lualatex', 'xelatex', 'pdflatex'].includes(engine)) { setLive(null); return; }
     const controller = new AbortController();
     const preview = new LivePreview();
     preview.changed = () => { if (!controller.signal.aborted) setRevision(value => value + 1); };

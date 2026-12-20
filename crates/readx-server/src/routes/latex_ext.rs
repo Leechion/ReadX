@@ -132,9 +132,11 @@ pub async fn realtime_runtime() -> impl IntoResponse {
         "unavailable"
     };
     Json(json!({
+        "version": "readx-rust-1.0",
         "ready": ready,
         "available": ready,
         "installed": ready,
+        "canInstall": false,
         "engine": format!("readx-rust-realtime ({engine})"),
         "lualatex": if tc.lualatex { "lualatex" } else { "" },
         "reason": if ready { "" } else { "未检测到本地 TeX 引擎（lualatex / xelatex / pdflatex）" },
@@ -142,7 +144,78 @@ pub async fn realtime_runtime() -> impl IntoResponse {
     }))
 }
 
-/// POST /v1/latex/projects/{id}/realtime — 纯 Rust 实时增量编译 SSE 流
+fn pdf_obj_as_f64(obj: &lopdf::Object) -> Option<f64> {
+    match obj {
+        lopdf::Object::Real(v) => Some(*v as f64),
+        lopdf::Object::Integer(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+fn extract_pdf_page_boxes_sp(pdf_bytes: &[u8]) -> Vec<(i64, i64)> {
+    const SP_PER_BP: f64 = 65_781.76;
+    const DEFAULT_W_SP: i64 = 39_157_760; // A4 width
+    const DEFAULT_H_SP: i64 = 55_380_990; // A4 height
+
+    let Ok(doc) = lopdf::Document::load_mem(pdf_bytes) else {
+        return vec![(DEFAULT_W_SP, DEFAULT_H_SP)];
+    };
+    let mut pages: Vec<(u32, lopdf::ObjectId)> = doc.get_pages().into_iter().collect();
+    pages.sort_by_key(|(num, _)| *num);
+    if pages.is_empty() {
+        return vec![(DEFAULT_W_SP, DEFAULT_H_SP)];
+    }
+
+    pages
+        .into_iter()
+        .map(|(_, obj_id)| {
+            let dims = doc.get_dictionary(obj_id).ok().and_then(|dict| {
+                let box_obj = dict
+                    .get(b"CropBox")
+                    .or_else(|_| dict.get(b"MediaBox"))
+                    .ok()?;
+                let arr = match box_obj {
+                    lopdf::Object::Array(a) => a.clone(),
+                    lopdf::Object::Reference(r) => doc.get_object(*r).ok()?.as_array().ok()?.clone(),
+                    _ => return None,
+                };
+                if arr.len() < 4 {
+                    return None;
+                }
+                let x0 = pdf_obj_as_f64(&arr[0])?;
+                let y0 = pdf_obj_as_f64(&arr[1])?;
+                let x1 = pdf_obj_as_f64(&arr[2])?;
+                let y1 = pdf_obj_as_f64(&arr[3])?;
+                let w_sp = ((x1 - x0).abs() * SP_PER_BP).round() as i64;
+                let h_sp = ((y1 - y0).abs() * SP_PER_BP).round() as i64;
+                if w_sp > 0 && h_sp > 0 {
+                    Some((w_sp, h_sp))
+                } else {
+                    None
+                }
+            });
+            dims.unwrap_or((DEFAULT_W_SP, DEFAULT_H_SP))
+        })
+        .collect()
+}
+
+fn apply_realtime_edit_cmd(st: &AppState, pid: &str, cmd: &Value) {
+    let rel_path = cmd.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let text = cmd.get("text").and_then(|v| v.as_str());
+    if !rel_path.is_empty() {
+        if let (Ok(pdir), Some(content)) = (proj_dir(st, pid), text) {
+            let sdir = pdir.join("src");
+            if let Ok(target) = resolve_safe_in_dir(&sdir, rel_path) {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&target, content);
+            }
+        }
+    }
+}
+
+/// POST /v1/latex/projects/{id}/realtime — 纯 Rust 实时增量编译 SSE 流（兼容前端 rtex LayoutUpdate 协议）
 pub async fn realtime_stream(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -190,20 +263,21 @@ pub async fn realtime_stream(
             )))
             .await;
 
+        let mut revision: u64 = 0;
         while let Some(cmd) = edit_rx.recv().await {
-            let rel_path = cmd.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let text = cmd.get("text").and_then(|v| v.as_str());
-            if !rel_path.is_empty() {
-                if let (Ok(pdir), Some(content)) = (proj_dir(&st, &pid), text) {
-                    let sdir = pdir.join("src");
-                    if let Ok(target) = resolve_safe_in_dir(&sdir, rel_path) {
-                        if let Some(parent) = target.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&target, content);
-                    }
-                }
+            // 合并短时间内的连续编辑，避免每次按键排队触发多次全量编译
+            apply_realtime_edit_cmd(&st, &pid, &cmd);
+            while let Ok(newer) = edit_rx.try_recv() {
+                apply_realtime_edit_cmd(&st, &pid, &newer);
             }
+
+            revision += 1;
+            let _ = sse_tx
+                .send(Ok(Event::default().data(
+                    json!({ "event": "BackgroundScheduled" }).to_string(),
+                )))
+                .await;
+
             let base = st.cfg.latex_projects_dir();
             let info = LatexProjectInfo {
                 id: pid.clone(),
@@ -212,36 +286,102 @@ pub async fn realtime_stream(
                 engine: engine.clone(),
                 root_dir: base.join(&pid),
             };
-            let _ = sse_tx
-                .send(Ok(Event::default().data(
-                    json!({ "event": "Compiling", "projectId": pid }).to_string(),
-                )))
-                .await;
             let compiled = tokio::task::spawn_blocking(move || {
                 let ws = LatexWorkspace::new(base)?;
                 ws.compile(&info)
             })
             .await;
+
             match compiled {
                 Ok(Ok(res)) => {
-                    let pdf_b64 = res
-                        .pdf_path
-                        .as_ref()
-                        .and_then(|p| std::fs::read(p).ok())
-                        .map(|b| {
-                            use base64::Engine as _;
-                            base64::engine::general_purpose::STANDARD.encode(b)
-                        });
+                    let diag_items: Vec<Value> = res
+                        .diagnostics
+                        .iter()
+                        .map(|d| {
+                            json!({
+                                "severity": d.severity,
+                                "file": if d.file.trim().is_empty() { Value::Null } else { json!(d.file) },
+                                "line": d.line,
+                                "message": d.message,
+                                "context": Value::Null,
+                            })
+                        })
+                        .collect();
                     let _ = sse_tx
                         .send(Ok(Event::default().data(
                             json!({
-                                "event": if res.success { "Compiled" } else { "CompileError" },
-                                "buildId": res.build_id,
-                                "success": res.success,
-                                "elapsedMs": res.elapsed_ms,
-                                "errorCount": res.error_count,
-                                "warningCount": res.warning_count,
-                                "diagnostics": res.diagnostics,
+                                "event": "Diagnostics",
+                                "source": "latex",
+                                "items": diag_items,
+                            })
+                            .to_string(),
+                        )))
+                        .await;
+
+                    let pdf_bytes = res.pdf_path.as_ref().and_then(|p| std::fs::read(p).ok());
+                    let pdf_b64 = pdf_bytes.as_ref().map(|b| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD.encode(b)
+                    });
+
+                    let page_boxes = pdf_bytes
+                        .as_deref()
+                        .map(extract_pdf_page_boxes_sp)
+                        .unwrap_or_default();
+                    let pages_total = page_boxes.len();
+                    let pages_changed: Vec<Value> = page_boxes
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &(w_sp, h_sp))| {
+                            let page_num = idx + 1;
+                            json!({
+                                "page": page_num,
+                                "exact": false,
+                                "hash": revision,
+                                "dl": {
+                                    "kind": "page",
+                                    "fonts": {},
+                                    "lines": [],
+                                    "other": [],
+                                    "flags": {},
+                                    "width": w_sp,
+                                    "height": h_sp,
+                                    "depth": 0,
+                                    "page": page_num,
+                                    "page_width": w_sp,
+                                    "page_height": h_sp,
+                                }
+                            })
+                        })
+                        .collect();
+
+                    let compile_status = if res.success && res.error_count == 0 {
+                        json!({ "state": "Ok" })
+                    } else if pdf_b64.is_some() {
+                        json!({ "state": "CompiledWithErrors", "count": res.error_count.max(1) })
+                    } else {
+                        json!({ "state": "Failed" })
+                    };
+
+                    let _ = sse_tx
+                        .send(Ok(Event::default().data(
+                            json!({
+                                "event": "LayoutUpdate",
+                                "versions": {
+                                    "source_revision": revision,
+                                    "context_revision": revision,
+                                    "engine_generation": 1,
+                                    "layout_version": revision,
+                                },
+                                "compile": compile_status,
+                                "convergence": { "state": "Converged" },
+                                "passes": res.pass_count.max(1),
+                                "pages_changed": pages_changed,
+                                "pages_total": pages_total,
+                                "placements": [],
+                                "eligible_paragraphs": [],
+                                "pdf_fallback": Value::Null,
+                                "wall_ms": res.elapsed_ms as u64,
                                 "pdfBase64": pdf_b64,
                             })
                             .to_string(),

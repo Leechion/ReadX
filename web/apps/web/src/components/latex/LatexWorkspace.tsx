@@ -715,7 +715,7 @@ export function LatexWorkspace({
           {realtimeEnabled ? (
             <LatexRealtimePreview
               realtime={realtime}
-              supported={current.engine === 'lualatex'}
+              supported={['lualatex', 'xelatex', 'pdflatex'].includes(current.engine)}
               onSwitchEngine={() => void patch({ engine: 'lualatex' })}
               onDiagnostic={(diagnostic) => {
                 const raw = diagnostic.file?.replaceAll('\\', '/').replace(/^\.\//, '');

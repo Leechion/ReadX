@@ -1,0 +1,160 @@
+name: Build & Upload Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach Windows assets to (e.g. v2.5.1)"
+        required: true
+        default: "v2.5.1"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build readx-app release (Windows x64)
+        shell: pwsh
+        run: |
+          cargo build --release -p readx-app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage portable directory and ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $stage = "$env:RUNNER_TEMP\readx-win-stage"
+          $out = "$env:RUNNER_TEMP\readx-win-out"
+          New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
+
+          Copy-Item "target\release\readx.exe" "$stage\ReadX.exe" -Force
+          Copy-Item "web-dist" "$stage\web-dist" -Recurse -Force
+          Copy-Item "resources" "$stage\resources" -Recurse -Force
+          Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "__pycache__" -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "*.pyc" -File | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          $zipPath = "$out\ReadX-$ver-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          Write-Output "VERSION=$ver" >> $env:GITHUB_ENV
+          Write-Output "TAG=$tag" >> $env:GITHUB_ENV
+          Write-Output "STAGE_DIR=$stage" >> $env:GITHUB_ENV
+          Write-Output "OUT_DIR=$out" >> $env:GITHUB_ENV
+
+      - name: Build NSIS installer and latest.yml
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis) {
+            $defaultPath = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+            if (Test-Path $defaultPath) {
+              $makensis = $defaultPath
+            } else {
+              choco install nsis -y --no-progress
+              $makensis = if (Test-Path $defaultPath) { $defaultPath } else { "makensis" }
+            }
+          }
+
+          $ver = $env:VERSION
+          $stage = $env:STAGE_DIR
+          $out = $env:OUT_DIR
+          $ico = (Resolve-Path "assets\readx-chief.ico").Path
+          $setupExe = "$out\ReadX-Setup-$ver.exe"
+
+          $nsi = @"
+          Unicode true
+          !include "MUI2.nsh"
+          Name "ReadX $ver"
+          OutFile "$setupExe"
+          InstallDir "`$LOCALAPPDATA\Programs\ReadX"
+          InstallDirRegKey HKCU "Software\ReadX" "InstallDir"
+          RequestExecutionLevel user
+          SetCompressor /SOLID lzma
+          !define MUI_ICON "$ico"
+          !define MUI_UNICON "$ico"
+          !define MUI_FINISHPAGE_RUN "`$INSTDIR\ReadX.exe"
+          !insertmacro MUI_PAGE_WELCOME
+          !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_INSTFILES
+          !insertmacro MUI_PAGE_FINISH
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "SimpChinese"
+          !insertmacro MUI_LANGUAGE "English"
+          Section "ReadX" SecMain
+            SectionIn RO
+            SetOutPath "`$INSTDIR"
+            File /r "$stage\*.*"
+            WriteRegStr HKCU "Software\ReadX" "InstallDir" "`$INSTDIR"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayName" "ReadX"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayVersion" "$ver"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayIcon" "`$INSTDIR\ReadX.exe"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "UninstallString" '"`$INSTDIR\Uninstall.exe"'
+            WriteUninstaller "`$INSTDIR\Uninstall.exe"
+            CreateDirectory "`$SMPROGRAMS\ReadX"
+            CreateShortCut "`$SMPROGRAMS\ReadX\ReadX.lnk" "`$INSTDIR\ReadX.exe"
+            CreateShortCut "`$DESKTOP\ReadX.lnk" "`$INSTDIR\ReadX.exe"
+          SectionEnd
+          Section "Uninstall"
+            Delete "`$DESKTOP\ReadX.lnk"
+            RMDir /r "`$SMPROGRAMS\ReadX"
+            RMDir /r "`$INSTDIR"
+            DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX"
+            DeleteRegKey HKCU "Software\ReadX"
+          SectionEnd
+          "@
+          $nsiPath = "$env:RUNNER_TEMP\readx-setup.nsi"
+          [System.IO.File]::WriteAllText($nsiPath, $nsi, (New-Object System.Text.UTF8Encoding($true)))
+          & $makensis $nsiPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bytes = [System.IO.File]::ReadAllBytes($setupExe)
+          $sha = [System.Security.Cryptography.SHA512]::Create().ComputeHash($bytes)
+          $sha512 = [Convert]::ToBase64String($sha)
+          $size = (Get-Item $setupExe).Length
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+          $yml = @"
+          version: $ver
+          files:
+            - url: ReadX-Setup-$ver.exe
+              sha512: $sha512
+              size: $size
+          path: ReadX-Setup-$ver.exe
+          sha512: $sha512
+          releaseDate: '$date'
+          "@
+          [System.IO.File]::WriteAllText("$out\latest.yml", $yml, (New-Object System.Text.UTF8Encoding($false)))
+          Get-ChildItem $out | Format-Table Name, Length -AutoSize
+
+      - name: Upload assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:TAG
+          $ver = $env:VERSION
+          $out = $env:OUT_DIR
+          gh release upload $tag `
+            "$out\ReadX-$ver-windows-x64.zip" `
+            "$out\ReadX-Setup-$ver.exe" `
+            "$out\latest.yml" `
+            --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

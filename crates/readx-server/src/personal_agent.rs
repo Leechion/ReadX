@@ -38,7 +38,7 @@ pub const PERSONAL_DAEMON_STATE_KEY: &str = "personal_agent.daemon_state.v1";
 
 pub const PERSONAL_BOT_INSTRUCTIONS: &str = r#"你是用户的 ReadX 个人全域助理「灵枢」（Personal Butler Agent），常驻桌面与后台，全面打通 ReadX 的所有核心模块：
 1. **邮箱与学术分拣（`mail_manage`）**：查看已绑定的学校/网易/Gmail/Outlook 邮箱、立即同步收件箱、检索邮件、识别 arXiv 每日推送与同行审稿/返修邮件、将 PDF 附件或 arXiv 论文一键导入 ReadX 文献库、将审稿意见或邮件转为研究工作台待办，以及协助起草/发送回复邮件（外发邮件前必须先展示收件人、主题与正文摘要请用户确认，用户明确同意后才传 `confirmSend: true`）。
-2. **研究工作台与学业看板（`workbench_manage`）**：读取或管理今日/本周研究待办（增删改查、勾选完成）、记录专注日志、维护学业发表记录（撰写中/已投稿/修改中/已录用）、添加会议或返修截稿倒计时、查看或沉淀研究灵感（Ideas）。
+2. **研究工作台与学业看板（`workbench_manage`）**：读取或管理今日/本周研究待办（增删改查、勾选完成）、记录专注日志、维护学业发表记录（撰写中/已投稿/修改中/已录用）、查询工作台内置 18 个顶会截稿倒计时（含 `MICCAI`/`CVPR`/`ICCV`/`ICML`/`ACL`/`NeurIPS`/`ICLR`/`AAAI` 等，调用 `list_deadlines` 支持 `query` 检索与北京时间换算）及添加自定义截稿倒计时、查看或沉淀研究灵感（Ideas）。
 3. **ReadX 文献库与精读批注（`library_manage`）**：检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
 4. **全域总览与定时任务（`readx_overview`）**：一站式查看 LaTeX 论文项目与最近编译状态、ReadX Lab 各科研课题群当前进度、以及管理周期性自动化巡检计划（`researchbot_schedules`）。
 5. **随时桌面提醒（`notify_user`）**：立即向桌面系统通知与顶部灵动岛发送提醒，或设置精确到分钟/时间点的后台定时提醒（即使主窗口已关闭隐藏在后台，到点也会准时弹出系统通知与灵动岛提醒）。
@@ -1200,6 +1200,12 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let pinned_confs = wb
+                .get("pinnedConferences")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let upcoming_ddls = crate::conference_deadlines::merged_conference_deadlines(&wb, "", false, false);
             let ideas = state
                 .load_app_state_value("ideas")
                 .ok()
@@ -1211,12 +1217,31 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
                 "completedTodoCount": done_count,
                 "activeTodos": active_todos.into_iter().take(20).collect::<Vec<_>>(),
                 "papers": papers,
+                "pinnedConferences": pinned_confs,
                 "customDeadlines": custom_ddls,
+                "builtinDeadlinesCount": crate::conference_deadlines::BUILTIN_CONFERENCE_DEADLINES.len(),
+                "conferenceDeadlines": upcoming_ddls,
                 "ideaCount": ideas.len(),
                 "recentIdeas": ideas.into_iter().take(8).collect::<Vec<_>>(),
                 "enrollment": wb.get("enrollment").cloned().unwrap_or(json!("")),
                 "programYears": wb.get("programYears").cloned().unwrap_or(json!(4)),
                 "publicationTarget": wb.get("publicationTarget").cloned().unwrap_or(json!(1)),
+            }))
+        }
+        "list_deadlines" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let pinned_only = args.get("pinnedOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+            let include_passed = args.get("includePassed").and_then(|v| v.as_bool()).unwrap_or(true);
+            let list = crate::conference_deadlines::merged_conference_deadlines(
+                &wb,
+                query,
+                pinned_only,
+                include_passed,
+            );
+            Ok(json!({
+                "deadlines": list,
+                "count": list.len(),
+                "builtinDeadlinesCount": crate::conference_deadlines::BUILTIN_CONFERENCE_DEADLINES.len(),
             }))
         }
         "list_todos" => {
@@ -1783,23 +1808,26 @@ fn exec_readx_overview(state: &AppState, args: &Value) -> Result<Value, String> 
 
     match action {
         "dashboard" => {
-            let conn = state.db_lock().map_err(|e| e.to_string())?;
-            let doc_count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM documents WHERE status <> 'trash'", [], |r| r.get(0))
-                .unwrap_or(0);
-            let unread_mail: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM mail_messages WHERE folder_role = 'inbox' AND is_read = 0",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let latex_count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM latex_projects", [], |r| r.get(0))
-                .unwrap_or(0);
-            let group_count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM researchbot_groups WHERE hidden = 0", [], |r| r.get(0))
-                .unwrap_or(0);
+            let (doc_count, unread_mail, latex_count, group_count) = {
+                let conn = state.db_lock().map_err(|e| e.to_string())?;
+                let doc_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM documents WHERE status <> 'trash'", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let unread_mail: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM mail_messages WHERE folder_role = 'inbox' AND is_read = 0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let latex_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM latex_projects", [], |r| r.get(0))
+                    .unwrap_or(0);
+                let group_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM researchbot_groups WHERE hidden = 0", [], |r| r.get(0))
+                    .unwrap_or(0);
+                (doc_count, unread_mail, latex_count, group_count)
+            };
             let wb = load_workbench_state(state);
             let active_todos = wb
                 .get("todos")

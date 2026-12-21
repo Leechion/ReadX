@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod documents;
 pub mod external;
+pub mod github_feed;
 pub mod latex;
 pub mod latex_ext;
 pub mod mail;

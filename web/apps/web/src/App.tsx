@@ -726,6 +726,15 @@ export default function App() {
     };
   }, [anyPopup]);
 
+  // 同步当前浅/深色外观至右侧贴边灵枢快捷聊天坞
+  useEffect(() => {
+    if (anyPopup) return;
+    const dockBridge = (window as unknown as {
+      __READX_DOCK__?: { setTheme?: (t: string) => void };
+    }).__READX_DOCK__;
+    dockBridge?.setTheme?.(theme.resolved);
+  }, [anyPopup, theme.resolved]);
+
   const petRecentDocs = useMemo(() => {
     const rank = (status: string) => (status === 'reading' ? 0 : status === 'queue' ? 1 : 2);
     return [...launcherDocuments]

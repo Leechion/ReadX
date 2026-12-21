@@ -107,19 +107,19 @@ export function DesktopIslandWindow() {
     const topH = notch.hasNotch ? notch.notchHeight : 0;
     const earW = 46;
     if (expanded && state.working) {
-      const h = Math.min(290, 128 + topH + Math.max(1, state.tasks.length) * 36);
-      bridge.resize(notch.hasNotch ? Math.max(440, notch.notchWidth + 240) : 468, h);
+      const h = Math.min(300, 144 + topH + Math.max(1, state.tasks.length) * 38);
+      bridge.resize(notch.hasNotch ? Math.max(440, notch.notchWidth + 240) : 448, h);
     } else if (expanded && state.alert) {
-      bridge.resize(notch.hasNotch ? Math.max(440, notch.notchWidth + 240) : 452, 162 + topH);
+      bridge.resize(notch.hasNotch ? Math.max(440, notch.notchWidth + 240) : 436, 162 + topH);
     } else if (notch.hasNotch) {
       // Compact symmetric ears flanking the physical camera notch + sleek LED ticker chin underneath
       bridge.resize(notch.notchWidth + earW * 2, notch.notchHeight + 24);
     } else if (state.alert) {
-      bridge.resize(390, 48);
+      bridge.resize(360, 36);
     } else if (state.done && !state.working) {
-      bridge.resize(240, 48);
+      bridge.resize(220, 36);
     } else {
-      bridge.resize(340, 48);
+      bridge.resize(320, 36);
     }
   }, [expanded, state.working, state.alert, state.done, state.tasks.length, notch]);
 

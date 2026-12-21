@@ -844,14 +844,16 @@ export function MailWorkspace({
             ))}
           </div>
 
-          <button
-            type="button"
-            className="rx-mail-add-account"
-            onClick={() => openAddAccount('university')}
-          >
-            <Icon name="plus" size={13} />
-            <span>接入学校 / 网易 / Gmail / Outlook</span>
-          </button>
+          {accounts.length === 0 && (
+            <button
+              type="button"
+              className="rx-mail-add-account"
+              onClick={() => openAddAccount('university')}
+            >
+              <Icon name="plus" size={13} />
+              <span>接入学校 / 网易 / Gmail / Outlook</span>
+            </button>
+          )}
         </div>
 
         <div>

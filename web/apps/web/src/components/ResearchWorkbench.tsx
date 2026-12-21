@@ -12,7 +12,7 @@ import { useFocusClock, type ResearchWorkbenchController } from '../hooks/useRes
 import { ResearchDaily } from './research/ResearchDaily';
 import { ResearchIdeas, type GraphIdeaPrefill } from './research/ResearchIdeas';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
-import { ResearchNews } from './research/ResearchNews';
+import { GitHubFeedView } from './research/GitHubFeedView';
 import { Icon, type IconName } from './ui/Icon';
 import { IconButton } from './ui/Primitives';
 import './research-workbench.css';
@@ -25,14 +25,14 @@ const WORKBENCH_NAV_ITEMS: ReadonlyArray<{
   { value: 'daily', label: '科研日常与学业', icon: 'clipboard' },
   { value: 'ideas', label: '研究想法', icon: 'lightbulb' },
   { value: 'deadlines', label: '截稿倒计时', icon: 'clock' },
-  { value: 'news', label: '资讯追踪', icon: 'rss' },
+  { value: 'news', label: 'GitHub 刷刷', icon: 'compass' },
 ];
 
 export function ResearchWorkbench({
   documents,
   onOpenDocument,
   onOpenAtPage,
-  onReload,
+  onReload: _onReload,
   onOpenLibrary,
   onOpenLatexProject,
   onOpenAutoResearch,
@@ -68,7 +68,6 @@ export function ResearchWorkbench({
   const day = localDay(new Date(now));
   const todayMinutes = totalFocusMinutes(data.logs.filter(log => log.day === day));
   const activeCount = data.todos.filter(todo => !todo.done).length;
-  const savedNewsCount = data.savedArticles.length;
 
   useEffect(() => {
     pageRef.current?.scrollTo({ top: 0 });
@@ -82,7 +81,6 @@ export function ResearchWorkbench({
 
   const badgeForTab = (v: WorkbenchTab): number => {
     if (v === 'daily') return activeCount;
-    if (v === 'news') return savedNewsCount;
     return 0;
   };
 
@@ -210,12 +208,7 @@ export function ResearchWorkbench({
             onOpenLatexProject={onOpenLatexProject}
           />
         ) : (
-          <ResearchNews
-            data={data}
-            setData={setData}
-            documents={documents}
-            onReload={onReload}
-          />
+          <GitHubFeedView setData={setData} />
         )}
       </main>
     </div>

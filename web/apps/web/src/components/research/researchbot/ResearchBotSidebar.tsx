@@ -684,7 +684,31 @@ export function ResearchBotSidebar({
                 }}
               >
                 <span>个人全域助理 · 后台常驻</span>
-                <span style={{ fontSize: 10, color: '#10b981' }}>● 值守中</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontSize: 10, color: '#10b981' }}>● 值守中</span>
+                  {typeof window !== 'undefined' && (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible && (
+                    <button
+                      type="button"
+                      title="唤出右侧灵枢贴边小窗"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible?.(true);
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'var(--color-ink-faint, #71717a)',
+                        fontSize: 10,
+                        padding: '0 3px',
+                        borderRadius: 4,
+                        cursor: 'pointer',
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      小窗
+                    </button>
+                  )}
+                </span>
               </div>
             )}
             {renderBotRow(butlerBot)}
@@ -958,6 +982,26 @@ export function ResearchBotSidebar({
                     <button type="button" onClick={() => { onTogglePinBot(b); setCtxMenu(null); }}>
                       {b.pinned ? '取消置顶' : '置顶'}
                     </button>
+                    {typeof window !== 'undefined' && (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            const raw = localStorage.getItem('readx.dock.seats');
+                            const arr = raw ? JSON.parse(raw) : ['butler'];
+                            const list = Array.isArray(arr) ? arr.filter((x: unknown): x is string => typeof x === 'string') : ['butler'];
+                            if (!list.includes(b.id)) list.push(b.id);
+                            localStorage.setItem('readx.dock.seats', JSON.stringify(list));
+                          } catch {
+                            /* ignore */
+                          }
+                          (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible?.(true);
+                          setCtxMenu(null);
+                        }}
+                      >
+                        添加到侧边小窗
+                      </button>
+                    )}
                     <button type="button" onClick={() => { onNewPart('bot', b.id); setCtxMenu(null); }}>
                       开启新段 (/new-part)
                     </button>

@@ -555,39 +555,46 @@ export function ConversationStage({
   const prevLastMsgIdRef = useRef('');
   const prevSessionKeyRef = useRef(activeSessionKey);
   const autoScrollingRef = useRef(false);
+  const stickToBottomRef = useRef(true);
 
   const scrollFeedToBottom = () => {
     const el = feedRef.current;
     if (!el) return;
     autoScrollingRef.current = true;
     el.scrollTop = el.scrollHeight;
-    requestAnimationFrame(() => {
-      if (feedRef.current) {
-        feedRef.current.scrollTop = feedRef.current.scrollHeight;
-      }
+    stickToBottomRef.current = true;
+    window.requestAnimationFrame(() => {
       autoScrollingRef.current = false;
     });
   };
 
   useEffect(() => {
     const sessionChanged = prevSessionKeyRef.current !== activeSessionKey;
+    const prevCount = prevMsgCountRef.current;
     const hasNewMessage =
-      messages.length > prevMsgCountRef.current ||
+      messages.length > prevCount ||
       (lastMsgId !== '' && lastMsgId !== prevLastMsgIdRef.current);
+    const isNewUserMessage = hasNewMessage && lastMsg?.senderKind === 'user';
 
     prevSessionKeyRef.current = activeSessionKey;
     prevMsgCountRef.current = messages.length;
     prevLastMsgIdRef.current = lastMsgId;
 
-    if (sessionChanged || hasNewMessage) {
+    if (sessionChanged || isNewUserMessage) {
       setShowScrollBottom(false);
       scrollFeedToBottom();
       return;
     }
-    if (!showScrollBottom) {
-      scrollFeedToBottom();
+    // 工具调用与流式增量更新期间：仅当用户当前本就在底部附近时才轻柔跟随，
+    // 绝不在用户查看上方思考/工具流时强行拉回底部。
+    if (stickToBottomRef.current && feedRef.current) {
+      autoScrollingRef.current = true;
+      feedRef.current.scrollTop = feedRef.current.scrollHeight;
+      window.requestAnimationFrame(() => {
+        autoScrollingRef.current = false;
+      });
     }
-  }, [activeSessionKey, messages.length, lastMsgId, lastMsgStreamSig, showScrollBottom]);
+  }, [activeSessionKey, messages.length, lastMsgId, lastMsgStreamSig, lastMsg?.senderKind]);
 
   useEffect(() => {
     return () => {
@@ -600,6 +607,7 @@ export function ConversationStage({
     const el = feedRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = dist <= 48;
     setShowScrollBottom(dist > 140);
   };
 

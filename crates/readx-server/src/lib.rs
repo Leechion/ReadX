@@ -9,6 +9,7 @@ pub mod channel_coord;
 pub mod check_script;
 pub mod cjk_pdf;
 pub mod compaction;
+pub mod conference_deadlines;
 pub mod finish_check;
 pub mod lab_prompt;
 pub mod lee_pipeline;
@@ -826,6 +827,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/desktop/wake", post(crate::personal_agent::desktop_wake_post))
         .route("/desktop/quit", post(crate::personal_agent::desktop_quit_post))
+        .route("/github/feed", get(crate::routes::github_feed::github_feed_get))
+        .route("/github/readme", get(crate::routes::github_feed::github_readme_get))
+        .route(
+            "/github/saved",
+            get(crate::routes::github_feed::github_saved_get)
+                .put(crate::routes::github_feed::github_saved_put),
+        )
+        .route(
+            "/github/auth",
+            get(crate::routes::github_feed::github_auth_get)
+                .put(crate::routes::github_feed::github_auth_put)
+                .delete(crate::routes::github_feed::github_auth_delete),
+        )
+        .route("/github/user", get(crate::routes::github_feed::github_user_repos_get))
+        .route("/github/starred", get(crate::routes::github_feed::github_starred_get))
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -530,6 +530,100 @@ struct IslandOverlay {
     visible: bool,
 }
 
+struct DockOverlay {
+    window: tao::window::Window,
+    webview: WebView,
+    ready: bool,
+    visible: bool,
+    expanded: bool,
+    pinned: bool,
+    logical_w: f64,
+    logical_h: f64,
+    y_offset: i32,
+}
+
+fn position_dock_right_edge(win: &tao::window::Window, logical_w: f64, logical_h: f64, y_offset: i32) {
+    win.set_inner_size(LogicalSize::new(logical_w, logical_h));
+    let scale = win.scale_factor().max(1.0);
+    let (mon_x, mon_y, mon_w, mon_h) = if let Some(mon) = win.current_monitor().or_else(|| win.primary_monitor()) {
+        let pos = mon.position();
+        let size = mon.size();
+        (pos.x, pos.y, size.width as i32, size.height as i32)
+    } else {
+        let rects = enumerate_monitors();
+        let area = rects.first().copied().unwrap_or(DisplayRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        (area.x, area.y, area.width, area.height)
+    };
+    let phys_w = (logical_w * scale).round() as i32;
+    let phys_h = (logical_h * scale).round() as i32;
+    let x = mon_x + mon_w - phys_w;
+    let center_y = mon_y + (mon_h - phys_h) / 2;
+    let min_y = mon_y + 12;
+    let max_y = (mon_y + mon_h - phys_h - 40).max(min_y);
+    let y = (center_y + y_offset).clamp(min_y, max_y);
+    win.set_outer_position(PhysicalPosition::new(x, y));
+}
+
+fn spawn_dock_overlay(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    web_context: &mut WebContext,
+    base_url: &str,
+    token: &str,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    y_offset: i32,
+) -> Result<DockOverlay> {
+    let init_w = 88.0;
+    let init_h = 216.0;
+    let mut builder = WindowBuilder::new()
+        .with_title("ReadX · 灵枢侧边小窗")
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_always_on_top(true)
+        .with_visible(false);
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder = builder
+            .with_skip_taskbar(true)
+            .with_undecorated_shadow(false);
+    }
+    let window = builder
+        .build(target)
+        .context("failed to build lingshu dock window")?;
+    position_dock_right_edge(&window, init_w, init_h, y_offset);
+    let dock_url = format!("{base_url}?readxWindow=dock");
+    let webview = WebViewBuilder::with_web_context(web_context)
+        .with_url(&dock_url)
+        .with_transparent(true)
+        .with_initialization_script(&build_window_init_script(token, "dock"))
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            let _ = proxy.send_event(UserEvent::IpcMessage {
+                role: "dock".to_string(),
+                body: req.body().to_string(),
+            });
+        })
+        .build(&window)
+        .context("failed to build lingshu dock WebView2")?;
+    Ok(DockOverlay {
+        window,
+        webview,
+        ready: false,
+        visible: false,
+        expanded: false,
+        pinned: false,
+        logical_w: init_w,
+        logical_h: init_h,
+        y_offset,
+    })
+}
+
 fn position_island_top_center(win: &tao::window::Window, logical_w: f64, logical_h: f64) {
     if macos_native::position_notch_island_window(win, logical_w, logical_h) {
         return;
@@ -576,12 +670,12 @@ fn spawn_island_overlay(
     let init_w = if notch.has_notch {
         notch.notch_width + 96.0
     } else {
-        340.0
+        320.0
     };
     let init_h = if notch.has_notch {
         notch.notch_height
     } else {
-        48.0
+        36.0
     };
     let mut builder = WindowBuilder::new()
         .with_title("ReadX · Dynamic Island")
@@ -954,6 +1048,29 @@ fn main() -> Result<()> {
     let mut island: Option<IslandOverlay> = None;
     let mut latest_island_state: Option<Value> = None;
     let mut island_alert_gen: u64 = 0;
+    let dock_init_enabled = desktop_settings
+        .get("dockEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let dock_init_y_offset = desktop_settings
+        .get("dockYOffset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let mut dock: Option<DockOverlay> = if dock_init_enabled {
+        spawn_dock_overlay(
+            &event_loop,
+            &mut web_context,
+            &base_url,
+            &token,
+            proxy.clone(),
+            dock_init_y_offset,
+        )
+        .ok()
+    } else {
+        None
+    };
+    let mut dock_theme: String = "light".to_string();
+    let mut dock_drag_start: Option<(i32, i32)> = None;
     let mut bg_close_hint_shown = false;
 
     // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动）
@@ -1008,6 +1125,15 @@ fn main() -> Result<()> {
                         i.visible = false;
                         i.window.set_visible(false);
                     }
+                } else if dock.as_ref().is_some_and(|d| d.window.id() == window_id) {
+                    if let Some(ref mut d) = dock {
+                        d.visible = false;
+                        d.expanded = false;
+                        d.window.set_visible(false);
+                    }
+                    desktop_settings["dockEnabled"] = json!(false);
+                    save_json_file(&desktop_cfg_path, &desktop_settings);
+                    let _ = main_webview.evaluate_script(&emit_js("dock:settings-changed", &json!({ "enabled": false })));
                 }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } => {
@@ -1016,6 +1142,11 @@ fn main() -> Result<()> {
                         LAUNCHER_VISIBLE.store(false, Ordering::Relaxed);
                         let _ = l.webview.evaluate_script(&emit_js("launcher:event", &json!({ "type": "hide" })));
                         l.window.set_visible(false);
+                    }
+                }
+                if let Some(ref d) = dock {
+                    if window_id == d.window.id() && d.visible && d.expanded && !d.pinned && dock_drag_start.is_none() {
+                        let _ = d.webview.evaluate_script(&emit_js("dock:command", &json!({ "type": "collapse" })));
                     }
                 }
             }
@@ -1098,7 +1229,7 @@ fn main() -> Result<()> {
                             let (aw, ah) = if notch.has_notch {
                                 (notch.notch_width + 96.0, notch.notch_height)
                             } else {
-                                (380.0, 52.0)
+                                (360.0, 36.0)
                             };
                             position_island_top_center(&isl.window, aw, ah);
                             isl.window.set_visible(true);
@@ -1257,7 +1388,7 @@ fn main() -> Result<()> {
                 let id = parsed.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let kind = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let payload = parsed.get("payload").cloned().unwrap_or(Value::Null);
-                let reply_to = |role: &str, id: &str, val: &Value, launcher: &Option<LauncherOverlay>, pet: &Option<PetOverlay>| {
+                let reply_to = |role: &str, id: &str, val: &Value, launcher: &Option<LauncherOverlay>, pet: &Option<PetOverlay>, dock: &Option<DockOverlay>| {
                     if id.is_empty() {
                         return;
                     }
@@ -1271,6 +1402,11 @@ fn main() -> Result<()> {
                         "pet" => {
                             if let Some(ref p) = pet {
                                 let _ = p.webview.evaluate_script(&js);
+                            }
+                        }
+                        "dock" => {
+                            if let Some(ref d) = dock {
+                                let _ = d.webview.evaluate_script(&js);
                             }
                         }
                         _ => {
@@ -1287,7 +1423,7 @@ fn main() -> Result<()> {
                     }
                     // ---- Desktop Background / Quit IPC ----
                     "app:get-settings" => {
-                        reply_to(&role, &id, &desktop_settings, &launcher, &pet);
+                        reply_to(&role, &id, &desktop_settings, &launcher, &pet, &dock);
                     }
                     "app:update-settings" => {
                         if let Some(obj) = payload.as_object() {
@@ -1297,7 +1433,7 @@ fn main() -> Result<()> {
                         }
                         save_json_file(&desktop_cfg_path, &desktop_settings);
                         let _ = main_webview.evaluate_script(&emit_js("app:settings-changed", &desktop_settings));
-                        reply_to(&role, &id, &desktop_settings, &launcher, &pet);
+                        reply_to(&role, &id, &desktop_settings, &launcher, &pet, &dock);
                     }
                     "app:hide-to-background" => {
                         main_window.set_visible(false);
@@ -1316,12 +1452,12 @@ fn main() -> Result<()> {
                     }
                     "sync:get-nutstore-password" => {
                         let pw = load_nutstore_password(&data_root);
-                        reply_to(&role, &id, &json!(pw), &launcher, &pet);
+                        reply_to(&role, &id, &json!(pw), &launcher, &pet, &dock);
                     }
                     "sync:set-nutstore-password" => {
                         let pw = payload.as_str().unwrap_or("");
                         let ok = save_nutstore_password(&data_root, pw).is_ok();
-                        reply_to(&role, &id, &json!(ok), &launcher, &pet);
+                        reply_to(&role, &id, &json!(ok), &launcher, &pet, &dock);
                     }
                     // ---- Launcher IPC ----
                     "launcher:ready" => {
@@ -1367,7 +1503,7 @@ fn main() -> Result<()> {
                         }
                     }
                     "launcher:get-enabled" => {
-                        reply_to(&role, &id, &json!(LAUNCHER_ENABLED.load(Ordering::Relaxed)), &launcher, &pet);
+                        reply_to(&role, &id, &json!(LAUNCHER_ENABLED.load(Ordering::Relaxed)), &launcher, &pet, &dock);
                     }
                     "launcher:set-enabled" => {
                         let en = payload.as_bool().unwrap_or(true);
@@ -1378,7 +1514,7 @@ fn main() -> Result<()> {
                             launcher_pending_show = None;
                             launcher = None;
                         }
-                        reply_to(&role, &id, &json!(en), &launcher, &pet);
+                        reply_to(&role, &id, &json!(en), &launcher, &pet, &dock);
                     }
                     // ---- Desktop Pet IPC ----
                     "pet:ready" => {
@@ -1396,7 +1532,7 @@ fn main() -> Result<()> {
                         }
                     }
                     "pet:get-settings" => {
-                        reply_to(&role, &id, &pet_settings, &launcher, &pet);
+                        reply_to(&role, &id, &pet_settings, &launcher, &pet, &dock);
                     }
                     "pet:update-settings" => {
                         if let Some(obj) = payload.as_object() {
@@ -1436,7 +1572,7 @@ fn main() -> Result<()> {
                         }
                         save_json_file(&pet_cfg_path, &pet_settings);
                         let _ = main_webview.evaluate_script(&emit_js("pet:settings-changed", &pet_settings));
-                        reply_to(&role, &id, &pet_settings, &launcher, &pet);
+                        reply_to(&role, &id, &pet_settings, &launcher, &pet, &dock);
                     }
                     "pet:move-to" => {
                         let x = payload.get("x").and_then(|v| v.as_i64()).unwrap_or(pet_pos.0 as i64) as i32;
@@ -1450,12 +1586,12 @@ fn main() -> Result<()> {
                         pet_settings["x"] = json!(nx);
                         pet_settings["y"] = json!(ny);
                         pet_settings["peekEdge"] = json!(peek);
-                        reply_to(&role, &id, &json!({ "x": nx, "y": ny, "peekEdge": peek }), &launcher, &pet);
+                        reply_to(&role, &id, &json!({ "x": nx, "y": ny, "peekEdge": peek }), &launcher, &pet, &dock);
                     }
                     "pet:begin-drag" => {
                         let (cx, cy) = get_cursor_pos();
                         pet_drag_offset = Some((cx - pet_pos.0, cy - pet_pos.1));
-                        reply_to(&role, &id, &json!({ "x": pet_pos.0, "y": pet_pos.1 }), &launcher, &pet);
+                        reply_to(&role, &id, &json!({ "x": pet_pos.0, "y": pet_pos.1 }), &launcher, &pet, &dock);
                     }
                     "pet:step-drag" => {
                         if let Some((ox, oy)) = pet_drag_offset {
@@ -1466,9 +1602,9 @@ fn main() -> Result<()> {
                             if let Some(ref p) = pet {
                                 p.window.set_outer_position(PhysicalPosition::new(nx, ny));
                             }
-                            reply_to(&role, &id, &json!({ "x": nx, "y": ny, "peekEdge": peek }), &launcher, &pet);
+                            reply_to(&role, &id, &json!({ "x": nx, "y": ny, "peekEdge": peek }), &launcher, &pet, &dock);
                         } else {
-                            reply_to(&role, &id, &json!({ "x": pet_pos.0, "y": pet_pos.1 }), &launcher, &pet);
+                            reply_to(&role, &id, &json!({ "x": pet_pos.0, "y": pet_pos.1 }), &launcher, &pet, &dock);
                         }
                     }
                     "pet:end-drag" => {
@@ -1486,7 +1622,7 @@ fn main() -> Result<()> {
                                 &json!({ "type": "dragEnded", "x": nx, "y": ny, "peekEdge": peek }),
                             ));
                         }
-                        reply_to(&role, &id, &json!({ "x": nx, "y": ny, "peekEdge": peek }), &launcher, &pet);
+                        reply_to(&role, &id, &json!({ "x": nx, "y": ny, "peekEdge": peek }), &launcher, &pet, &dock);
                     }
                     "pet:set-interactive" => {
                         let interactive = payload.as_bool().unwrap_or(true);
@@ -1496,7 +1632,7 @@ fn main() -> Result<()> {
                         }
                     }
                     "pet:read-clipboard" => {
-                        reply_to(&role, &id, &json!(read_clipboard_text()), &launcher, &pet);
+                        reply_to(&role, &id, &json!(read_clipboard_text()), &launcher, &pet, &dock);
                     }
                     "pet:navigate-main" => {
                         main_window.set_visible(true);
@@ -1529,15 +1665,15 @@ fn main() -> Result<()> {
                         };
                         if let Some(path) = chosen {
                             prepared_backup_path = Some((action, path));
-                            reply_to(&role, &id, &json!(true), &launcher, &pet);
+                            reply_to(&role, &id, &json!(true), &launcher, &pet, &dock);
                         } else {
                             prepared_backup_path = None;
-                            reply_to(&role, &id, &json!(false), &launcher, &pet);
+                            reply_to(&role, &id, &json!(false), &launcher, &pet, &dock);
                         }
                     }
                     "backup:cancel" => {
                         prepared_backup_path = None;
-                        reply_to(&role, &id, &json!(true), &launcher, &pet);
+                        reply_to(&role, &id, &json!(true), &launcher, &pet, &dock);
                     }
                     "backup:run" => {
                         let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("create");
@@ -1555,15 +1691,15 @@ fn main() -> Result<()> {
                         } else {
                             false
                         };
-                        reply_to(&role, &id, &json!(ok), &launcher, &pet);
+                        reply_to(&role, &id, &json!(ok), &launcher, &pet, &dock);
                     }
                     "backup:browser-state" => {
                         let s = std::fs::read_to_string(&pending_browser_state_path).ok();
-                        reply_to(&role, &id, &json!(s), &launcher, &pet);
+                        reply_to(&role, &id, &json!(s), &launcher, &pet, &dock);
                     }
                     "backup:acknowledge" => {
                         let _ = std::fs::remove_file(&pending_browser_state_path);
-                        reply_to(&role, &id, &json!(true), &launcher, &pet);
+                        reply_to(&role, &id, &json!(true), &launcher, &pet, &dock);
                     }
                     // ---- OS-Level Top-of-Screen Dynamic Island IPC ----
                     "island:ready" => {
@@ -1616,7 +1752,7 @@ fn main() -> Result<()> {
                                         let (dw, dh) = if notch.has_notch {
                                             (notch.notch_width + 96.0, notch.notch_height)
                                         } else {
-                                            (340.0, 48.0)
+                                            (320.0, 36.0)
                                         };
                                         position_island_top_center(&isl.window, dw, dh);
                                         isl.window.set_always_on_top(true);
@@ -1654,9 +1790,143 @@ fn main() -> Result<()> {
                             &json!({ "type": "focus", "action": payload }),
                         ));
                     }
+                    // ---- OS-Level Right-Edge Lingshu Quick-Chat Dock IPC ----
+                    "dock:ready" => {
+                        let show = desktop_settings
+                            .get("dockEnabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if let Some(ref mut d) = dock {
+                            d.ready = true;
+                            let _ = d.webview.evaluate_script(&emit_js("dock:theme", &json!(dock_theme)));
+                            d.visible = show;
+                            position_dock_right_edge(&d.window, d.logical_w, d.logical_h, d.y_offset);
+                            d.window.set_visible(show);
+                            if show {
+                                d.window.set_always_on_top(true);
+                            }
+                        }
+                    }
+                    "dock:resize" => {
+                        let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(88.0).clamp(72.0, 560.0);
+                        let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(216.0).clamp(140.0, 760.0);
+                        let exp = payload.get("expanded").and_then(|v| v.as_bool());
+                        if let Some(ref mut d) = dock {
+                            d.logical_w = w;
+                            d.logical_h = h;
+                            if let Some(e) = exp {
+                                d.expanded = e;
+                            }
+                            position_dock_right_edge(&d.window, w, h, d.y_offset);
+                            if d.visible {
+                                d.window.set_always_on_top(true);
+                            }
+                        }
+                    }
+                    "dock:set-expanded" => {
+                        if let Some(ref mut d) = dock {
+                            d.expanded = payload.as_bool().unwrap_or(false);
+                        }
+                    }
+                    "dock:set-pinned" => {
+                        if let Some(ref mut d) = dock {
+                            d.pinned = payload.as_bool().unwrap_or(false);
+                        }
+                    }
+                    "dock:get-settings" => {
+                        let enabled = desktop_settings
+                            .get("dockEnabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let y_off = desktop_settings
+                            .get("dockYOffset")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        reply_to(&role, &id, &json!({ "enabled": enabled, "yOffset": y_off, "theme": dock_theme }), &launcher, &pet, &dock);
+                    }
+                    "dock:set-visible" => {
+                        let show = payload.as_bool().unwrap_or(true);
+                        desktop_settings["dockEnabled"] = json!(show);
+                        save_json_file(&desktop_cfg_path, &desktop_settings);
+                        if show && dock.is_none() {
+                            let y_off = desktop_settings
+                                .get("dockYOffset")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as i32;
+                            if let Ok(created) = spawn_dock_overlay(
+                                window_target,
+                                &mut web_context,
+                                &base_url,
+                                &token,
+                                proxy.clone(),
+                                y_off,
+                            ) {
+                                dock = Some(created);
+                            }
+                        }
+                        if let Some(ref mut d) = dock {
+                            if d.ready {
+                                d.visible = show;
+                                if show {
+                                    position_dock_right_edge(&d.window, d.logical_w, d.logical_h, d.y_offset);
+                                    d.window.set_visible(true);
+                                    d.window.set_always_on_top(true);
+                                } else {
+                                    d.expanded = false;
+                                    d.window.set_visible(false);
+                                }
+                            }
+                        }
+                        let st = json!({ "enabled": show });
+                        let _ = main_webview.evaluate_script(&emit_js("dock:settings-changed", &st));
+                        reply_to(&role, &id, &st, &launcher, &pet, &dock);
+                    }
+                    "dock:set-theme" => {
+                        let t = payload.as_str().unwrap_or("light");
+                        let norm = if t == "dark" { "dark" } else { "light" };
+                        dock_theme = norm.to_string();
+                        if let Some(ref d) = dock {
+                            if d.ready {
+                                let _ = d.webview.evaluate_script(&emit_js("dock:theme", &json!(norm)));
+                            }
+                        }
+                    }
+                    "dock:focus-main" => {
+                        main_window.set_visible(true);
+                        main_window.set_minimized(false);
+                        main_window.set_focus();
+                        let _ = main_webview.evaluate_script(&emit_js("app:navigate", &payload));
+                    }
+                    "dock:begin-drag-y" => {
+                        let (_, cy) = get_cursor_pos();
+                        let cur_off = dock.as_ref().map(|d| d.y_offset).unwrap_or(0);
+                        dock_drag_start = Some((cy, cur_off));
+                        reply_to(&role, &id, &json!({ "yOffset": cur_off }), &launcher, &pet, &dock);
+                    }
+                    "dock:step-drag-y" => {
+                        if let Some((start_cy, start_off)) = dock_drag_start {
+                            let (_, cy) = get_cursor_pos();
+                            let next_off = (start_off + (cy - start_cy)).clamp(-420, 420);
+                            if let Some(ref mut d) = dock {
+                                d.y_offset = next_off;
+                                position_dock_right_edge(&d.window, d.logical_w, d.logical_h, next_off);
+                            }
+                            reply_to(&role, &id, &json!({ "yOffset": next_off }), &launcher, &pet, &dock);
+                        } else {
+                            let cur_off = dock.as_ref().map(|d| d.y_offset).unwrap_or(0);
+                            reply_to(&role, &id, &json!({ "yOffset": cur_off }), &launcher, &pet, &dock);
+                        }
+                    }
+                    "dock:end-drag-y" => {
+                        dock_drag_start = None;
+                        let final_off = dock.as_ref().map(|d| d.y_offset).unwrap_or(0);
+                        desktop_settings["dockYOffset"] = json!(final_off);
+                        save_json_file(&desktop_cfg_path, &desktop_settings);
+                        reply_to(&role, &id, &json!({ "yOffset": final_off }), &launcher, &pet, &dock);
+                    }
                     // ---- Real GitHub Releases Auto-Updater IPC ----
                     "upd:get-status" => {
-                        reply_to(&role, &id, &updater_state.get_status(), &launcher, &pet);
+                        reply_to(&role, &id, &updater_state.get_status(), &launcher, &pet, &dock);
                     }
                     "upd:check" => {
                         let st = updater_state.clone();
@@ -1709,7 +1979,7 @@ fn main() -> Result<()> {
                         match updater::launch_installer(&updater_state) {
                             Ok(res) => {
                                 let _ = main_webview.evaluate_script(&emit_js("upd:status", &res));
-                                reply_to(&role, &id, &res, &launcher, &pet);
+                                reply_to(&role, &id, &res, &launcher, &pet, &dock);
                                 let _ = proxy.send_event(UserEvent::QuitApp);
                             }
                             Err(e) => {
@@ -1718,7 +1988,7 @@ fn main() -> Result<()> {
                                 err_st["operation"] = json!("install");
                                 err_st["message"] = json!(e);
                                 let _ = main_webview.evaluate_script(&emit_js("upd:status", &err_st));
-                                reply_to(&role, &id, &err_st, &launcher, &pet);
+                                reply_to(&role, &id, &err_st, &launcher, &pet, &dock);
                             }
                         }
                     }
@@ -1727,7 +1997,7 @@ fn main() -> Result<()> {
                         let ok = std::env::current_exe()
                             .map(|exe| register_capture_protocol(&exe))
                             .unwrap_or(false);
-                        reply_to(&role, &id, &json!(ok), &launcher, &pet);
+                        reply_to(&role, &id, &json!(ok), &launcher, &pet, &dock);
                     }
                     _ => {}
                 }

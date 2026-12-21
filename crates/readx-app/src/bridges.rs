@@ -4,8 +4,9 @@
 pub fn build_window_init_script(token: &str, role: &str) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
     let role_json = serde_json::to_string(role).unwrap_or_else(|_| "\"main\"".into());
-    let ver_json = serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"2.5.1\"".into());
+    let ver_json = serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"2.5.2\"".into());
     let is_main = role == "main";
+    let log_errors = role == "main" || role == "dock";
 
     format!(
         r#"(function() {{
@@ -63,7 +64,7 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     }}
   }}
 
-  if ({is_main}) {{
+  if ({log_errors}) {{
     window.addEventListener('error', function(ev) {{
       postHost('diag:log', {{ kind: 'error', msg: String(ev.message || ev.error || ''), file: String(ev.filename || ''), line: ev.lineno || 0 }});
     }});
@@ -79,18 +80,20 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
       }} catch (_e) {{}}
       return _origErr.apply(console, arguments);
     }};
-    setTimeout(function() {{
-      var root = document.getElementById('root');
-      postHost('diag:log', {{
-        kind: 'dom_probe',
-        url: String(location.href),
-        hasIpc: Boolean(window.ipc && window.ipc.postMessage),
-        hasCbct: Boolean(window.__CBCT_V2__ && window.__CBCT_V2__.token),
-        rootHtmlLen: root ? root.innerHTML.length : -1,
-        rootText: root ? (root.textContent || '').slice(0, 200) : '',
-        pendingIpc: Object.keys(_ipcPending)
-      }});
-    }}, 2500);
+    if ({is_main}) {{
+      setTimeout(function() {{
+        var root = document.getElementById('root');
+        postHost('diag:log', {{
+          kind: 'dom_probe',
+          url: String(location.href),
+          hasIpc: Boolean(window.ipc && window.ipc.postMessage),
+          hasCbct: Boolean(window.__CBCT_V2__ && window.__CBCT_V2__.token),
+          rootHtmlLen: root ? root.innerHTML.length : -1,
+          rootText: root ? (root.textContent || '').slice(0, 200) : '',
+          pendingIpc: Object.keys(_ipcPending)
+        }});
+      }}, 2500);
+    }}
   }}
 
   function invokeHost(type, payload) {{
@@ -150,6 +153,24 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     onState: function(cb) {{ return onChannel('island:state', cb); }},
     onMetrics: function(cb) {{ return onChannel('island:metrics', cb); }},
     onCommand: function(cb) {{ return onChannel('island:command', cb); }}
+  }};
+
+  // 2.6 右侧贴边灵枢快捷聊天坞桥（主窗口 & Dock 独立置顶窗通用）
+  window.__READX_DOCK__ = {{
+    ready: function() {{ postHost('dock:ready', null); }},
+    resize: function(width, height, expanded) {{ postHost('dock:resize', {{ width: width, height: height, expanded: Boolean(expanded) }}); }},
+    setExpanded: function(expanded) {{ postHost('dock:set-expanded', Boolean(expanded)); }},
+    setPinned: function(pinned) {{ postHost('dock:set-pinned', Boolean(pinned)); }},
+    setVisible: function(visible) {{ return invokeHost('dock:set-visible', Boolean(visible)); }},
+    getSettings: function() {{ return invokeHost('dock:get-settings', null); }},
+    setTheme: function(theme) {{ postHost('dock:set-theme', String(theme || 'light')); }},
+    focusMain: function(action) {{ postHost('dock:focus-main', action || {{}}); }},
+    beginDragY: function() {{ return invokeHost('dock:begin-drag-y', null); }},
+    stepDragY: function() {{ return invokeHost('dock:step-drag-y', null); }},
+    endDragY: function() {{ return invokeHost('dock:end-drag-y', null); }},
+    onCommand: function(cb) {{ return onChannel('dock:command', cb); }},
+    onTheme: function(cb) {{ return onChannel('dock:theme', cb); }},
+    onSettingsChanged: function(cb) {{ return onChannel('dock:settings-changed', cb); }}
   }};
 
   if ({is_main}) {{

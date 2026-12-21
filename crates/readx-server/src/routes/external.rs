@@ -51,7 +51,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("ReadX-Rust/2.5.1 (mailto:readx@local)")
+        .user_agent("ReadX-Rust/2.5.2 (mailto:readx@local)")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 8 {
                 return attempt.error("重定向次数过多");

@@ -1,0 +1,1396 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from 'react';
+import { request } from '../../api/client';
+import { localDay, type WorkbenchData } from '../../lib/researchWorkbench';
+import { Icon } from '../ui/Icon';
+import './github-feed.css';
+
+export interface GitHubRepoCard {
+  id: number;
+  fullName: string;
+  name: string;
+  owner: string;
+  ownerAvatar: string;
+  description: string;
+  language: string;
+  stars: number;
+  forks: number;
+  watchers: number;
+  openIssues: number;
+  topics: string[];
+  license: string;
+  htmlUrl: string;
+  homepage: string;
+  defaultBranch: string;
+  createdAt: string;
+  updatedAt: string;
+  pushedAt: string;
+  ogImageUrl: string;
+  readmeImageUrl?: string;
+}
+
+export interface GitHubUserProfile {
+  login: string;
+  name: string;
+  avatarUrl: string;
+  bio: string;
+  company?: string;
+  location?: string;
+  blog?: string;
+  htmlUrl: string;
+  publicRepos: number;
+  followers: number;
+  following: number;
+  type?: string;
+}
+
+type CategoryKey = 'discover' | 'ai' | 'cv' | 'rust' | 'python' | 'tools' | 'skills' | 'saved' | 'starred';
+type TimeWindow = 'week' | 'month' | 'all';
+
+const CATEGORIES: ReadonlyArray<{ key: CategoryKey; label: string }> = [
+  { key: 'discover', label: '发现' },
+  { key: 'ai', label: 'AI / 大模型' },
+  { key: 'cv', label: '视觉 / 医学' },
+  { key: 'rust', label: 'Rust' },
+  { key: 'python', label: 'Python' },
+  { key: 'tools', label: '效率神器' },
+  { key: 'skills', label: 'Agent 技能' },
+  { key: 'saved', label: '收藏' },
+];
+
+const WINDOWS: ReadonlyArray<{ key: TimeWindow; label: string }> = [
+  { key: 'week', label: '7天' },
+  { key: 'month', label: '30天' },
+  { key: 'all', label: '总榜' },
+];
+
+const ASPECT_RATIOS = ['4 / 3', '1 / 1', '5 / 6', '16 / 10', '6 / 5'];
+
+function formatCount(n: number): string {
+  if (n >= 10000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+function shortDate(iso: string): string {
+  return iso ? iso.slice(0, 10) : '';
+}
+
+function pickAspectRatio(id: number): string {
+  return ASPECT_RATIOS[Math.abs(id) % ASPECT_RATIOS.length] || '4 / 3';
+}
+
+function isSafeHref(raw: string): boolean {
+  return /^(https?:|mailto:)/i.test(raw.trim());
+}
+
+function resolveReadmeAsset(raw: string, fullName: string, branch: string): string {
+  const clean = raw.trim().replace(/^["'<>]+|["'<>]+$/g, '');
+  if (!clean || clean.startsWith('data:') || clean.startsWith('#')) return '';
+  if (/^https?:\/\//i.test(clean)) {
+    const blobMatch = clean.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i);
+    if (blobMatch) {
+      return `https://raw.githubusercontent.com/${blobMatch[1]}/${blobMatch[2]}/${blobMatch[3]}/${blobMatch[4]?.split('?')[0] || ''}`;
+    }
+    return clean;
+  }
+  if (clean.startsWith('//')) return `https:${clean}`;
+  const rel = clean.replace(/^\.\//, '').replace(/^\/+/, '').split('#')[0] || '';
+  if (!rel) return '';
+  return `https://raw.githubusercontent.com/${fullName}/${branch || 'main'}/${rel}`;
+}
+
+function isReadmeBadgeUrl(url: string): boolean {
+  const low = url.toLowerCase();
+  return /shields\.io|badgen\.net|badge\.fury|forthebadge|star-history\.com|trendshift\.io|codecov\.io|visitor-badge|komarev\.com|github-readme-stats|coderabbit\.ai|actions\/workflows/.test(low);
+}
+
+/** 增强 README Markdown 渲染器：支持真实图片直链、代码块复制、标题、列表、引用与链接。 */
+const ReadmeMarkdown = memo(function ReadmeMarkdown({
+  content,
+  fullName,
+  branch,
+}: {
+  content: string;
+  fullName: string;
+  branch: string;
+}) {
+  const segments = useMemo(() => {
+    // 把 HTML <img> 转换为 Markdown 图片语法，移除注释与布局容器标签
+    const cleaned = content
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<img[^>]*src=["']([^"']+)["'][^>]*>/gi, (_m, src: string) => {
+        const resolved = resolveReadmeAsset(src, fullName, branch);
+        if (!resolved || isReadmeBadgeUrl(resolved)) return '';
+        return `\n![image](${resolved})\n`;
+      })
+      .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, '')
+      .replace(/<\/?(?:div|p|center|picture|source|span|br|sub|sup|details|summary|table|thead|tbody|tr|td|th|h[1-6]|a)[^>]*>/gi, '\n');
+    const out: Array<{ kind: 'text' | 'code'; body: string }> = [];
+    const fenceRe = /```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)(?:```|$)/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = fenceRe.exec(cleaned)) !== null) {
+      if (m.index > last) out.push({ kind: 'text', body: cleaned.slice(last, m.index) });
+      out.push({ kind: 'code', body: (m[1] ?? '').replace(/\n$/, '') });
+      last = m.index + m[0].length;
+    }
+    if (last < cleaned.length) out.push({ kind: 'text', body: cleaned.slice(last) });
+    return out;
+  }, [content, fullName, branch]);
+
+  const renderInline = (src: string): ReactNode[] => {
+    const re = /(\*\*[^*\n]+\*\*|`[^`\n]+`|\[([^\]\n]+)\]\(([^)\s]+)\))/g;
+    const out: ReactNode[] = [];
+    let last = 0;
+    let m: RegExpExecArray | null;
+    let k = 0;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) out.push(src.slice(last, m.index));
+      const tok = m[0];
+      if (tok.startsWith('**') && tok.endsWith('**')) {
+        out.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+      } else if (tok.startsWith('`') && tok.endsWith('`')) {
+        out.push(<code key={k++}>{tok.slice(1, -1)}</code>);
+      } else if (m[2] !== undefined && m[3] !== undefined && isSafeHref(m[3])) {
+        out.push(
+          <a key={k++} href={m[3]} target="_blank" rel="noopener noreferrer">
+            {m[2]}
+          </a>,
+        );
+      } else {
+        out.push(m[2] || tok);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < src.length) out.push(src.slice(last));
+    return out;
+  };
+
+  return (
+    <div className="ghf-readme">
+      {segments.map((seg, si) => {
+        if (seg.kind === 'code') {
+          return (
+            <pre key={si}>
+              <code>{seg.body}</code>
+            </pre>
+          );
+        }
+        const blocks: ReactNode[] = [];
+        const lines = seg.body.split('\n');
+        let list: string[] = [];
+        let pLines: string[] = [];
+
+        const flushP = () => {
+          if (pLines.length === 0) return;
+          const joined = pLines.join(' ').trim();
+          if (joined) blocks.push(<p key={`p-${si}-${blocks.length}`}>{renderInline(joined)}</p>);
+          pLines = [];
+        };
+        const flushList = () => {
+          if (list.length === 0) return;
+          blocks.push(
+            <ul key={`l-${si}-${blocks.length}`}>
+              {list.map((it, i) => (
+                <li key={i}>{renderInline(it)}</li>
+              ))}
+            </ul>,
+          );
+          list = [];
+        };
+
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line) {
+            flushP();
+            flushList();
+            continue;
+          }
+          const imgMatch = line.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+          if (imgMatch?.[2]) {
+            flushP();
+            flushList();
+            const resolved = resolveReadmeAsset(imgMatch[2], fullName, branch);
+            if (resolved && !isReadmeBadgeUrl(resolved)) {
+              blocks.push(
+                <img
+                  key={`img-${si}-${blocks.length}`}
+                  src={resolved}
+                  alt={imgMatch[1] || ''}
+                  className="ghf-readme-img"
+                  referrerPolicy="no-referrer"
+                  decoding="async"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                />,
+              );
+            }
+            continue;
+          }
+          if (/^-{3,}$|^\*{3,}$/.test(line)) {
+            flushP();
+            flushList();
+            blocks.push(<hr key={`hr-${si}-${blocks.length}`} className="ghf-readme-hr" />);
+            continue;
+          }
+          const bq = line.match(/^>\s+(.+)/);
+          if (bq?.[1]) {
+            flushP();
+            flushList();
+            blocks.push(
+              <blockquote key={`bq-${si}-${blocks.length}`} className="ghf-readme-quote">
+                {renderInline(bq[1])}
+              </blockquote>,
+            );
+            continue;
+          }
+          const h = line.match(/^(#{1,4})\s+(.+)/);
+          if (h?.[1] && h[2]) {
+            flushP();
+            flushList();
+            const lv = h[1].length;
+            if (lv === 1) blocks.push(<h1 key={`h-${si}-${blocks.length}`}>{renderInline(h[2])}</h1>);
+            else if (lv === 2) blocks.push(<h2 key={`h-${si}-${blocks.length}`}>{renderInline(h[2])}</h2>);
+            else blocks.push(<h3 key={`h-${si}-${blocks.length}`}>{renderInline(h[2])}</h3>);
+            continue;
+          }
+          const li = line.match(/^[-*•]\s+(.+)/);
+          if (li?.[1]) {
+            flushP();
+            list.push(li[1]);
+            continue;
+          }
+          flushList();
+          pLines.push(line);
+        }
+        flushP();
+        flushList();
+        return <div key={si}>{blocks}</div>;
+      })}
+    </div>
+  );
+});
+
+const HeartIcon = ({ filled }: { filled: boolean }) => (
+  <svg
+    width="14"
+    height="14"
+    viewBox="0 0 24 24"
+    fill={filled ? 'currentColor' : 'none'}
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+  </svg>
+);
+
+const RepoAvatar = memo(function RepoAvatar({
+  src,
+  name,
+  size = 20,
+}: {
+  src?: string;
+  name: string;
+  size?: number;
+}) {
+  const [failed, setFailed] = useState(false);
+  const initial = (name || '?').slice(0, 1).toUpperCase();
+  if (!src || failed) {
+    return (
+      <span
+        className="ghf-avatar ghf-avatar-fallback"
+        style={{ width: size, height: size, fontSize: Math.max(9, Math.round(size * 0.48)) }}
+        aria-hidden="true"
+      >
+        {initial}
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt=""
+      className="ghf-avatar"
+      style={{ width: size, height: size }}
+      referrerPolicy="no-referrer"
+      decoding="async"
+      onError={() => setFailed(true)}
+    />
+  );
+});
+
+const RepoCover = memo(function RepoCover({
+  repo,
+  showBadge = true,
+}: {
+  repo: GitHubRepoCard;
+  ratio?: string;
+  showBadge?: boolean;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const hasReadmeImg = Boolean(repo.readmeImageUrl) && !imgFailed;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [repo.id, repo.readmeImageUrl]);
+
+  if (hasReadmeImg) {
+    return (
+      <div className="ghf-cover ghf-cover-is-img">
+        <img
+          src={repo.readmeImageUrl}
+          alt={repo.fullName}
+          className="ghf-cover-img"
+          referrerPolicy="no-referrer"
+          decoding="async"
+          onError={() => setImgFailed(true)}
+        />
+        {showBadge && repo.language && (
+          <span className="ghf-cover-badge">{repo.language}</span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="ghf-cover ghf-cover-is-poster">
+      <div className="ghf-cover-poster">
+        <div className="ghf-poster-head">
+          <RepoAvatar src={repo.ownerAvatar} name={repo.owner} size={42} />
+          {showBadge && repo.language && (
+            <span className="ghf-poster-lang">{repo.language}</span>
+          )}
+        </div>
+        <div className="ghf-poster-path">
+          <span className="ghf-poster-owner">{repo.owner}/</span>
+          <span className="ghf-poster-title">{repo.name}</span>
+        </div>
+        {repo.description ? (
+          <p className="ghf-poster-desc">{repo.description}</p>
+        ) : null}
+        <div className="ghf-poster-meta">
+          <span>★ {formatCount(repo.stars)}</span>
+          {repo.forks > 0 && <span>⑂ {formatCount(repo.forks)}</span>}
+          {repo.license && <span>{repo.license}</span>}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const GitHubMark = ({ size = 15 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z" />
+  </svg>
+);
+
+const RepoWaterfallCard = memo(function RepoWaterfallCard({
+  repo,
+  saved,
+  onOpen,
+  onOpenAuthor,
+  onToggleSave,
+}: {
+  repo: GitHubRepoCard;
+  saved: boolean;
+  onOpen: (repo: GitHubRepoCard) => void;
+  onOpenAuthor: (login: string, avatar?: string) => void;
+  onToggleSave: (repo: GitHubRepoCard) => void;
+}) {
+  const ratio = pickAspectRatio(repo.id);
+  return (
+    <article className="ghf-card" onClick={() => onOpen(repo)}>
+      <RepoCover repo={repo} ratio={ratio} />
+      <div className="ghf-card-body">
+        <h3 className="ghf-card-title">{repo.name}</h3>
+        {repo.description ? <p className="ghf-card-desc">{repo.description}</p> : null}
+        {repo.topics.length > 0 && (
+          <div className="ghf-card-tags">
+            {repo.topics.slice(0, 3).map((t) => (
+              <span key={t} className="ghf-tag">#{t}</span>
+            ))}
+          </div>
+        )}
+        <div className="ghf-card-foot">
+          <button
+            type="button"
+            className="ghf-author ghf-author-btn"
+            title={`查看 ${repo.owner} 的所有仓库`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenAuthor(repo.owner, repo.ownerAvatar);
+            }}
+          >
+            <RepoAvatar src={repo.ownerAvatar} name={repo.owner} size={20} />
+            <span className="ghf-author-name">{repo.owner}</span>
+          </button>
+          <button
+            type="button"
+            className={`ghf-like-btn ${saved ? 'is-saved' : ''}`}
+            title={saved ? '取消收藏' : '收藏到小红书清单'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSave(repo);
+            }}
+          >
+            <HeartIcon filled={saved} />
+            <span>{formatCount(repo.stars)}</span>
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+});
+
+export function GitHubFeedView({
+  setData,
+}: {
+  setData: Dispatch<SetStateAction<WorkbenchData>>;
+}) {
+  const [category, setCategory] = useState<CategoryKey>('discover');
+  const [timeWindow, setTimeWindow] = useState<TimeWindow>('month');
+  const [searchDraft, setSearchDraft] = useState('');
+  const [activeQuery, setActiveQuery] = useState('');
+  const [items, setItems] = useState<GitHubRepoCard[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [errorText, setErrorText] = useState('');
+  const [noteText, setNoteText] = useState('');
+  const [savedItems, setSavedItems] = useState<GitHubRepoCard[]>([]);
+  const [selected, setSelected] = useState<GitHubRepoCard | null>(null);
+  const [readme, setReadme] = useState('');
+  const [readmeBranch, setReadmeBranch] = useState('main');
+  const [readmeLoading, setReadmeLoading] = useState(false);
+  const [readmeError, setReadmeError] = useState('');
+  const [copiedClone, setCopiedClone] = useState(false);
+  const [todoAdded, setTodoAdded] = useState(false);
+
+  // GitHub 账号授权状态
+  const [authUser, setAuthUser] = useState<GitHubUserProfile | null>(null);
+  const [authorized, setAuthorized] = useState(false);
+  const [tokenHint, setTokenHint] = useState('');
+  const [authMenuOpen, setAuthMenuOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  // 作者主页与仓库列表视图
+  const [authorView, setAuthorView] = useState<{ login: string; avatar?: string } | null>(null);
+  const [authorProfile, setAuthorProfile] = useState<GitHubUserProfile | null>(null);
+  const [authorSort, setAuthorSort] = useState<'stars' | 'updated'>('stars');
+  const [authorRepos, setAuthorRepos] = useState<GitHubRepoCard[]>([]);
+  const [authorPage, setAuthorPage] = useState(1);
+  const [authorHasMore, setAuthorHasMore] = useState(false);
+  const [authorLoading, setAuthorLoading] = useState(false);
+  const [authorError, setAuthorError] = useState('');
+
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const reqGenRef = useRef(0);
+  const authMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const savedIdSet = useMemo(() => new Set(savedItems.map((x) => x.id)), [savedItems]);
+
+  // 加载持久化收藏 & 账号授权状态
+  useEffect(() => {
+    void request<{ items: GitHubRepoCard[] }>('/v1/github/saved')
+      .then((res) => {
+        if (Array.isArray(res?.items)) setSavedItems(res.items);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    void request<{ authorized: boolean; tokenHint?: string; user?: GitHubUserProfile | null }>('/v1/github/auth')
+      .then((res) => {
+        setAuthorized(Boolean(res?.authorized));
+        setTokenHint(res?.tokenHint || '');
+        setAuthUser(res?.user ?? null);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!authMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (authMenuRef.current && !authMenuRef.current.contains(e.target as Node)) {
+        setAuthMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [authMenuOpen]);
+
+  const openAuthorProfile = useCallback((login: string, avatar?: string) => {
+    const clean = login.trim();
+    if (!clean) return;
+    setSelected(null);
+    setAuthMenuOpen(false);
+    setAuthorView({ login: clean, avatar });
+    setAuthorProfile(null);
+    setAuthorRepos([]);
+    setAuthorError('');
+    setAuthorPage(1);
+  }, []);
+
+  const fetchAuthorRepos = useCallback(
+    async (login: string, sort: 'stars' | 'updated', targetPage: number, append: boolean) => {
+      if (append) setLoadingMore(true);
+      else setAuthorLoading(true);
+      setAuthorError('');
+      try {
+        const qs = new URLSearchParams({ login, sort, page: String(targetPage) });
+        const res = await request<{
+          profile?: GitHubUserProfile | null;
+          items: GitHubRepoCard[];
+          hasMore: boolean;
+        }>(`/v1/github/user?${qs.toString()}`);
+        if (res?.profile) setAuthorProfile(res.profile);
+        const list = Array.isArray(res?.items) ? res.items : [];
+        setAuthorPage(targetPage);
+        setAuthorHasMore(Boolean(res?.hasMore));
+        setAuthorRepos((prev) => {
+          if (!append) return list;
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...list.filter((x) => !seen.has(x.id))];
+        });
+      } catch (err) {
+        setAuthorError(err instanceof Error ? err.message : '拉取作者仓库失败');
+        if (!append) setAuthorRepos([]);
+        setAuthorHasMore(false);
+      } finally {
+        setAuthorLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!authorView) return;
+    void fetchAuthorRepos(authorView.login, authorSort, 1, false);
+  }, [authorView, authorSort, fetchAuthorRepos]);
+
+  const handleSaveAuthToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const tok = tokenInput.trim();
+    if (!tok) {
+      setAuthError('请粘贴 GitHub Personal Access Token');
+      return;
+    }
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const res = await request<{
+        authorized: boolean;
+        tokenHint?: string;
+        user?: GitHubUserProfile | null;
+      }>('/v1/github/auth', {
+        method: 'PUT',
+        body: { token: tok },
+      });
+      setAuthorized(Boolean(res?.authorized));
+      setTokenHint(res?.tokenHint || '');
+      setAuthUser(res?.user ?? null);
+      setTokenInput('');
+      setAuthModalOpen(false);
+      void fetchFeed({ targetPage: 1, append: false, refresh: true });
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '验证 Token 失败');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSignOutAuth = async () => {
+    setAuthMenuOpen(false);
+    try {
+      await request('/v1/github/auth', { method: 'DELETE' });
+    } catch {
+      /* ignore */
+    }
+    setAuthorized(false);
+    setAuthUser(null);
+    setTokenHint('');
+    if (category === 'starred') setCategory('discover');
+  };
+
+  const persistSaved = useCallback((next: GitHubRepoCard[]) => {
+    setSavedItems(next);
+    void request('/v1/github/saved', {
+      method: 'PUT',
+      body: { items: next },
+    }).catch(() => {
+      /* ignore */
+    });
+  }, []);
+
+  const toggleSave = useCallback(
+    (repo: GitHubRepoCard) => {
+      setSavedItems((prev) => {
+        const exists = prev.some((x) => x.id === repo.id);
+        const next = exists ? prev.filter((x) => x.id !== repo.id) : [repo, ...prev];
+        persistSaved(next);
+        return next;
+      });
+    },
+    [persistSaved],
+  );
+
+  const fetchFeed = useCallback(
+    async (opts: { targetPage: number; append: boolean; refresh?: boolean }) => {
+      if (category === 'saved') return;
+      const gen = ++reqGenRef.current;
+      if (opts.append) setLoadingMore(true);
+      else setLoading(true);
+      setErrorText('');
+      setNoteText('');
+
+      try {
+        let res: {
+          items: GitHubRepoCard[];
+          hasMore: boolean;
+          note?: string;
+          error?: string;
+        };
+        if (category === 'starred') {
+          res = await request(`/v1/github/starred?page=${opts.targetPage}`);
+        } else {
+          const qs = new URLSearchParams({
+            category,
+            window: timeWindow,
+            page: String(opts.targetPage),
+          });
+          if (activeQuery) qs.set('q', activeQuery);
+          if (opts.refresh) qs.set('refresh', '1');
+          res = await request(`/v1/github/feed?${qs.toString()}`);
+        }
+
+        if (gen !== reqGenRef.current) return;
+        const incoming = Array.isArray(res?.items) ? res.items : [];
+        if (res?.note) setNoteText(res.note);
+        setPage(opts.targetPage);
+        setHasMore(Boolean(res?.hasMore));
+        setItems((prev) => {
+          if (!opts.append) return incoming;
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
+        });
+      } catch (err) {
+        if (gen !== reqGenRef.current) return;
+        setErrorText(err instanceof Error ? err.message : '加载 GitHub 瀑布流失败');
+        if (!opts.append) setItems([]);
+        setHasMore(false);
+      } finally {
+        if (gen === reqGenRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [category, timeWindow, activeQuery],
+  );
+
+  useEffect(() => {
+    if (category === 'saved') return;
+    void fetchFeed({ targetPage: 1, append: false });
+  }, [category, timeWindow, activeQuery, fetchFeed]);
+
+  // 触底自动加载下一页
+  useEffect(() => {
+    if (category === 'saved' || !hasMore || loading || loadingMore) return;
+    const node = sentinelRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void fetchFeed({ targetPage: page + 1, append: true });
+        }
+      },
+      { rootMargin: '260px' },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [category, hasMore, loading, loadingMore, page, fetchFeed]);
+
+  // 打开卡片详情时拉取 README
+  useEffect(() => {
+    if (!selected) return;
+    setCopiedClone(false);
+    setTodoAdded(false);
+    setReadme('');
+    setReadmeError('');
+    setReadmeBranch(selected.defaultBranch || 'main');
+    setReadmeLoading(true);
+    let alive = true;
+    const qs = new URLSearchParams({
+      owner: selected.owner,
+      repo: selected.name,
+      branch: selected.defaultBranch || 'main',
+    });
+    void request<{ markdown: string; branch?: string }>(
+      `/v1/github/readme?${qs.toString()}`,
+    )
+      .then((res) => {
+        if (!alive) return;
+        setReadme(res?.markdown || '');
+        if (res?.branch) setReadmeBranch(res.branch);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setReadme('');
+        setReadmeError(err instanceof Error ? err.message : '拉取 README 失败');
+      })
+      .finally(() => {
+        if (alive) setReadmeLoading(false);
+      });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      alive = false;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [selected]);
+
+  const displayedItems = useMemo(() => {
+    if (category !== 'saved') return items;
+    const q = activeQuery.trim().toLowerCase();
+    if (!q) return savedItems;
+    return savedItems.filter((r) =>
+      `${r.fullName} ${r.description} ${r.language} ${r.topics.join(' ')}`.toLowerCase().includes(q),
+    );
+  }, [category, items, savedItems, activeQuery]);
+
+  const handleAddTodo = (repo: GitHubRepoCard) => {
+    const today = localDay(new Date());
+    setData((cur) => ({
+      ...cur,
+      todos: [
+        {
+          id: `gh-${repo.id}-${Date.now()}`,
+          title: `调研 GitHub 项目：${repo.fullName}`,
+          done: false,
+          priority: 'medium',
+          due: today,
+          notes: `${repo.description ? `${repo.description}\n` : ''}${repo.htmlUrl}`,
+          createdAt: new Date().toISOString(),
+        },
+        ...cur.todos,
+      ],
+    }));
+    setTodoAdded(true);
+  };
+
+  return (
+    <div className="ghf-root">
+      {/* 顶部吸顶小红书式筛选栏 */}
+      <div className="ghf-toolbar">
+        <div className="ghf-toolbar-top">
+          <form
+            className="ghf-search-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setActiveQuery(searchDraft.trim());
+            }}
+          >
+            <Icon name="search" size={15} />
+            <input
+              type="text"
+              className="ghf-search-input"
+              value={searchDraft}
+              onChange={(e) => setSearchDraft(e.target.value)}
+              placeholder="搜 GitHub 项目、技术栈或方向…"
+            />
+            {(searchDraft || activeQuery) && (
+              <button
+                type="button"
+                className="ghf-search-clear"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setSearchDraft('');
+                  setActiveQuery('');
+                }}
+              >
+                <Icon name="x" size={13} />
+              </button>
+            )}
+            <button type="submit" className="ghf-search-submit">搜索</button>
+          </form>
+
+          {category !== 'saved' && category !== 'starred' && (
+            <div className="ghf-window-seg" role="group" aria-label="时间范围">
+              {WINDOWS.map((w) => (
+                <button
+                  key={w.key}
+                  type="button"
+                  className={`ghf-window-btn ${timeWindow === w.key ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setAuthorView(null);
+                    setTimeWindow(w.key);
+                  }}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {category !== 'saved' && (
+            <button
+              type="button"
+              className={`ghf-refresh-btn ${loading ? 'is-spinning' : ''}`}
+              title="换一批 / 刷新最新榜单"
+              aria-label="刷新"
+              disabled={loading}
+              onClick={() => {
+                if (authorView) {
+                  void fetchAuthorRepos(authorView.login, authorSort, 1, false);
+                } else {
+                  void fetchFeed({ targetPage: 1, append: false, refresh: true });
+                }
+              }}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+            </button>
+          )}
+
+          {/* 右侧：授权自己的 GitHub 账号头像 */}
+          <div className="ghf-auth-slot" ref={authMenuRef}>
+            {authorized && authUser ? (
+              <button
+                type="button"
+                className="ghf-auth-avatar-btn"
+                title={`${authUser.name || authUser.login} (@${authUser.login})`}
+                onClick={() => setAuthMenuOpen((v) => !v)}
+              >
+                <RepoAvatar src={authUser.avatarUrl} name={authUser.login} size={32} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ghf-auth-btn"
+                title="授权自己的 GitHub 账号（提升额度至 5000 次/小时，浏览主页与 Star）"
+                onClick={() => {
+                  setAuthError('');
+                  setAuthModalOpen(true);
+                }}
+              >
+                <GitHubMark size={15} />
+                <span>{authorized ? '已授权' : '授权账号'}</span>
+              </button>
+            )}
+
+            {authMenuOpen && authorized && (
+              <div className="ghf-auth-menu" role="menu">
+                <div className="ghf-auth-menu-head">
+                  {authUser && <RepoAvatar src={authUser.avatarUrl} name={authUser.login} size={36} />}
+                  <div style={{ minWidth: 0 }}>
+                    <div className="ghf-auth-menu-name">{authUser?.name || authUser?.login || 'GitHub'}</div>
+                    <div className="ghf-auth-menu-sub">
+                      {authUser?.login ? `@${authUser.login}` : tokenHint}
+                    </div>
+                  </div>
+                </div>
+                <div className="ghf-auth-menu-sep" />
+                {authUser?.login && (
+                  <button
+                    type="button"
+                    className="ghf-auth-menu-item"
+                    onClick={() => openAuthorProfile(authUser.login, authUser.avatarUrl)}
+                  >
+                    我的仓库 ({authUser.publicRepos})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ghf-auth-menu-item"
+                  onClick={() => {
+                    setAuthMenuOpen(false);
+                    setAuthorView(null);
+                    setCategory('starred');
+                  }}
+                >
+                  我的 GitHub Star
+                </button>
+                <button
+                  type="button"
+                  className="ghf-auth-menu-item"
+                  onClick={() => {
+                    setAuthMenuOpen(false);
+                    setAuthError('');
+                    setAuthModalOpen(true);
+                  }}
+                >
+                  更新 Token ({tokenHint})
+                </button>
+                <div className="ghf-auth-menu-sep" />
+                <button
+                  type="button"
+                  className="ghf-auth-menu-item is-danger"
+                  onClick={() => void handleSignOutAuth()}
+                >
+                  退出授权
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="ghf-chips" role="tablist" aria-label="GitHub 频道">
+          {CATEGORIES.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              role="tab"
+              aria-selected={!authorView && category === c.key}
+              className={`ghf-chip ${!authorView && category === c.key ? 'is-active' : ''}`}
+              onClick={() => {
+                setAuthorView(null);
+                setCategory(c.key);
+              }}
+            >
+              <span>{c.label}</span>
+              {c.key === 'saved' && savedItems.length > 0 && (
+                <span className="ghf-chip-count">{savedItems.length}</span>
+              )}
+            </button>
+          ))}
+          {authorized && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!authorView && category === 'starred'}
+              className={`ghf-chip ${!authorView && category === 'starred' ? 'is-active' : ''}`}
+              onClick={() => {
+                setAuthorView(null);
+                setCategory('starred');
+              }}
+            >
+              <span>我的 Star</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 作者主页与仓库列表视图 */}
+      {authorView ? (
+        <div className="ghf-author-page">
+          <div className="ghf-author-banner">
+            <button
+              type="button"
+              className="ghf-back-btn"
+              onClick={() => setAuthorView(null)}
+            >
+              ← 返回
+            </button>
+            <RepoAvatar
+              src={authorProfile?.avatarUrl || authorView.avatar}
+              name={authorView.login}
+              size={64}
+            />
+            <div className="ghf-author-info">
+              <div className="ghf-author-name-row">
+                <strong>{authorProfile?.name || authorView.login}</strong>
+                <span className="ghf-author-handle">@{authorView.login}</span>
+              </div>
+              {authorProfile?.bio && <p className="ghf-author-bio">{authorProfile.bio}</p>}
+              <div className="ghf-author-stats">
+                {authorProfile ? (
+                  <>
+                    <span>{authorProfile.publicRepos} 个公开仓库</span>
+                    <span>{formatCount(authorProfile.followers)} 粉丝</span>
+                    <span>{formatCount(authorProfile.following)} 关注</span>
+                    {authorProfile.location && <span>{authorProfile.location}</span>}
+                  </>
+                ) : (
+                  <span>正在加载作者信息…</span>
+                )}
+              </div>
+            </div>
+            <div className="ghf-author-actions">
+              <div className="ghf-window-seg" role="group" aria-label="仓库排序">
+                <button
+                  type="button"
+                  className={`ghf-window-btn ${authorSort === 'stars' ? 'is-active' : ''}`}
+                  onClick={() => setAuthorSort('stars')}
+                >
+                  按 Star
+                </button>
+                <button
+                  type="button"
+                  className={`ghf-window-btn ${authorSort === 'updated' ? 'is-active' : ''}`}
+                  onClick={() => setAuthorSort('updated')}
+                >
+                  最近更新
+                </button>
+              </div>
+              <a
+                className="ghf-more-btn"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5, textDecoration: 'none', height: 32, padding: '0 14px' }}
+                href={authorProfile?.htmlUrl || `https://github.com/${authorView.login}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <Icon name="ext" size={13} />
+                <span>主页</span>
+              </a>
+            </div>
+          </div>
+
+          {authorError && <div className="ghf-banner is-error"><span>{authorError}</span></div>}
+
+          {authorLoading ? (
+            <div className="ghf-masonry" aria-busy="true">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="ghf-skel">
+                  <div className="ghf-skel-block" style={{ height: 184 }} />
+                </div>
+              ))}
+            </div>
+          ) : authorRepos.length === 0 ? (
+            <div className="ghf-empty">
+              <strong>未找到公开仓库</strong>
+              <span>该账号暂无可见公开项目。</span>
+            </div>
+          ) : (
+            <>
+              <div className="ghf-masonry">
+                {authorRepos.map((repo) => (
+                  <RepoWaterfallCard
+                    key={repo.id}
+                    repo={repo}
+                    saved={savedIdSet.has(repo.id)}
+                    onOpen={setSelected}
+                    onOpenAuthor={openAuthorProfile}
+                    onToggleSave={toggleSave}
+                  />
+                ))}
+              </div>
+              {authorHasMore && (
+                <div className="ghf-footer">
+                  <button
+                    type="button"
+                    className="ghf-more-btn"
+                    disabled={loadingMore}
+                    onClick={() => void fetchAuthorRepos(authorView.login, authorSort, authorPage + 1, true)}
+                  >
+                    {loadingMore ? '正在加载更多仓库…' : '加载更多仓库'}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      ) : (
+        <>
+
+      {noteText && <div className="ghf-banner">{noteText}</div>}
+      {errorText && (
+        <div className="ghf-banner is-error">
+          <span>{errorText}</span>
+          <button
+            type="button"
+            className="ghf-more-btn"
+            style={{ height: 28, padding: '0 12px', fontSize: 12 }}
+            onClick={() => void fetchFeed({ targetPage: 1, append: false, refresh: true })}
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {/* 骨架屏 */}
+      {loading && items.length === 0 ? (
+        <div className="ghf-masonry" aria-busy="true">
+          {Array.from({ length: 12 }).map((_, i) => (
+            <div key={i} className="ghf-skel">
+              <div className="ghf-skel-block" style={{ aspectRatio: ASPECT_RATIOS[i % ASPECT_RATIOS.length] }} />
+              <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="ghf-skel-block" style={{ height: 14, width: '72%', borderRadius: 6 }} />
+                <div className="ghf-skel-block" style={{ height: 12, width: '92%', borderRadius: 6 }} />
+                <div className="ghf-skel-block" style={{ height: 12, width: '48%', borderRadius: 6 }} />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : displayedItems.length === 0 ? (
+        <div className="ghf-empty">
+          <strong>{category === 'saved' ? '还没有收藏任何项目' : '暂无匹配的 GitHub 项目'}</strong>
+          <span>
+            {category === 'saved'
+              ? '刷到喜欢的项目点右下角爱心，就会收入这里。'
+              : '换个关键词、时间范围或频道试试。'}
+          </span>
+        </div>
+      ) : (
+        <div className="ghf-masonry">
+          {displayedItems.map((repo) => (
+            <RepoWaterfallCard
+              key={repo.id}
+              repo={repo}
+              saved={savedIdSet.has(repo.id)}
+              onOpen={setSelected}
+              onOpenAuthor={openAuthorProfile}
+              onToggleSave={toggleSave}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* 无限滚动触底锚点 */}
+      {category !== 'saved' && displayedItems.length > 0 && (
+        <div ref={sentinelRef} className="ghf-footer">
+          {hasMore ? (
+            <button
+              type="button"
+              className="ghf-more-btn"
+              disabled={loadingMore}
+              onClick={() => void fetchFeed({ targetPage: page + 1, append: true })}
+            >
+              {loadingMore ? '正在加载更多项目…' : '加载更多'}
+            </button>
+          ) : (
+            <span>已经刷到底啦 · 共 {displayedItems.length} 个项目</span>
+          )}
+        </div>
+      )}
+        </>
+      )}
+
+      {/* 授权自己的 GitHub 账号弹窗 */}
+      {authModalOpen && (
+        <div className="ghf-modal-backdrop" onClick={() => setAuthModalOpen(false)}>
+          <form
+            className="ghf-auth-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="授权 GitHub 账号"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleSaveAuthToken(e)}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <GitHubMark size={20} />
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>授权 GitHub 账号</h2>
+              </div>
+              <button
+                type="button"
+                className="ghf-modal-close"
+                aria-label="关闭"
+                onClick={() => setAuthModalOpen(false)}
+              >
+                <Icon name="x" size={16} />
+              </button>
+            </div>
+            <p className="ghf-auth-modal-desc">
+              绑定后右上角显示你的头像，可一键查看「我的仓库」与「我的 Star」，并将 GitHub 接口额度从 <strong>60 次/小时</strong> 提升至 <strong>5,000 次/小时</strong>。Token 仅保存在你本机 ReadX 数据库中。
+            </p>
+            <label className="ghf-auth-field">
+              <span>Personal Access Token</span>
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder="ghp_... 或 github_pat_..."
+                autoFocus
+              />
+            </label>
+            <a
+              className="ghf-auth-link"
+              href="https://github.com/settings/tokens/new?scopes=read:user&description=ReadX"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              前往 GitHub 生成 Token（仅需勾选 read:user）↗
+            </a>
+            {authError && <div className="ghf-banner is-error">{authError}</div>}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="ghf-action-btn"
+                onClick={() => setAuthModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="ghf-action-btn is-primary"
+                disabled={authBusy}
+              >
+                {authBusy ? '验证中…' : '验证并绑定'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 小红书双栏详情弹窗 */}
+      {selected && (
+        <div
+          className="ghf-modal-backdrop"
+          onClick={() => setSelected(null)}
+        >
+          <div
+            className="ghf-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={selected.fullName}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <aside className="ghf-modal-left">
+              <div className="ghf-modal-cover">
+                <RepoCover repo={selected} ratio="16 / 10" showBadge={false} />
+              </div>
+
+              <div className="ghf-stats-grid">
+                <div className="ghf-stat">
+                  <strong>{formatCount(selected.stars)}</strong>
+                  <span>Stars</span>
+                </div>
+                <div className="ghf-stat">
+                  <strong>{formatCount(selected.forks)}</strong>
+                  <span>Forks</span>
+                </div>
+                <div className="ghf-stat">
+                  <strong>{formatCount(selected.openIssues)}</strong>
+                  <span>Issues</span>
+                </div>
+              </div>
+
+              <div className="ghf-modal-meta">
+                {selected.language && <span>主语言：{selected.language}</span>}
+                {selected.license && <span>开源协议：{selected.license}</span>}
+                {selected.pushedAt && <span>最近更新：{shortDate(selected.pushedAt)}</span>}
+              </div>
+
+              {selected.topics.length > 0 && (
+                <div className="ghf-card-tags">
+                  {selected.topics.map((t) => (
+                    <span key={t} className="ghf-tag">#{t}</span>
+                  ))}
+                </div>
+              )}
+
+              <div className="ghf-modal-actions">
+                <button
+                  type="button"
+                  className={`ghf-action-btn ${savedIdSet.has(selected.id) ? 'is-primary' : ''}`}
+                  onClick={() => toggleSave(selected)}
+                >
+                  <HeartIcon filled={savedIdSet.has(selected.id)} />
+                  <span>{savedIdSet.has(selected.id) ? '已收藏到清单' : '收藏项目'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ghf-action-btn"
+                  onClick={() => {
+                    const cmd = `git clone https://github.com/${selected.fullName}.git`;
+                    void navigator.clipboard?.writeText(cmd).then(() => {
+                      setCopiedClone(true);
+                      window.setTimeout(() => setCopiedClone(false), 1800);
+                    });
+                  }}
+                >
+                  <Icon name="copy" size={14} />
+                  <span>{copiedClone ? '已复制 clone 命令' : '复制 git clone'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ghf-action-btn"
+                  onClick={() => handleAddTodo(selected)}
+                >
+                  <Icon name="check" size={14} />
+                  <span>{todoAdded ? '已加入工作台待办' : '加入工作台待办'}</span>
+                </button>
+                <a
+                  className="ghf-action-btn"
+                  href={selected.htmlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <Icon name="ext" size={14} />
+                  <span>打开 GitHub</span>
+                </a>
+              </div>
+            </aside>
+
+            <section className="ghf-modal-right">
+              <header className="ghf-modal-header">
+                <button
+                  type="button"
+                  className="ghf-modal-author ghf-author-btn"
+                  title={`点击查看 ${selected.owner} 的所有仓库`}
+                  onClick={() => openAuthorProfile(selected.owner, selected.ownerAvatar)}
+                >
+                  <RepoAvatar src={selected.ownerAvatar} name={selected.owner} size={34} />
+                  <div style={{ minWidth: 0, textAlign: 'left' }}>
+                    <div style={{ fontSize: 15, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {selected.fullName}
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--color-ink-muted, #71717a)' }}>
+                      点击头像查看 @{selected.owner} 的仓库
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="ghf-modal-close"
+                  aria-label="关闭详情"
+                  onClick={() => setSelected(null)}
+                >
+                  <Icon name="x" size={18} />
+                </button>
+              </header>
+
+              <div className="ghf-modal-scroll">
+                {readmeLoading ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 6 }}>
+                    <div className="ghf-skel-block" style={{ height: 22, width: '50%', borderRadius: 6 }} />
+                    <div className="ghf-skel-block" style={{ height: 14, width: '92%', borderRadius: 6 }} />
+                    <div className="ghf-skel-block" style={{ height: 14, width: '84%', borderRadius: 6 }} />
+                    <div className="ghf-skel-block" style={{ height: 14, width: '76%', borderRadius: 6 }} />
+                  </div>
+                ) : readme ? (
+                  <ReadmeMarkdown
+                    content={readme}
+                    fullName={selected.fullName}
+                    branch={readmeBranch}
+                  />
+                ) : (
+                  <div className="ghf-empty">
+                    <strong>{readmeError ? 'README 加载失败' : '该仓库暂无可预览的 README'}</strong>
+                    <span>{readmeError || '可点击左下角「打开 GitHub」查看详情。'}</span>
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

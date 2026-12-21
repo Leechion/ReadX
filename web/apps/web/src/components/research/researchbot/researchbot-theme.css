@@ -1849,6 +1849,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: auto;
   padding: 8px 24px 20px;
 }
 
@@ -2218,6 +2219,21 @@
   max-width: 100%;
   min-width: 0;
   overflow: hidden;
+  animation: dsb-tool-flow-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes dsb-tool-flow-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.dsb-tool-icon-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
 }
 
 .dsb-tool-head {

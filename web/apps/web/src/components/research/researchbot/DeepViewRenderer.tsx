@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import type { ResearchBot, DSToolCallTrace, DSWidgetCard } from '@cbct/shared';
 import { LabBorderBeam, LabTactileButton, LabThinkingOrb } from './leibox/LabLeiBoxKit';
 import { FileTypeIcon } from '../../ui/FileTypeIcon';
@@ -11,7 +11,7 @@ import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 
 const FILE_ACTION_RE = /^(读取文件|写入文件|编辑文件|修改文件|创建文件|删除文件|查看文件|Read|Edit|Write|Analyzed)\s+([^\s]+(?:\.[a-zA-Z0-9]+))(.*)$/;
 
-export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
+export const ToolActivityRow = memo(function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
   const [open, setOpen] = useState(false);
   const hasDetail = Boolean(trace.detail || trace.args);
   const dotTone =
@@ -26,11 +26,13 @@ export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
         onClick={() => hasDetail && setOpen((v) => !v)}
         aria-expanded={hasDetail ? open : undefined}
       >
-        {trace.status === 'running' ? (
-          <LabThinkingOrb state="searching" size={20} />
-        ) : trace.status === 'error' ? (
-          <span className={`dsb-tool-dot is-${dotTone}`} />
-        ) : null}
+        <span className="dsb-tool-icon-slot" aria-hidden="true">
+          {trace.status === 'running' ? (
+            <LabThinkingOrb state="searching" size={20} />
+          ) : (
+            <span className={`dsb-tool-dot is-${dotTone}`} />
+          )}
+        </span>
         <span
           className={`dsb-tool-label ${trace.summary ? 'has-summary' : ''}`}
           title={rawLabel}
@@ -62,7 +64,20 @@ export function ToolActivityRow({ trace }: { trace: DSToolCallTrace }) {
       )}
     </div>
   );
-}
+}, (prev, next) => {
+  const a = prev.trace;
+  const b = next.trace;
+  return (
+    a.id === b.id &&
+    a.status === b.status &&
+    a.label === b.label &&
+    a.tool === b.tool &&
+    a.summary === b.summary &&
+    a.elapsedMs === b.elapsedMs &&
+    a.args === b.args &&
+    a.detail === b.detail
+  );
+});
 
 function summarizeToolActions(traces: DSToolCallTrace[]): string {
   const verbs: string[] = [];
@@ -85,8 +100,11 @@ export function ToolActivityGroup({
   streaming?: boolean;
 }) {
   const hasRunning = streaming || traces.some((t) => t.status === 'running');
+  // 锁定实时运行中曾展开的分组，防止任务结束瞬间自动折叠把页面猛地往上拉
+  const initialOpenRef = useRef<boolean>(hasRunning || traces.length <= 4);
+  if (hasRunning) initialOpenRef.current = true;
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
-  const isOpen = userExpanded !== null ? userExpanded : hasRunning || traces.length <= 4;
+  const isOpen = userExpanded !== null ? userExpanded : initialOpenRef.current;
   const headerText = summarizeToolActions(traces);
 
   return (
@@ -97,7 +115,13 @@ export function ToolActivityGroup({
         onClick={() => setUserExpanded((prev) => !(prev !== null ? prev : isOpen))}
         aria-expanded={isOpen}
       >
-        {hasRunning && <LabThinkingOrb state="searching" size={20} />}
+        <span className="dsb-tool-icon-slot" aria-hidden="true">
+          {hasRunning ? (
+            <LabThinkingOrb state="searching" size={20} />
+          ) : (
+            <span className="dsb-tool-dot is-muted" />
+          )}
+        </span>
         <span className="dsb-tools-group-label">{headerText}</span>
         <span className={`dsb-think-chev ${isOpen ? 'is-open' : ''}`} aria-hidden="true">›</span>
       </button>

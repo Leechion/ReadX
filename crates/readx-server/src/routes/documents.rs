@@ -1299,6 +1299,27 @@ fn import_single_file_sync(
     })
 }
 
+pub(crate) fn import_bytes_into_library(
+    state: &AppState,
+    filename: &str,
+    bytes: &[u8],
+    hint: Option<&Value>,
+) -> Value {
+    let res = import_single_file_sync(state, filename, bytes, hint);
+    if res.get("error").is_none() {
+        state.publish_sse(
+            "library.updated",
+            json!({
+                "source": "mail_or_agent",
+                "document": res.get("document").cloned().unwrap_or(Value::Null),
+                "existing": res.get("existing").and_then(|v| v.as_bool()).unwrap_or(false),
+                "at": now_iso(),
+            }),
+        );
+    }
+    res
+}
+
 fn extract_epub_text_sections(bytes: &[u8]) -> Vec<(String, String)> {
     let cursor = std::io::Cursor::new(bytes);
     let Ok(mut archive) = zip::ZipArchive::new(cursor) else {

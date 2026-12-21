@@ -8,8 +8,9 @@ import type {
 } from '@cbct/shared';
 import { api } from '../../../../api/client';
 import { LabBorderBeam, LabThinkingOrb } from '../leibox/LabLeiBoxKit';
+import { Icon } from '../../../ui/Icon';
 
-export type DrawerTargetTab = 'details' | 'workspace' | 'ledger' | 'code' | 'manuscript';
+export type DrawerTargetTab = 'details' | 'workspace' | 'code' | 'manuscript';
 
 interface StageDef {
   id: string;
@@ -24,7 +25,7 @@ const ALL_STAGES: StageDef[] = [
   { id: 'literature_survey', num: '2', label: '调研文献', matches: ['literature_survey'], drawerTab: 'details' },
   { id: 'hypothesis_ideation', num: '3', label: '构思查重', matches: ['hypothesis_ideation'], drawerTab: 'details' },
   { id: 'experiment', num: '4', label: '方案实测', matches: ['experiment_plan', 'experiment_exec'], drawerTab: 'code' },
-  { id: 'result_synthesis', num: '5', label: '结果汇总', matches: ['result_synthesis'], drawerTab: 'ledger' },
+  { id: 'result_synthesis', num: '5', label: '结果汇总', matches: ['result_synthesis'], drawerTab: 'workspace' },
   { id: 'manuscript_draft', num: '6', label: '初稿编写', matches: ['manuscript_draft', 'completed'], drawerTab: 'manuscript' },
 ];
 
@@ -238,7 +239,10 @@ export function PipelineStageBar({
           {goalBadge && <span className="dsb-pipe-meta-pill">{goalBadge}</span>}
           {meta?.selectedIdeaTitle && (
             <span className="dsb-pipe-meta-pill is-idea" title={`当前主选创新点：${meta.selectedIdeaTitle}`}>
-              💡 {meta.selectedIdeaTitle}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Icon name="lightbulb" size={12} />
+                <span>{meta.selectedIdeaTitle}</span>
+              </span>
             </span>
           )}
           {(meta?.pivotCount ?? 0) > 0 && (

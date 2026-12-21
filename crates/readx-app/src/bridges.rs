@@ -146,6 +146,7 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     stop: function(scope) {{ postHost('island:stop', scope || {{}}); }},
     focusMain: function(action) {{ postHost('island:focus-main', action || {{}}); }},
     onState: function(cb) {{ return onChannel('island:state', cb); }},
+    onMetrics: function(cb) {{ return onChannel('island:metrics', cb); }},
     onCommand: function(cb) {{ return onChannel('island:command', cb); }}
   }};
 
@@ -225,6 +226,16 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
       download: function() {{ return Promise.resolve(_updStatus); }},
       install: function() {{ return Promise.resolve(_updStatus); }},
       onStatus: function(cb) {{ return onChannel('upd:status', cb); }}
+    }};
+
+    // 8. 桌面常驻后台与主窗口控制桥
+    window.__READX_APP__ = {{
+      getSettings: function() {{ return invokeHost('app:get-settings', null); }},
+      updateSettings: function(patch) {{ return invokeHost('app:update-settings', patch || {{}}); }},
+      hideToBackground: function() {{ postHost('app:hide-to-background', null); }},
+      quitApp: function() {{ postHost('app:quit', null); }},
+      onNavigate: function(cb) {{ return onChannel('app:navigate', cb); }},
+      onSettingsChanged: function(cb) {{ return onChannel('app:settings-changed', cb); }}
     }};
   }}
 }})();"#

@@ -5,11 +5,17 @@ import {
   localDay,
   logFocusLabel,
   newId,
+  paperStatuses,
   priorityLabels,
+  publicationCount,
   selectTodos,
   startFocusSession,
+  studyProgress,
   totalFocusMinutes,
   weekActivity,
+  type PaperRecord,
+  type PaperStatus,
+  type Requirement,
   type Todo,
   type TodoFilter,
   type WorkbenchData,
@@ -29,10 +35,78 @@ function DueLabel({ due, day }: { due: string; day: string }) {
   );
 }
 
-export function ResearchDaily({ data, setData, now, documents, onOpenDocument, onOpenLibrary, launchRequest }: {
-  data: WorkbenchData; setData: Dispatch<SetStateAction<WorkbenchData>>; now: number;
-  documents: DocumentSummary[]; onOpenDocument: (id: string) => void; onOpenLibrary: () => void;
+function DegreeSettings({ data, onSave, onClose }: {
+  data: WorkbenchData;
+  onSave: (values: Pick<WorkbenchData, 'enrollment' | 'programYears' | 'publicationTarget' | 'publicationBaseline'>) => void;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState({
+    enrollment: data.enrollment,
+    programYears: data.programYears,
+    publicationTarget: data.publicationTarget,
+    publicationBaseline: data.publicationBaseline,
+  });
+  return (
+    <AppDialog open onClose={onClose} className="rw-dialog" aria-labelledby="rw-settings-title">
+      <form onSubmit={event => { event.preventDefault(); onSave(draft); onClose(); }}>
+        <header>
+          <div>
+            <h2 id="rw-settings-title">编辑培养信息</h2>
+          </div>
+          <IconButton size="sm" icon="x" label="关闭培养设置" onClick={onClose} />
+        </header>
+        <p className="text-[12px] text-ink-faint m-0 leading-relaxed">根据入学日期和学制计算时间进度。论文目标请按院系实际要求填写。</p>
+        <div className="rw-form-columns">
+          <label>
+            入学日期
+            <input autoFocus type="date" required value={draft.enrollment} onChange={event => setDraft({ ...draft, enrollment: event.target.value })} />
+          </label>
+          <label>
+            培养年限
+            <RxSelect value={draft.programYears} onChange={event => setDraft({ ...draft, programYears: Number(event.target.value) })}>
+              {[2, 2.5, 3, 4, 5, 6, 7, 8].map(year => <option key={year} value={year}>{year} 年</option>)}
+            </RxSelect>
+          </label>
+        </div>
+        <div className="rw-form-columns">
+          <label>
+            录用 / 发表目标
+            <input type="number" min="0" step="1" required value={draft.publicationTarget} onChange={event => setDraft({ ...draft, publicationTarget: Math.max(0, Number(event.target.value)) })} />
+          </label>
+          <label>
+            此前已发表（未逐篇录入）
+            <input type="number" min="0" step="1" required value={draft.publicationBaseline} onChange={event => setDraft({ ...draft, publicationBaseline: Math.max(0, Number(event.target.value)) })} />
+          </label>
+        </div>
+        <footer>
+          <Button variant="ghost" size="sm" onClick={onClose}>取消</Button>
+          <Button type="submit" variant="primary" size="sm">保存培养信息</Button>
+        </footer>
+      </form>
+    </AppDialog>
+  );
+}
+
+export function ResearchDaily({
+  data,
+  setData,
+  now,
+  documents,
+  onOpenDocument,
+  onOpenLibrary,
+  launchRequest,
+  settingsOpen = false,
+  onCloseSettings,
+}: {
+  data: WorkbenchData;
+  setData: Dispatch<SetStateAction<WorkbenchData>>;
+  now: number;
+  documents: DocumentSummary[];
+  onOpenDocument: (id: string) => void;
+  onOpenLibrary: () => void;
   launchRequest?: LauncherOpenRequest | null;
+  settingsOpen?: boolean;
+  onCloseSettings?: () => void;
 }) {
   const day = localDay(new Date(now));
   const [filter, setFilter] = useState<TodoFilter>('active');
@@ -45,6 +119,15 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
   const [allLogs, setAllLogs] = useState(false);
   const [selectedTodo, setSelectedTodo] = useState(data.focusSession?.todoId ?? '');
   const handledLaunch = useRef<number | null>(null);
+
+  // Merged Academic Board states
+  const [localSettings, setLocalSettings] = useState(false);
+  const [reqComposerOpen, setReqComposerOpen] = useState(false);
+  const [requirementTitle, setRequirementTitle] = useState('');
+  const [requirementDue, setRequirementDue] = useState('');
+  const [editingRequirement, setEditingRequirement] = useState<Requirement | null>(null);
+  const [paper, setPaper] = useState<PaperRecord | null>(null);
+  const [paperFilter, setPaperFilter] = useState<PaperStatus | 'all'>('all');
 
   useEffect(() => {
     if (!launchRequest?.id?.startsWith('todo:') || handledLaunch.current === launchRequest.nonce) return;
@@ -60,6 +143,7 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
   const activity = weekActivity(data.logs, day);
   const weekMinutes = activity.reduce((sum, item) => sum + item.minutes, 0);
   const todayLogs = data.logs.filter(log => log.day === day);
+  const todayMinutes = totalFocusMinutes(todayLogs);
   const session = data.focusSession;
   const recent = [...documents]
     .sort((a, b) => Number(b.status === 'reading') - Number(a.status === 'reading') || b.updatedAt.localeCompare(a.updatedAt))
@@ -67,6 +151,18 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
   const logs = [...data.logs].sort((a, b) => b.day.localeCompare(a.day));
   const shownLogs = allLogs ? logs : logs.slice(0, 5);
   const maxWeekMinutes = Math.max(30, ...activity.map(entry => entry.minutes));
+
+  // Academic computations
+  const study = studyProgress(data.enrollment, data.programYears, new Date(now));
+  const published = publicationCount(data);
+  const doneRequirements = data.requirementItems.filter(item => item.done).length;
+  const pendingRequirements = [...data.requirementItems].sort(
+    (a, b) => Number(a.done) - Number(b.done) || (a.due || '9999').localeCompare(b.due || '9999'),
+  );
+  const papers = data.papers.filter(item => paperFilter === 'all' || item.status === paperFilter);
+  const formatYM = (date: Date) => `${date.getFullYear()}.${String(date.getMonth() + 1).padStart(2, '0')}`;
+  const newPaper = () => setPaper({ id: newId(), title: '', venue: '', year: String(new Date(now).getFullYear()), role: '', status: 'draft' });
+  const remainingTarget = Math.max(0, data.publicationTarget - published);
 
   const addTodo = () => {
     if (!title.trim()) return;
@@ -102,21 +198,85 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
   return (
     <div className="rx-desk">
       <div className="rx-desk-col">
-        <div className="rx-kpis">
-          <div>
-            <b>{active.length}</b>
-            <span>进行中的任务 · {doneCount} 项已完成</span>
-          </div>
+        {/* Unified 4-Cell KPI Overview (Daily Tasks + Focus + Publications + Study Progress) */}
+        <div className="rx-kpis rx-kpis--4">
           <div className={overdue ? 'bad' : ''}>
-            <b>{overdue}</b>
-            <span>{overdue ? '已过截止日期' : '当前无逾期任务'}</span>
+            <b>{active.length}</b>
+            <span>
+              进行中任务 · {doneCount} 已完成{overdue ? ` · ${overdue} 逾期` : ''}
+            </span>
           </div>
           <div>
             <b>{weekMinutes}</b>
-            <span>近 7 天专注分钟（今日 {totalFocusMinutes(todayLogs)} 分）</span>
+            <span>近 7 天专注分钟（今日 {todayMinutes} 分）</span>
+          </div>
+          <div>
+            <b>
+              {data.publicationTarget > 0 ? `${published}/${data.publicationTarget}` : published}
+            </b>
+            <span>
+              已录用/发表成果 · 共记 {data.papers.length} 篇
+            </span>
+          </div>
+          <div
+            className="rx-kpi-clickable"
+            role="button"
+            tabIndex={0}
+            onClick={() => setLocalSettings(true)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setLocalSettings(true);
+              }
+            }}
+            title="点击编辑入学日期与培养年限"
+          >
+            <b>{study ? `${study.remainingDays} 天` : '未设置'}</b>
+            <span>
+              {study
+                ? `距预计毕业 · 第 ${study.currentYear} 学年 (${study.percent}%)`
+                : '点击设置入学日期与培养年限'}
+            </span>
           </div>
         </div>
 
+        {/* Compact Academic Timeline Strip */}
+        <div className="rx-merged-tl-card">
+          <div className="rx-merged-tl-head">
+            <span className="rx-merged-tl-title">
+              <Icon name="graduation" size={15} />
+              <span>
+                {study
+                  ? `培养周期 · ${study.currentYear ? `第 ${study.currentYear} 学年` : '即将入学'} · ${data.programYears} 年制（已过 ${Math.min(study.elapsedMonths, study.totalMonths)}/${study.totalMonths} 个月）`
+                  : '培养周期 · 尚未填写入学日期与学制'}
+              </span>
+            </span>
+            <IconButton
+              size="sm"
+              icon="sliders"
+              label="编辑培养信息"
+              onClick={() => setLocalSettings(true)}
+            />
+          </div>
+          {study ? (
+            <div className="rx-tl rx-tl--compact">
+              <div className="rx-tl-now" style={{ left: `${Math.min(92, Math.max(8, study.percent))}%` }}>
+                {study.percent >= 100 ? '已到预计毕业时间' : `今天 · 剩余 ${study.remainingDays} 天`}
+              </div>
+              <div className="rx-tl-track" role="progressbar" aria-label="培养周期进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={study.percent}>
+                <i style={{ width: `${study.percent}%` }} />
+              </div>
+              <div className="rx-tl-ticks">
+                <span>{formatYM(study.start)} 入学</span>
+                <span>第 {Math.max(1, Math.min(Math.ceil(data.programYears), 2))} 学年</span>
+                <span>第 {Math.max(2, Math.min(Math.ceil(data.programYears), 3))} 学年</span>
+                <span>{formatYM(study.finish)} 预计毕业</span>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Section 1: Daily Research Tasks */}
         <div className="rx-desk-hd">
           <h4>研究任务</h4>
           <small className="tabular-nums">{active.length} 项待办</small>
@@ -126,10 +286,10 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
             value={filter}
             onChange={setFilter}
             options={[
-              { value: 'active', label: `全部待办` },
-              { value: 'today', label: `今天与逾期` },
-              { value: 'week', label: `未来 7 天` },
-              { value: 'done', label: `已完成` },
+              { value: 'active', label: '全部待办' },
+              { value: 'today', label: '今天与逾期' },
+              { value: 'week', label: '未来 7 天' },
+              { value: 'done', label: '已完成' },
             ]}
           />
         </div>
@@ -220,6 +380,194 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
           />
         )}
 
+        {/* Section 2: Merged Academic Requirements & Paper Pipeline */}
+        <section className="rx-merged-academic-sec" aria-label="学业要求与论文成果">
+          <div className="rx-ac-grid">
+            {/* Left: Graduation Requirements */}
+            <div>
+              <div className="rx-desk-hd">
+                <h4 style={{ fontSize: 14 }}>毕业要求</h4>
+                <small className="tabular-nums">
+                  {data.requirementItems.length} 项 · {data.requirementItems.length - doneRequirements} 待完成
+                </small>
+                <span className="rx-spacer" />
+                <IconButton
+                  size="sm"
+                  icon="plus"
+                  label="添加毕业要求"
+                  active={reqComposerOpen}
+                  onClick={() => setReqComposerOpen(v => !v)}
+                />
+              </div>
+
+              {reqComposerOpen ? (
+                <form
+                  className="rx-quick"
+                  onSubmit={event => {
+                    event.preventDefault();
+                    if (!requirementTitle.trim()) return;
+                    const requirement = { id: newId(), title: requirementTitle.trim(), due: requirementDue, done: false };
+                    setData(current => ({ ...current, requirementItems: [...current.requirementItems, requirement] }));
+                    setRequirementTitle('');
+                    setRequirementDue('');
+                    setReqComposerOpen(false);
+                  }}
+                >
+                  <div className="rx-quick-input" style={{ height: 34 }}>
+                    <input
+                      autoFocus
+                      aria-label="新的毕业要求"
+                      placeholder="例如：开题报告、修满学分"
+                      value={requirementTitle}
+                      onChange={event => setRequirementTitle(event.target.value)}
+                    />
+                  </div>
+                  <input
+                    type="date"
+                    aria-label="毕业要求截止日期"
+                    className="rx-quick-date"
+                    style={{ height: 34 }}
+                    value={requirementDue}
+                    onChange={event => setRequirementDue(event.target.value)}
+                  />
+                  <Button type="submit" variant="primary" size="sm" disabled={!requirementTitle.trim()}>
+                    保存
+                  </Button>
+                </form>
+              ) : null}
+
+              {pendingRequirements.length > 0 ? (
+                <div>
+                  {pendingRequirements.map(item => {
+                    const itemOverdue = !item.done && item.due && item.due < day;
+                    return (
+                      <div key={item.id} className={`rx-req${item.done ? ' done' : ''}`}>
+                        <button
+                          type="button"
+                          className={`rw-cb${item.done ? ' on' : ''}`}
+                          aria-pressed={item.done}
+                          aria-label={`${item.done ? '恢复' : '完成'}要求：${item.title}`}
+                          onClick={() => setData(current => ({
+                            ...current,
+                            requirementItems: current.requirementItems.map(value => value.id === item.id ? { ...value, done: !value.done } : value),
+                          }))}
+                        >
+                          {item.done ? <Icon name="check" size={12} /> : null}
+                        </button>
+                        <button
+                          type="button"
+                          className="rx-req-title"
+                          onClick={() => setEditingRequirement({ ...item })}
+                        >
+                          {item.title}
+                        </button>
+                        <small className={itemOverdue ? 'od' : ''}>
+                          {item.done
+                            ? '已完成'
+                            : itemOverdue
+                              ? `逾期 ${-dayDistance(day, item.due)} 天`
+                              : item.due
+                                ? `${item.due.slice(0, 7).replace('-', '.')} 截止`
+                                : '待完成'}
+                        </small>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-[12px] text-ink-faint m-0 py-3">
+                  把学分、资格考试、开题、中期考核与答辩放进清单；点击右上角「+」即可添加。
+                </p>
+              )}
+            </div>
+
+            {/* Right: Papers & Output */}
+            <div>
+              <div className="rx-desk-hd">
+                <h4 style={{ fontSize: 14 }}>论文与成果</h4>
+                <small className="tabular-nums">
+                  {data.publicationTarget > 0
+                    ? remainingTarget === 0
+                      ? `目标 ${data.publicationTarget} 篇 · 已达成`
+                      : `目标 ${data.publicationTarget} 篇 · 差 ${remainingTarget} 篇`
+                    : `共 ${data.papers.length} 篇`}
+                </small>
+                <span className="rx-spacer" />
+                <IconButton
+                  size="sm"
+                  icon="plus"
+                  label="记录新论文"
+                  onClick={newPaper}
+                />
+              </div>
+
+              <div className="rx-funnel" role="group" aria-label="论文阶段筛选">
+                {(Object.keys(paperStatuses) as PaperStatus[]).map(status => {
+                  const count = data.papers.filter(item => item.status === status).length;
+                  const pressed = paperFilter === status;
+                  return (
+                    <button
+                      key={status}
+                      type="button"
+                      aria-pressed={pressed}
+                      onClick={() => setPaperFilter(value => value === status ? 'all' : status)}
+                    >
+                      <b>{count}</b>
+                      <span>{paperStatuses[status]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {papers.length > 0 ? (
+                <table className="rx-tbl">
+                  <thead>
+                    <tr>
+                      <th>论文 / 发表来源</th>
+                      <th>角色</th>
+                      <th className="r">年份</th>
+                      <th style={{ width: 32 }} />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {papers.map(item => (
+                      <tr key={item.id}>
+                        <td>
+                          <button
+                            type="button"
+                            onClick={() => setPaper({ ...item })}
+                            className="text-left font-medium text-ink hover:text-accent bg-transparent border-0 p-0 cursor-pointer"
+                          >
+                            {item.title}
+                          </button>
+                          <div className="text-[12px] text-ink-faint">
+                            {item.venue || '未填发表来源'} · {paperStatuses[item.status]}
+                          </div>
+                        </td>
+                        <td>{item.role || '—'}</td>
+                        <td className="r">{item.year || '—'}</td>
+                        <td>
+                          <IconButton size="sm" icon="pen" label={`编辑论文：${item.title}`} onClick={() => setPaper({ ...item })} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <p className="text-[12px] text-ink-faint m-0 py-3">
+                  {paperFilter === 'all' ? '点击右上角「+」记录论文，追踪撰写到发表全流程。' : '该阶段下暂无记录。'}
+                </p>
+              )}
+              {data.publicationBaseline > 0 ? (
+                <p className="text-[12px] text-ink-faint mt-2 mb-0">
+                  另有 {data.publicationBaseline} 篇历史发表计入毕业目标。
+                </p>
+              ) : null}
+            </div>
+          </div>
+        </section>
+
+        {/* Continue Reading Strip */}
         <div className="rx-reading-strip">
           <div className="rx-desk-hd" style={{ marginBottom: 8 }}>
             <h4 style={{ fontSize: 14 }}>继续阅读</h4>
@@ -385,6 +733,115 @@ export function ResearchDaily({ data, setData, now, documents, onOpenDocument, o
                 删除任务
               </Button>
               <Button variant="ghost" size="sm" onClick={() => setEditing(null)}>取消</Button>
+              <Button type="submit" variant="primary" size="sm">保存修改</Button>
+            </footer>
+          </form>
+        </AppDialog>
+      ) : null}
+
+      {(settingsOpen || localSettings) ? (
+        <DegreeSettings
+          data={data}
+          onSave={values => setData(current => ({ ...current, ...values }))}
+          onClose={() => { setLocalSettings(false); onCloseSettings?.(); }}
+        />
+      ) : null}
+
+      {paper ? (
+        <AppDialog open onClose={() => setPaper(null)} className="rw-dialog" aria-labelledby="rw-paper-title">
+          <form onSubmit={event => {
+            event.preventDefault();
+            if (!paper.title.trim()) return;
+            const saved = { ...paper, title: paper.title.trim() };
+            setData(current => ({
+              ...current,
+              papers: current.papers.some(item => item.id === saved.id)
+                ? current.papers.map(item => item.id === saved.id ? saved : item)
+                : [saved, ...current.papers],
+            }));
+            setPaper(null);
+          }}>
+            <header>
+              <div>
+                <h2 id="rw-paper-title">{data.papers.some(item => item.id === paper.id) ? '编辑论文记录' : '记录一篇论文'}</h2>
+              </div>
+              <IconButton size="sm" icon="x" label="关闭论文记录" onClick={() => setPaper(null)} />
+            </header>
+            <label>
+              论文标题
+              <input autoFocus required placeholder="论文的完整标题" value={paper.title} onChange={event => setPaper({ ...paper, title: event.target.value })} />
+            </label>
+            <label>
+              期刊 / 会议
+              <input placeholder="例如：MICCAI、Nature Methods" value={paper.venue} onChange={event => setPaper({ ...paper, venue: event.target.value })} />
+            </label>
+            <div className="rw-form-columns">
+              <label>
+                年份
+                <input type="number" min="1900" max="2200" value={paper.year} onChange={event => setPaper({ ...paper, year: event.target.value })} />
+              </label>
+              <label>
+                作者角色
+                <input placeholder="例如：一作、共一、共同作者" value={paper.role} onChange={event => setPaper({ ...paper, role: event.target.value })} />
+              </label>
+            </div>
+            <label>
+              当前阶段
+              <RxSelect value={paper.status} onChange={event => setPaper({ ...paper, status: event.target.value as PaperStatus })}>
+                {Object.entries(paperStatuses).map(([status, label]) => <option key={status} value={status}>{label}</option>)}
+              </RxSelect>
+            </label>
+            <footer>
+              {data.papers.some(item => item.id === paper.id) ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  className="rw-danger"
+                  onClick={() => { setData(current => ({ ...current, papers: current.papers.filter(item => item.id !== paper.id) })); setPaper(null); }}
+                >
+                  删除记录
+                </Button>
+              ) : null}
+              <Button variant="ghost" size="sm" onClick={() => setPaper(null)}>取消</Button>
+              <Button type="submit" variant="primary" size="sm">保存记录</Button>
+            </footer>
+          </form>
+        </AppDialog>
+      ) : null}
+
+      {editingRequirement ? (
+        <AppDialog open onClose={() => setEditingRequirement(null)} className="rw-dialog" aria-labelledby="rw-requirement-title">
+          <form onSubmit={event => {
+            event.preventDefault();
+            if (!editingRequirement.title.trim()) return;
+            setData(current => ({
+              ...current,
+              requirementItems: current.requirementItems.map(item => item.id === editingRequirement.id ? { ...editingRequirement, title: editingRequirement.title.trim() } : item),
+            }));
+            setEditingRequirement(null);
+          }}>
+            <header>
+              <h2 id="rw-requirement-title">编辑毕业要求</h2>
+              <IconButton size="sm" icon="x" label="关闭毕业要求编辑" onClick={() => setEditingRequirement(null)} />
+            </header>
+            <label>
+              要求内容
+              <input autoFocus required value={editingRequirement.title} onChange={event => setEditingRequirement({ ...editingRequirement, title: event.target.value })} />
+            </label>
+            <label>
+              截止日期
+              <input type="date" value={editingRequirement.due} onChange={event => setEditingRequirement({ ...editingRequirement, due: event.target.value })} />
+            </label>
+            <footer>
+              <Button
+                variant="danger"
+                size="sm"
+                className="rw-danger"
+                onClick={() => { setData(current => ({ ...current, requirementItems: current.requirementItems.filter(item => item.id !== editingRequirement.id) })); setEditingRequirement(null); }}
+              >
+                删除要求
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setEditingRequirement(null)}>取消</Button>
               <Button type="submit" variant="primary" size="sm">保存修改</Button>
             </footer>
           </form>

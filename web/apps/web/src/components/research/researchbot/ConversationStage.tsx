@@ -12,6 +12,7 @@ import {
 import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 import { BotMark } from './CharacterMark';
 import { DeepViewCard, ToolActivityGroup } from './DeepViewRenderer';
+import { Icon } from '../../ui/Icon';
 import { api } from '../../../api/client';
 import { MathText } from '../../FormulaContent';
 import { inkCssText } from './tokens';
@@ -84,7 +85,12 @@ function ArtifactImage({ groupId, att }: { groupId?: string; att: DSMessageAttac
   }, [groupId, att.dataUrl, att.path]);
 
   if (!src) {
-    return <span className="dsb-att-chip">🖼 {att.name}</span>;
+    return (
+      <span className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+        <Icon name="image" size={13} />
+        <span>{att.name}</span>
+      </span>
+    );
   }
   return (
     <figure style={{ margin: '6px 0 0', display: 'inline-flex', flexDirection: 'column', gap: 4, maxWidth: 360 }}>
@@ -98,6 +104,33 @@ function ArtifactImage({ groupId, att }: { groupId?: string; att: DSMessageAttac
   );
 }
 
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') && !trimmed.includes('-')) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function parseTableAlignments(line: string): Array<'left' | 'center' | 'right' | undefined> {
+  return splitTableRow(line).map((c) => {
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return undefined;
+  });
+}
+
+function isSafeMarkdownHref(raw: string): boolean {
+  return /^(https?:|mailto:|tel:)/i.test(raw.trim());
+}
+
 const RichMarkdownBody = memo(function RichMarkdownBody({
   content,
   botsByName,
@@ -105,15 +138,15 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
   content: string;
   botsByName: Record<string, ResearchBot>;
 }) {
-  // Split fenced code blocks first so inline formatting & mentions don't touch code
+  // Split fenced code blocks first (handles unclosed trailing fence while streaming)
   const segments = useMemo(() => {
     const out: Array<{ type: 'text' | 'code'; lang?: string; body: string }> = [];
-    const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    const fenceRe = /```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)(?:```|$)/g;
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = fenceRe.exec(content)) !== null) {
       if (m.index > last) out.push({ type: 'text', body: content.slice(last, m.index) });
-      out.push({ type: 'code', lang: m[1] || '', body: m[2] ?? '' });
+      out.push({ type: 'code', lang: m[1] || '', body: (m[2] ?? '').replace(/\n$/, '') });
       last = m.index + m[0].length;
     }
     if (last < content.length) out.push({ type: 'text', body: content.slice(last) });
@@ -122,9 +155,10 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
 
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
-  const renderInline = (text: string) => {
-    // Support **bold**, `code`, @BotName badges, and friendly pills for internal Critic verdict tokens
-    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[(?:APPROVE|REVISE|IDEA_READY|RETHINK_IDEAS|EXP_PASS|FIX_BUG|PIVOT_IDEA)\]|@[A-Za-z0-9_\-\u4e00-\u9fa5]+)/g;
+  const renderInline = (text: string): React.ReactNode[] => {
+    // Support **bold**, *italic*, ~~strike~~, `code`, [label](url), verdict pills, and @BotName badges
+    const tokenRe =
+      /(\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\[([^\]\n]+)\]\(([^)\s]+)\)|\*[^*\s](?:[^*\n]*[^*\s])?\*|\[(?:APPROVE|REVISE|IDEA_READY|RETHINK_IDEAS|EXP_PASS|FIX_BUG|PIVOT_IDEA)\]|@[A-Za-z0-9_\-\u4e00-\u9fa5]+)/g;
     const verdictBadgeMap: Record<string, { label: string; tone: string }> = {
       '[APPROVE]': { label: '审稿通过', tone: 'green' },
       '[REVISE]': { label: '待修订', tone: 'amber' },
@@ -144,9 +178,25 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
       }
       const tok = match[0];
       if (tok.startsWith('**') && tok.endsWith('**')) {
-        parts.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+        parts.push(<strong key={k++}>{renderInline(tok.slice(2, -2))}</strong>);
+      } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+        parts.push(<del key={k++}>{renderInline(tok.slice(2, -2))}</del>);
       } else if (tok.startsWith('`') && tok.endsWith('`')) {
         parts.push(<code key={k++} className="dsb-inline-code">{tok.slice(1, -1)}</code>);
+      } else if (match[2] !== undefined && match[3] !== undefined) {
+        const label = match[2];
+        const href = match[3];
+        if (isSafeMarkdownHref(href)) {
+          parts.push(
+            <a key={k++} href={href} target="_blank" rel="noopener noreferrer">
+              {renderInline(label)}
+            </a>,
+          );
+        } else {
+          parts.push(<span key={k++}>{tok}</span>);
+        }
+      } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+        parts.push(<em key={k++}>{renderInline(tok.slice(1, -1))}</em>);
       } else if (verdictBadgeMap[tok]) {
         const meta = verdictBadgeMap[tok];
         parts.push(
@@ -167,6 +217,177 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
     }
     if (last < text.length) parts.push(<MathText key={k++} text={text.slice(last)} />);
     return parts;
+  };
+
+  const renderTextBlocks = (body: string, segIdx: number): React.ReactNode[] => {
+    const lines = body.replace(/\r\n/g, '\n').split('\n');
+    const nodes: React.ReactNode[] = [];
+    let i = 0;
+    let bi = 0;
+
+    while (i < lines.length) {
+      const line = lines[i] ?? '';
+      if (!line.trim()) {
+        i += 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        nodes.push(<hr key={`${segIdx}-${bi++}`} />);
+        i += 1;
+        continue;
+      }
+
+      // Headings (# .. ######)
+      const hMatch = /^\s*(#{1,6})\s+(.+?)\s*#*$/.exec(line);
+      if (hMatch) {
+        const level = hMatch[1]!.length;
+        const hText = hMatch[2]!;
+        const key = `${segIdx}-${bi++}`;
+        const children = renderInline(hText);
+        if (level === 1) nodes.push(<h1 key={key}>{children}</h1>);
+        else if (level === 2) nodes.push(<h2 key={key}>{children}</h2>);
+        else if (level === 3) nodes.push(<h3 key={key}>{children}</h3>);
+        else if (level === 4) nodes.push(<h4 key={key}>{children}</h4>);
+        else if (level === 5) nodes.push(<h5 key={key}>{children}</h5>);
+        else nodes.push(<h6 key={key}>{children}</h6>);
+        i += 1;
+        continue;
+      }
+
+      // GFM Table
+      if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? '')) {
+        const headers = splitTableRow(line);
+        const aligns = parseTableAlignments(lines[i + 1] ?? '');
+        i += 2;
+        const rows: string[][] = [];
+        while (i < lines.length && (lines[i] ?? '').trim() && (lines[i] ?? '').includes('|')) {
+          rows.push(splitTableRow(lines[i] ?? ''));
+          i += 1;
+        }
+        nodes.push(
+          <div key={`${segIdx}-${bi++}`} className="dsb-md-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  {headers.map((h, ci) => (
+                    <th key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
+                      {renderInline(h)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {headers.map((_, ci) => (
+                      <td key={ci} style={aligns[ci] ? { textAlign: aligns[ci] } : undefined}>
+                        {renderInline(row[ci] ?? '')}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>,
+        );
+        continue;
+      }
+
+      // Blockquote (> ...)
+      if (/^\s*>\s?/.test(line)) {
+        const quoteLines: string[] = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i] ?? '')) {
+          quoteLines.push((lines[i] ?? '').replace(/^\s*>\s?/, ''));
+          i += 1;
+        }
+        nodes.push(
+          <blockquote key={`${segIdx}-${bi++}`}>
+            {renderTextBlocks(quoteLines.join('\n'), segIdx * 1000 + bi)}
+          </blockquote>,
+        );
+        continue;
+      }
+
+      // Unordered / Task list (- / * / +)
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items: string[] = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i] ?? '')) {
+          items.push((lines[i] ?? '').replace(/^\s*[-*+]\s+/, ''));
+          i += 1;
+        }
+        nodes.push(
+          <ul key={`${segIdx}-${bi++}`}>
+            {items.map((item, li) => {
+              const task = /^\[([ xX])\]\s+(.*)$/.exec(item);
+              if (task) {
+                const done = task[1]!.toLowerCase() === 'x';
+                return (
+                  <li key={li} className="dsb-task-item">
+                    <span className={`dsb-task-check${done ? ' is-done' : ''}`} aria-hidden="true">
+                      {done ? <Icon name="check" size={10} /> : null}
+                    </span>
+                    <span>{renderInline(task[2]!)}</span>
+                  </li>
+                );
+              }
+              return <li key={li}>{renderInline(item)}</li>;
+            })}
+          </ul>,
+        );
+        continue;
+      }
+
+      // Ordered list (1. ...)
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        const items: string[] = [];
+        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i] ?? '')) {
+          items.push((lines[i] ?? '').replace(/^\s*\d+[.)]\s+/, ''));
+          i += 1;
+        }
+        nodes.push(
+          <ol key={`${segIdx}-${bi++}`}>
+            {items.map((item, li) => (
+              <li key={li}>{renderInline(item)}</li>
+            ))}
+          </ol>,
+        );
+        continue;
+      }
+
+      // Paragraph (stops before next heading/list/quote/hr/table)
+      const pLines: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i] ?? '';
+        if (!cur.trim()) break;
+        if (
+          pLines.length > 0 &&
+          (/^\s*(#{1,6})\s+/.test(cur) ||
+            /^\s*[-*+]\s+/.test(cur) ||
+            /^\s*\d+[.)]\s+/.test(cur) ||
+            /^\s*>\s?/.test(cur) ||
+            /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(cur) ||
+            (cur.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? '')))
+        ) {
+          break;
+        }
+        pLines.push(cur);
+        i += 1;
+      }
+      nodes.push(
+        <p key={`${segIdx}-${bi++}`}>
+          {pLines.map((l, li) => (
+            <span key={li}>
+              {li > 0 && <br />}
+              {renderInline(l)}
+            </span>
+          ))}
+        </p>,
+      );
+    }
+
+    return nodes;
   };
 
   return (
@@ -195,38 +416,7 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
             </div>
           );
         }
-        const blocks = seg.body.split(/\n{2,}/).filter((b) => b.trim() !== '');
-        return blocks.map((blk, bi) => {
-          const lines = blk.split('\n');
-          if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
-            return (
-              <ul key={`${idx}-${bi}`}>
-                {lines.map((l, li) => (
-                  <li key={li}>{renderInline(l.replace(/^\s*[-*]\s+/, ''))}</li>
-                ))}
-              </ul>
-            );
-          }
-          if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
-            return (
-              <ol key={`${idx}-${bi}`}>
-                {lines.map((l, li) => (
-                  <li key={li}>{renderInline(l.replace(/^\s*\d+\.\s+/, ''))}</li>
-                ))}
-              </ol>
-            );
-          }
-          return (
-            <p key={`${idx}-${bi}`}>
-              {lines.map((l, li) => (
-                <span key={li}>
-                  {li > 0 && <br />}
-                  {renderInline(l)}
-                </span>
-              ))}
-            </p>
-          );
-        });
+        return renderTextBlocks(seg.body, idx);
       })}
     </div>
   );
@@ -359,7 +549,7 @@ export function ConversationStage({
   const lastMsg = messages[messages.length - 1];
   const lastMsgId = lastMsg?.id ?? '';
   const lastMsgStreamSig = lastMsg
-    ? `${lastMsg.id}:${lastMsg.content?.length ?? 0}:${lastMsg.toolCalls?.length ?? 0}:${(lastMsg.widgets ?? []).map((w) => `${w.id}:${w.status}:${w.rawJson?.length ?? 0}`).join(',')}:${lastMsg.status ?? ''}`
+    ? `${lastMsg.id}:${lastMsg.thinking?.length ?? 0}:${lastMsg.content?.length ?? 0}:${lastMsg.toolCalls?.length ?? 0}:${(lastMsg.widgets ?? []).map((w) => `${w.id}:${w.status}:${w.rawJson?.length ?? 0}`).join(',')}:${lastMsg.status ?? ''}`
     : '';
   const prevMsgCountRef = useRef(0);
   const prevLastMsgIdRef = useRef('');
@@ -599,9 +789,9 @@ export function ConversationStage({
                     {msg.attachments?.length ? (
                       <div className="dsb-att-chips">
                         {msg.attachments.map((att, ai) => (
-                          <span key={ai} className="dsb-att-chip">
-                            {att.kind === 'image' ? '🖼 ' : ''}
-                            {att.name}
+                          <span key={ai} className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            {att.kind === 'image' ? <Icon name="image" size={12} /> : null}
+                            <span>{att.name}</span>
                           </span>
                         ))}
                       </div>
@@ -616,9 +806,23 @@ export function ConversationStage({
 
             const sender = botsById[msg.senderId ?? ''] ?? activeBot;
             const isAdmin = Boolean(activeGroup && sender && activeGroup.adminBotId === sender.id);
-            const isThinkingOpen = Boolean(openThinkingIds[msg.id]);
+            const isThinkingOpen =
+              openThinkingIds[msg.id] !== undefined
+                ? Boolean(openThinkingIds[msg.id])
+                : msg.status === 'streaming' && !msg.content;
             const planWidgets = (msg.widgets ?? []).filter((w) => w.kind === 'execution_plan');
             const otherWidgets = (msg.widgets ?? []).filter((w) => w.kind !== 'execution_plan');
+            const hasPendingApproval = Boolean(
+              msg.widgets?.some((w) => w.kind === 'approval' && w.status === 'pending'),
+            );
+            const hasTraceActivity = Boolean((showThinking && msg.thinking) || msg.toolCalls?.length);
+            const showReplyBubble =
+              Boolean(msg.content) ||
+              planWidgets.length > 0 ||
+              otherWidgets.length > 0 ||
+              Boolean(msg.attachments?.length) ||
+              hasPendingApproval ||
+              msg.status === 'error';
 
             return (
               <div key={msg.id} className="dsb-bot-turn">
@@ -673,7 +877,18 @@ export function ConversationStage({
                   </div>
                 ) : null}
 
-                {/* Assistant Bubble */}
+                {/* Initial quiet progress line before first thinking/tool step arrives */}
+                {msg.status === 'streaming' && !msg.content && !hasTraceActivity && !hasPendingApproval && planWidgets.length === 0 ? (
+                  <div className="dsb-thinking-wrap">
+                    <div className="dsb-thinking-toggle" style={{ cursor: 'default' }}>
+                      <LabThinkingBadge active />
+                      <span>正在思考与准备调用工具…</span>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Assistant Bubble (shown once real reply content / widgets / approval arrives) */}
+                {showReplyBubble ? (
                 <div className="dsb-bot-msg-row">
                   {activeChat.kind === 'group' && <div className="dsb-bot-lead-spacer" />}
                   <div className="dsb-bot-col">
@@ -706,18 +921,11 @@ export function ConversationStage({
                           </div>
                         ) : null}
 
-                        {msg.status === 'streaming' && !msg.content ? (
-                          msg.widgets?.some((w) => w.kind === 'approval' && w.status === 'pending') ? (
-                            <div className="dsb-stream-orb-row">
-                              <LabThinkingOrb state="listening" size={20} color="#f59e0b" />
-                              <span className="dsb-stream-orb-text">等待你批准操作…</span>
-                            </div>
-                          ) : planWidgets.length === 0 ? (
-                            <div className="dsb-stream-orb-row">
-                              <LabThinkingOrb state="composing" size={20} />
-                              <span className="dsb-stream-orb-text">正在组织思路…</span>
-                            </div>
-                          ) : null
+                        {msg.status === 'streaming' && !msg.content && hasPendingApproval ? (
+                          <div className="dsb-stream-orb-row">
+                            <LabThinkingOrb state="listening" size={20} color="#f59e0b" />
+                            <span className="dsb-stream-orb-text">等待你批准操作…</span>
+                          </div>
                         ) : msg.content ? (
                           <RichMarkdownBody content={msg.content} botsByName={botsByName} />
                         ) : null}
@@ -728,8 +936,9 @@ export function ConversationStage({
                               att.kind === 'image' ? (
                                 <ArtifactImage key={ai} groupId={activeGroup?.id} att={att} />
                               ) : (
-                                <span key={ai} className="dsb-att-chip">
-                                  📄 {att.name}
+                                <span key={ai} className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                  <Icon name="file" size={13} />
+                                  <span>{att.name}</span>
                                 </span>
                               ),
                             )}
@@ -806,6 +1015,7 @@ export function ConversationStage({
                     </div>
                   </div>
                 </div>
+                ) : null}
               </div>
             );
           })}
@@ -831,7 +1041,10 @@ export function ConversationStage({
                         )
                       }
                     >
-                      💡 只构思高价值创新点（含查重 + 审稿预审）
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <Icon name="lightbulb" size={13} />
+                        <span>只构思高价值创新点（含查重 + 审稿预审）</span>
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -842,7 +1055,10 @@ export function ConversationStage({
                         )
                       }
                     >
-                      ⚡ 找创新点 + 本地仓库真跑 + 写初稿
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <Icon name="lightning" size={13} />
+                        <span>找创新点 + 本地仓库真跑 + 写初稿</span>
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -853,7 +1069,10 @@ export function ConversationStage({
                         )
                       }
                     >
-                      📚 痛点调研 + 创新点 + 预注册实验方案
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <Icon name="book" size={13} />
+                        <span>痛点调研 + 创新点 + 预注册实验方案</span>
+                      </span>
                     </button>
                   </div>
                 </>
@@ -862,6 +1081,65 @@ export function ConversationStage({
               ) : (
                 <p>与 {targetName} 开始对话，直接输入任务即可。</p>
               )}
+            </div>
+          )}
+
+          {activeChat.kind === 'bot' && activeChat.id === 'butler' && messages.length <= 1 && (
+            <div className="dsb-starter-pills" style={{ marginTop: 12, paddingLeft: 4 }}>
+              <button
+                type="button"
+                className="dsb-starter-pill"
+                onClick={() =>
+                  onPrefillDraft?.(
+                    '帮我同步并检查所有已接入邮箱的最新未读邮件，挑出 arXiv 每日推送、审稿/返修通知或带 PDF 的学术邮件，汇总给我并把关键事项转入研究工作台待办。',
+                  )
+                }
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="mail" size={13} />
+                  <span>巡检未读邮件并转工作台待办</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="dsb-starter-pill"
+                onClick={() =>
+                  onPrefillDraft?.(
+                    '查看我收件箱里最近的 arXiv 推送和 PDF 论文附件，帮我筛选最值得读的论文并一键导入 ReadX 文献库。',
+                  )
+                }
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="file" size={13} />
+                  <span>邮件 arXiv / PDF 一键入文献库</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="dsb-starter-pill"
+                onClick={() =>
+                  onPrefillDraft?.(
+                    '盘点一下我当前的研究工作台待办、文献库在读论文、LaTeX 项目编译状态与各科研课题群进度，给我一份今日研究行动建议。',
+                  )
+                }
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="compass" size={13} />
+                  <span>全域进度盘点与今日规划</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="dsb-starter-pill"
+                onClick={() =>
+                  onPrefillDraft?.('请在 45 分钟后通过桌面通知和灵动岛提醒我：检查论文返修实验结果与邮箱回复。')
+                }
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="clock" size={13} />
+                  <span>设置后台定时桌面提醒</span>
+                </span>
+              </button>
             </div>
           )}
           <div ref={endRef} />

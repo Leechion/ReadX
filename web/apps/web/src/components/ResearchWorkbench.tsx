@@ -1,23 +1,57 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DocumentSummary, LauncherOpenRequest } from '@cbct/shared';
-import { focusSeconds, formatFocusClock, isFocusRunning, localDay, totalFocusMinutes, type WorkbenchTab } from '../lib/researchWorkbench';
+import {
+  focusSeconds,
+  formatFocusClock,
+  isFocusRunning,
+  localDay,
+  totalFocusMinutes,
+  type WorkbenchTab,
+} from '../lib/researchWorkbench';
 import { useFocusClock, type ResearchWorkbenchController } from '../hooks/useResearchWorkbench';
 import { ResearchDaily } from './research/ResearchDaily';
-import { ResearchIdeas } from './research/ResearchIdeas';
-import { ResearchAcademics } from './research/ResearchAcademics';
+import { ResearchIdeas, type GraphIdeaPrefill } from './research/ResearchIdeas';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { ResearchNews } from './research/ResearchNews';
-import { ReadXLabWorkspace } from './research/researchbot/ReadXLabWorkspace';
-import type { GraphIdeaPrefill } from './research/ResearchIdeas';
-import { Icon } from './ui/Icon';
-import { Button, Segmented } from './ui/Primitives';
+import { Icon, type IconName } from './ui/Icon';
+import { IconButton } from './ui/Primitives';
 import './research-workbench.css';
 
-export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onReload, onOpenLibrary, onOpenLatexProject, controller, launchRequest, ideaPrefill, onConsumeIdeaPrefill }: {
-  documents: DocumentSummary[]; onOpenDocument: (id: string) => void;
+const WORKBENCH_NAV_ITEMS: ReadonlyArray<{
+  value: WorkbenchTab;
+  label: string;
+  icon: IconName;
+}> = [
+  { value: 'daily', label: '科研日常与学业', icon: 'clipboard' },
+  { value: 'ideas', label: '研究想法', icon: 'lightbulb' },
+  { value: 'deadlines', label: '截稿倒计时', icon: 'clock' },
+  { value: 'news', label: '资讯追踪', icon: 'rss' },
+];
+
+export function ResearchWorkbench({
+  documents,
+  onOpenDocument,
+  onOpenAtPage,
+  onReload,
+  onOpenLibrary,
+  onOpenLatexProject,
+  onOpenAutoResearch,
+  onPopout,
+  standalone = false,
+  controller,
+  launchRequest,
+  ideaPrefill,
+  onConsumeIdeaPrefill,
+}: {
+  documents: DocumentSummary[];
+  onOpenDocument: (id: string) => void;
   onOpenAtPage?: (key: string, page: number, query: string) => void;
-  onReload: () => void; onOpenLibrary: () => void;
+  onReload: () => void;
+  onOpenLibrary: () => void;
   onOpenLatexProject?: (projectId: string) => void;
+  onOpenAutoResearch?: () => void;
+  onPopout?: () => void;
+  standalone?: boolean;
   controller: ResearchWorkbenchController;
   launchRequest?: LauncherOpenRequest | null;
   ideaPrefill?: GraphIdeaPrefill | null;
@@ -27,61 +61,128 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
   const now = useFocusClock(data.focusSession);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const pageRef = useRef<HTMLElement>(null);
-  const tab = data.activeTab;
+  const rawTab = data.activeTab as string;
+  const tab: WorkbenchTab =
+    rawTab === 'ideas' || rawTab === 'deadlines' || rawTab === 'news' ? rawTab : 'daily';
   const session = data.focusSession;
   const day = localDay(new Date(now));
   const todayMinutes = totalFocusMinutes(data.logs.filter(log => log.day === day));
   const activeCount = data.todos.filter(todo => !todo.done).length;
+  const savedNewsCount = data.savedArticles.length;
 
-  useEffect(() => { pageRef.current?.scrollTo({ top: 0 }); }, [tab]);
+  useEffect(() => {
+    pageRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
 
-  const selectTab = (activeTab: WorkbenchTab) => setData(current => ({ ...current, activeTab }));
+  const selectTab = (activeTab: WorkbenchTab) =>
+    setData(current => ({ ...current, activeTab }));
+
   const clock = session ? formatFocusClock(focusSeconds(session, now)) : '';
+  const activeMeta = WORKBENCH_NAV_ITEMS.find(item => item.value === tab) ?? WORKBENCH_NAV_ITEMS[0]!;
+
+  const badgeForTab = (v: WorkbenchTab): number => {
+    if (v === 'daily') return activeCount;
+    if (v === 'news') return savedNewsCount;
+    return 0;
+  };
+
+  const focusTip = session
+    ? `${isFocusRunning(session) ? '专注进行中' : '专注已暂停'} · ${clock}`
+    : `今日专注 · ${todayMinutes} 分钟`;
 
   return (
     <div className="rw-layout">
-      <header className="rx-topbar">
-        <h1 className="rx-topbar-title">研究工作台</h1>
-        <Segmented
-          ariaLabel="研究工作台视图"
-          value={tab}
-          onChange={selectTab}
-          options={[
-            { value: 'auto', label: '自动科研' },
-            { value: 'daily', label: activeCount > 0 ? `科研日常 (${activeCount})` : '科研日常' },
-            { value: 'ideas', label: '研究想法' },
-            { value: 'academics', label: '学业看板' },
-            { value: 'deadlines', label: '截稿倒计时' },
-            { value: 'news', label: data.savedArticles.length > 0 ? `资讯追踪 (${data.savedArticles.length})` : '资讯追踪' },
-          ]}
-        />
+      <header className="rx-topbar rw-icon-topbar">
+        <div className="rw-topbar-brand">
+          <h1 className="rx-topbar-title">研究工作台</h1>
+          <span className="rw-topbar-sub">{activeMeta.label}</span>
+        </div>
+
+        <nav className="rw-icon-dock" role="tablist" aria-label="研究工作台模块">
+          {WORKBENCH_NAV_ITEMS.map(item => {
+            const selected = tab === item.value;
+            const badge = badgeForTab(item.value);
+            const tipText = badge > 0 ? `${item.label} (${badge})` : item.label;
+            return (
+              <button
+                key={item.value}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-label={tipText}
+                data-tip={tipText}
+                className={`rw-icon-tab${selected ? ' is-active' : ''}`}
+                onClick={() => selectTab(item.value)}
+              >
+                <Icon name={item.icon} size={17} />
+                {badge > 0 ? (
+                  <span className="rw-icon-badge tabular-nums">
+                    {badge > 99 ? '99+' : badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
+
         <span className="rx-spacer" />
-        <button
-          type="button"
-          className={`rx-chip${session ? ' info' : ''}`}
-          onClick={() => selectTab('daily')}
-          title={session ? (isFocusRunning(session) ? '专注进行中' : '专注已暂停') : '今日已累计专注时长'}
-        >
-          <Icon name="timer" size={13} />
-          <span className="tabular-nums">
-            {session ? `${isFocusRunning(session) ? '专注中' : '已暂停'} · ${clock}` : `今日专注 · ${todayMinutes} 分钟`}
-          </span>
-        </button>
-        {tab === 'academics' && (
-          <Button variant="ghost" size="sm" onClick={() => setSettingsOpen(true)}>
-            <Icon name="sliders" size={14} />
-            <span>编辑培养信息</span>
-          </Button>
-        )}
-      </header>
-      <main className={tab === 'auto' ? 'rw-desk-scroll rw-desk-scroll--auto' : 'rw-desk-scroll'} ref={pageRef}>
-        {tab === 'auto' ? (
-          <ReadXLabWorkspace
-            documents={documents}
-            onOpenLatexProject={onOpenLatexProject}
-            onReloadDocuments={onReload}
+
+        <div className="rw-topbar-actions">
+          <button
+            type="button"
+            className={`rw-focus-icon-btn${session ? (isFocusRunning(session) ? ' is-running' : ' is-paused') : ''}`}
+            aria-label={focusTip}
+            data-tip={focusTip}
+            onClick={() => {
+              selectTab('daily');
+              window.setTimeout(() => {
+                document.getElementById('rw-focus-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              }, 40);
+            }}
+          >
+            <Icon name="timer" size={16} />
+            {session ? (
+              <span className="rw-focus-live-clock tabular-nums">{clock}</span>
+            ) : todayMinutes > 0 ? (
+              <span className="rw-icon-badge is-soft tabular-nums">{todayMinutes}m</span>
+            ) : null}
+          </button>
+
+          <IconButton
+            size="md"
+            icon="sliders"
+            label="编辑培养信息"
+            title="编辑培养信息"
+            onClick={() => {
+              if (tab !== 'daily') selectTab('daily');
+              setSettingsOpen(true);
+            }}
           />
-        ) : tab === 'daily' ? (
+
+          {onOpenAutoResearch ? (
+            <IconButton
+              size="md"
+              icon="bot"
+              label="切换到 ReadX Lab"
+              title="切换到 ReadX Lab"
+              onClick={onOpenAutoResearch}
+            />
+          ) : null}
+
+          {!standalone && onPopout ? (
+            <IconButton
+              size="md"
+              icon="ext"
+              label="在独立窗口打开研究工作台"
+              title="在独立窗口打开研究工作台"
+              onClick={onPopout}
+            />
+          ) : null}
+        </div>
+      </header>
+
+      <main className="rw-desk-scroll" ref={pageRef}>
+        {tab === 'daily' ? (
           <ResearchDaily
             data={data}
             setData={setData}
@@ -90,6 +191,8 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
             onOpenDocument={onOpenDocument}
             onOpenLibrary={onOpenLibrary}
             launchRequest={launchRequest}
+            settingsOpen={settingsOpen}
+            onCloseSettings={() => setSettingsOpen(false)}
           />
         ) : tab === 'ideas' ? (
           <ResearchIdeas
@@ -98,14 +201,6 @@ export function ResearchWorkbench({ documents, onOpenDocument, onOpenAtPage, onR
             onOpenDocument={onOpenDocument}
             prefill={ideaPrefill}
             onConsumePrefill={onConsumeIdeaPrefill}
-          />
-        ) : tab === 'academics' ? (
-          <ResearchAcademics
-            data={data}
-            setData={setData}
-            now={now}
-            settingsOpen={settingsOpen}
-            onCloseSettings={() => setSettingsOpen(false)}
           />
         ) : tab === 'deadlines' ? (
           <ResearchDeadlines

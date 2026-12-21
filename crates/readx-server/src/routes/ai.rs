@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
 #[derive(Debug, Clone, Default)]
 struct WorkBuddyLoginState {
@@ -590,7 +590,7 @@ pub async fn ai_chat_sse(
     let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("all").to_string();
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let state_bg = state.clone();
 
     tokio::spawn(async move {
@@ -626,7 +626,7 @@ pub async fn ai_chat_sse(
                 "reasoningEffort": cfg.reasoning_effort,
             }
         });
-        let _ = tx.send(Ok(Event::default().data(meta_ev.to_string()))).await;
+        let _ = tx.send(Ok(Event::default().data(meta_ev.to_string())));
 
         let mut msgs = vec![ChatMessage {
             role: "system".into(),
@@ -681,29 +681,39 @@ pub async fn ai_chat_sse(
             content: user_prompt,
         });
 
-        match state_bg.ai_client.chat(&cfg, &msgs).await {
+        let mut sent_any_content = false;
+        let tx_stream = tx.clone();
+        match state_bg
+            .ai_client
+            .chat_stream(&cfg, &msgs, |c_delta, r_delta| {
+                if !r_delta.is_empty() {
+                    let _ = tx_stream
+                        .send(Ok(Event::default().data(json!({ "reasoning": r_delta }).to_string())));
+                }
+                if !c_delta.is_empty() {
+                    sent_any_content = true;
+                    let _ = tx_stream
+                        .send(Ok(Event::default().data(json!({ "delta": c_delta }).to_string())));
+                }
+            })
+            .await
+        {
             Ok(reply) => {
-                if !reply.reasoning.is_empty() {
+                if !sent_any_content && !reply.content.is_empty() {
                     let _ = tx
-                        .send(Ok(Event::default().data(json!({ "reasoning": reply.reasoning }).to_string())))
-                        .await;
+                        .send(Ok(Event::default().data(json!({ "delta": reply.content }).to_string())));
                 }
                 let _ = tx
-                    .send(Ok(Event::default().data(json!({ "delta": reply.content }).to_string())))
-                    .await;
-                let _ = tx
-                    .send(Ok(Event::default().data(json!({ "done": true }).to_string())))
-                    .await;
+                    .send(Ok(Event::default().data(json!({ "done": true }).to_string())));
             }
             Err(e) => {
                 let _ = tx
-                    .send(Ok(Event::default().data(json!({ "error": e.to_string() }).to_string())))
-                    .await;
+                    .send(Ok(Event::default().data(json!({ "error": e.to_string() }).to_string())));
             }
         }
     });
 
-    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+    Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default())
 }
 
 fn strip_code_fences(raw: &str) -> String {

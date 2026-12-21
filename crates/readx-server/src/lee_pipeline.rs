@@ -120,6 +120,7 @@ fn candidate_resource_roots(data_root: &Path) -> Vec<PathBuf> {
         if let Some(dir) = exe.parent() {
             roots.push(dir.join("resources"));
             if let Some(p1) = dir.parent() {
+                roots.push(p1.join("Resources").join("resources"));
                 roots.push(p1.join("resources"));
                 if let Some(p2) = p1.parent() {
                     roots.push(p2.join("resources"));

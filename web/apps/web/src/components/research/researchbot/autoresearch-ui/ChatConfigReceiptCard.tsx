@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { DSWidgetCard } from '@cbct/shared';
+import { Icon } from '../../../ui/Icon';
 
 interface ConfigReceiptPayload {
   topicTitle?: string;
@@ -20,15 +21,15 @@ interface ConfigReceiptPayload {
 function goalStageTagLabel(goalStage?: string): string {
   switch ((goalStage || '').toLowerCase()) {
     case 'ideation':
-      return '🎯 仅构思创新点';
+      return '仅构思创新点';
     case 'survey_and_plan':
     case 'survey':
-      return '🎯 调研 + 方案';
+      return '调研 + 方案';
     case 'experiment_only':
     case 'full':
-      return '🎯 实测 + 汇总';
+      return '实测 + 汇总';
     case 'manuscript_draft':
-      return '🎯 直达论文初稿';
+      return '直达论文初稿';
     default:
       return '';
   }
@@ -86,13 +87,17 @@ export function ChatConfigReceiptCard({
           {isTrackA ? '已绑代码仓 · 可真实跑卡' : '未绑代码仓 · 零假数据协议'}
         </span>
         {goalStageTagLabel(data.goalStage) && (
-          <span className="bt-tag">{goalStageTagLabel(data.goalStage)}</span>
+          <span className="bt-tag" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <Icon name="target" size={12} />
+            <span>{goalStageTagLabel(data.goalStage)}</span>
+          </span>
         )}
         {data.hardwareSummary && (
           <span className="dsb-hw-pill">算力：{data.hardwareSummary}</span>
         )}
-        <span className="bt-tag">
-          {data.autoPilot === 'milestone_gate' ? '🧭 里程碑伴航' : '⚡ 全自动巡航'}
+        <span className="bt-tag" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+          <Icon name={data.autoPilot === 'milestone_gate' ? 'compass' : 'lightning'} size={12} />
+          <span>{data.autoPilot === 'milestone_gate' ? '里程碑伴航' : '全自动巡航'}</span>
         </span>
         {data.inferredCommands && (
           <span className="bt-tag">已自动识别训练/评测脚本</span>

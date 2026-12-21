@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DSGroup, DSRosterSnapshot, ResearchBot } from '@cbct/shared';
 import { BotMark } from './CharacterMark';
 import { LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import { Icon } from '../../ui/Icon';
 import { type ActiveChatRef, parseScopedBotChatId } from './useResearchBotStore';
 
 interface LabLiveDynamicIslandProps {
@@ -83,16 +84,24 @@ export function LabLiveDynamicIsland({
     return activeBot ?? (activeGroup ? botsById[activeGroup.adminBotId] ?? null : null);
   }, [activeSessionActivities, activeGroupWorks, botsById, activeBot, activeGroup]);
 
+  const clipIslandLabel = (raw: string | undefined, maxLen: number): string => {
+    const clean = (raw || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 1))}…`;
+  };
+
   const summaryText = useMemo(() => {
     if (activeSessionActivities.length > 0) {
       const act = activeSessionActivities[0]!;
       const bName = botsById[act.botId]?.name ?? act.botId;
-      return `${bName}${act.doing ? ` · ${act.doing}` : ' · 思考中'}`;
+      const doing = clipIslandLabel(act.doing, 32);
+      return `${bName}${doing ? ` · ${doing}` : ' · 思考中'}`;
     }
     if (activeGroupWorks.length > 0) {
       const w = activeGroupWorks[0]!;
       const bName = botsById[w.botId]?.name ?? w.botId;
-      return `${bName}${w.goal ? ` · ${w.goal.slice(0, 48)}` : ' · 执行中'}`;
+      const goal = clipIslandLabel(w.goal, 30);
+      return `${bName}${goal ? ` · ${goal}` : ' · 推进中'}`;
     }
     return '';
   }, [activeSessionActivities, activeGroupWorks, botsById]);
@@ -153,7 +162,7 @@ export function LabLiveDynamicIsland({
           id: `${act.botId}-${act.runId || idx}`,
           botId: act.botId,
           botName: b?.name ?? act.botId,
-          doing: act.doing || '思考中',
+          doing: clipIslandLabel(act.doing, 46) || '思考中',
           bot: b ?? null,
         };
       }),
@@ -163,7 +172,7 @@ export function LabLiveDynamicIsland({
           id: w.workId,
           botId: w.botId,
           botName: b?.name ?? w.botId,
-          doing: w.goal || '执行中',
+          doing: clipIslandLabel(w.goal, 46) || '推进中',
           bot: b ?? null,
         };
       }),
@@ -312,7 +321,9 @@ export function LabLiveDynamicIsland({
                 <LabThinkingOrb state="working" size={20} color="#ffffff" />
               </>
             ) : (
-              <span className="dsb-live-island-wave" aria-hidden="true">👋</span>
+              <span className="dsb-live-island-wave" aria-hidden="true">
+                <Icon name="hand" size={13} />
+              </span>
             )}
           </span>
         </button>

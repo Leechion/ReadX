@@ -43,6 +43,11 @@ export type GlassTheme = 'light' | 'dark';
 let turningTheme = false;
 export const isTurningGlassTheme = () => turningTheme;
 
+const isWebKit =
+  typeof navigator !== 'undefined' &&
+  /AppleWebKit/i.test(navigator.userAgent) &&
+  !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
+
 /** The callback commits the host's theme inside the engine's view transition. */
 export function turnGlassTheme(
   next: GlassTheme,
@@ -68,6 +73,19 @@ export function turnGlassTheme(
   }
   void loadThemeSweep().then(({ sweepFrom, sweepPage }) => {
     const { at, keep, above } = sweepFrom(control, 'bottom-left');
+    // macOS WKWebView: skip the heavy CPU dom-snapshot lean pass, PNG veil mask, and
+    // redundant full-DOM view-transition-name walks; render the soft band at 1x DPR.
+    const tune = isWebKit
+      ? {
+          ...THEME_TURN,
+          gather: 40,
+          release: 160,
+          run: 1400,
+          soft: 0,
+          dusk: 0,
+          palette: THEME_PALETTE[next],
+        }
+      : { ...THEME_TURN, palette: THEME_PALETTE[next] };
     if (
       !sweepPage({
         at,
@@ -75,7 +93,10 @@ export function turnGlassTheme(
         above,
         from: 'bottom-left',
         colors: null,
-        tune: { ...THEME_TURN, palette: THEME_PALETTE[next] },
+        lean: !isWebKit,
+        unname: false,
+        dpr: isWebKit ? 1 : undefined,
+        tune,
         work: Promise.resolve(),
         change: runChange,
       })

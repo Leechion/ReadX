@@ -3,6 +3,7 @@ pub mod documents;
 pub mod external;
 pub mod latex;
 pub mod latex_ext;
+pub mod mail;
 pub mod meta;
 pub mod ocr;
 pub mod reading;

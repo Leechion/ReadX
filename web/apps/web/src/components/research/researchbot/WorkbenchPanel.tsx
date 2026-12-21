@@ -55,7 +55,7 @@ function normalizeUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(:\d+)?(\/|$)/i.test(trimmed)) {
+  if (/^(localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?(\/|$)/i.test(trimmed)) {
     return `http://${trimmed}`;
   }
   return `https://${trimmed}`;
@@ -78,7 +78,7 @@ export function WorkbenchPanel({
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       if (!draggingRef.current) return;
-      const next = Math.max(380, Math.min(window.innerWidth - 340, window.innerWidth - e.clientX));
+      const next = Math.max(380, Math.min(window.innerWidth - 260, window.innerWidth - e.clientX));
       onResizeWidth(next);
     };
     const onUp = () => {
@@ -103,6 +103,19 @@ export function WorkbenchPanel({
   const [openFileContent, setOpenFileContent] = useState('');
   const [openFileDirty, setOpenFileDirty] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
+  const [fullscreenEditorOpen, setFullscreenEditorOpen] = useState(false);
+
+  useEffect(() => {
+    if (!fullscreenEditorOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setFullscreenEditorOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [fullscreenEditorOpen]);
 
   const loadFiles = useCallback(
     async (dir: string) => {
@@ -369,6 +382,20 @@ export function WorkbenchPanel({
             highlightClassName="dsb-wb-glass-pill"
           />
         </div>
+        <button
+          type="button"
+          className="bt-more"
+          onClick={() =>
+            onResizeWidth(
+              width >= 720
+                ? 480
+                : Math.min(940, Math.max(780, Math.round(window.innerWidth * 0.56))),
+            )
+          }
+          title={width >= 720 ? '恢复默认工作台宽度' : '展开宽屏工作台'}
+        >
+          {width >= 720 ? '⇄ 标准' : '⇄ 宽屏'}
+        </button>
         <button type="button" className="dsb-wb-close" onClick={onClose} aria-label="关闭工作台">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8">
             <path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" strokeLinecap="round" />
@@ -420,6 +447,7 @@ export function WorkbenchPanel({
                     onClick={() => {
                       setOpenFilePath('');
                       setOpenFileDirty(false);
+                      setFullscreenEditorOpen(false);
                     }}
                   >
                     返回
@@ -428,6 +456,14 @@ export function WorkbenchPanel({
                     {openFilePath}
                     {openFileDirty && <span className="dsb-wb-dirty-dot" aria-label="未保存" />}
                   </span>
+                  <LabTactileButton
+                    variant="neutral"
+                    size="sm"
+                    onClick={() => setFullscreenEditorOpen(true)}
+                    title="打开 92vw × 88vh 大窗编辑"
+                  >
+                    ⤢ 大窗
+                  </LabTactileButton>
                   <LabTactileButton
                     variant="primary"
                     size="sm"
@@ -789,6 +825,62 @@ export function WorkbenchPanel({
           </div>
         )}
       </div>
+
+      {fullscreenEditorOpen && openFilePath && (
+        <div
+          className="dsb-fs-modal-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label="工作台文件大窗编辑"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setFullscreenEditorOpen(false);
+          }}
+        >
+          <div className="dsb-fs-modal-card" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="dsb-fs-modal-head">
+              <div className="dsb-fs-modal-title-wrap">
+                <strong>{openFilePath}</strong>
+                <span className="dsb-fs-modal-sub">
+                  {openFileDirty ? '有未保存修改 · 支持 Cmd/Ctrl + S 保存' : '已同步本地文件'}
+                </span>
+              </div>
+              <div className="dsb-fs-modal-acts">
+                <LabTactileButton
+                  variant="primary"
+                  size="sm"
+                  disabled={!openFileDirty || savingFile}
+                  onClick={() => void handleSaveFile()}
+                >
+                  {savingFile ? '保存中…' : '保存 (⌘S)'}
+                </LabTactileButton>
+                <LabTactileButton
+                  variant="neutral"
+                  size="sm"
+                  onClick={() => setFullscreenEditorOpen(false)}
+                >
+                  关闭 (Esc)
+                </LabTactileButton>
+              </div>
+            </div>
+            <textarea
+              className="dsb-fs-modal-editor"
+              value={openFileContent}
+              spellCheck={false}
+              autoFocus
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                  e.preventDefault();
+                  if (openFileDirty && !savingFile) void handleSaveFile();
+                }
+              }}
+              onChange={(e) => {
+                setOpenFileContent(e.target.value);
+                setOpenFileDirty(true);
+              }}
+            />
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

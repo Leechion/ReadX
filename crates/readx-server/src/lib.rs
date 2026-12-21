@@ -12,8 +12,10 @@ pub mod compaction;
 pub mod finish_check;
 pub mod lab_prompt;
 pub mod lee_pipeline;
+pub mod mail;
 pub mod memory_review;
 pub mod ocr;
+pub mod personal_agent;
 pub mod themes;
 pub mod tool_idempotency;
 pub mod routes;
@@ -22,7 +24,7 @@ pub mod state;
 
 use crate::auth::{require_bearer, security_headers_and_cors};
 use crate::routes::{
-    ai, documents, external, latex, latex_ext, meta, ocr as ocr_routes, reading, researchbot,
+    ai, documents, external, latex, latex_ext, mail as mail_routes, meta, ocr as ocr_routes, reading, researchbot,
     researchbot_ext, researchbot_lab, researchbot_skills, translate, voice_zotero,
 };
 use crate::state::{AppState, ServerConfig};
@@ -762,6 +764,68 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/themes",
             get(crate::themes::themes_list_get),
         )
+        // ---- Mail (学校邮箱 / 网易 / Google Gmail / Outlook / 自定义 IMAP+SMTP) ----
+        .route("/mail/presets", get(mail_routes::presets_get))
+        .route(
+            "/mail/accounts",
+            get(mail_routes::accounts_list).post(mail_routes::accounts_create),
+        )
+        .route("/mail/accounts/test", post(mail_routes::accounts_test))
+        .route(
+            "/mail/accounts/{id}",
+            put(mail_routes::accounts_update).delete(mail_routes::accounts_delete),
+        )
+        .route("/mail/accounts/{id}/sync", post(mail_routes::accounts_sync))
+        .route("/mail/messages", get(mail_routes::messages_list))
+        .route(
+            "/mail/messages/{id}",
+            get(mail_routes::messages_get)
+                .patch(mail_routes::messages_patch)
+                .delete(mail_routes::messages_delete),
+        )
+        .route("/mail/messages/{id}/insights", get(mail_routes::message_insights_get))
+        .route(
+            "/mail/messages/{id}/attachments/{idx}",
+            get(mail_routes::message_attachment_get),
+        )
+        .route(
+            "/mail/messages/{id}/import-library",
+            post(mail_routes::message_import_library_post),
+        )
+        .route(
+            "/mail/messages/{id}/to-workbench",
+            post(mail_routes::message_to_workbench_post),
+        )
+        .route("/mail/send", post(mail_routes::send_message))
+        // ---- Research Workbench Sync & Personal Butler Agent (灵枢) ----
+        .route(
+            "/workbench/state",
+            get(crate::personal_agent::workbench_state_get)
+                .put(crate::personal_agent::workbench_state_put),
+        )
+        .route(
+            "/workbench/todos",
+            post(crate::personal_agent::workbench_todos_post),
+        )
+        .route(
+            "/personal-agent/config",
+            get(crate::personal_agent::personal_agent_config_get)
+                .put(crate::personal_agent::personal_agent_config_put),
+        )
+        .route(
+            "/personal-agent/notifications",
+            get(crate::personal_agent::notifications_list_get),
+        )
+        .route(
+            "/personal-agent/notifications/ack",
+            post(crate::personal_agent::notifications_ack_post),
+        )
+        .route(
+            "/personal-agent/triage-now",
+            post(crate::personal_agent::personal_agent_triage_now_post),
+        )
+        .route("/desktop/wake", post(crate::personal_agent::desktop_wake_post))
+        .route("/desktop/quit", post(crate::personal_agent::desktop_quit_post))
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -892,19 +956,21 @@ fn read_static_file(path: &Path) -> Response {
     }
 }
 
-/// 在 127.0.0.1:<port> 启动纯 Rust ReadX 后端服务与后台定时调度器。
+/// 在本机回环地址 <port> 启动纯 Rust ReadX 后端服务与后台定时调度器。
 pub async fn start_server(
     cfg: ServerConfig,
     port: u16,
 ) -> anyhow::Result<(SocketAddr, Arc<AppState>, tokio::task::JoinHandle<()>)> {
     let state = AppState::open(cfg)?;
     researchbot_skills::ensure_initial_bot_skill_assignments(&state);
+    personal_agent::ensure_personal_agent_bot(&state);
     let _ = boot_recovery::run_boot_recovery(&state);
     boot_recovery::spawn_retention_pruner(state.clone());
     memory_review::spawn_memory_review_idle_watcher(state.clone());
     researchbot_ext::spawn_schedule_runner(state.clone());
+    personal_agent::spawn_personal_agent_daemon(state.clone());
     let router = build_router(state.clone());
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, router).await {

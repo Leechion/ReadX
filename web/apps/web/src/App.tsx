@@ -42,6 +42,16 @@ const AISettingsDialog = lazy(() => import('./components/AISettingsDialog').then
 const PresentationWorkspace = lazy(() => import('./components/PresentationWorkspace').then((module) => ({ default: module.PresentationWorkspace })));
 const CompareWorkspace = lazy(() => import('./components/CompareWorkspace').then((module) => ({ default: module.CompareWorkspace })));
 const LatexStudio = lazy(() => import('./components/latex/LatexStudio').then((module) => ({ default: module.LatexStudio })));
+const ReadXLabWorkspace = lazy(() =>
+  import('./components/research/researchbot/ReadXLabWorkspace').then((module) => ({
+    default: module.ReadXLabWorkspace,
+  })),
+);
+const MailWorkspace = lazy(() =>
+  import('./components/mail/MailWorkspace').then((module) => ({
+    default: module.MailWorkspace,
+  })),
+);
 const loadSlackWorkspace = () => import('./components/slack/SlackWorkspace');
 const SlackWorkspace = lazy(() => loadSlackWorkspace().then((module) => ({ default: module.SlackWorkspace })));
 import { ModePendant, type WorkspaceMode } from './components/slack/ModePendant';
@@ -69,6 +79,10 @@ function readReaderPopupTarget(): { documentId: string; page: number | null } | 
   return { documentId, page };
 }
 
+function readWorkbenchPopupTarget(): boolean {
+  return new URLSearchParams(window.location.search).get('readxWindow') === 'workbench';
+}
+
 function readWorkspaceMode(): WorkspaceMode {
   try {
     return localStorage.getItem(MODE_KEY) === 'slack' ? 'slack' : 'research';
@@ -93,6 +107,11 @@ export default function App() {
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, []);
   const popupTarget = useMemo(readReaderPopupTarget, []);
+  const workbenchPopup = useMemo(readWorkbenchPopupTarget, []);
+  const anyPopup = Boolean(popupTarget) || workbenchPopup;
+  useEffect(() => {
+    if (workbenchPopup) document.title = 'ReadX · 研究工作台';
+  }, [workbenchPopup]);
   const {
     phase,
     allDocuments,
@@ -100,15 +119,21 @@ export default function App() {
     setFilters,
     reload,
   } = useWorkspace();
-  const [screen, commitScreen] = useState<Screen>(() => popupTarget ? 'reader' : 'library');
+  const [screen, commitScreen] = useState<Screen>(() =>
+    popupTarget ? 'reader' : workbenchPopup ? 'research' : 'library',
+  );
   const [readerActivated, setReaderActivated] = useState(() => Boolean(popupTarget));
   const [readerOpenNonce, setReaderOpenNonce] = useState(0);
   const [latexActivated, setLatexActivated] = useState(false);
+  const [labActivated, setLabActivated] = useState(false);
+  const [mailActivated, setMailActivated] = useState(false);
   const currentScreen = useRef(screen);
   currentScreen.current = screen;
   useEffect(() => {
     if (screen === 'reader') setReaderActivated(true);
     else if (screen === 'latex') setLatexActivated(true);
+    else if (screen === 'lab') setLabActivated(true);
+    else if (screen === 'mail') setMailActivated(true);
   }, [screen]);
   const latexBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
   const registerLatexBeforeLeave = useCallback((guard: (() => Promise<boolean>) | null) => {
@@ -138,8 +163,8 @@ export default function App() {
   const [petSettings, setPetSettings] = useState<PetSettings | null>(null);
   const [libraryView, setLibraryView] = useState<'all' | 'favorite' | 'trash' | 'shelves'>('all');
   const [graphIdeaPrefill, setGraphIdeaPrefill] = useState<GraphIdeaPrefill | null>(null);
-  const [mode, setMode] = useState<WorkspaceMode>(readWorkspaceMode);
-  const [slackActivated, setSlackActivated] = useState(() => readWorkspaceMode() === 'slack');
+  const [mode, setMode] = useState<WorkspaceMode>(() => (workbenchPopup ? 'research' : readWorkspaceMode()));
+  const [slackActivated, setSlackActivated] = useState(() => !workbenchPopup && readWorkspaceMode() === 'slack');
   const [burnTransition, setBurnTransition] = useState<{
     id: number;
     direction: WorkspaceBurnDirection;
@@ -207,18 +232,24 @@ export default function App() {
         returnToResearch();
         return;
       }
+      if (anyPopup) return;
       if (event.ctrlKey && event.shiftKey && (event.key === 'M' || event.key === 'm')) {
         event.preventDefault();
         switchMode(mode === 'slack' ? 'research' : 'slack');
         return;
       }
-      if (mode !== 'research' || popupTarget) return;
+      if (mode !== 'research') return;
       const mod = event.ctrlKey || event.metaKey;
       if (mod && !event.shiftKey && !event.altKey) {
         const lower = event.key.toLowerCase();
         if (lower === 'k') {
           event.preventDefault();
           setCommandOpen((open) => !open);
+          return;
+        }
+        if (lower === 'e') {
+          event.preventDefault();
+          setScreen('mail');
           return;
         }
         if (event.key === '\\') {
@@ -231,9 +262,9 @@ export default function App() {
           window.dispatchEvent(new CustomEvent('readx-toggle-inspector'));
           return;
         }
-        const digit = Number(event.key);
-        if (digit >= 1 && digit <= 9) {
-          const target = RAIL_ITEMS[digit - 1];
+        if (/^[0-9]$/.test(event.key)) {
+          const idx = event.key === '0' ? 9 : Number(event.key) - 1;
+          const target = RAIL_ITEMS[idx];
           if (target) {
             event.preventDefault();
             setScreen(target.id);
@@ -243,7 +274,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, popupTarget, returnToResearch, setScreen, switchMode]);
+  }, [anyPopup, mode, returnToResearch, setScreen, switchMode]);
 
   const documents = phase.kind === 'ready' ? phase.documents.documents : [];
   const navigationDocuments = useMemo(
@@ -512,14 +543,19 @@ export default function App() {
           else { setLibraryView('all'); commitScreen('library'); }
         } else if (target.workspace === 'research') {
           const tab = target.id?.startsWith('tab:') ? target.id.slice(4) : 'daily';
-          if (tab === 'daily' || tab === 'academics' || tab === 'deadlines' || tab === 'news') researchWorkbench.setData(current => ({ ...current, activeTab: tab }));
-          commitScreen('research');
+          if (tab === 'auto') {
+            commitScreen('lab');
+          } else {
+            const nextTab = tab === 'ideas' || tab === 'deadlines' || tab === 'news' ? tab : 'daily';
+            researchWorkbench.setData(current => ({ ...current, activeTab: nextTab }));
+            commitScreen('research');
+          }
         } else commitScreen(target.workspace);
       } catch (error) { setLauncherError(error instanceof Error ? error.message : '打开工作区失败'); }
     })();
   }, [openDocument, researchWorkbench.setData]);
   useEffect(() => {
-    if (popupTarget) return;
+    if (anyPopup) return;
     const bridge = window.__READX_LAUNCHER__;
     if (!bridge?.getEnabled) return;
     let disposed = false;
@@ -529,7 +565,7 @@ export default function App() {
       writeString(STORAGE_KEYS.launcherWheelEnabled, enabled ? '1' : '0');
     }).catch(() => {});
     return () => { disposed = true; };
-  }, [popupTarget]);
+  }, [anyPopup]);
 
   const toggleLauncherEnabled = useCallback((next: boolean) => {
     setLauncherEnabled(next);
@@ -546,13 +582,13 @@ export default function App() {
   }, []);
 
   useLauncherCatalog({
-    current: mode === 'slack' ? 'slack' : (['library', 'research', 'presentation', 'latex'].includes(screen) ? screen as LauncherWorkspace : 'library'),
+    current: mode === 'slack' ? 'slack' : screen === 'lab' ? 'research' : (['library', 'research', 'presentation', 'latex'].includes(screen) ? screen as LauncherWorkspace : 'library'),
     documents: launcherDocuments, workbench: researchWorkbench.data, onNavigate: navigateFromLauncher,
-    enabled: !popupTarget && launcherEnabled,
+    enabled: !anyPopup && launcherEnabled,
   });
 
   useEffect(() => {
-    if (popupTarget) return;
+    if (anyPopup) return;
     const petBridge = window.__READX_PET__;
     if (!petBridge) return;
     let disposed = false;
@@ -611,6 +647,84 @@ export default function App() {
       offNavigate();
     };
   }, [openDocument, openDocumentByKey, popupTarget, reload, researchWorkbench.setData]);
+
+  // 全局监听后端 SSE（无论是否处于 ReadX Lab 页面，都能实时同步邮件/灵枢写入的工作台待办与新入库文献）
+  useEffect(() => {
+    if (popupTarget) return;
+    const ctrl = new AbortController();
+    let stopped = false;
+    let retryTimer: number | null = null;
+
+    const connectLoop = async () => {
+      while (!stopped && !ctrl.signal.aborted) {
+        try {
+          await api.researchbotSubscribe((ev) => {
+            const payload = ev.payload as Record<string, unknown> | undefined;
+            if (ev.type === 'workbench.updated' && payload) {
+              window.dispatchEvent(new CustomEvent('readx:workbench-updated', { detail: payload }));
+            } else if (ev.type === 'library.updated') {
+              reload();
+            } else if (ev.type === 'mail.synced') {
+              window.dispatchEvent(new CustomEvent('readx:mail-synced', { detail: payload }));
+            }
+          }, ctrl.signal);
+        } catch {
+          if (stopped || ctrl.signal.aborted) break;
+          await new Promise<void>((resolve) => {
+            retryTimer = window.setTimeout(resolve, 3500);
+          });
+        }
+      }
+    };
+    void connectLoop();
+    return () => {
+      stopped = true;
+      if (retryTimer != null) window.clearTimeout(retryTimer);
+      ctrl.abort();
+    };
+  }, [popupTarget, reload]);
+
+  // 响应后台桌面唤醒与顶部灵动岛提醒点击跳转（直达灵枢、邮箱或研究工作台）
+  useEffect(() => {
+    if (anyPopup) return;
+    const jumpToTarget = (nav?: { screen?: string; chatId?: string }) => {
+      const targetScreen = (nav?.screen || 'lab') as ScreenId;
+      setMode('research');
+      if (targetScreen === 'lab') {
+        setLabActivated(true);
+        commitScreen('lab');
+        const cid = nav?.chatId || 'butler';
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('readx:open-lab-chat', { detail: { kind: 'bot', id: cid } }));
+        }, 80);
+      } else if (['mail', 'research', 'library', 'latex'].includes(targetScreen)) {
+        commitScreen(targetScreen);
+      }
+    };
+
+    const appBridge = (window as unknown as {
+      __READX_APP__?: { onNavigate?: (cb: (nav: { screen?: string; chatId?: string }) => void) => () => void };
+    }).__READX_APP__;
+    const offAppNav = appBridge?.onNavigate ? appBridge.onNavigate(jumpToTarget) : undefined;
+
+    const islandBridge = (window as unknown as {
+      __READX_ISLAND__?: {
+        onCommand?: (cb: (cmd: { type?: string; action?: { action?: string; screen?: string; chatId?: string } }) => void) => () => void;
+      };
+    }).__READX_ISLAND__;
+    const offIsland = islandBridge?.onCommand
+      ? islandBridge.onCommand((cmd) => {
+          if (cmd?.type === 'focus' && cmd.action?.action === 'navigate') {
+            jumpToTarget({ screen: cmd.action.screen, chatId: cmd.action.chatId });
+          }
+        })
+      : undefined;
+
+    return () => {
+      offAppNav?.();
+      offIsland?.();
+    };
+  }, [anyPopup]);
 
   const petRecentDocs = useMemo(() => {
     const rank = (status: string) => (status === 'reading' ? 0 : status === 'queue' ? 1 : 2);
@@ -675,11 +789,11 @@ export default function App() {
     >
       <GlassStyles />
       <LiquidAmbientBackdrop
-        fluted={mode === 'research' && screen !== 'reader' && screen !== 'latex' && theme.skin === 'none'}
+        fluted={mode === 'research' && screen !== 'reader' && screen !== 'latex' && screen !== 'lab' && screen !== 'mail' && theme.skin === 'none'}
       />
       <Activity mode={mode === 'research' || (burnTransition !== null && !burnTransition.committed) ? 'visible' : 'hidden'}>
         <div className="rx-shell">
-          {!popupTarget ? (
+          {!anyPopup ? (
             <ActivityRail
               screen={screen}
               onScreen={setScreen}
@@ -702,7 +816,7 @@ export default function App() {
           ) : null}
 
           <div className="rx-workspace-slot">
-            {!popupTarget ? (
+            {!anyPopup ? (
               <Activity mode={screen === 'library' ? 'visible' : 'hidden'}>
                 <LibraryScreen
                   phase={phase}
@@ -782,6 +896,42 @@ export default function App() {
               </Activity>
             ) : null}
 
+            {(labActivated || screen === 'lab') ? (
+              <Activity mode={screen === 'lab' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">正在连接自动科研引擎…</p>}>
+                  <div className="rw-desk-scroll rw-desk-scroll--auto">
+                    <ReadXLabWorkspace
+                      documents={launcherDocuments}
+                      onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
+                      onReloadDocuments={reload}
+                    />
+                  </div>
+                </Suspense>
+              </Activity>
+            ) : null}
+
+            {(mailActivated || screen === 'mail') ? (
+              <Activity mode={screen === 'mail' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">正在加载邮箱工作区…</p>}>
+                  <MailWorkspace
+                    onOpenWorkbench={() => setScreen('research')}
+                    onLibraryChanged={reload}
+                    onOpenLabButler={(prefillPrompt) => {
+                      setLabActivated(true);
+                      setScreen('lab');
+                      window.setTimeout(() => {
+                        window.dispatchEvent(
+                          new CustomEvent('readx:open-lab-chat', {
+                            detail: { kind: 'bot', id: 'butler', prefill: prefillPrompt },
+                          }),
+                        );
+                      }, 80);
+                    }}
+                  />
+                </Suspense>
+              </Activity>
+            ) : null}
+
             <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
               {screen === 'presentation' ? (
                 <PresentationWorkspace documents={launcherDocuments} onBack={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null} />
@@ -823,11 +973,33 @@ export default function App() {
                 <ResearchWorkbench
                   controller={researchWorkbench}
                   documents={launcherDocuments}
-                  onOpenDocument={openDocument}
+                  onOpenDocument={(docId) => {
+                    if (workbenchPopup) {
+                      const params = new URLSearchParams({ readxWindow: 'reader', documentId: docId });
+                      window.open(`${window.location.origin}/?${params.toString()}`, '_blank');
+                      return;
+                    }
+                    openDocument(docId);
+                  }}
                   onOpenAtPage={openSearchHit}
                   onReload={reload}
-                  onOpenLibrary={() => setScreen('library')}
+                  onOpenLibrary={() => {
+                    if (workbenchPopup) {
+                      window.open(window.location.origin, '_blank');
+                      return;
+                    }
+                    setScreen('library');
+                  }}
                   onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
+                  onOpenAutoResearch={workbenchPopup ? undefined : () => setScreen('lab')}
+                  standalone={workbenchPopup}
+                  onPopout={() => {
+                    window.open(
+                      `${window.location.origin}/?readxWindow=workbench`,
+                      '_blank',
+                      'width=1320,height=860',
+                    );
+                  }}
                   launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null}
                   ideaPrefill={graphIdeaPrefill}
                   onConsumeIdeaPrefill={() => setGraphIdeaPrefill(null)}
@@ -936,21 +1108,23 @@ export default function App() {
             onImport={() => setImportFiles([])}
             onSettings={() => setSettingsTarget({ tab: 'ai' })}
             onOpenOnboarding={() => {
-              if (screen === 'reader' || screen === 'latex') setScreen('library');
+              if (screen === 'reader' || screen === 'latex' || screen === 'lab') setScreen('library');
               setOnboardingReopenNonce((n) => n + 1);
             }}
             onThemeChange={theme.setTheme}
             onSkinChange={theme.setSkin}
           />
         ) : null}
-        {!popupTarget && phase.kind === 'ready' ? (
+        {!anyPopup && phase.kind === 'ready' ? (
           <OnboardingGuide
             documentCount={launcherDocuments.length}
             hidden={
               mode !== 'research'
               || screen === 'reader'
               || screen === 'latex'
+              || screen === 'lab'
               || screen === 'presentation'
+              || screen === 'mail'
               || Boolean(settingsTarget || commandOpen || importFiles !== null || retranslateDocument || processingDocument || dragHover)
             }
             reopenNonce={onboardingReopenNonce}
@@ -978,7 +1152,7 @@ export default function App() {
         </div>
       ) : null}
 
-      {researchWorkbench.data.focusSession && (screen !== 'research' || mode !== 'research') && (
+      {researchWorkbench.data.focusSession && !workbenchPopup && (screen !== 'research' || mode !== 'research') && (
         <FocusPendant controller={researchWorkbench} onOpenWorkbench={() => {
           researchWorkbench.setData(current => ({ ...current, activeTab: 'daily' }));
           returnToResearch();
@@ -1012,7 +1186,7 @@ export default function App() {
         </Activity>
       ) : null}
 
-      <ModePendant mode={mode} onMode={switchMode} onPreload={preloadSlackWorkspace} />
+      {!anyPopup ? <ModePendant mode={mode} onMode={switchMode} onPreload={preloadSlackWorkspace} /> : null}
       {launcherError && (
         <div role="alert" className="fixed bottom-5 left-1/2 z-[var(--z-toast)] flex -translate-x-1/2 items-center gap-4 rounded-xl border border-bad/30 bg-surface-raised px-4 py-3 text-sm text-bad shadow-lg">
           {launcherError}

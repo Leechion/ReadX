@@ -701,6 +701,9 @@ export interface DSResearchPipelineMeta {
   candidateIdeas?: DSInnovationCandidate[];
   ideationPhase?: 'candidates' | 'novelty_check' | 'critic_review' | 'pitch_ready' | 'selected' | string;
   ideationRound?: number;
+  planReviewRejects?: number;
+  draftReviewRejects?: number;
+  hasExperimentPlan?: boolean;
   pivotCount?: number;
   maxPivots?: number;
   probeCmd?: string;
@@ -719,7 +722,8 @@ export interface DSExecutionPlanStep {
 }
 
 export interface DSExecutionPlan {
-  planId: string;
+  planId?: string;
+  id?: string;
   workId?: string;
   title?: string;
   sourcePath?: string;
@@ -846,7 +850,7 @@ export function isDSResearchGroup(group?: DSGroup | null, botsById?: Record<stri
   }
   const memberSet = new Set((group.members ?? []).map((m) => m.toLowerCase()));
   const coreIds = ['chief', 'scout', 'architect', 'engineer', 'runner', 'critic', 'writer'];
-  if (coreIds.filter((id) => memberSet.has(id)).length >= 3) return true;
+  if (coreIds.filter((id) => memberSet.has(id)).length >= 2) return true;
   if (botsById) {
     let matched = 0;
     for (const mid of group.members ?? []) {

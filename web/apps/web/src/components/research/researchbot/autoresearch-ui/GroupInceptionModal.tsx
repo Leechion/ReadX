@@ -8,6 +8,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@ui-sdk/react/select';
+import { Icon as UiIcon } from '../../../ui/Icon';
 import type {
   DSComputeNode,
   DSComputeNodeSaveInput,
@@ -65,8 +66,8 @@ const RESEARCH_STEPS: KnollStepMeta[] = [
     indexLabel: '01',
     label: '研究课题',
     kicker: 'Step 01 · Topic & Team',
-    desc: 'Lock research goal, idea seed and 7-Bot squad',
-    words: ['Lock', 'research', 'goal,', 'idea', 'seed', 'and', '7-Bot', 'squad'],
+    desc: 'Lock research goal, idea seed and custom Bot squad',
+    words: ['Lock', 'research', 'goal,', 'idea', 'seed', 'and', 'custom', 'squad'],
     art: 'topic',
   },
   {
@@ -161,6 +162,16 @@ const RESEARCH_SQUAD_ROLES: Array<{ key: string; name: string; role: string }> =
   { key: 'critic', name: 'Critic', role: '审稿质检' },
   { key: 'writer', name: 'Writer', role: '论文执笔' },
 ];
+
+const RECOMMENDED_ROLES_BY_GOAL: Record<
+  'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft',
+  string[]
+> = {
+  ideation: ['chief', 'scout', 'architect', 'critic'],
+  survey_and_plan: ['chief', 'scout', 'architect', 'critic'],
+  experiment_only: ['chief', 'architect', 'engineer', 'runner', 'critic'],
+  manuscript_draft: ['chief', 'scout', 'architect', 'engineer', 'runner', 'critic', 'writer'],
+};
 
 const AUTH_KIND_OPTIONS = [
   { value: 'key_path', label: '本机 SSH 私钥文件路径' },
@@ -284,33 +295,6 @@ function SolidSelect({
         </SelectList>
       </SelectContent>
     </Select>
-  );
-}
-
-function SolidSwitch({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  label: string;
-}) {
-  const id = useId();
-  return (
-    <label htmlFor={id} className="dsb-solid-switch-wrap">
-      <button
-        id={id}
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        className={`dsb-solid-switch ${checked ? 'is-on' : ''}`}
-        onClick={() => onChange(!checked)}
-      >
-        <span className="dsb-solid-switch-thumb" />
-      </button>
-      <span className="dsb-solid-switch-label">{label}</span>
-    </label>
   );
 }
 
@@ -693,11 +677,19 @@ export function GroupInceptionModal({
   const [seedIdeaContext, setSeedIdeaContext] = useState<string>('');
   const [goalStage, setGoalStage] = useState<'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft'>('manuscript_draft');
   const [autoPilot, setAutoPilot] = useState<'full_auto' | 'milestone_gate'>('full_auto');
-  const [ensureResearchTeam, setEnsureResearchTeam] = useState(true);
-  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    snapshot.bots.map((b) => b.id),
+  const [ensureResearchTeam] = useState(true);
+  const [researchRoles, setResearchRoles] = useState<string[]>(
+    () => RECOMMENDED_ROLES_BY_GOAL['manuscript_draft'],
   );
-  const [adminBotId, setAdminBotId] = useState(snapshot.mainBotIds?.[0] ?? snapshot.bots[0]?.id ?? 'chief');
+  const [customSquadTouched, setCustomSquadTouched] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    snapshot.bots.filter((b) => b.id !== 'butler').map((b) => b.id),
+  );
+  const [adminBotId, setAdminBotId] = useState(
+    snapshot.mainBotIds?.find((id) => id !== 'butler') ??
+      snapshot.bots.find((b) => b.id !== 'butler')?.id ??
+      'chief',
+  );
 
   const [nodes, setNodes] = useState<DSComputeNode[]>(() =>
     snapshot.computeNodes?.length
@@ -1146,12 +1138,34 @@ export function GroupInceptionModal({
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const orderedRoles = [
+        'chief',
+        ...RESEARCH_SQUAD_ROLES.map((r) => r.key).filter(
+          (k) => k !== 'chief' && researchRoles.includes(k),
+        ),
+      ];
+      const researchMemberIds = orderedRoles.map((roleKey) => {
+        const matched = snapshot.bots.find(
+          (b) =>
+            b.id.trim().toLowerCase() === roleKey ||
+            b.name.trim().toLowerCase() === roleKey ||
+            b.id.trim().toLowerCase().includes(roleKey),
+        );
+        return matched ? matched.id : roleKey;
+      });
+      const chiefBotId = researchMemberIds[0] || 'chief';
+
       const res = await api.researchbotCreateGroup({
         name: name.trim(),
         notice: notice.trim(),
         mode: groupKind === 'research' ? 'admin' : mode,
-        adminBotId: groupKind === 'research' ? 'chief' : selectedIds.includes(adminBotId) ? adminBotId : selectedIds[0],
-        members: selectedIds,
+        adminBotId:
+          groupKind === 'research'
+            ? chiefBotId
+            : selectedIds.includes(adminBotId)
+              ? adminBotId
+              : selectedIds[0],
+        members: groupKind === 'research' ? researchMemberIds : selectedIds,
         ...(groupKind === 'research'
           ? {
               topicGoal: topicGoal.trim(),
@@ -1633,7 +1647,11 @@ export function GroupInceptionModal({
                         value={goalStage}
                         onValueChange={(v) => {
                           if (v) {
-                            setGoalStage(v as 'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft');
+                            const nextGoal = v as 'ideation' | 'survey_and_plan' | 'experiment_only' | 'manuscript_draft';
+                            setGoalStage(nextGoal);
+                            if (!customSquadTouched) {
+                              setResearchRoles(RECOMMENDED_ROLES_BY_GOAL[nextGoal]);
+                            }
                           }
                         }}
                         options={GOAL_STAGE_OPTIONS}
@@ -1726,14 +1744,58 @@ export function GroupInceptionModal({
                       </div>
                     )}
 
-                    <div className={`dsb-knoll-team-card ${ensureResearchTeam ? 'is-on' : ''}`}>
+                    <div className="dsb-knoll-team-card is-on">
                       <div className="dsb-knoll-team-card-head">
-                        <span className="dsb-knoll-team-card-title">自动编组完整 7-Bot 科研团队</span>
-                        <SolidSwitch
-                          checked={ensureResearchTeam}
-                          onChange={setEnsureResearchTeam}
-                          label=""
-                        />
+                        <div>
+                          <span className="dsb-knoll-team-card-title">
+                            按任务选配入群 Bot（已选 {researchRoles.length} / {RESEARCH_SQUAD_ROLES.length}）
+                          </span>
+                          <div className="dsb-knoll-squad-sub">
+                            仅已入群 Bot 参与课题接力，未入群 Bot 总管无权委派
+                          </div>
+                        </div>
+                        <div className="dsb-knoll-preset-pills">
+                          <button
+                            type="button"
+                            className={`dsb-knoll-preset-btn ${!customSquadTouched ? 'is-active' : ''}`}
+                            onClick={() => {
+                              setCustomSquadTouched(false);
+                              setResearchRoles(RECOMMENDED_ROLES_BY_GOAL[goalStage]);
+                            }}
+                          >
+                            智能推荐
+                          </button>
+                          <button
+                            type="button"
+                            className="dsb-knoll-preset-btn"
+                            onClick={() => {
+                              setCustomSquadTouched(true);
+                              setResearchRoles(['chief', 'scout', 'architect', 'critic']);
+                            }}
+                          >
+                            调研方案 4人
+                          </button>
+                          <button
+                            type="button"
+                            className="dsb-knoll-preset-btn"
+                            onClick={() => {
+                              setCustomSquadTouched(true);
+                              setResearchRoles(['chief', 'architect', 'engineer', 'runner', 'critic']);
+                            }}
+                          >
+                            方案实测 5人
+                          </button>
+                          <button
+                            type="button"
+                            className="dsb-knoll-preset-btn"
+                            onClick={() => {
+                              setCustomSquadTouched(true);
+                              setResearchRoles(RESEARCH_SQUAD_ROLES.map((r) => r.key));
+                            }}
+                          >
+                            全员 7人
+                          </button>
+                        </div>
                       </div>
                       <div className="dsb-knoll-squad-grid">
                         {RESEARCH_SQUAD_ROLES.map((item) => {
@@ -1742,18 +1804,38 @@ export function GroupInceptionModal({
                               b.name.trim().toLowerCase() === item.key ||
                               b.id.trim().toLowerCase().includes(item.key),
                           );
+                          const isChief = item.key === 'chief';
+                          const checked = isChief || researchRoles.includes(item.key);
                           return (
-                            <div key={item.key} className="dsb-knoll-squad-card">
+                            <button
+                              key={item.key}
+                              type="button"
+                              disabled={isChief}
+                              aria-pressed={checked}
+                              onClick={() => {
+                                if (isChief) return;
+                                setCustomSquadTouched(true);
+                                setResearchRoles((prev) =>
+                                  prev.includes(item.key)
+                                    ? prev.filter((k) => k !== item.key)
+                                    : [...prev, item.key],
+                                );
+                              }}
+                              className={`dsb-knoll-squad-card is-clickable ${checked ? 'is-selected' : 'is-off'}`}
+                              title={isChief ? 'Chief 总管为必选驻群协调人' : checked ? '点击取消入群' : '点击选入本群'}
+                            >
                               {matchedBot ? (
                                 <BotMark bot={matchedBot} size={22} badge={false} />
                               ) : (
                                 <span className="dsb-knoll-squad-dot" aria-hidden="true" />
                               )}
                               <div className="dsb-knoll-squad-meta">
-                                <span className="dsb-knoll-squad-name">{item.name}</span>
+                                <span className="dsb-knoll-squad-name">
+                                  {item.name} {isChief ? '· 必选' : checked ? '✓' : ''}
+                                </span>
                                 <span className="dsb-knoll-squad-role">{item.role}</span>
                               </div>
-                            </div>
+                            </button>
                           );
                         })}
                       </div>
@@ -2183,7 +2265,10 @@ export function GroupInceptionModal({
                         ) : preflight ? (
                           <div className="dsb-inc-preflight-list">
                             <div className="dsb-inc-preflight-head">
-                              <strong>{preflight.ok ? '✓ 预检通过 · 三要素环境已就绪' : '⚠ 预检未通过'}</strong>
+                              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                <UiIcon name={preflight.ok ? 'checkCircle' : 'warning'} size={14} />
+                                <span>{preflight.ok ? '预检通过 · 三要素环境已就绪' : '预检未通过'}</span>
+                              </strong>
                               {preflight.computeTier && <span className="dsb-inc-hw-pill">{preflight.computeTier}</span>}
                             </div>
                             {preflight.checks.map((ck) => (

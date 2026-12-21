@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridges;
+mod macos_native;
 mod win32_native;
 
 use anyhow::{Context, Result};
@@ -37,6 +38,110 @@ enum UserEvent {
         body: String,
     },
     Hook(GlobalHookEvent),
+    PersonalNotification(Value),
+    WakeMain(Value),
+    HideIslandAlert(u64),
+    QuitApp,
+}
+
+fn try_wake_existing_instance(instance_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(instance_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(port) = val.get("port").and_then(|v| v.as_u64()).map(|p| p as u16) else {
+        return false;
+    };
+    let token = val.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    if port == 0 || token.is_empty() {
+        return false;
+    }
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(600)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(800)));
+    let body = "{}";
+    let req = format!(
+        "POST /v1/desktop/wake HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+}
+
+fn send_native_os_notification(title: &str, body: &str) {
+    let clean_title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let clean_body: String = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("osascript")
+                .arg("-e")
+                .arg("on run argv")
+                .arg("-e")
+                .arg("display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"")
+                .arg("-e")
+                .arg("end run")
+                .arg("--")
+                .arg(&clean_title)
+                .arg(&clean_body)
+                .output();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let ps_script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Information
+$n.BalloonTipTitle = $env:READX_NOTIF_TITLE
+$n.BalloonTipText = $env:READX_NOTIF_BODY
+$n.Visible = $true
+$n.ShowBalloonTip(6000)
+Start-Sleep -Milliseconds 6500
+$n.Dispose()
+"#;
+            let _ = Command::new("powershell.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+                .env("READX_NOTIF_TITLE", &clean_title)
+                .env("READX_NOTIF_BODY", &clean_body)
+                .output();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = Command::new("notify-send")
+                .arg(&clean_title)
+                .arg(&clean_body)
+                .output();
+        }
+    });
 }
 
 struct CliArgs {
@@ -425,19 +530,38 @@ struct IslandOverlay {
 }
 
 fn position_island_top_center(win: &tao::window::Window, logical_w: f64, logical_h: f64) {
-    let rects = enumerate_monitors();
-    let area = rects.first().copied().unwrap_or(DisplayRect {
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-    });
-    let scale = win.scale_factor().max(1.0);
-    let phys_w = (logical_w * scale).round() as i32;
-    let x = area.x + (area.width - phys_w) / 2;
-    let y = area.y;
+    if macos_native::position_notch_island_window(win, logical_w, logical_h) {
+        return;
+    }
     win.set_inner_size(LogicalSize::new(logical_w, logical_h));
+    let scale = win.scale_factor().max(1.0);
+    let (mon_x, mon_y, mon_w) = if let Some(mon) = win.current_monitor().or_else(|| win.primary_monitor()) {
+        let pos = mon.position();
+        let size = mon.size();
+        (pos.x, pos.y, size.width as i32)
+    } else {
+        let rects = enumerate_monitors();
+        let area = rects.first().copied().unwrap_or(DisplayRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        (area.x, area.y, area.width)
+    };
+    let phys_w = (logical_w * scale).round() as i32;
+    let x = mon_x + (mon_w - phys_w) / 2;
+    let y = mon_y;
     win.set_outer_position(PhysicalPosition::new(x, y));
+}
+
+fn island_metrics_payload() -> Value {
+    let m = macos_native::detect_notch();
+    json!({
+        "hasNotch": m.has_notch,
+        "notchWidth": m.notch_width,
+        "notchHeight": m.notch_height,
+    })
 }
 
 fn spawn_island_overlay(
@@ -447,8 +571,17 @@ fn spawn_island_overlay(
     token: &str,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> Result<IslandOverlay> {
-    let init_w = 340.0;
-    let init_h = 48.0;
+    let notch = macos_native::detect_notch();
+    let init_w = if notch.has_notch {
+        notch.notch_width + 96.0
+    } else {
+        340.0
+    };
+    let init_h = if notch.has_notch {
+        notch.notch_height
+    } else {
+        48.0
+    };
     let mut builder = WindowBuilder::new()
         .with_title("ReadX · Dynamic Island")
         .with_inner_size(LogicalSize::new(init_w, init_h))
@@ -619,18 +752,31 @@ fn main() -> Result<()> {
     let cli = parse_cli_args();
     let data_root = resolve_data_root(cli.data_root.as_deref());
     let static_dir = resolve_static_dir(cli.static_dir.as_deref());
+    let local_dir = app_local_dir(&data_root);
+    let _ = std::fs::create_dir_all(&local_dir);
+    let instance_path = local_dir.join("instance.json");
+
+    if !cli.server_only && cli.port.is_none() && try_wake_existing_instance(&instance_path) {
+        return Ok(());
+    }
+
     let token = cli.token.unwrap_or_else(generate_bearer_token);
     let preferred_port = cli.port.unwrap_or(if cli.server_only { 0 } else { DEFAULT_STABLE_PORT });
 
     let cfg = ServerConfig {
-        host: "127.0.0.1".to_string(),
+        host: std::net::Ipv4Addr::LOCALHOST.to_string(),
         port: preferred_port,
         data_root: data_root.clone(),
         static_dir: static_dir.clone(),
         token: token.clone(),
     };
 
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<std::net::SocketAddr>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<
+        Result<(
+            std::net::SocketAddr,
+            std::sync::Arc<readx_server::state::AppState>,
+        )>,
+    >();
     let server_cfg = cfg.clone();
 
     std::thread::spawn(move || {
@@ -648,8 +794,8 @@ fn main() -> Result<()> {
                 Err(err) => Err(err),
             };
             match started {
-                Ok((addr, _state, handle)) => {
-                    let _ = ready_tx.send(Ok(addr));
+                Ok((addr, state, handle)) => {
+                    let _ = ready_tx.send(Ok((addr, state)));
                     let _ = handle.await;
                 }
                 Err(err) => {
@@ -659,9 +805,17 @@ fn main() -> Result<()> {
         });
     });
 
-    let addr = ready_rx
+    let (addr, server_state) = ready_rx
         .recv()
         .context("backend server thread exited before ready")??;
+
+    save_json_file(
+        &instance_path,
+        &json!({
+            "port": addr.port(),
+            "token": token,
+        }),
+    );
 
     if cli.server_only {
         println!(
@@ -680,11 +834,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let base_url = format!("http://127.0.0.1:{}/", addr.port());
-    let local_dir = app_local_dir(&data_root);
-    let _ = std::fs::create_dir_all(&local_dir);
+    let base_url = format!("http://{}:{}/", std::net::Ipv4Addr::LOCALHOST, addr.port());
     let launcher_cfg_path = local_dir.join("launcher-settings.json");
     let pet_cfg_path = local_dir.join("pet-settings.json");
+    let desktop_cfg_path = local_dir.join("desktop-settings.json");
     let pending_browser_state_path = local_dir.join("pending-browser-state.json");
     let diag_log_path = local_dir.join("webview.log");
     let _ = std::fs::write(&diag_log_path, format!("BOOT url={base_url}\n"));
@@ -699,8 +852,49 @@ fn main() -> Result<()> {
     let pet_init_enabled = pet_settings.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
     PET_ENABLED.store(pet_init_enabled, Ordering::Relaxed);
 
+    let mut desktop_settings = load_json_file(
+        &desktop_cfg_path,
+        json!({ "closeToBackground": true }),
+    );
+    if desktop_settings.get("closeToBackground").is_none() {
+        desktop_settings["closeToBackground"] = json!(true);
+    }
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    macos_native::install_macos_menu_bar();
     let proxy = event_loop.create_proxy();
+
+    // 订阅后端 SSE 总线：转发「灵枢」后台提醒、重开唤醒与彻底退出指令
+    {
+        let sse_proxy = proxy.clone();
+        let mut sse_rx = server_state.sse_tx.subscribe();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                return;
+            };
+            rt.block_on(async move {
+                loop {
+                    match sse_rx.recv().await {
+                        Ok(msg) => match msg.kind.as_str() {
+                            "personal.notification" => {
+                                let _ = sse_proxy.send_event(UserEvent::PersonalNotification(msg.payload));
+                            }
+                            "desktop.wake" => {
+                                let _ = sse_proxy.send_event(UserEvent::WakeMain(msg.payload));
+                            }
+                            "desktop.quit" => {
+                                let _ = sse_proxy.send_event(UserEvent::QuitApp);
+                                break;
+                            }
+                            _ => {}
+                        },
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        });
+    }
 
     // 1. 主窗口（启动阶段仅构建主窗 1 个 WebView2，轮盘与桌宠改为按需懒加载，省约 175 MB 内存）
     let mut main_builder = WindowBuilder::new()
@@ -758,6 +952,8 @@ fn main() -> Result<()> {
     };
     let mut island: Option<IslandOverlay> = None;
     let mut latest_island_state: Option<Value> = None;
+    let mut island_alert_gen: u64 = 0;
+    let mut bg_close_hint_shown = false;
 
     // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动）
     start_hooks_into_proxy(proxy.clone(), UserEvent::Hook);
@@ -776,7 +972,23 @@ fn main() -> Result<()> {
         match event {
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                 if window_id == main_id {
-                    *control_flow = ControlFlow::Exit;
+                    let keep_bg = desktop_settings
+                        .get("closeToBackground")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if keep_bg {
+                        main_window.set_visible(false);
+                        if !bg_close_hint_shown {
+                            bg_close_hint_shown = true;
+                            send_native_os_notification(
+                                "ReadX 已转入后台常驻",
+                                "个人助理「灵枢」正在后台巡检邮箱与待办提醒；重开应用、点击顶部灵动岛或长按 Alt 可随时唤回窗口。",
+                            );
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&instance_path);
+                        *control_flow = ControlFlow::Exit;
+                    }
                 } else if launcher.as_ref().is_some_and(|l| l.window.id() == window_id) {
                     LAUNCHER_VISIBLE.store(false, Ordering::Relaxed);
                     launcher_pending_show = None;
@@ -787,7 +999,7 @@ fn main() -> Result<()> {
                     pet_settings["enabled"] = json!(false);
                     PET_ENABLED.store(false, Ordering::Relaxed);
                     save_json_file(&pet_cfg_path, &pet_settings);
-                    pet = None; // 关闭桌宠立即释放 WebView2 进程
+                    pet = None;
                     let _ = main_webview.evaluate_script(&emit_js("pet:settings-changed", &pet_settings));
                 } else if island.as_ref().is_some_and(|i| i.window.id() == window_id) {
                     if let Some(ref mut i) = island {
@@ -807,6 +1019,112 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(UserEvent::EvalMain(js)) => {
                 let _ = main_webview.evaluate_script(&js);
+            }
+            Event::UserEvent(UserEvent::WakeMain(nav)) => {
+                main_window.set_visible(true);
+                main_window.set_minimized(false);
+                main_window.set_focus();
+                if nav.get("screen").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+                    let _ = main_webview.evaluate_script(&emit_js("app:navigate", &nav));
+                }
+            }
+            Event::UserEvent(UserEvent::QuitApp) => {
+                let _ = std::fs::remove_file(&instance_path);
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::PersonalNotification(notif)) => {
+                let title = notif
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("灵枢提醒");
+                let body = notif
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let target_screen = notif
+                    .get("targetScreen")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("lab");
+                let allow_os_notif = notif
+                    .get("desktopNotifications")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if allow_os_notif {
+                    send_native_os_notification(title, body);
+                }
+
+                // 若当前灵动岛未处于科研执行态，则在屏幕顶部弹出灵动岛提醒胶囊（即使主窗口已隐藏）
+                let currently_working = latest_island_state
+                    .as_ref()
+                    .and_then(|s| s.get("working"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !currently_working {
+                    island_alert_gen = island_alert_gen.wrapping_add(1);
+                    let cur_gen = island_alert_gen;
+                    let alert_payload = json!({
+                        "visible": true,
+                        "working": false,
+                        "done": false,
+                        "alert": true,
+                        "alertTitle": title,
+                        "alertBody": body,
+                        "targetScreen": target_screen,
+                        "chatId": "butler",
+                        "primaryBotName": "灵枢",
+                        "summary": format!("{title} · 点击查看"),
+                        "count": 1,
+                        "tasks": [],
+                    });
+                    latest_island_state = Some(alert_payload.clone());
+                    if island.is_none() {
+                        if let Ok(created) = spawn_island_overlay(
+                            window_target,
+                            &mut web_context,
+                            &base_url,
+                            &token,
+                            proxy.clone(),
+                        ) {
+                            island = Some(created);
+                        }
+                    }
+                    if let Some(ref mut isl) = island {
+                        if isl.ready {
+                            let _ = isl.webview.evaluate_script(&emit_js("island:state", &alert_payload));
+                            isl.visible = true;
+                            let notch = macos_native::detect_notch();
+                            let (aw, ah) = if notch.has_notch {
+                                (notch.notch_width + 96.0, notch.notch_height)
+                            } else {
+                                (380.0, 52.0)
+                            };
+                            position_island_top_center(&isl.window, aw, ah);
+                            isl.window.set_visible(true);
+                            isl.window.set_always_on_top(true);
+                        }
+                    }
+                    let timer_proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let _ = timer_proxy.send_event(UserEvent::HideIslandAlert(cur_gen));
+                    });
+                }
+            }
+            Event::UserEvent(UserEvent::HideIslandAlert(gen_id)) => {
+                if gen_id == island_alert_gen {
+                    let is_alert = latest_island_state
+                        .as_ref()
+                        .and_then(|s| s.get("alert"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if is_alert {
+                        if let Some(ref mut isl) = island {
+                            isl.visible = false;
+                            isl.window.set_visible(false);
+                        }
+                        latest_island_state = Some(json!({ "visible": false, "working": false, "done": false, "tasks": [] }));
+                    }
+                }
             }
             Event::UserEvent(UserEvent::Hook(hook_ev)) => match hook_ev {
                 GlobalHookEvent::AltHoldShow => {
@@ -965,6 +1283,27 @@ fn main() -> Result<()> {
                             let _ = writeln!(f, "[{role}] {payload}");
                         }
                     }
+                    // ---- Desktop Background / Quit IPC ----
+                    "app:get-settings" => {
+                        reply_to(&role, &id, &desktop_settings, &launcher, &pet);
+                    }
+                    "app:update-settings" => {
+                        if let Some(obj) = payload.as_object() {
+                            for (k, v) in obj {
+                                desktop_settings[k] = v.clone();
+                            }
+                        }
+                        save_json_file(&desktop_cfg_path, &desktop_settings);
+                        let _ = main_webview.evaluate_script(&emit_js("app:settings-changed", &desktop_settings));
+                        reply_to(&role, &id, &desktop_settings, &launcher, &pet);
+                    }
+                    "app:hide-to-background" => {
+                        main_window.set_visible(false);
+                    }
+                    "app:quit" => {
+                        let _ = std::fs::remove_file(&instance_path);
+                        *control_flow = ControlFlow::Exit;
+                    }
                     // ---- Sync folder picker & DPAPI credentials ----
                     "sync:choose-folder" => {
                         let p = proxy.clone();
@@ -1012,6 +1351,7 @@ fn main() -> Result<()> {
                             let _ = l.webview.evaluate_script(&emit_js("launcher:event", &json!({ "type": "hide" })));
                             l.window.set_visible(false);
                         }
+                        main_window.set_visible(true);
                         main_window.set_minimized(false);
                         main_window.set_focus();
                         let _ = main_webview.evaluate_script(&emit_js("launcher:navigate", &payload));
@@ -1034,7 +1374,7 @@ fn main() -> Result<()> {
                         if !en {
                             LAUNCHER_VISIBLE.store(false, Ordering::Relaxed);
                             launcher_pending_show = None;
-                            launcher = None; // 关闭轮盘即释放 WebView2 进程
+                            launcher = None;
                         }
                         reply_to(&role, &id, &json!(en), &launcher, &pet);
                     }
@@ -1090,7 +1430,6 @@ fn main() -> Result<()> {
                                 ));
                             }
                         } else {
-                            // 禁用桌宠时直接销毁 WebView2，释放约 105 MB 内存
                             pet = None;
                         }
                         save_json_file(&pet_cfg_path, &pet_settings);
@@ -1158,6 +1497,7 @@ fn main() -> Result<()> {
                         reply_to(&role, &id, &json!(read_clipboard_text()), &launcher, &pet);
                     }
                     "pet:navigate-main" => {
+                        main_window.set_visible(true);
                         main_window.set_minimized(false);
                         main_window.set_focus();
                         let _ = main_webview.evaluate_script(&emit_js("pet:navigate-main", &payload));
@@ -1227,6 +1567,7 @@ fn main() -> Result<()> {
                     "island:ready" => {
                         if let Some(ref mut isl) = island {
                             isl.ready = true;
+                            let _ = isl.webview.evaluate_script(&emit_js("island:metrics", &island_metrics_payload()));
                             if let Some(ref st) = latest_island_state {
                                 let _ = isl.webview.evaluate_script(&emit_js("island:state", st));
                                 let show = st.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1240,6 +1581,16 @@ fn main() -> Result<()> {
                     }
                     "island:publish" => {
                         let show = payload.get("visible").and_then(|v| v.as_bool()).unwrap_or(false);
+                        // 若当前正在展示灵枢后台提醒且主窗口发来 idle 隐藏脉冲，不要立刻冲掉后台提醒胶囊
+                        let cur_is_alert = latest_island_state
+                            .as_ref()
+                            .and_then(|s| s.get("alert"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let incoming_working = payload.get("working").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if cur_is_alert && !show && !incoming_working {
+                            return;
+                        }
                         latest_island_state = Some(payload.clone());
                         if show && island.is_none() {
                             if let Ok(created) = spawn_island_overlay(
@@ -1259,7 +1610,13 @@ fn main() -> Result<()> {
                                     isl.visible = show;
                                     isl.window.set_visible(show);
                                     if show {
-                                        position_island_top_center(&isl.window, 340.0, 48.0);
+                                        let notch = macos_native::detect_notch();
+                                        let (dw, dh) = if notch.has_notch {
+                                            (notch.notch_width + 96.0, notch.notch_height)
+                                        } else {
+                                            (340.0, 48.0)
+                                        };
+                                        position_island_top_center(&isl.window, dw, dh);
                                         isl.window.set_always_on_top(true);
                                     }
                                 }
@@ -1267,8 +1624,8 @@ fn main() -> Result<()> {
                         }
                     }
                     "island:resize" => {
-                        let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(340.0).clamp(180.0, 520.0);
-                        let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(48.0).clamp(36.0, 320.0);
+                        let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(340.0).clamp(180.0, 560.0);
+                        let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(48.0).clamp(28.0, 340.0);
                         if let Some(ref isl) = island {
                             position_island_top_center(&isl.window, w, h);
                         }
@@ -1280,8 +1637,16 @@ fn main() -> Result<()> {
                         ));
                     }
                     "island:focus-main" => {
+                        main_window.set_visible(true);
                         main_window.set_minimized(false);
                         main_window.set_focus();
+                        if payload.get("dismissAlert").and_then(|v| v.as_bool()) == Some(true) {
+                            if let Some(ref mut isl) = island {
+                                isl.visible = false;
+                                isl.window.set_visible(false);
+                            }
+                            latest_island_state = Some(json!({ "visible": false, "working": false, "done": false, "tasks": [] }));
+                        }
                         let _ = main_webview.evaluate_script(&emit_js(
                             "island:command",
                             &json!({ "type": "focus", "action": payload }),

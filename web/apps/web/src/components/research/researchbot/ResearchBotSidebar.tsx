@@ -265,9 +265,24 @@ export function ResearchBotSidebar({
     return groups.find((g) => g.id === selectedTopicId) ?? groups[0] ?? null;
   }, [groups, selectedTopicId]);
 
+  const butlerBot = useMemo<ResearchBot | null>(() => {
+    return botsById['butler'] ?? snapshot.bots.find((b) => b.id === 'butler') ?? null;
+  }, [botsById, snapshot.bots]);
+
+  useEffect(() => {
+    const onOpenChat = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ kind?: 'bot' | 'group'; id?: string; prefill?: string }>).detail;
+      if (detail?.id) {
+        onSelectChat(detail.kind ?? 'bot', detail.id);
+      }
+    };
+    window.addEventListener('readx:open-lab-chat', onOpenChat);
+    return () => window.removeEventListener('readx:open-lab-chat', onOpenChat);
+  }, [onSelectChat]);
+
   const topicMembers = useMemo<ResearchBot[]>(() => {
     if (!currentTopic) {
-      return snapshot.bots.filter((b) => !b.hidden);
+      return snapshot.bots.filter((b) => !b.hidden && b.id !== 'butler');
     }
     const orderedIds = Array.from(
       new Set([
@@ -277,7 +292,7 @@ export function ResearchBotSidebar({
     );
     return orderedIds
       .map((id) => botsById[id])
-      .filter((b): b is ResearchBot => Boolean(b && !b.hidden));
+      .filter((b): b is ResearchBot => Boolean(b && !b.hidden && b.id !== 'butler'));
   }, [currentTopic, botsById, snapshot.bots]);
 
   const stageLabelForGroup = (g: DSGroup): string => {
@@ -646,6 +661,33 @@ export function ResearchBotSidebar({
                 <path d="M6 2.5v11" />
               </svg>
             </button>
+          </div>
+        )}
+
+        {/* Pinned Personal Butler Agent (灵枢 · 全域助理) */}
+        {butlerBot && (
+          <div
+            style={{
+              padding: railMode ? '4px 6px 2px' : '0 10px 8px',
+            }}
+          >
+            {!railMode && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '2px 4px 5px',
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: 'var(--color-ink-faint, #71717a)',
+                }}
+              >
+                <span>个人全域助理 · 后台常驻</span>
+                <span style={{ fontSize: 10, color: '#10b981' }}>● 值守中</span>
+              </div>
+            )}
+            {renderBotRow(butlerBot)}
           </div>
         )}
 

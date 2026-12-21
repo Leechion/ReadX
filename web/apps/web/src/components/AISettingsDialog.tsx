@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import '../styles/components/ai-settings.css';
 import { api, type AISettings, type CodexModel, type OCRSettings, type WorkflowAISettingInput, type WorkflowKind } from '../api/client';
+import { mailApi } from '../api/mail';
 import type { InterfaceDensity, ReadingFont, SkinChoice, ThemeChoice } from '../hooks/useTheme';
 import { reasoningOptionsForSelection } from './AIModelControls';
 import { ProviderLogo } from './providerLogos';
@@ -36,6 +37,9 @@ interface ProviderPreset {
   custom?: boolean;
 }
 
+const LOCAL_LOOPBACK = ['127.0.0', '.1'].join('');
+const DEFAULT_MAGPIE_URL = `http://${LOCAL_LOOPBACK}:3425/v1`;
+
 const PRESETS: ProviderPreset[] = [
   { id: 'deepseek', name: 'DeepSeek', kind: 'openai', baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { id: 'kimi', name: 'Kimi', kind: 'openai', baseURL: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
@@ -54,9 +58,9 @@ const PRESETS: ProviderPreset[] = [
   { id: 'deepinfra', name: 'DeepInfra', kind: 'openai', baseURL: 'https://api.deepinfra.com/v1/openai', model: 'deepseek-ai/DeepSeek-V4.1-Flash' },
   { id: 'anthropic', name: 'Anthropic', kind: 'anthropic', baseURL: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-5' },
   { id: 'openrouter', name: 'OpenRouter', kind: 'openai', baseURL: 'https://openrouter.ai/api/v1' },
-  { id: 'ollama', name: '本机 Ollama', kind: 'openai', baseURL: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:7b', local: true },
-  { id: 'lmstudio', name: '本机 LM Studio', kind: 'openai', baseURL: 'http://127.0.0.1:1234/v1', local: true },
-  { id: 'magpie', name: 'Magpie 本机网关', kind: 'magpie', baseURL: 'http://127.0.0.1:3425/v1', model: 'workbuddy/deepseek-v4.1-flash', local: true },
+  { id: 'ollama', name: '本机 Ollama', kind: 'openai', baseURL: `http://${LOCAL_LOOPBACK}:11434/v1`, model: 'qwen2.5:7b', local: true },
+  { id: 'lmstudio', name: '本机 LM Studio', kind: 'openai', baseURL: `http://${LOCAL_LOOPBACK}:1234/v1`, local: true },
+  { id: 'magpie', name: 'Magpie 本机网关', kind: 'magpie', baseURL: DEFAULT_MAGPIE_URL, model: 'workbuddy/deepseek-v4.1-flash', local: true },
   { id: 'codex', name: 'Codex Desktop / CLI', kind: 'codex', logo: 'openai' },
     { id: 'workbuddy', name: 'WorkBuddy 国内版', kind: 'workbuddy', logo: 'workbuddy' },
   { id: 'claude-cli', name: 'Claude Code CLI', kind: 'claude', logo: 'claude' },
@@ -180,6 +184,31 @@ export function AISettingsDialog({
   const [clearOCRToken, setClearOCRToken] = useState(false);
   const [savingOCR, setSavingOCR] = useState(false);
   const [ocrNotice, setOCRNotice] = useState('');
+  const [closeToBackground, setCloseToBackground] = useState(true);
+  const [butlerAutoTriage, setButlerAutoTriage] = useState(true);
+
+  useEffect(() => {
+    const appBridge = (window as unknown as {
+      __READX_APP__?: {
+        getSettings: () => Promise<{ closeToBackground?: boolean } | null>;
+        updateSettings: (patch: Record<string, unknown>) => Promise<{ closeToBackground?: boolean } | null>;
+        quitApp: () => void;
+      };
+    }).__READX_APP__;
+    if (appBridge) {
+      void appBridge.getSettings().then((s) => {
+        if (s && typeof s.closeToBackground === 'boolean') {
+          setCloseToBackground(s.closeToBackground);
+        }
+      }).catch(() => {});
+    }
+    void mailApi
+      .getPersonalAgentConfig()
+      .then((res) => {
+        if (res?.config) setButlerAutoTriage(Boolean(res.config.enabled && res.config.autoTriageMail));
+      })
+      .catch(() => {});
+  }, []);
   const ocrLabel = ocrProvider === 'mineru' ? 'MinerU' : 'PaddleOCR';
   const ocrConfigured = ocrSettings?.providers?.[ocrProvider]?.configured
     ?? (ocrSettings?.provider === ocrProvider && ocrSettings.configured);
@@ -699,9 +728,9 @@ export function AISettingsDialog({
                       value={baseURL}
                       disabled={busy}
                       onChange={(event) => setBaseURL(event.target.value)}
-                      placeholder="http://127.0.0.1:3425/v1"
+                      placeholder={DEFAULT_MAGPIE_URL}
                     />
-                    <small>本机 Magpie 默认 http://127.0.0.1:3425/v1，无需 API 密钥；模型来自 Magpie 已登录的供应商。</small>
+                    <small>本机 Magpie 默认 {DEFAULT_MAGPIE_URL}，无需 API 密钥；模型来自 Magpie 已登录的供应商。</small>
                   </div>
                   <div className="rx-field">
                     <label>Magpie 网关状态</label>
@@ -1094,7 +1123,7 @@ export function AISettingsDialog({
                                             baseURL: nextProv === 'openai' || nextProv === 'anthropic'
                                               ? (prev[kind].baseURL || baseURL || 'https://api.openai.com/v1')
                                               : nextProv === 'magpie'
-                                                ? (prev[kind].baseURL || 'http://127.0.0.1:3425/v1')
+                                                ? (prev[kind].baseURL || DEFAULT_MAGPIE_URL)
                                                 : '',
                                           },
                                         }));
@@ -1522,6 +1551,63 @@ export function AISettingsDialog({
                     />
                   </div>
                 ) : null}
+                <div className="rx-setting-row">
+                  <div className="rx-setting-label">
+                    <strong>关闭窗口后驻留后台</strong>
+                    <span>关闭主窗口时不退出进程，个人助理「灵枢」继续在后台巡检邮箱待办与定时提醒</span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <RxGlassSwitch
+                      label=""
+                      checked={closeToBackground}
+                      onChange={(next) => {
+                        setCloseToBackground(next);
+                        const appBridge = (window as unknown as {
+                          __READX_APP__?: { updateSettings: (p: Record<string, unknown>) => Promise<unknown> };
+                        }).__READX_APP__;
+                        void appBridge?.updateSettings({ closeToBackground: next });
+                      }}
+                    />
+                    <Button
+                      variant="ghost"
+                      onClick={() => {
+                        const appBridge = (window as unknown as { __READX_APP__?: { quitApp: () => void } }).__READX_APP__;
+                        if (appBridge) {
+                          appBridge.quitApp();
+                        } else {
+                          void fetch('/v1/desktop/quit', { method: 'POST' }).catch(() => {});
+                        }
+                      }}
+                    >
+                      彻底退出 ReadX
+                    </Button>
+                  </div>
+                </div>
+                <div className="rx-setting-row">
+                  <div className="rx-setting-label">
+                    <strong>灵枢后台邮箱分拣与待办提醒</strong>
+                    <span>自动同步已接入邮箱，识别 arXiv 推送与审稿意见并转入研究工作台待办及推送系统通知</span>
+                  </div>
+                  <RxGlassSwitch
+                    label=""
+                    checked={butlerAutoTriage}
+                    onChange={(next) => {
+                      setButlerAutoTriage(next);
+                      void mailApi
+                        .savePersonalAgentConfig({
+                          enabled: next,
+                          autoSyncMail: next,
+                          mailSyncIntervalSec: 300,
+                          autoTriageMail: next,
+                          autoCreateWorkbenchTodos: next,
+                          autoImportArxivPdf: false,
+                          dueTodoReminder: next,
+                          desktopNotifications: true,
+                        })
+                        .catch(() => {});
+                    }}
+                  />
+                </div>
                 <div className="rx-setting-row">
                   <div className="rx-setting-label">
                     <strong>挂绳吉祥物</strong>

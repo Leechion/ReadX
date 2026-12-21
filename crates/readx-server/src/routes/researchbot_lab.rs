@@ -49,6 +49,7 @@ pub const PIPELINE_STAGE_ORDER: &[&str] = &[
 ];
 
 pub const MAX_GROUP_RELAY_HOPS: usize = 16;
+pub const MAX_REVIEW_REJECTIONS: i64 = 2;
 
 // ============================================================================
 // 1. Git Worktree 隔离分支与 Frozen Zone SHA-256 守卫
@@ -452,7 +453,16 @@ impl GroupRow {
     }
 
     pub fn is_research_group(&self) -> bool {
-        self.mode == "research" || !self.topic_goal.trim().is_empty() || self.members.len() >= 3
+        self.mode == "research"
+            || !self.topic_goal.trim().is_empty()
+            || !self.goal_stage.trim().is_empty()
+            || self.members.iter().any(|m| {
+                matches!(
+                    m.to_ascii_lowercase().as_str(),
+                    "scout" | "architect" | "engineer" | "runner" | "critic" | "writer"
+                )
+            })
+            || self.members.len() >= 3
     }
 }
 
@@ -2566,7 +2576,7 @@ pub fn record_work_progress(conn: &Connection, work_id: &str, key: &str) -> bool
     false
 }
 
-/// POST /v1/researchbot/works — 创建并实际异步派发后台智能体任务
+/// POST /v1/researchbot/works — 创建并实际异步派发后台智能体任务（严格校验课题群参群成员权限）
 pub async fn works_create_v2(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -2577,6 +2587,17 @@ pub async fn works_create_v2(
     let deliver_to = body.get("deliverTo").and_then(|v| v.as_str()).unwrap_or("user").to_string();
     if goal.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "任务目标不能为空").into_response();
+    }
+    if !room_id.is_empty() {
+        if let Some(g) = state.db_lock().ok().and_then(|c| load_group_row(&c, &room_id)) {
+            if !g.members.is_empty() && !g.members.iter().any(|m| m.eq_ignore_ascii_case(&bot_id)) {
+                return api_err(
+                    StatusCode::FORBIDDEN,
+                    format!("智能体 `{bot_id}` 未加入当前课题群（本群成员：{}），无权派发任务", g.members.join(", ")),
+                )
+                .into_response();
+            }
+        }
     }
     let Ok((work_id, work_ref)) = state
         .db_lock()
@@ -2691,7 +2712,7 @@ pub async fn works_action_v2(
 }
 
 // ============================================================================
-// 7. 单棒多智能体接力状态机（Chief -> Scout -> Architect -> Engineer -> Runner -> Critic -> Writer）
+// 7. 单棒多智能体动态接力状态机（按需编组自适应 + 评审最多打回 2 次防死循环）
 // ============================================================================
 
 pub fn canonical_research_role(bot_id: &str, bot_name: &str, is_main: bool) -> &'static str {
@@ -2717,21 +2738,33 @@ pub fn canonical_research_role(bot_id: &str, bot_name: &str, is_main: bool) -> &
 
 pub fn is_critic_approved(reply: &str) -> bool {
     let up = reply.to_uppercase();
-    if up.contains("[REVISE]") {
+    if up.contains("[REVISE]") || up.contains("[REVISE_PLAN]") {
         return false;
     }
     if up.contains("[APPROVE]") {
         return true;
     }
-    if ["退回修改", "需要修改", "请重写", "不通过", "暂不通过"].iter().any(|s| reply.contains(s)) {
+    if ["退回修改", "需要修改", "请重写", "不通过", "暂不通过", "打回修改"].iter().any(|s| reply.contains(s)) {
         return false;
     }
-    ["评审通过", "审查通过", "审稿通过", "可以交付", "同意接收", "可以定稿"].iter().any(|s| reply.contains(s))
+    ["评审通过", "审查通过", "审稿通过", "可以交付", "同意接收", "可以定稿", "方案通过"].iter().any(|s| reply.contains(s))
+}
+
+pub fn is_critic_plan_rejected(reply: &str) -> bool {
+    let up = reply.to_uppercase();
+    if up.contains("[APPROVE]") {
+        return false;
+    }
+    up.contains("[REVISE_PLAN]")
+        || up.contains("[REVISE]")
+        || ["退回修改", "打回修改", "方案不通过", "暂不通过", "需要修改方案", "请重写方案"]
+            .iter()
+            .any(|s| reply.contains(s))
 }
 
 pub fn is_critic_rethink_ideas(reply: &str) -> bool {
     let up = reply.to_uppercase();
-    if up.contains("[IDEA_READY]") {
+    if up.contains("[IDEA_READY]") || up.contains("[APPROVE]") {
         return false;
     }
     up.contains("[RETHINK_IDEAS]")
@@ -2754,12 +2787,17 @@ pub struct ChainDecision {
     pub next_stage: Option<&'static str>,
     pub ideation_phase: Option<&'static str>,
     pub inc_idea_round: bool,
+    pub inc_plan_reject: bool,
+    pub inc_draft_reject: bool,
+    pub reset_plan_reject: bool,
     pub trigger_pivot: bool,
     pub emit_pitch_card: bool,
     pub mark_completed: bool,
     pub task_hint: &'static str,
 }
 
+/// 兼容默认满编 7 角色的单步状态机包装（供既有调用与单测直接复用）。
+#[allow(clippy::too_many_arguments)]
 pub fn next_research_chain_step(
     stage: &str,
     goal_stage: &str,
@@ -2771,52 +2809,159 @@ pub fn next_research_chain_step(
     reply_text: &str,
     hop: usize,
 ) -> ChainDecision {
+    next_research_chain_step_for_members(
+        stage,
+        goal_stage,
+        auto_pilot,
+        ideation_round,
+        0,
+        0,
+        pivot_count,
+        has_track_a,
+        &[],
+        speaker_role,
+        reply_text,
+        hop,
+    )
+}
+
+/// 按当前课题群实际入群角色（`available_roles` 为空表示全员可用）动态路由接力链，
+/// 并强制执行 `MAX_REVIEW_REJECTIONS = 2`（评审不通过最多打回 2 次）及修订轮跳过 Scout 查文献规则。
+#[allow(clippy::too_many_arguments)]
+pub fn next_research_chain_step_for_members(
+    stage: &str,
+    goal_stage: &str,
+    auto_pilot: &str,
+    ideation_round: i64,
+    plan_review_rejects: i64,
+    draft_review_rejects: i64,
+    pivot_count: i64,
+    has_track_a: bool,
+    available_roles: &[&str],
+    speaker_role: &str,
+    reply_text: &str,
+    hop: usize,
+) -> ChainDecision {
     let st = if stage.trim().is_empty() { "topic_scoping" } else { stage.trim() };
     let goal = normalize_goal_stage(goal_stage);
+    let has_role = |r: &str| available_roles.is_empty() || available_roles.iter().any(|x| *x == r);
+    let pick_first = |cands: &[&'static str]| -> Option<&'static str> {
+        cands.iter().copied().find(|r| has_role(r))
+    };
+
+    const WHITEPAPER_HINT: &str = "请围绕选定主攻方向撰写顶会级实验方案白皮书 plan/experiment_plan.md，必须完整覆盖四章十三节：一、立项定位与科学假设（核心贡献、核心痛点、可证伪科学假设）；二、数据与预处理规范（数据集与划分、预处理与归一化、评价指标体系）；三、核心方法与模型设计（总体数据流、子模块与张量维度契约、损失函数与训练日程）；四、实验设计与验证计划（SOTA 横向对比、渐进消融矩阵、机制与复杂度诊断、供 Engineer 逐步执行的工程实施步骤）。";
+    const ENGINEER_PLAN_HINT: &str = "请先通读 plan/experiment_plan.md，第一步必须先调用 update_experiment_plan 列出 4–7 个分步实验计划进度卡（将第 1 步设为 in_progress），随后调用 ensure_worktree 建立隔离实验分支（严禁碰冻结评测区），每完成一步立即调用 update_experiment_plan 标记 completed 并推进下一步，全部完成后交棒。";
 
     match speaker_role {
         "chief" => match st {
-            "topic_scoping" => ChainDecision {
-                next_role: Some("scout"),
-                next_stage: Some("literature_survey"),
-                task_hint: "请调研近两年最核心代表作和基线，重点梳理失效边界与消融掉点，将结论写入 survey/literature_review.md 并调用 register_verified_citation 登记引用，完成后汇报 @Chief。",
-                ..Default::default()
-            },
-            "literature_survey" => ChainDecision {
-                next_role: Some("architect"),
-                next_stage: Some("hypothesis_ideation"),
-                ideation_phase: Some("candidates"),
-                task_hint: "结合文献痛点与当前硬件条件，沿 3 个正交维度提出 3 个单一机制创新点（拒绝 A+B 缝合怪），调用 propose_innovation_ideas 登记并写入 plan/innovation_candidates.md，然后交给 @Scout 反查撞车。",
-                ..Default::default()
-            },
+            "topic_scoping" => {
+                if has_role("scout") {
+                    ChainDecision {
+                        next_role: Some("scout"),
+                        next_stage: Some("literature_survey"),
+                        task_hint: "请优先检索已绑定的参考文献与近两年核心代表作，重点梳理失效边界与消融掉点，将结论写入 survey/literature_review.md 并调用 register_verified_citation 登记引用，完成后汇报 @Chief。",
+                        ..Default::default()
+                    }
+                } else if has_role("architect") {
+                    ChainDecision {
+                        next_role: Some("architect"),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("candidates"),
+                        task_hint: "本群未配置 Scout，请直接结合本地文献库与课题痛点提出 3 个正交单一机制创新点（拒绝 A+B 缝合），调用 propose_innovation_ideas 登记并写入 plan/innovation_candidates.md。",
+                        ..Default::default()
+                    }
+                } else if has_role("engineer") && goal != "ideation" && goal != "survey_and_plan" {
+                    ChainDecision {
+                        next_role: Some("engineer"),
+                        next_stage: Some("experiment_exec"),
+                        task_hint: ENGINEER_PLAN_HINT,
+                        ..Default::default()
+                    }
+                } else if has_role("writer") && goal == "manuscript_draft" {
+                    ChainDecision {
+                        next_role: Some("writer"),
+                        next_stage: Some("manuscript_draft"),
+                        task_hint: "请在 manuscript/manuscript.md 撰写论文初稿并调用 verify_manuscript_grounding 核验。",
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision::default()
+                }
+            }
+            "literature_survey" => {
+                if has_role("architect") {
+                    ChainDecision {
+                        next_role: Some("architect"),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("candidates"),
+                        task_hint: "结合文献痛点与当前硬件条件，沿 3 个正交维度提出 3 个单一机制创新点（拒绝 A+B 缝合怪），调用 propose_innovation_ideas 登记并写入 plan/innovation_candidates.md。",
+                        ..Default::default()
+                    }
+                } else if has_role("engineer") && goal != "ideation" && goal != "survey_and_plan" {
+                    ChainDecision {
+                        next_role: Some("engineer"),
+                        next_stage: Some("experiment_exec"),
+                        task_hint: ENGINEER_PLAN_HINT,
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision::default()
+                }
+            }
             "hypothesis_ideation" => {
                 if goal == "ideation" || auto_pilot == "milestone_gate" {
                     ChainDecision { emit_pitch_card: true, ..Default::default() }
-                } else {
+                } else if has_role("architect") {
                     ChainDecision {
                         next_role: Some("architect"),
                         next_stage: Some("experiment_plan"),
                         ideation_phase: Some("selected"),
+                        reset_plan_reject: true,
                         emit_pitch_card: true,
-                        task_hint: "全自动模式下已选定主攻创新点，请撰写出顶会级实验方案白皮书 plan/experiment_plan.md（含动机、数学机制、最小探针与消融矩阵），完成后交棒。",
+                        task_hint: WHITEPAPER_HINT,
                         ..Default::default()
                     }
+                } else if has_role("engineer") {
+                    ChainDecision {
+                        next_role: Some("engineer"),
+                        next_stage: Some("experiment_exec"),
+                        emit_pitch_card: true,
+                        task_hint: ENGINEER_PLAN_HINT,
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision { emit_pitch_card: true, ..Default::default() }
                 }
             }
-            "experiment_plan" => ChainDecision {
-                next_role: Some("architect"),
-                next_stage: Some("experiment_plan"),
-                task_hint: "请围绕选定方案完善 plan/experiment_plan.md 实验白皮书与分步工程实现清单。",
-                ..Default::default()
-            },
+            "experiment_plan" => {
+                if has_role("architect") {
+                    ChainDecision {
+                        next_role: Some("architect"),
+                        next_stage: Some("experiment_plan"),
+                        task_hint: WHITEPAPER_HINT,
+                        ..Default::default()
+                    }
+                } else if goal == "survey_and_plan" {
+                    ChainDecision { next_stage: Some("completed"), mark_completed: true, ..Default::default() }
+                } else if has_role("engineer") {
+                    ChainDecision {
+                        next_role: Some("engineer"),
+                        next_stage: Some("experiment_exec"),
+                        task_hint: ENGINEER_PLAN_HINT,
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision::default()
+                }
+            }
             "result_synthesis" => {
-                if goal == "experiment_only" || goal == "survey_and_plan" {
+                if goal == "experiment_only" || goal == "survey_and_plan" || !has_role("writer") {
                     ChainDecision { next_stage: Some("completed"), mark_completed: true, ..Default::default() }
                 } else {
                     ChainDecision {
                         next_role: Some("writer"),
                         next_stage: Some("manuscript_draft"),
-                        task_hint: "实验账本与三线表已落盘，请在 manuscript/manuscript.md 撰写完整论文初稿并调用 verify_manuscript_grounding 核验引用与数值，随后交 @Critic 审稿。",
+                        task_hint: "实测与对比结果已就绪，请在 manuscript/manuscript.md 撰写完整论文初稿并调用 verify_manuscript_grounding 核验引用与数值，随后交棒审稿。",
                         ..Default::default()
                     }
                 }
@@ -2826,140 +2971,280 @@ pub fn next_research_chain_step(
         },
         "scout" => {
             if st == "hypothesis_ideation" {
-                ChainDecision {
-                    next_role: Some("critic"),
-                    next_stage: Some("hypothesis_ideation"),
-                    ideation_phase: Some("critic_review"),
-                    task_hint: "请以严苛顶会审稿人视角对照 plan/innovation_candidates.md 与查重结果逐个打分：存活则带 [IDEA_READY] 交 @Chief，全撞车/缝合则带 [RETHINK_IDEAS] 打回 @Architect。",
-                    ..Default::default()
+                if has_role("critic") {
+                    ChainDecision {
+                        next_role: Some("critic"),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("critic_review"),
+                        task_hint: "请以严苛顶会审稿人视角对照 plan/innovation_candidates.md 与查重结果逐个打分：存活则带 [IDEA_READY] 放行，全撞车/缝合且未达 2 次打回上限则带 [RETHINK_IDEAS] 打回 @Architect。",
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision {
+                        next_role: pick_first(&["chief"]),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("pitch_ready"),
+                        emit_pitch_card: true,
+                        task_hint: "查重已完成，请汇总存活候选方案并向用户展示提案卡。",
+                        ..Default::default()
+                    }
                 }
             } else {
                 ChainDecision {
-                    next_role: Some("chief"),
+                    next_role: pick_first(&["chief", "architect"]),
                     next_stage: Some("literature_survey"),
-                    task_hint: "请提炼 Scout 调研出的核心矛盾，并点名 @Architect 进入创新点构思。",
+                    task_hint: "请提炼调研出的核心痛点与失效边界，推进下一步创新点构思。",
                     ..Default::default()
                 }
             }
         }
         "architect" => {
             if st == "hypothesis_ideation" {
+                // 关键修复：仅在首轮（ideation_round == 0）且本群有 Scout 时执行一次撞车反查；
+                // 打回修订轮（ideation_round >= 1）严禁重调 Scout 补文献缺口，直接交回 Critic 复审！
+                if ideation_round == 0 && has_role("scout") {
+                    ChainDecision {
+                        next_role: Some("scout"),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("novelty_check"),
+                        task_hint: "请对 3 个候选创新点做一次性机制撞车反查，登记最接近的竞品引用并将查重结论写入 survey/novelty_check.md，然后交棒预审。",
+                        ..Default::default()
+                    }
+                } else if has_role("critic") {
+                    ChainDecision {
+                        next_role: Some("critic"),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("critic_review"),
+                        task_hint: "Architect 已完成修订轮候选方案（本轮按规跳过重复文献检索），请直接核查致命硬伤并裁决（存活带 [IDEA_READY]；已达 2 次打回上限则必须放行）。",
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision {
+                        next_role: pick_first(&["chief"]),
+                        next_stage: Some("hypothesis_ideation"),
+                        ideation_phase: Some("pitch_ready"),
+                        emit_pitch_card: true,
+                        task_hint: "候选创新点已就绪，请汇总并向用户展示提案卡。",
+                        ..Default::default()
+                    }
+                }
+            } else if has_role("critic") {
                 ChainDecision {
-                    next_role: Some("scout"),
-                    next_stage: Some("hypothesis_ideation"),
-                    ideation_phase: Some("novelty_check"),
-                    task_hint: "请对 3 个候选创新点做机制撞车反查，登记最接近的竞品引用并将查重红黄绿灯结论写入 survey/novelty_check.md，然后交 @Critic 预审。",
+                    next_role: Some("critic"),
+                    next_stage: Some("experiment_plan"),
+                    task_hint: "请审查 plan/experiment_plan.md 四章十三节实验方案白皮书：若无致命硬伤或已达最多 2 次打回上限，必须输出 [APPROVE] 放行；确有致命漏洞且未满 2 次打回时输出 [REVISE_PLAN] 指出具体修改点（严禁要求重查文献补缺口）。",
                     ..Default::default()
                 }
             } else if goal == "survey_and_plan" {
                 ChainDecision {
-                    next_role: Some("chief"),
+                    next_role: pick_first(&["chief"]),
                     next_stage: Some("result_synthesis"),
-                    task_hint: "本次目标止步于实验方案白皮书，请向用户做收口总结。",
+                    task_hint: "本次目标止步于四章十三节实验方案白皮书，请向用户做收口交付总结。",
+                    ..Default::default()
+                }
+            } else if has_role("engineer") {
+                ChainDecision {
+                    next_role: Some("engineer"),
+                    next_stage: Some("experiment_exec"),
+                    reset_plan_reject: true,
+                    task_hint: ENGINEER_PLAN_HINT,
+                    ..Default::default()
+                }
+            } else if has_role("writer") {
+                ChainDecision {
+                    next_role: Some("writer"),
+                    next_stage: Some("manuscript_draft"),
+                    task_hint: "请结合文献与四章十三节实验方案撰写 manuscript/manuscript.md（未实测指标用 [PENDING REAL RUN] 占位），执行 verify_manuscript_grounding 后交棒。",
                     ..Default::default()
                 }
             } else {
                 ChainDecision {
-                    next_role: Some("engineer"),
-                    next_stage: Some("experiment_exec"),
-                    task_hint: "请先通读 plan/experiment_plan.md，调用 ensure_worktree 建立隔离实验分支（严禁碰冻结评测区），完成代码实现与自检后交棒。",
+                    next_role: pick_first(&["chief"]),
+                    next_stage: Some("result_synthesis"),
+                    task_hint: "实验方案白皮书已完成，请向用户汇报收口。",
                     ..Default::default()
                 }
             }
         }
         "engineer" => {
-            if has_track_a {
+            if has_track_a && has_role("runner") {
                 ChainDecision {
                     next_role: Some("runner"),
                     next_stage: Some("experiment_exec"),
-                    task_hint: "请调用 run_experiment 零 Token 执行真实探针/训练评测命令，自动记录不可变实验账本并交给 @Critic 审查。",
+                    task_hint: "请调用 run_experiment 零 Token 执行真实探针/训练评测命令，提取实测指标后交棒审查。",
                     ..Default::default()
                 }
-            } else if goal == "experiment_only" {
+            } else if has_track_a && has_role("critic") {
                 ChainDecision {
-                    next_role: Some("chief"),
+                    next_role: Some("critic"),
+                    next_stage: Some("experiment_exec"),
+                    task_hint: "请调用 git_diff 核查代码改动有无数据泄露或冻结区违规并给出审查结论。",
+                    ..Default::default()
+                }
+            } else if goal == "experiment_only" || !has_role("writer") {
+                ChainDecision {
+                    next_role: pick_first(&["chief"]),
                     next_stage: Some("result_synthesis"),
-                    task_hint: "请调用 aggregate_experiment_results 汇总账本并向用户收尾汇报。",
+                    task_hint: "工程实现与分步实验计划已完成，请汇总实测结论向用户汇报。",
                     ..Default::default()
                 }
             } else {
                 ChainDecision {
                     next_role: Some("writer"),
                     next_stage: Some("manuscript_draft"),
-                    task_hint: "请结合文献、方案与实测/预注册结果撰写 manuscript/manuscript.md（未实测指标用 [PENDING REAL RUN] 占位），执行 verify_manuscript_grounding 后交 @Critic。",
+                    task_hint: "请结合文献、方案与工程实测结果撰写 manuscript/manuscript.md（未实测指标用 [PENDING REAL RUN] 占位），执行 verify_manuscript_grounding 后交棒。",
                     ..Default::default()
                 }
             }
         }
-        "runner" => ChainDecision {
-            next_role: Some("critic"),
-            next_stage: Some("experiment_exec"),
-            task_hint: "请调用 git_diff 核查代码改动有无泄露或 Bug 并评估实测指标：通过带 [EXP_PASS]；发现 Bug 需先 veto_branch 并带 [FIX_BUG]；假设被证伪带 [PIVOT_IDEA]。",
-            ..Default::default()
-        },
-        "writer" => ChainDecision {
-            next_role: Some("critic"),
-            next_stage: Some("manuscript_draft"),
-            task_hint: "请对照文献、方案与真实账本严格审稿：需修订带 [REVISE] 交 @Writer；可交付带 [APPROVE] 交 @Chief 收官。",
-            ..Default::default()
-        },
+        "runner" => {
+            if has_role("critic") {
+                ChainDecision {
+                    next_role: Some("critic"),
+                    next_stage: Some("experiment_exec"),
+                    task_hint: "请调用 git_diff 核查代码改动有无泄露或 Bug 并评估实测指标：通过带 [EXP_PASS]；发现 Bug 需先 veto_branch 并带 [FIX_BUG]；假设被证伪带 [PIVOT_IDEA]。",
+                    ..Default::default()
+                }
+            } else {
+                ChainDecision {
+                    next_role: pick_first(&["chief", "writer"]),
+                    next_stage: Some("result_synthesis"),
+                    task_hint: "实测运行已完成，请汇总实测指标并推进后续交付。",
+                    ..Default::default()
+                }
+            }
+        }
+        "writer" => {
+            if has_role("critic") {
+                ChainDecision {
+                    next_role: Some("critic"),
+                    next_stage: Some("manuscript_draft"),
+                    task_hint: "请对照文献白名单与方案严格审稿：未满 2 次打回上限且确有硬伤时带 [REVISE] 交 @Writer；可交付或已满 2 次打回上限必须带 [APPROVE] 交 @Chief 收官。",
+                    ..Default::default()
+                }
+            } else {
+                ChainDecision {
+                    next_role: pick_first(&["chief"]),
+                    next_stage: Some("manuscript_draft"),
+                    task_hint: "初稿已撰写并完成防幻觉核验，请给用户做收官交付汇报。",
+                    ..Default::default()
+                }
+            }
+        }
         "critic" => {
             if st == "hypothesis_ideation" {
-                if is_critic_rethink_ideas(reply_text) && ideation_round < 1 {
+                if is_critic_rethink_ideas(reply_text)
+                    && ideation_round < MAX_REVIEW_REJECTIONS
+                    && has_role("architect")
+                {
                     ChainDecision {
                         next_role: Some("architect"),
                         next_stage: Some("hypothesis_ideation"),
                         ideation_phase: Some("candidates"),
                         inc_idea_round: true,
-                        task_hint: "上轮候选方案未通过查重/预审，请换切口重新构思 3 个正交单一机制创新点并交 @Scout 复查。",
+                        task_hint: "候选方案被 Critic 打回修订（最多打回 2 次）：严禁重调 Scout 补查文献！请直接基于现有文献痛点换切口更新 3 个正交单一机制创新点并直接交回 @Critic 复审。",
                         ..Default::default()
                     }
                 } else {
                     ChainDecision {
-                        next_role: Some("chief"),
+                        next_role: pick_first(&["chief"]),
                         next_stage: Some("hypothesis_ideation"),
                         ideation_phase: Some("pitch_ready"),
                         emit_pitch_card: true,
-                        task_hint: "请汇总存活候选方案并向用户展示提案卡，若止步创新点或开启伴航闸门则停下等用户拍板。",
+                        task_hint: "候选创新点评审已收敛（或已达最多 2 次打回上限强制放行），请汇总存活方案并向用户展示提案卡。",
+                        ..Default::default()
+                    }
+                }
+            } else if st == "experiment_plan" {
+                if is_critic_plan_rejected(reply_text)
+                    && plan_review_rejects < MAX_REVIEW_REJECTIONS
+                    && has_role("architect")
+                {
+                    ChainDecision {
+                        next_role: Some("architect"),
+                        next_stage: Some("experiment_plan"),
+                        inc_plan_reject: true,
+                        task_hint: "实验方案被 Critic 打回修订（最多打回 2 次）：严禁重调 Scout 查文献补缺口！请直接针对 Critic 指出的致命问题就地修订 plan/experiment_plan.md 并直接交回 @Critic 复核。",
+                        ..Default::default()
+                    }
+                } else if goal == "survey_and_plan" {
+                    ChainDecision {
+                        next_role: pick_first(&["chief"]),
+                        next_stage: Some("result_synthesis"),
+                        reset_plan_reject: true,
+                        task_hint: "四章十三节实验方案白皮书已评审收敛（或已达 2 次打回上限自动放行），请向用户做收口交付总结。",
+                        ..Default::default()
+                    }
+                } else if has_role("engineer") {
+                    ChainDecision {
+                        next_role: Some("engineer"),
+                        next_stage: Some("experiment_exec"),
+                        reset_plan_reject: true,
+                        task_hint: ENGINEER_PLAN_HINT,
+                        ..Default::default()
+                    }
+                } else if has_role("writer") {
+                    ChainDecision {
+                        next_role: Some("writer"),
+                        next_stage: Some("manuscript_draft"),
+                        reset_plan_reject: true,
+                        task_hint: "实验方案已定稿，请撰写 manuscript/manuscript.md（未实测指标用 [PENDING REAL RUN] 占位）并调用 verify_manuscript_grounding 核验。",
+                        ..Default::default()
+                    }
+                } else {
+                    ChainDecision {
+                        next_role: pick_first(&["chief"]),
+                        next_stage: Some("result_synthesis"),
+                        reset_plan_reject: true,
+                        task_hint: "实验方案已定稿，请向用户汇报收口。",
                         ..Default::default()
                     }
                 }
             } else if st == "experiment_exec" {
-                if is_critic_fix_bug(reply_text) && hop + 4 < MAX_GROUP_RELAY_HOPS {
+                if is_critic_fix_bug(reply_text) && hop + 4 < MAX_GROUP_RELAY_HOPS && has_role("engineer") {
                     ChainDecision {
                         next_role: Some("engineer"),
                         next_stage: Some("experiment_exec"),
-                        task_hint: "Critic 指出实现问题，请在隔离分支修复 Bug 并自检后再次交 @Runner 复跑。",
+                        task_hint: "Critic 指出代码实现问题，请在隔离分支修复 Bug、更新 update_experiment_plan 进度卡并自检后再次交棒。",
                         ..Default::default()
                     }
-                } else if is_critic_pivot_idea(reply_text) && pivot_count < 2 {
+                } else if is_critic_pivot_idea(reply_text)
+                    && pivot_count < MAX_REVIEW_REJECTIONS
+                    && has_role("architect")
+                {
                     ChainDecision {
                         next_role: Some("architect"),
                         next_stage: Some("experiment_plan"),
                         trigger_pivot: true,
-                        task_hint: "当前假设已被实测证伪，已自动切换至备选创新点，请更新实验方案白皮书并开启新分支验证。",
+                        reset_plan_reject: true,
+                        task_hint: "当前假设已被实测证伪，已自动切换至备选创新点，请就地更新 plan/experiment_plan.md 实验白皮书（不重查文献）。",
                         ..Default::default()
                     }
                 } else {
                     ChainDecision {
-                        next_role: Some("chief"),
+                        next_role: pick_first(&["chief"]),
                         next_stage: Some("result_synthesis"),
-                        task_hint: "请调用 aggregate_experiment_results 汇总确定性账本并生成 LaTeX 三线表，向用户汇报实测发现。",
+                        task_hint: "实验审查已收敛，请汇总实测指标对比结论向用户汇报。",
                         ..Default::default()
                     }
                 }
-            } else if is_critic_approved(reply_text) || hop + 2 >= MAX_GROUP_RELAY_HOPS {
+            } else if is_critic_approved(reply_text)
+                || draft_review_rejects >= MAX_REVIEW_REJECTIONS
+                || hop + 2 >= MAX_GROUP_RELAY_HOPS
+                || !has_role("writer")
+            {
                 ChainDecision {
-                    next_role: Some("chief"),
+                    next_role: pick_first(&["chief"]),
                     next_stage: Some("manuscript_draft"),
-                    task_hint: "Critic 已放行初稿，请给用户做完整收官交付汇报。",
+                    task_hint: "论文初稿评审已放行（或已达最多 2 次打回上限强制收敛），请给用户做完整收官交付汇报。",
                     ..Default::default()
                 }
             } else {
                 ChainDecision {
                     next_role: Some("writer"),
                     next_stage: Some("manuscript_draft"),
-                    task_hint: "请按 Critic 意见逐条修订 manuscript/manuscript.md，再跑 verify_manuscript_grounding 后交回 @Critic 复审。",
+                    inc_draft_reject: true,
+                    task_hint: "请按 Critic 意见逐条修订 manuscript/manuscript.md（严禁重新检索无关文献拖慢进度），再跑 verify_manuscript_grounding 后交回 @Critic 复审。",
                     ..Default::default()
                 }
             }
@@ -2982,7 +3267,41 @@ fn find_group_bot_by_role<'a>(bots: &'a [Value], members: &[String], role: &str)
     })
 }
 
-/// 异步拉起科研课题群的多智能体单棒接力（支持 @Role 定向起跑、阶段自动推进、Runner 零 Token 实测与 Critic 闭环裁决）。
+fn finalize_engineer_plan_widgets(widgets: &mut [Value]) {
+    for w in widgets.iter_mut() {
+        if w["kind"].as_str() != Some("execution_plan") {
+            continue;
+        }
+        let mut changed = false;
+        if let Some(arr) = w.get_mut("steps").and_then(|v| v.as_array_mut()) {
+            for st in arr.iter_mut() {
+                if st["status"].as_str() == Some("in_progress") {
+                    st["status"] = json!("completed");
+                    changed = true;
+                }
+            }
+        }
+        if let Some(raw_str) = w.get("rawJson").and_then(|v| v.as_str()).map(String::from) {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_str) {
+                if let Some(arr) = parsed.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                    for st in arr.iter_mut() {
+                        if st["status"].as_str() == Some("in_progress") {
+                            st["status"] = json!("completed");
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    w["rawJson"] = json!(serde_json::to_string(&parsed).unwrap_or(raw_str));
+                }
+            }
+        }
+        if changed {
+            w["status"] = json!("done");
+        }
+    }
+}
+
 pub fn spawn_group_research_relay(
     state: Arc<AppState>,
     group_id: String,
@@ -2990,7 +3309,30 @@ pub fn spawn_group_research_relay(
     initial_prompt: String,
     start_role_override: Option<String>,
 ) {
+    let epoch = state.current_group_epoch(&group_id);
+    spawn_group_research_relay_with_epoch(
+        state,
+        group_id,
+        part_id,
+        initial_prompt,
+        start_role_override,
+        epoch,
+    );
+}
+
+/// 异步拉起科研课题群的多智能体单棒接力（支持 @Role 定向起跑、参群成员权限隔离、运行中 group_epoch 实时插话中断、最多 2 次评审打回收敛）。
+pub fn spawn_group_research_relay_with_epoch(
+    state: Arc<AppState>,
+    group_id: String,
+    part_id: String,
+    initial_prompt: String,
+    start_role_override: Option<String>,
+    expected_epoch: u64,
+) {
     tokio::spawn(async move {
+        if state.current_group_epoch(&group_id) != expected_epoch {
+            return;
+        }
         let Some(mut g) = state.db_lock().ok().and_then(|c| load_group_row(&c, &group_id)) else {
             return;
         };
@@ -3019,32 +3361,93 @@ pub fn spawn_group_research_relay(
             .or(mentioned_role)
             .unwrap_or("chief")
             .to_string();
+
+        // 若用户显式 @ 了未入群角色，绝不越权唤醒未入群 Bot，回落至本群总管并友好提示
+        if !g.members.is_empty() && find_group_bot_by_role(&bots, &g.members, &cur_role).is_none() {
+            if mentioned_role.is_some() {
+                insert_system_group_message(
+                    &state,
+                    &group_id,
+                    &part_id,
+                    "权限提示",
+                    &format!("`@{cur_role}` 未加入当前课题群，已交由本群已入群负责人统筹处理。"),
+                    &[],
+                );
+            }
+            cur_role = "chief".to_string();
+        }
+
         let mut cur_prompt = initial_prompt;
         let is_multi_relay = g.is_research_group() && g.members.len() >= 2;
         let max_hops = if is_multi_relay { MAX_GROUP_RELAY_HOPS } else { 1 };
 
         for hop in 0..max_hops {
+            if state.current_group_epoch(&group_id) != expected_epoch {
+                break;
+            }
             let Some(latest_g) = state.db_lock().ok().and_then(|c| load_group_row(&c, &group_id)) else {
                 break;
             };
             g = latest_g;
 
-            let target_bot = find_group_bot_by_role(&bots, &g.members, &cur_role)
-                .or_else(|| bots.iter().find(|b| b["isMain"].as_bool().unwrap_or(false)))
-                .or_else(|| bots.first());
+            // 严格限制在 g.members 内部匹配发言 Bot，绝不回落到群外 Bot！
+            let target_bot = find_group_bot_by_role(&bots, &g.members, &cur_role).or_else(|| {
+                bots.iter().find(|b| {
+                    g.members.is_empty()
+                        || b["id"].as_str().is_some_and(|id| g.members.iter().any(|m| m == id))
+                })
+            });
             let Some(bot) = target_bot else { break };
+
+            let available_roles: Vec<&'static str> = bots
+                .iter()
+                .filter(|b| {
+                    g.members.is_empty()
+                        || b["id"].as_str().is_some_and(|id| g.members.iter().any(|m| m == id))
+                })
+                .map(|b| {
+                    canonical_research_role(
+                        b["id"].as_str().unwrap_or(""),
+                        b["name"].as_str().unwrap_or(""),
+                        b["isMain"].as_bool().unwrap_or(false),
+                    )
+                })
+                .collect();
+            let active_members_desc: String = bots
+                .iter()
+                .filter(|b| {
+                    g.members.is_empty()
+                        || b["id"].as_str().is_some_and(|id| g.members.iter().any(|m| m == id))
+                })
+                .map(|b| {
+                    let id = b["id"].as_str().unwrap_or("");
+                    let nm = b["name"].as_str().unwrap_or(id);
+                    let rl = canonical_research_role(id, nm, b["isMain"].as_bool().unwrap_or(false));
+                    format!("{nm}({rl})")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
 
             let bot_id = bot["id"].as_str().unwrap_or("chief").to_string();
             let bot_name = bot["name"].as_str().unwrap_or("Chief").to_string();
             let is_main = bot["isMain"].as_bool().unwrap_or(false);
             let speaker_role = canonical_research_role(&bot_id, &bot_name, is_main);
             let base_instr = bot["instructions"].as_str().unwrap_or("你是 ReadX Lab 科研智能体。");
-            let sys_prompt = crate::lab_prompt::build_lab_relay_context_block(
+
+            let stage_reject_count = match g.pipeline_stage.as_str() {
+                "hypothesis_ideation" => g.pipeline_meta["ideationRound"].as_i64().unwrap_or(0),
+                "experiment_plan" => g.pipeline_meta["planReviewRejects"].as_i64().unwrap_or(0),
+                "manuscript_draft" => g.pipeline_meta["draftReviewRejects"].as_i64().unwrap_or(0),
+                _ => 0,
+            };
+            let sys_prompt = crate::lab_prompt::build_lab_relay_context_block_with_meta(
                 base_instr,
                 pipeline_stage_label(&g.pipeline_stage),
                 goal_stage_label(&g.goal_stage),
                 &g.auto_pilot,
                 speaker_role,
+                &active_members_desc,
+                stage_reject_count,
             );
 
             let work_id = state
@@ -3094,7 +3497,7 @@ pub fn spawn_group_research_relay(
                 }),
             );
 
-            // 若当前轮到 Runner 且配置了真实命令，先零 Token 自动执行实测并写入账本再汇报
+            // 若当前轮到 Runner 且配置了真实命令，先零 Token 自动执行实测再汇报
             let (content, thinking, traces, elapsed_u128, mut extra_widgets) = if speaker_role == "runner" && (!g.train_cmd.trim().is_empty() || !g.eval_cmd.trim().is_empty()) {
                 let cmd = if !g.eval_cmd.trim().is_empty() { g.eval_cmd.clone() } else { g.train_cmd.clone() };
                 let repo = if g.repo_path.trim().is_empty() { wd.clone() } else { PathBuf::from(&g.repo_path) };
@@ -3134,7 +3537,10 @@ pub fn spawn_group_research_relay(
                 (c, t, tr, el, Vec::new())
             };
 
-            let stopped_or_err = content.starts_with("模型调用失败：") || content.starts_with("已按用户指令停止");
+            let epoch_changed = state.current_group_epoch(&group_id) != expected_epoch;
+            let stopped_or_err = epoch_changed
+                || content.starts_with("模型调用失败：")
+                || content.starts_with("已按用户指令停止");
             if let (Some(wid), Ok(conn)) = (work_id.as_deref(), state.db_lock()) {
                 settle_work_record(
                     &conn,
@@ -3145,18 +3551,42 @@ pub fn spawn_group_research_relay(
                 );
             }
 
-            // 决定下一步接力状态机转移
+            // 读取本轮工具调用中已实时挂载到 reply_id 的卡片（如 execution_plan / experiment_spec）
+            let mut merged_widgets: Vec<Value> = state
+                .db_lock()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT widgets_json FROM researchbot_messages WHERE id = ?1",
+                        params![reply_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+
+            if speaker_role == "engineer" && !stopped_or_err {
+                finalize_engineer_plan_widgets(&mut merged_widgets);
+            }
+
+            // 决定下一步接力状态机转移（按本群实际已进群角色动态自适应 + 评审最多打回 2 次）
             let has_track_a = g.path_mode != "none"
                 && g.pipeline_meta["track"].as_str() == Some("track_a_code")
                 && (!g.train_cmd.trim().is_empty() || !g.eval_cmd.trim().is_empty());
             let decision = if is_multi_relay && !stopped_or_err {
-                next_research_chain_step(
+                next_research_chain_step_for_members(
                     &g.pipeline_stage,
                     &g.goal_stage,
                     &g.auto_pilot,
                     g.pipeline_meta["ideationRound"].as_i64().unwrap_or(0),
+                    g.pipeline_meta["planReviewRejects"].as_i64().unwrap_or(0),
+                    g.pipeline_meta["draftReviewRejects"].as_i64().unwrap_or(0),
                     g.pipeline_meta["pivotCount"].as_i64().unwrap_or(0),
                     has_track_a,
+                    &available_roles,
                     speaker_role,
                     &content,
                     hop,
@@ -3172,6 +3602,14 @@ pub fn spawn_group_research_relay(
                     }
                 }
             }
+            for w in extra_widgets {
+                let wk = w["kind"].as_str().unwrap_or("");
+                if let Some(pos) = merged_widgets.iter().position(|x| x["kind"].as_str() == Some(wk)) {
+                    merged_widgets[pos] = w;
+                } else {
+                    merged_widgets.push(w);
+                }
+            }
 
             // 更新落盘并 SSE 广播当前智能体最终回复消息
             let status = if content.starts_with("模型调用失败：") { "error" } else { "done" };
@@ -3181,7 +3619,7 @@ pub fn spawn_group_research_relay(
                     params![
                         thinking, content,
                         serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into()),
-                        serde_json::to_string(&extra_widgets).unwrap_or_else(|_| "[]".into()),
+                        serde_json::to_string(&merged_widgets).unwrap_or_else(|_| "[]".into()),
                         status, elapsed_u128 as i64, reply_id
                     ],
                 );
@@ -3191,13 +3629,13 @@ pub fn spawn_group_research_relay(
                 json!({
                     "id": reply_id, "seq": seq, "chatKind": "group", "chatId": group_id, "partId": part_id,
                     "senderKind": "bot", "senderId": bot_id, "senderName": bot_name,
-                    "thinking": thinking, "content": content, "toolCalls": traces, "widgets": extra_widgets,
+                    "thinking": thinking, "content": content, "toolCalls": traces, "widgets": merged_widgets,
                     "attachments": [], "reactions": [], "usage": null, "status": status,
                     "durationMs": elapsed_u128 as i64, "createdAt": ts,
                 }),
             );
 
-            if stopped_or_err {
+            if stopped_or_err || state.current_group_epoch(&group_id) != expected_epoch {
                 break;
             }
 
@@ -3211,7 +3649,14 @@ pub fn spawn_group_research_relay(
                     }
                 }
             }
-            if decision.ideation_phase.is_some() || decision.inc_idea_round || decision.trigger_pivot || decision.mark_completed {
+            if decision.ideation_phase.is_some()
+                || decision.inc_idea_round
+                || decision.inc_plan_reject
+                || decision.inc_draft_reject
+                || decision.reset_plan_reject
+                || decision.trigger_pivot
+                || decision.mark_completed
+            {
                 if let Ok(conn) = state.db_lock() {
                     if let Some(mut ug) = load_group_row(&conn, &group_id) {
                         if !ug.pipeline_meta.is_object() {
@@ -3223,6 +3668,17 @@ pub fn spawn_group_research_relay(
                         if decision.inc_idea_round {
                             let cur = ug.pipeline_meta["ideationRound"].as_i64().unwrap_or(0);
                             ug.pipeline_meta["ideationRound"] = json!(cur + 1);
+                        }
+                        if decision.inc_plan_reject {
+                            let cur = ug.pipeline_meta["planReviewRejects"].as_i64().unwrap_or(0);
+                            ug.pipeline_meta["planReviewRejects"] = json!(cur + 1);
+                        }
+                        if decision.reset_plan_reject {
+                            ug.pipeline_meta["planReviewRejects"] = json!(0);
+                        }
+                        if decision.inc_draft_reject {
+                            let cur = ug.pipeline_meta["draftReviewRejects"].as_i64().unwrap_or(0);
+                            ug.pipeline_meta["draftReviewRejects"] = json!(cur + 1);
                         }
                         if decision.trigger_pivot {
                             let cur = ug.pipeline_meta["pivotCount"].as_i64().unwrap_or(0);
@@ -3238,11 +3694,9 @@ pub fn spawn_group_research_relay(
                 state.publish_sse("roster", build_roster_snapshot(&state));
             }
 
-            // 如果没有下一棒（到达目标刹车或单步完成），结束接力
             let Some(next_role) = decision.next_role else {
                 break;
             };
-            // 若目标群未配置对应角色成员且只有单 Bot，防止自言自语死循环
             if find_group_bot_by_role(&bots, &g.members, next_role).is_none() {
                 break;
             }
@@ -3292,10 +3746,24 @@ mod tests {
 
     #[test]
     fn research_chain_step_drives_ideation_pivot_and_approval() {
-        // Critic rejects all ideas in round 0 -> bounce back to Architect
+        // Critic rejects all ideas in round 0 -> bounce back to Architect (#1)
         let d1 = next_research_chain_step("hypothesis_ideation", "manuscript_draft", "full_auto", 0, 0, true, "critic", "方案撞车 [RETHINK_IDEAS]", 2);
         assert_eq!(d1.next_role, Some("architect"));
         assert!(d1.inc_idea_round);
+
+        // Critic rejects again in round 1 -> bounce #2 allowed
+        let d1_second = next_research_chain_step("hypothesis_ideation", "manuscript_draft", "full_auto", 1, 0, true, "critic", "仍撞车 [RETHINK_IDEAS]", 3);
+        assert_eq!(d1_second.next_role, Some("architect"));
+        assert!(d1_second.inc_idea_round);
+
+        // Critic tries a 3rd rejection at round 2 -> FORCED CONVERGENCE to Chief!
+        let d1_cap = next_research_chain_step("hypothesis_ideation", "manuscript_draft", "full_auto", 2, 0, true, "critic", "还想打回 [RETHINK_IDEAS]", 4);
+        assert_eq!(d1_cap.next_role, Some("chief"));
+        assert!(d1_cap.emit_pitch_card);
+
+        // On revision round (ideation_round >= 1), Architect skips Scout and routes straight to Critic!
+        let d_skip_scout = next_research_chain_step("hypothesis_ideation", "manuscript_draft", "full_auto", 1, 0, true, "architect", "已修正候选方案", 3);
+        assert_eq!(d_skip_scout.next_role, Some("critic"));
 
         // Chief stops cleanly at hypothesis_ideation when goal=ideation
         let d2 = next_research_chain_step("hypothesis_ideation", "ideation", "full_auto", 0, 0, true, "chief", "提案就绪", 3);
@@ -3310,6 +3778,33 @@ mod tests {
         // Critic approves manuscript -> Chief final delivery
         let d4 = next_research_chain_step("manuscript_draft", "manuscript_draft", "full_auto", 0, 0, true, "critic", "逻辑严谨 [APPROVE]", 8);
         assert_eq!(d4.next_role, Some("chief"));
+    }
+
+    #[test]
+    fn experiment_plan_and_selective_members_obey_two_rejection_cap() {
+        let all = ["chief", "scout", "architect", "engineer", "runner", "critic", "writer"];
+        // Reject #1 and #2 bounce back to Architect (never Scout)
+        let p1 = next_research_chain_step_for_members("experiment_plan", "experiment_only", "full_auto", 0, 0, 0, 0, true, &all, "critic", "缺消融 [REVISE_PLAN]", 2);
+        assert_eq!(p1.next_role, Some("architect"));
+        assert!(p1.inc_plan_reject);
+
+        let p2 = next_research_chain_step_for_members("experiment_plan", "experiment_only", "full_auto", 0, 1, 0, 0, true, &all, "critic", "仍缺细节 [REVISE_PLAN]", 3);
+        assert_eq!(p2.next_role, Some("architect"));
+        assert!(p2.inc_plan_reject);
+
+        // Attempt #3 at plan_review_rejects == 2 -> forced forward to Engineer!
+        let p3 = next_research_chain_step_for_members("experiment_plan", "experiment_only", "full_auto", 0, 2, 0, 0, true, &all, "critic", "继续挑刺 [REVISE_PLAN]", 4);
+        assert_eq!(p3.next_role, Some("engineer"));
+        assert!(!p3.inc_plan_reject);
+
+        // Selective 3-Bot squad ["chief", "architect", "engineer"] skips absent Scout/Critic/Runner cleanly
+        let squad = ["chief", "architect", "engineer"];
+        let s1 = next_research_chain_step_for_members("topic_scoping", "experiment_only", "full_auto", 0, 0, 0, 0, false, &squad, "chief", "启动", 0);
+        assert_eq!(s1.next_role, Some("architect"));
+        let s2 = next_research_chain_step_for_members("experiment_plan", "experiment_only", "full_auto", 0, 0, 0, 0, false, &squad, "architect", "方案完成", 1);
+        assert_eq!(s2.next_role, Some("engineer"));
+        let s3 = next_research_chain_step_for_members("experiment_exec", "experiment_only", "full_auto", 0, 0, 0, 0, false, &squad, "engineer", "代码完成", 2);
+        assert_eq!(s3.next_role, Some("chief"));
     }
 
     #[test]

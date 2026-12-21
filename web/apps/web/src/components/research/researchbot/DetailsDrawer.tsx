@@ -8,6 +8,7 @@ import {
   type DSUsageSummary,
 } from '@cbct/shared';
 import { BotMark } from './CharacterMark';
+import { Icon } from '../../ui/Icon';
 import { scopedBotChatId } from './useResearchBotStore';
 import {
   BOT_PERMISSION_OPTIONS,
@@ -23,11 +24,10 @@ import { getCuratedBatchModelGroups, getEffectiveProviderModels, hasUserCuratedM
 import type { SettingsPageId } from './ResearchBotSidebar';
 import { LabEffortSlider, LabElasticResizer, LabTactileButton } from './leibox/LabLeiBoxKit';
 import { LabCodeTab } from '../autoresearch/LabCodeTab';
-import { ExperimentLedgerPanel } from './autoresearch-ui/ExperimentLedgerPanel';
 import { ManuscriptReaderTab } from './autoresearch-ui/ManuscriptReaderTab';
 import { defaultEffortForLevels, modelRefEfforts, pickEffortForLevels } from './modelEfforts';
 
-export type DrawerTabId = 'details' | 'workspace' | 'ledger' | 'code' | 'manuscript';
+export type DrawerTabId = 'details' | 'workspace' | 'code' | 'manuscript';
 
 export function DetailsDrawer({
   snapshot,
@@ -94,6 +94,9 @@ export function DetailsDrawer({
   const [workRoot, setWorkRoot] = useState('');
   const [curRelPath, setCurRelPath] = useState('');
   const [editingFile, setEditingFile] = useState<{ path: string; content: string; savedContent: string } | null>(null);
+  const [fsEditorOpen, setFsEditorOpen] = useState(false);
+  const [memberPickerOpen, setMemberPickerOpen] = useState(false);
+  const [savingMembers, setSavingMembers] = useState(false);
   const [wsCreateKind, setWsCreateKind] = useState<'file' | 'dir' | null>(null);
   const [wsCreateName, setWsCreateName] = useState('');
   const [wsRenameFrom, setWsRenameFrom] = useState('');
@@ -114,6 +117,18 @@ export function DetailsDrawer({
 
   const ownerId = activeGroup?.id ?? activeBot?.id ?? 'chief';
   const ownerScope = activeGroup ? 'group' : 'bot';
+
+  useEffect(() => {
+    if (!fsEditorOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setFsEditorOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [fsEditorOpen]);
 
   const loadWorkspaceFiles = async (targetPath = curRelPath) => {
     try {
@@ -144,7 +159,7 @@ export function DetailsDrawer({
   };
 
   useEffect(() => {
-    if (!isResearchGroup && (tab === 'code' || tab === 'ledger' || tab === 'manuscript')) {
+    if (!isResearchGroup && (tab === 'code' || tab === 'manuscript')) {
       setTab('details');
     }
   }, [isResearchGroup, tab]);
@@ -172,6 +187,8 @@ export function DetailsDrawer({
     setEditingRole(false);
     setEditingInst(false);
     setEditingFile(null);
+    setFsEditorOpen(false);
+    setMemberPickerOpen(false);
     setCurRelPath('');
     setWsCreateKind(null);
     setWsRenameFrom('');
@@ -302,8 +319,9 @@ export function DetailsDrawer({
     e.preventDefault();
     const startX = e.clientX;
     const startW = width;
+    const maxW = Math.max(680, Math.min(1040, window.innerWidth - 260));
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(320, Math.min(680, startW + (startX - ev.clientX)));
+      const next = Math.max(320, Math.min(maxW, startW + (startX - ev.clientX)));
       onResizeWidth(next);
     };
     const onUp = () => {
@@ -315,18 +333,34 @@ export function DetailsDrawer({
   };
 
   return (
-    <aside className="dsb-details" style={isResearchGroup ? { width: `${width}px` } : undefined}>
+    <aside className="dsb-details" style={onResizeWidth ? { width: `${width}px` } : undefined}>
       {onResizeWidth && (
         <div className="dsb-details-resizer">
           <LabElasticResizer
             onPointerDown={startDrawerResize}
             onDoubleClick={() => onResizeWidth(420)}
-            title="拖拽调整右侧抽屉宽度（最高 680px），双击重置"
+            title="拖拽调整右侧抽屉宽度，双击重置"
           />
         </div>
       )}
       {/* Top Action Strip */}
       <div className="bt-drawer-top">
+        {onResizeWidth && (
+          <button
+            type="button"
+            className="bt-more"
+            onClick={() =>
+              onResizeWidth(
+                width >= 680
+                  ? 420
+                  : Math.min(920, Math.max(760, Math.round(window.innerWidth * 0.54))),
+              )
+            }
+            title={width >= 680 ? '恢复默认抽屉宽度' : '展开宽屏视图查看代码与工作区'}
+          >
+            {width >= 680 ? '⇄ 标准' : '⇄ 宽屏'}
+          </button>
+        )}
         {activeGroup && onDeleteGroup && (
           <button
             type="button"
@@ -442,7 +476,7 @@ export function DetailsDrawer({
             </button>
           )
         ) : activeGroup ? (
-          <span className="bt-drawer-role">{(activeGroup.members ?? []).length} 位成员</span>
+          <span className="bt-drawer-role">{(activeGroup.members ?? []).length} 位入群成员</span>
         ) : null}
       </div>
 
@@ -450,7 +484,7 @@ export function DetailsDrawer({
         <div className="dsb-drawer-del-banner" role="alertdialog" aria-label="确认删除课题群">
           <div className="dsb-group-del-inline-text">
             确认永久删除课题群「{activeGroup.name}」？
-            <small>将清空该课题群的对话记录、实验账本与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
+            <small>将清空该课题群的对话记录、协作工单与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
           </div>
           <div className="dsb-group-del-inline-actions">
             <button
@@ -481,7 +515,7 @@ export function DetailsDrawer({
         </div>
       )}
 
-      {/* Tabs: 详情 / (科研课题群) 实验账本 / 代码 / 初稿 / 工作区 */}
+      {/* Tabs: 详情 / (科研课题群) 代码 / 初稿 / 工作区 */}
       <div className="bt-tabs" role="tablist">
         <button
           type="button"
@@ -494,15 +528,6 @@ export function DetailsDrawer({
         </button>
         {isResearchGroup && activeGroup && (
           <>
-            <button
-              type="button"
-              role="tab"
-              className="bt-tab"
-              aria-selected={tab === 'ledger'}
-              onClick={() => setTab('ledger')}
-            >
-              实验账本
-            </button>
             <button
               type="button"
               role="tab"
@@ -535,12 +560,7 @@ export function DetailsDrawer({
       </div>
 
       <div className="bt-drawer-body">
-        {tab === 'ledger' && activeGroup ? (
-          <ExperimentLedgerPanel
-            group={activeGroup}
-            onOpenCodeBranch={() => setTab('code')}
-          />
-        ) : tab === 'code' && activeGroup ? (
+        {tab === 'code' && activeGroup ? (
           <LabCodeTab group={activeGroup} />
         ) : tab === 'manuscript' && activeGroup ? (
           <ManuscriptReaderTab
@@ -591,6 +611,14 @@ export function DetailsDrawer({
                     {editingFile.content !== editingFile.savedContent ? ' *' : ''}
                   </span>
                   <div className="dsb-ws-root-actions">
+                    <button
+                      type="button"
+                      className="bt-more"
+                      onClick={() => setFsEditorOpen(true)}
+                      title="打开 92vw × 88vh 大窗编辑"
+                    >
+                      ⤢ 大窗编辑
+                    </button>
                     <LabTactileButton
                       variant="primary"
                       size="sm"
@@ -607,7 +635,10 @@ export function DetailsDrawer({
                     <button
                       type="button"
                       className="bt-more"
-                      onClick={() => setEditingFile(null)}
+                      onClick={() => {
+                        setFsEditorOpen(false);
+                        setEditingFile(null);
+                      }}
                     >
                       返回列表
                     </button>
@@ -616,6 +647,18 @@ export function DetailsDrawer({
                 <textarea
                   className="bt-input dsb-ws-editor"
                   value={editingFile.content}
+                  spellCheck={false}
+                  onKeyDown={async (e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      if (editingFile.content !== editingFile.savedContent) {
+                        await api.researchbotWriteFile(ownerId, editingFile.path, editingFile.content);
+                        setEditingFile({ ...editingFile, savedContent: editingFile.content });
+                        setWsStatus('已保存');
+                        await loadWorkspaceFiles(curRelPath);
+                      }
+                    }
+                  }}
                   onChange={(e) => setEditingFile({ ...editingFile, content: e.target.value })}
                 />
               </div>
@@ -788,7 +831,7 @@ export function DetailsDrawer({
                                   setEditingFile({ path: res.path, content: res.content, savedContent: res.content });
                                 }}
                               >
-                                <span>{f.isDir ? '📁' : '📄'}</span>
+                                <Icon name={f.isDir ? 'folder' : 'file'} size={13} />
                                 <span className="dsb-file-name">{f.name}</span>
                                 {!f.isDir && <span className="dsb-file-size">{f.size}B</span>}
                               </button>
@@ -921,7 +964,10 @@ export function DetailsDrawer({
                 className="bt-set-row bt-set-card dsb-mem-card-btn"
                 onClick={() => onOpenMemoryModal('bot', activeBot.id, `${activeBot.name} · 记忆`)}
               >
-                <span>📄 {memoryCount} 条</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="file" size={13} />
+                  <span>{memoryCount} 条</span>
+                </span>
                 <span className="bt-muted">管理 ›</span>
               </button>
             </div>
@@ -933,7 +979,10 @@ export function DetailsDrawer({
                 className="bt-set-row bt-set-card dsb-mem-card-btn"
                 onClick={() => onOpenSettings('skills', `bot:${activeBot.id}`)}
               >
-                <span>✦ {(activeBot.skillIds ?? []).length} 项</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="sparkles" size={13} />
+                  <span>{(activeBot.skillIds ?? []).length} 项</span>
+                </span>
                 <span className="bt-muted">分配 ›</span>
               </button>
             </div>
@@ -1222,7 +1271,62 @@ export function DetailsDrawer({
 
             {/* 群成员 */}
             <div>
-              <div className="bt-section-title">群成员 · {(activeGroup.members ?? []).length}</div>
+              <div className="dsb-sec-between">
+                <div className="bt-section-title">群成员 · {(activeGroup.members ?? []).length}</div>
+                <button
+                  type="button"
+                  className="bt-more"
+                  onClick={() => setMemberPickerOpen((v) => !v)}
+                >
+                  {memberPickerOpen ? '完成' : '管理入群成员'}
+                </button>
+              </div>
+              {memberPickerOpen && (
+                <div className="dsb-inline-box" style={{ marginBottom: 8 }}>
+                  <div className="bt-note" style={{ marginBottom: 6 }}>
+                    仅已入群 Bot 参与课题接力；未入群的 Bot 总管无权委派。总管管理员不可移出。
+                  </div>
+                  <div className="dsb-dispatch-bot-chips">
+                    {(snapshot.bots ?? []).map((b) => {
+                      const inGroup = (activeGroup.members ?? []).includes(b.id);
+                      const locked =
+                        b.id === activeGroup.adminBotId ||
+                        b.id === 'chief' ||
+                        b.name.trim().toLowerCase() === 'chief';
+                      return (
+                        <button
+                          key={b.id}
+                          type="button"
+                          disabled={savingMembers || locked}
+                          className={`dsb-dispatch-bot-chip ${inGroup ? 'is-selected' : ''}`}
+                          title={locked ? '总管管理员必选驻群' : inGroup ? '点击移出本群' : '点击拉入本群'}
+                          onClick={async () => {
+                            if (locked || savingMembers) return;
+                            const cur = activeGroup.members ?? [];
+                            const next = inGroup
+                              ? cur.filter((id) => id !== b.id)
+                              : [...cur, b.id];
+                            if (next.length === 0) return;
+                            setSavingMembers(true);
+                            try {
+                              await api.researchbotUpdateGroup(activeGroup.id, { members: next });
+                              onRefresh();
+                            } finally {
+                              setSavingMembers(false);
+                            }
+                          }}
+                        >
+                          <BotMark bot={b} size={18} badge={false} />
+                          <span>{b.name}</span>
+                          <span style={{ opacity: 0.72, fontSize: 10 }}>
+                            {locked ? '必选' : inGroup ? '✓' : '+'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div className="dsb-member-list">
                 {(activeGroup.members ?? []).map((mid) => {
                   const m = botsById[mid];
@@ -1382,7 +1486,10 @@ export function DetailsDrawer({
                 className="bt-set-row bt-set-card dsb-mem-card-btn"
                 onClick={() => onOpenMemoryModal('group', activeGroup.id, `${activeGroup.name} · 群记忆`)}
               >
-                <span>📄 {memoryCount} 条</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="file" size={13} />
+                  <span>{memoryCount} 条</span>
+                </span>
                 <span className="bt-muted">管理 ›</span>
               </button>
             </div>
@@ -1394,7 +1501,7 @@ export function DetailsDrawer({
                   <div className="dsb-group-del-inline" role="alertdialog" aria-label="确认删除当前课题群">
                     <div className="dsb-group-del-inline-text">
                       确认永久删除课题群「{activeGroup.name}」？
-                      <small>将清空该群对话记录、实验账本与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
+                      <small>将清空该群对话记录、协作工单与群记忆；本地或远端绑定的代码仓文件不会被删除。</small>
                     </div>
                     <div className="dsb-group-del-inline-actions">
                       <button
@@ -1441,6 +1548,71 @@ export function DetailsDrawer({
           </>
         ) : null}
       </div>
+
+      {fsEditorOpen && editingFile && (
+        <div
+          className="dsb-fs-modal-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label="工作区文件大窗编辑"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setFsEditorOpen(false);
+          }}
+        >
+          <div className="dsb-fs-modal-card" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="dsb-fs-modal-head">
+              <div className="dsb-fs-modal-title-wrap">
+                <strong>{editingFile.path}</strong>
+                <span className="dsb-fs-modal-sub">
+                  {editingFile.content !== editingFile.savedContent
+                    ? '有未保存修改 · 支持 Cmd/Ctrl + S 保存'
+                    : '已保存'}
+                </span>
+              </div>
+              <div className="dsb-fs-modal-acts">
+                <LabTactileButton
+                  variant="primary"
+                  size="sm"
+                  disabled={editingFile.content === editingFile.savedContent}
+                  onClick={async () => {
+                    await api.researchbotWriteFile(ownerId, editingFile.path, editingFile.content);
+                    setEditingFile({ ...editingFile, savedContent: editingFile.content });
+                    setWsStatus('已保存');
+                    await loadWorkspaceFiles(curRelPath);
+                  }}
+                >
+                  保存 (⌘S)
+                </LabTactileButton>
+                <LabTactileButton
+                  variant="neutral"
+                  size="sm"
+                  onClick={() => setFsEditorOpen(false)}
+                >
+                  关闭 (Esc)
+                </LabTactileButton>
+              </div>
+            </div>
+            <textarea
+              className="dsb-fs-modal-editor"
+              value={editingFile.content}
+              spellCheck={false}
+              autoFocus
+              onKeyDown={async (e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                  e.preventDefault();
+                  if (editingFile.content !== editingFile.savedContent) {
+                    await api.researchbotWriteFile(ownerId, editingFile.path, editingFile.content);
+                    setEditingFile({ ...editingFile, savedContent: editingFile.content });
+                    setWsStatus('已保存');
+                    await loadWorkspaceFiles(curRelPath);
+                  }
+                }
+              }}
+              onChange={(e) => setEditingFile({ ...editingFile, content: e.target.value })}
+            />
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

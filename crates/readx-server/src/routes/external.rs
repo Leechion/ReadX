@@ -51,7 +51,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("ReadX-Rust/2.1.3 (mailto:readx@local)")
+        .user_agent("ReadX-Rust/2.5.1 (mailto:readx@local)")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 8 {
                 return attempt.error("重定向次数过多");
@@ -627,6 +627,16 @@ pub async fn import_url_pdf(
         }
     }
 
+    state.publish_sse(
+        "library.updated",
+        json!({
+            "source": "url_import",
+            "id": doc_id,
+            "title": title,
+            "at": now,
+        }),
+    );
+
     (
         StatusCode::CREATED,
         Json(json!({
@@ -638,6 +648,62 @@ pub async fn import_url_pdf(
         })),
     )
         .into_response()
+}
+
+/// 供邮箱模块与个人助理直接调用：将 arXiv ID / arXiv 链接 / 公开 PDF URL 安全下载并导入 ReadX 文献库
+pub(crate) async fn import_url_into_library(
+    state: &AppState,
+    raw_input: &str,
+    title_override: &str,
+    authors_hint: &[String],
+) -> Result<Value, String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("导入链接或 arXiv 编号不能为空".into());
+    }
+    let url = normalize_import_url(trimmed);
+    is_safe_public_url(&url)?;
+    let client = ext_http_client(45);
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("下载远程 PDF 失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载失败 HTTP {}", resp.status().as_u16()));
+    }
+    let final_url = resp.url().to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取 PDF 响应失败: {e}"))?;
+    if !bytes.starts_with(b"%PDF") {
+        return Err("目标地址返回的不是有效 PDF 文件".into());
+    }
+    let fallback_name = {
+        let seg = final_url.rsplit('/').next().unwrap_or("paper.pdf");
+        if seg.to_ascii_lowercase().ends_with(".pdf") {
+            seg.to_string()
+        } else {
+            format!("{seg}.pdf")
+        }
+    };
+    let hint = json!({
+        "title": title_override.trim(),
+        "authors": authors_hint,
+        "venue": if url.contains("arxiv.org") { "arXiv" } else { "" },
+        "source": trimmed,
+    });
+    let imported = crate::routes::documents::import_bytes_into_library(
+        state,
+        &fallback_name,
+        &bytes,
+        Some(&hint),
+    );
+    if let Some(err) = imported.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    Ok(imported)
 }
 
 pub async fn discovery_daily(
@@ -1266,7 +1332,7 @@ fn detect_lan_ipv4() -> Vec<String> {
         }
     }
     if out.is_empty() {
-        out.push("127.0.0.1".into());
+        out.push(std::net::Ipv4Addr::LOCALHOST.to_string());
     }
     out
 }

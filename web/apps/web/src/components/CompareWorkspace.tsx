@@ -4,6 +4,7 @@ import type { ReadingField } from '../hooks/useReadings';
 import { buildSotaRows, formatSotaBooktabsLatex } from '../lib/sotaBenchmark';
 import { STORAGE_KEYS } from '../lib/storage';
 import { Button, RxSelect } from './ui/Primitives';
+import { Icon } from './ui/Icon';
 
 /**
  * 跨文献对照：把 2–4 篇论文的「实验配置」精读抽取并排成一张表。
@@ -537,7 +538,14 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
                               />
                             ) : phase?.kind === 'empty' ? (
                               <div className="compare-cell-actions">
-                                <span className="compare-none">{generating[doc.key] ? '⏳ 后台生成中…' : '◌ 未抽取'}</span>
+                                <span className="compare-none" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                                  {generating[doc.key] ? (
+                                    <>
+                                      <Icon name="loader" size={12} className="animate-spin" />
+                                      <span>后台生成中…</span>
+                                    </>
+                                  ) : '◌ 未抽取'}
+                                </span>
                                 <button
                                   type="button"
                                   disabled={Boolean(generating[doc.key])}

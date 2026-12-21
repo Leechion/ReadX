@@ -280,6 +280,186 @@ fn is_skill_confinement_path(raw_path: &str) -> bool {
         .any(|p| norm == *p || norm.starts_with(&format!("{p}/")) || norm.contains(&format!("/{p}/")))
 }
 
+fn clip_island_text(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let head: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn format_live_doing_label(tool_name: &str, args_str: &str, step: usize) -> String {
+    let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+    let short_file = |p: &str| -> String {
+        let norm = p.replace('\\', "/");
+        norm.rsplit('/').next().unwrap_or(&norm).to_string()
+    };
+    let raw = match tool_name {
+        "search_library" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            if q.is_empty() { "检索本地文献库".into() } else { format!("检索文献: {q}") }
+        }
+        "read_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            format!("读取 {}", short_file(p))
+        }
+        "write_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            format!("写入 {}", short_file(p))
+        }
+        "update_experiment_plan" => "更新实验计划进度卡".into(),
+        "run_terminal" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            format!("执行命令: {cmd}")
+        }
+        "read_skill" => {
+            let sk = args.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+            format!("加载技能 {sk}")
+        }
+        "delegate_work" => {
+            let callee = args.get("calleeBotId").and_then(|v| v.as_str()).unwrap_or("");
+            format!("委派子任务 -> {callee}")
+        }
+        "tool_call" => {
+            let target = args.get("name").and_then(|v| v.as_str()).unwrap_or(tool_name);
+            format!("调用 {target}")
+        }
+        _ => format!("执行 {tool_name} (第 {} 步)", step + 1),
+    };
+    clip_island_text(&raw, 36)
+}
+
+fn build_experiment_spec_widget(rel_path: &str, content: &str) -> Value {
+    let mut title = String::from("顶会级实验方案白皮书");
+    let mut positioning = String::new();
+    let mut hypothesis = String::new();
+    let mut sections: Vec<String> = Vec::new();
+    let mut steps: Vec<String> = Vec::new();
+    let mut in_step_sec = false;
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(h1) = t.strip_prefix("# ") {
+            if title == "顶会级实验方案白皮书" && !h1.trim().is_empty() {
+                title = clip_island_text(h1.trim(), 64);
+            }
+            continue;
+        }
+        if let Some(h2) = t.strip_prefix("## ") {
+            let sec = h2.trim().to_string();
+            in_step_sec = sec.contains("四") || sec.contains("实验设计") || sec.contains("步骤") || sec.to_lowercase().contains("step");
+            if sections.len() < 6 {
+                sections.push(clip_island_text(&sec, 32));
+            }
+            continue;
+        }
+        if t.starts_with("### ") {
+            let sub = t.trim_start_matches('#').trim();
+            if sub.contains("实施步骤") || sub.contains("执行步骤") || sub.contains("工程实现") {
+                in_step_sec = true;
+            }
+            continue;
+        }
+        if hypothesis.is_empty() && (t.contains("科学假设") || t.contains("核心假设") || t.to_lowercase().contains("hypothesis")) {
+            hypothesis = clip_island_text(t.trim_start_matches(|c: char| c == '-' || c == '*' || c.is_whitespace()), 140);
+        } else if positioning.is_empty() && !t.starts_with('|') && !t.starts_with('`') && t.chars().count() >= 14 {
+            positioning = clip_island_text(t.trim_start_matches(|c: char| c == '-' || c == '*' || c.is_whitespace()), 150);
+        }
+        if in_step_sec && steps.len() < 6 {
+            let is_num = t.chars().next().is_some_and(|c| c.is_ascii_digit()) && (t.contains(". ") || t.contains("、"));
+            if is_num {
+                let clean = t
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '、' || c.is_whitespace());
+                if !clean.is_empty() {
+                    steps.push(clip_island_text(clean, 80));
+                }
+            }
+        }
+    }
+
+    let summary_json = json!({
+        "path": rel_path,
+        "title": title,
+        "positioning": positioning,
+        "hypothesis": hypothesis,
+        "sections": sections,
+        "stepPreview": steps,
+    });
+    json!({
+        "id": "exp_spec_whitepaper",
+        "kind": "experiment_spec",
+        "title": summary_json["title"],
+        "prompt": summary_json["positioning"],
+        "rawJson": serde_json::to_string(&summary_json).unwrap_or_else(|_| "{}".into()),
+        "status": "done",
+    })
+}
+
+pub(crate) fn upsert_live_message_widget(
+    state: &AppState,
+    chat_kind: &str,
+    chat_id: &str,
+    bot_id: &str,
+    widget: Value,
+) {
+    let w_kind = widget["kind"].as_str().unwrap_or("").to_string();
+    let msg_opt: Option<Value> = state.db_lock().ok().and_then(|conn| {
+        let target_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM researchbot_messages
+                 WHERE chat_kind = ?1 AND chat_id = ?2 AND sender_kind = 'bot' AND sender_id = ?3
+                 ORDER BY CASE WHEN status = 'streaming' THEN 0 ELSE 1 END, seq DESC, created_at DESC LIMIT 1",
+                params![chat_kind, chat_id, bot_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let mid = target_id?;
+        let raw_w: String = conn
+            .query_row(
+                "SELECT widgets_json FROM researchbot_messages WHERE id = ?1",
+                params![mid],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "[]".into());
+        let mut list: Vec<Value> = serde_json::from_str(&raw_w).unwrap_or_default();
+        if let Some(pos) = list.iter().position(|x| x["kind"].as_str() == Some(w_kind.as_str())) {
+            list[pos] = widget.clone();
+        } else {
+            list.push(widget.clone());
+        }
+        let _ = conn.execute(
+            "UPDATE researchbot_messages SET widgets_json = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()), mid],
+        );
+        conn.query_row(
+            "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at
+             FROM researchbot_messages WHERE id = ?1",
+            params![mid],
+            crate::routes::researchbot::row_to_message,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    });
+    if let Some(msg) = msg_opt {
+        state.publish_sse("message", msg);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_agent_tool(
     state: &AppState,
@@ -294,6 +474,12 @@ fn execute_agent_tool(
     args_str: &str,
 ) -> (bool, String) {
     let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+    let resolved_group_id: Option<&str> = if chat_kind == "group" {
+        Some(chat_id)
+    } else {
+        chat_id.split_once("::").map(|(gid, _)| gid)
+    };
+
     match name {
         "list_files" => {
             let sub = args.get("subdir").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -324,9 +510,123 @@ fn execute_agent_tool(
             }
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match readx_lab::write_workspace_file_safe(work_dir, path, content) {
-                Ok(_) => (true, format!("已写入 {path}（{} 字节）", content.len())),
+                Ok(_) => {
+                    let norm = path.replace('\\', "/").trim_start_matches("./").to_string();
+                    if norm.eq_ignore_ascii_case("plan/experiment_plan.md") || norm.ends_with("/plan/experiment_plan.md") {
+                        let spec_widget = build_experiment_spec_widget(&norm, content);
+                        upsert_live_message_widget(state, chat_kind, chat_id, bot_id, spec_widget);
+                        if let Some(gid) = resolved_group_id {
+                            if let Ok(conn) = state.db_lock() {
+                                if let Some(mut g) = crate::routes::researchbot_lab::load_group_row(&conn, gid) {
+                                    if !g.pipeline_meta.is_object() {
+                                        g.pipeline_meta = json!({});
+                                    }
+                                    g.pipeline_meta["hasExperimentPlan"] = json!(true);
+                                    let _ = crate::routes::researchbot_lab::save_group_pipeline_fields(&conn, &g);
+                                }
+                            }
+                        }
+                    }
+                    (true, format!("已写入 {path}（{} 字节）", content.len()))
+                }
                 Err(e) => (false, e.to_string()),
             }
+        }
+        "update_experiment_plan" => {
+            let raw_steps = match args.get("steps").and_then(|v| v.as_array()) {
+                Some(arr) if !arr.is_empty() => arr,
+                _ => return (false, "update_experiment_plan 需要非空 steps 数组".into()),
+            };
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("实验计划")
+                .to_string();
+            let default_src = if work_dir.join("plan").join("experiment_plan.md").is_file() {
+                "plan/experiment_plan.md"
+            } else {
+                ""
+            };
+            let source_path = args
+                .get("sourcePath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_src)
+                .to_string();
+
+            let mut norm_steps: Vec<Value> = Vec::with_capacity(raw_steps.len());
+            let mut completed_cnt = 0usize;
+            for (idx, item) in raw_steps.iter().enumerate() {
+                let st_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if st_title.is_empty() {
+                    continue;
+                }
+                let raw_st = item.get("status").and_then(|v| v.as_str()).unwrap_or("pending").trim().to_lowercase();
+                let st = match raw_st.as_str() {
+                    "in_progress" | "in-progress" | "running" | "working" | "active" => "in_progress",
+                    "completed" | "complete" | "done" | "ok" | "passed" => {
+                        completed_cnt += 1;
+                        "completed"
+                    }
+                    "error" | "failed" | "blocked" => "error",
+                    _ => "pending",
+                };
+                let sid = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("step-{}", idx + 1));
+                let detail = item.get("detail").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let mut step_obj = json!({
+                    "id": sid,
+                    "title": st_title,
+                    "status": st,
+                });
+                if !detail.is_empty() {
+                    step_obj["detail"] = json!(detail);
+                }
+                norm_steps.push(step_obj);
+            }
+            if norm_steps.is_empty() {
+                return (false, "steps 中至少需要一个包含非空 title 的步骤".into());
+            }
+            let total_cnt = norm_steps.len();
+            let plan_obj = json!({
+                "id": "exec_plan_main",
+                "title": title,
+                "sourcePath": source_path,
+                "updatedAt": now_iso(),
+                "steps": norm_steps,
+            });
+            let widget = json!({
+                "id": "exec_plan_card",
+                "kind": "execution_plan",
+                "title": title,
+                "steps": plan_obj["steps"],
+                "rawJson": serde_json::to_string(&plan_obj).unwrap_or_else(|_| "{}".into()),
+                "status": if completed_cnt == total_cnt { "done" } else { "pending" },
+            });
+            upsert_live_message_widget(state, chat_kind, chat_id, bot_id, widget);
+            if let Some(gid) = resolved_group_id {
+                if let Ok(conn) = state.db_lock() {
+                    if let Some(mut g) = crate::routes::researchbot_lab::load_group_row(&conn, gid) {
+                        if !g.pipeline_meta.is_object() {
+                            g.pipeline_meta = json!({});
+                        }
+                        g.pipeline_meta["executionPlan"] = plan_obj;
+                        let _ = crate::routes::researchbot_lab::save_group_pipeline_fields(&conn, &g);
+                    }
+                }
+                state.publish_sse("roster", build_roster_snapshot(state));
+            }
+            (
+                true,
+                format!("已同步实验计划进度卡（已完成 {completed_cnt}/{total_cnt} 步）"),
+            )
         }
         "run_terminal" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -383,56 +683,62 @@ fn execute_agent_tool(
             (true, if hits.is_empty() { "本地文库未命中相关片段".into() } else { hits.join("\n---\n") })
         }
         "ensure_worktree" => {
+            let gid = resolved_group_id.unwrap_or(chat_id);
             let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("exp-1");
-            let base = crate::routes::researchbot_lab::group_worktree_base_dir(state, chat_id);
+            let base = crate::routes::researchbot_lab::group_worktree_base_dir(state, gid);
             match crate::routes::researchbot_lab::ensure_worktree(work_dir, &base, br, frozen_paths) {
                 Ok((wt, is_git)) => (true, format!("已就绪隔离分支 `{br}`（git={is_git}）路径：{}，冻结评测区已设为只读", wt.display())),
                 Err(e) => (false, e.to_string()),
             }
         }
         "run_experiment" => {
+            let gid = resolved_group_id.unwrap_or(chat_id);
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
             let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("exp-main");
             let role_tag = args.get("roleTag").and_then(|v| v.as_str()).unwrap_or("proposed");
             match crate::routes::researchbot_lab::run_experiment_and_record(
-                state, chat_id, br, role_tag, cmd, work_dir, work_dir, frozen_paths, 3,
+                state, gid, br, role_tag, cmd, work_dir, work_dir, frozen_paths, 3,
             ) {
                 Ok(res) => (res["success"].as_bool().unwrap_or(false), serde_json::to_string_pretty(&res).unwrap_or_default()),
                 Err(e) => (false, e.to_string()),
             }
         }
         "aggregate_experiment_results" => {
-            if chat_kind != "group" {
-                return (false, "仅科研课题群支持实验账本汇总".into());
-            }
-            match crate::routes::researchbot_lab::aggregate_experiment_results(state, chat_id) {
+            let Some(gid) = resolved_group_id else {
+                return (false, "仅科研课题群支持实验指标汇总".into());
+            };
+            match crate::routes::researchbot_lab::aggregate_experiment_results(state, gid) {
                 Ok((agg, _)) => (true, serde_json::to_string_pretty(&agg).unwrap_or_default()),
                 Err(e) => (false, e.to_string()),
             }
         }
         "veto_branch" => {
+            let gid = resolved_group_id.unwrap_or(chat_id);
             let br = args.get("branch").and_then(|v| v.as_str()).unwrap_or("");
             let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("vetoed");
             let reason = args.get("reason").or_else(|| args.get("note")).and_then(|v| v.as_str()).unwrap_or("");
-            match crate::routes::researchbot_lab::review_experiment_run(state, chat_id, br, status, reason) {
+            match crate::routes::researchbot_lab::review_experiment_run(state, gid, br, status, reason) {
                 Ok(n) => (true, format!("已更新 {n} 条分支 `{br}` 的审核状态为 `{status}`（{reason}）")),
                 Err(e) => (false, e.to_string()),
             }
         }
         "propose_innovation_ideas" => {
-            match crate::routes::researchbot_lab::submit_innovation_ideas(state, chat_id, &args) {
+            let gid = resolved_group_id.unwrap_or(chat_id);
+            match crate::routes::researchbot_lab::submit_innovation_ideas(state, gid, &args) {
                 Ok((msg, _)) => (true, msg),
                 Err(e) => (false, e.to_string()),
             }
         }
         "register_verified_citation" => {
-            match crate::routes::researchbot_lab::register_verified_citation(state, chat_id, &args) {
+            let gid = resolved_group_id.unwrap_or(chat_id);
+            match crate::routes::researchbot_lab::register_verified_citation(state, gid, &args) {
                 Ok(msg) => (true, msg),
                 Err(e) => (false, e.to_string()),
             }
         }
         "verify_manuscript_grounding" => {
-            match crate::routes::researchbot_lab::verify_manuscript_grounding(state, chat_id) {
+            let gid = resolved_group_id.unwrap_or(chat_id);
+            match crate::routes::researchbot_lab::verify_manuscript_grounding(state, gid) {
                 Ok((passed, issues, _)) => (
                     passed,
                     if passed {
@@ -445,27 +751,112 @@ fn execute_agent_tool(
             }
         }
         "delegate_work" => {
-            let callee = args.get("calleeBotId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let raw_callee = args.get("calleeBotId").and_then(|v| v.as_str()).unwrap_or("").trim();
             let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if callee.is_empty() || goal.is_empty() {
+            if raw_callee.is_empty() || goal.is_empty() {
                 return (false, "delegate_work 需要 calleeBotId 与 goal".into());
             }
+
+            let bots = crate::routes::researchbot::load_bots(state);
+            let mut effective_callee = raw_callee.to_string();
+
+            // 若在课题群上下文，严格校验：1) 被委派人必须在本群 members 中；2) 禁止方案修订轮重查 Scout；3) 评审打回最多 2 次！
+            if let Some(gid) = resolved_group_id {
+                if let Some(mut g) = state.db_lock().ok().and_then(|c| crate::routes::researchbot_lab::load_group_row(&c, gid)) {
+                    if !g.members.is_empty() {
+                        let matched_member = g.members.iter().find(|mid| {
+                            if mid.eq_ignore_ascii_case(raw_callee) {
+                                return true;
+                            }
+                            if let Some(b) = bots.iter().find(|b| b["id"].as_str() == Some(mid.as_str())) {
+                                let bname = b["name"].as_str().unwrap_or("");
+                                let role = crate::routes::researchbot_lab::canonical_research_role(
+                                    mid,
+                                    bname,
+                                    b["isMain"].as_bool().unwrap_or(false),
+                                );
+                                bname.eq_ignore_ascii_case(raw_callee) || role.eq_ignore_ascii_case(raw_callee)
+                            } else {
+                                false
+                            }
+                        });
+                        match matched_member {
+                            Some(mid) => effective_callee = mid.clone(),
+                            None => {
+                                return (
+                                    false,
+                                    format!(
+                                        "权限拦截：`{raw_callee}` 未加入当前课题群（本群已入群成员：{}），总管及群内成员无权委派未进群的 Bot！请由本群现有成员直接完成该工作，或请用户在右侧群详情中先勾选该成员入群。",
+                                        g.members.join(", ")
+                                    ),
+                                );
+                            }
+                        }
+                    }
+
+                    let caller_role = crate::routes::researchbot_lab::canonical_research_role(bot_id, bot_id, bot_id == "chief");
+                    let callee_role = crate::routes::researchbot_lab::canonical_research_role(&effective_callee, raw_callee, false);
+                    let idea_round = g.pipeline_meta["ideationRound"].as_i64().unwrap_or(0);
+                    let plan_rejects = g.pipeline_meta["planReviewRejects"].as_i64().unwrap_or(0);
+                    let draft_rejects = g.pipeline_meta["draftReviewRejects"].as_i64().unwrap_or(0);
+
+                    if callee_role == "scout"
+                        && (g.pipeline_stage == "experiment_plan" || plan_rejects > 0 || idea_round > 0)
+                    {
+                        return (
+                            false,
+                            "收敛守卫拦截：当前处于方案设计/打回修订轮，严禁再次唤醒 Scout 补查文献缺口！请直接基于现有调研结果与文献库收敛定稿。".into(),
+                        );
+                    }
+
+                    if caller_role == "critic" && (callee_role == "architect" || callee_role == "writer") {
+                        let (counter_key, cur_rejects) = if g.pipeline_stage == "hypothesis_ideation" {
+                            ("ideationRound", idea_round)
+                        } else if callee_role == "writer" || g.pipeline_stage == "manuscript_draft" {
+                            ("draftReviewRejects", draft_rejects)
+                        } else {
+                            ("planReviewRejects", plan_rejects)
+                        };
+                        if cur_rejects >= crate::routes::researchbot_lab::MAX_REVIEW_REJECTIONS {
+                            return (
+                                false,
+                                format!(
+                                    "评审收敛硬上限拦截：当前阶段评审不通过打回已达最多 {} 次上限（{}/{}），严禁第 {} 次打回！请直接给出 [APPROVE] / [IDEA_READY] 收敛放行，并将残余细节写入局限性备注。",
+                                    crate::routes::researchbot_lab::MAX_REVIEW_REJECTIONS,
+                                    cur_rejects,
+                                    crate::routes::researchbot_lab::MAX_REVIEW_REJECTIONS,
+                                    cur_rejects + 1
+                                ),
+                            );
+                        }
+                        if !g.pipeline_meta.is_object() {
+                            g.pipeline_meta = json!({});
+                        }
+                        g.pipeline_meta[counter_key] = json!(cur_rejects + 1);
+                        if let Ok(conn) = state.db_lock() {
+                            let _ = crate::routes::researchbot_lab::save_group_pipeline_fields(&conn, &g);
+                        }
+                    }
+                }
+            }
+
+            let room_for_work = resolved_group_id.unwrap_or(chat_id);
             let res = state.db_lock().and_then(|conn| {
                 let created = crate::routes::researchbot_lab::create_delegated_work_record(
                     &conn,
                     work_id.unwrap_or(""),
                     bot_id,
-                    callee,
-                    chat_id,
+                    &effective_callee,
+                    room_for_work,
                     goal,
                 )?;
-                let idem_key = format!("delegate:{}:{}:{}:{}", chat_id, bot_id, callee, created.2);
+                let idem_key = format!("delegate:{}:{}:{}:{}", room_for_work, bot_id, effective_callee, created.2);
                 let _ = crate::channel_coord::enqueue_idempotent_mailbox(
                     &conn,
                     &idem_key,
-                    chat_id,
+                    room_for_work,
                     bot_id,
-                    callee,
+                    &effective_callee,
                     true,
                     &json!({ "goal": goal, "workId": created.0, "ref": created.1, "callId": created.2 }),
                 );
@@ -474,7 +865,7 @@ fn execute_agent_tool(
             match res {
                 Ok((child_id, child_ref, call_id)) => {
                     state.publish_sse("roster", build_roster_snapshot(state));
-                    (true, format!("已成功委派给 `{callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已写入幂等邮箱并通过死锁检测。"))
+                    (true, format!("已成功委派给 `{effective_callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已写入幂等邮箱并通过成员权限与死锁检测。"))
                 }
                 Err(e) => (false, e.to_string()),
             }
@@ -538,6 +929,9 @@ fn execute_agent_tool(
                 Err(e) => (false, format!("无法获取异步运行时执行 ACP CLI: {e}")),
             }
         }
+        n if crate::personal_agent::is_personal_agent_tool(n) => {
+            crate::personal_agent::execute_personal_agent_tool(state, bot_id, n, &args)
+        }
         _ => (false, format!("未知工具：{name}")),
     }
 }
@@ -564,6 +958,13 @@ pub async fn run_autonomous_bot_turn(
     .await
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveMessageTarget {
+    pub id: String,
+    pub seq: i64,
+    pub created_at: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_autonomous_bot_turn_with_work(
     state: Arc<AppState>,
@@ -580,12 +981,46 @@ pub async fn run_autonomous_bot_turn_with_work(
     compute_node_id: Option<String>,
     work_id: Option<String>,
 ) -> (String, String, Vec<Value>, u128) {
+    run_autonomous_bot_turn_live(
+        state, cfg, bot_id, bot_name, system_prompt, chat_kind, chat_id, part_id, user_prompt,
+        work_dir, frozen_paths, compute_node_id, work_id, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_autonomous_bot_turn_live(
+    state: Arc<AppState>,
+    cfg: AiProviderConfig,
+    bot_id: String,
+    bot_name: String,
+    system_prompt: String,
+    chat_kind: String,
+    chat_id: String,
+    part_id: String,
+    user_prompt: String,
+    work_dir: PathBuf,
+    frozen_paths: Vec<String>,
+    compute_node_id: Option<String>,
+    work_id: Option<String>,
+    live_target: Option<LiveMessageTarget>,
+) -> (String, String, Vec<Value>, u128) {
     let started = Instant::now();
     let cancel = Arc::new(AtomicBool::new(false));
+    let room_id_opt: Option<String> = if chat_kind == "group" {
+        Some(chat_id.clone())
+    } else {
+        chat_id.split_once("::").map(|(gid, _)| gid.to_string())
+    };
+    let cancel_key = match &room_id_opt {
+        Some(gid) => format!("{gid}::{bot_id}"),
+        None => bot_id.clone(),
+    };
     if let Ok(mut map) = state.bot_cancels.lock() {
-        if let Some(prev) = map.insert(bot_id.clone(), cancel.clone()) {
+        if let Some(prev) = map.insert(cancel_key.clone(), cancel.clone()) {
             prev.store(true, Ordering::Relaxed);
         }
+        map.insert(bot_id.clone(), cancel.clone());
     }
 
     let compute_node = compute_node_id
@@ -647,10 +1082,85 @@ pub async fn run_autonomous_bot_turn_with_work(
     let mut total_out = 0i64;
     let session_key = format!("{chat_kind}:{chat_id}:{part_id}");
 
-    state.publish_sse(
-        "activity",
-        json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "work", "doing": "思考与规划中..." }),
-    );
+    let publish_work_activity = |doing_txt: &str| {
+        let clipped = clip_island_text(doing_txt, 38);
+        let ev = json!({
+            "botId": bot_id,
+            "chatKind": chat_kind,
+            "chatId": chat_id,
+            "partId": part_id,
+            "roomId": room_id_opt.as_deref().unwrap_or(""),
+            "workId": work_id.as_deref().unwrap_or(""),
+            "sessionKey": session_key,
+            "state": "work",
+            "doing": clipped,
+        });
+        if let Ok(mut acts) = state.active_bot_activities.lock() {
+            acts.insert(cancel_key.clone(), ev.clone());
+        }
+        state.publish_sse("activity", ev);
+    };
+    let clear_work_activity = || {
+        if let Ok(mut map) = state.bot_cancels.lock() {
+            map.remove(&cancel_key);
+            map.remove(&bot_id);
+        }
+        if let Ok(mut acts) = state.active_bot_activities.lock() {
+            acts.remove(&cancel_key);
+            acts.remove(&bot_id);
+        }
+        state.publish_sse(
+            "activity",
+            json!({
+                "botId": bot_id,
+                "chatKind": chat_kind,
+                "chatId": chat_id,
+                "partId": part_id,
+                "roomId": room_id_opt.as_deref().unwrap_or(""),
+                "sessionKey": session_key,
+                "state": "idle",
+            }),
+        );
+    };
+
+    let emit_live = |thinking_now: &str, content_now: &str, traces_now: &[Value], persist_db: bool| {
+        let Some(ref tgt) = live_target else { return };
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+        if persist_db {
+            let traces_json = serde_json::to_string(traces_now).unwrap_or_else(|_| "[]".into());
+            if let Ok(conn) = state.db_lock() {
+                let _ = conn.execute(
+                    "UPDATE researchbot_messages SET thinking=?1, content=?2, tool_calls_json=?3, duration_ms=?4 WHERE id=?5",
+                    params![thinking_now, content_now, traces_json, elapsed_ms, tgt.id],
+                );
+            }
+        }
+        state.publish_sse(
+            "message",
+            json!({
+                "id": tgt.id,
+                "seq": tgt.seq,
+                "chatKind": chat_kind,
+                "chatId": chat_id,
+                "partId": part_id,
+                "senderKind": "bot",
+                "senderId": bot_id,
+                "senderName": bot_name,
+                "thinking": thinking_now,
+                "content": content_now,
+                "toolCalls": traces_now,
+                "widgets": [],
+                "attachments": [],
+                "reactions": [],
+                "usage": null,
+                "status": "streaming",
+                "durationMs": elapsed_ms,
+                "createdAt": tgt.created_at,
+            }),
+        );
+    };
+
+    publish_work_activity("思考与规划中");
 
     // ACP CLI 引擎直通模式：切换引擎不清空 SQLite 历史，将历史上下文注入 CLI 单轮执行
     let is_acp = cfg.provider.eq_ignore_ascii_case("acp")
@@ -687,29 +1197,81 @@ pub async fn run_autonomous_bot_turn_with_work(
         });
         traces.push(trace.clone());
         state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
-        if let Ok(mut map) = state.bot_cancels.lock() {
-            map.remove(&bot_id);
-        }
-        state.publish_sse(
-            "activity",
-            json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "idle" }),
-        );
+        clear_work_activity();
         return (reply, String::new(), traces, started.elapsed().as_millis());
     }
 
+    let role_tag = crate::routes::researchbot_lab::canonical_research_role(&bot_id, &bot_name, bot_id == "chief");
+    let max_steps: usize = if bot_id == "butler" {
+        99
+    } else {
+        match role_tag {
+            "engineer" => 16,
+            "critic" => 6,
+            _ => 8,
+        }
+    };
+
     let mut stagnated = false;
-    for step in 0..8 {
+    for step in 0..max_steps {
         if cancel.load(Ordering::Relaxed) {
             final_content = "已按用户指令停止当前智能体执行。".into();
             break;
         }
-        let turn = match state.ai_client.chat_with_tools(&cfg, &messages, &tools).await {
+        let mut step_thinking = String::new();
+        let mut step_content = String::new();
+        let mut last_sse_emit: Option<Instant> = None;
+        let mut last_db_emit: Option<Instant> = None;
+        let turn = match state
+            .ai_client
+            .chat_with_tools_stream(&cfg, &messages, &tools, |c_delta, r_delta| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !r_delta.is_empty() {
+                    step_thinking.push_str(r_delta);
+                }
+                if !c_delta.is_empty() {
+                    step_content.push_str(c_delta);
+                }
+                let now = Instant::now();
+                let should_sse = last_sse_emit
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(60))
+                    .unwrap_or(true);
+                if should_sse {
+                    let should_db = last_db_emit
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(800))
+                        .unwrap_or(false);
+                    let combined_thinking = if final_reasoning.is_empty() {
+                        step_thinking.as_str().to_string()
+                    } else if step_thinking.is_empty() {
+                        final_reasoning.clone()
+                    } else {
+                        format!("{final_reasoning}\n{step_thinking}")
+                    };
+                    emit_live(&combined_thinking, &step_content, &traces, should_db);
+                    last_sse_emit = Some(now);
+                    if should_db {
+                        last_db_emit = Some(now);
+                    }
+                }
+            })
+            .await
+        {
             Ok(t) => t,
             Err(e) => {
-                final_content = format!("模型调用失败：{e}");
+                if cancel.load(Ordering::Relaxed) {
+                    final_content = "已按用户指令停止当前智能体执行。".into();
+                } else {
+                    final_content = format!("模型调用失败：{e}");
+                }
                 break;
             }
         };
+        if cancel.load(Ordering::Relaxed) {
+            final_content = "已按用户指令停止当前智能体执行。".into();
+            break;
+        }
         total_in += turn.prompt_tokens;
         total_out += turn.completion_tokens;
         if !turn.reasoning.is_empty() {
@@ -720,8 +1282,17 @@ pub async fn run_autonomous_bot_turn_with_work(
         }
         if turn.tool_calls.is_empty() {
             final_content = turn.content;
+            emit_live(&final_reasoning, &final_content, &traces, true);
             break;
         }
+        // 工具调用前的短暂过渡文本归入思考过程，保持最终答复气泡只呈现正式结论
+        if turn.reasoning.trim().is_empty() && !turn.content.trim().is_empty() {
+            if !final_reasoning.is_empty() {
+                final_reasoning.push('\n');
+            }
+            final_reasoning.push_str(turn.content.trim());
+        }
+        emit_live(&final_reasoning, "", &traces, true);
         let assistant_tcs: Vec<Value> = turn
             .tool_calls
             .iter()
@@ -731,6 +1302,7 @@ pub async fn run_autonomous_bot_turn_with_work(
 
         for tc in turn.tool_calls {
             if cancel.load(Ordering::Relaxed) {
+                final_content = "已按用户指令停止当前智能体执行。".into();
                 break;
             }
             // 3 步停滞自动检测（防止相同工具调用死循环）
@@ -745,10 +1317,19 @@ pub async fn run_autonomous_bot_turn_with_work(
                 }
             }
             let t0 = Instant::now();
-            state.publish_sse(
-                "activity",
-                json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "work", "doing": format!("执行工具 {} (第 {} 步)", tc.name, step + 1) }),
-            );
+            let doing_label = format_live_doing_label(&tc.name, &tc.arguments, step);
+            publish_work_activity(&doing_label);
+            let tool_label = clip_island_text(&doing_label, 42);
+            let running_idx = traces.len();
+            traces.push(json!({
+                "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
+                "status": "running",
+                "summary": "执行中…",
+                "detail": "",
+                "elapsedMs": 0,
+            }));
+            emit_live(&final_reasoning, "", &traces, true);
+
             let st_c = state.clone();
             let bid_c = bot_id.clone();
             let ck_c = chat_kind.clone();
@@ -785,15 +1366,6 @@ pub async fn run_autonomous_bot_turn_with_work(
             };
 
             let elapsed = t0.elapsed().as_millis() as i64;
-            let tool_label = if tc.name == "read_skill" {
-                let sk = serde_json::from_str::<Value>(&tc.arguments)
-                    .ok()
-                    .and_then(|v| v.get("skill").and_then(|s| s.as_str()).map(String::from))
-                    .unwrap_or_default();
-                format!("加载科研 Skill {sk}")
-            } else {
-                tc.name.clone()
-            };
             let trace = json!({
                 "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
                 "status": if ok { "ok" } else { "error" },
@@ -801,20 +1373,88 @@ pub async fn run_autonomous_bot_turn_with_work(
                 "detail": output.chars().take(2400).collect::<String>(),
                 "elapsedMs": elapsed,
             });
-            traces.push(trace.clone());
+            traces[running_idx] = trace.clone();
             state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
+            emit_live(&final_reasoning, "", &traces, true);
             messages.push(json!({
                 "role": "tool", "tool_call_id": tc.id,
                 "content": readx_ai::truncate_context_chars(&output, 6000),
             }));
         }
-        if stagnated {
+        if stagnated || cancel.load(Ordering::Relaxed) {
             break;
         }
     }
 
-    if final_content.is_empty() {
-        final_content = format!("{} 已完成 {} 次工具调用。", bot_name, traces.len());
+    // 工具循环结束或达到步数上限时若仍未生成正文，强制以无工具模式汇总一次，避免只返回“已完成 N 次工具调用”。
+    if !cancel.load(Ordering::Relaxed)
+        && !stagnated
+        && final_content.trim().is_empty()
+        && !traces.is_empty()
+    {
+        publish_work_activity("汇总最终答复中");
+        let mut synth_messages = messages.clone();
+        synth_messages.push(json!({
+            "role": "user",
+            "content": "以上工具已执行完毕。请不要再调用任何工具，直接根据上述工具返回结果，用清晰简洁的中文完整回答用户的原始问题；如未查到相关内容或有工具报错，请明确说明原因。",
+        }));
+        let mut synth_thinking = String::new();
+        let mut synth_content = String::new();
+        let mut last_sse_emit: Option<Instant> = None;
+        let mut last_db_emit: Option<Instant> = None;
+        if let Ok(synth_turn) = state
+            .ai_client
+            .chat_with_tools_stream(&cfg, &synth_messages, &[], |c_delta, r_delta| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !r_delta.is_empty() {
+                    synth_thinking.push_str(r_delta);
+                }
+                if !c_delta.is_empty() {
+                    synth_content.push_str(c_delta);
+                }
+                let now = Instant::now();
+                let should_sse = last_sse_emit
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(60))
+                    .unwrap_or(true);
+                if should_sse {
+                    let should_db = last_db_emit
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(800))
+                        .unwrap_or(false);
+                    let combined_thinking = if final_reasoning.is_empty() {
+                        synth_thinking.as_str().to_string()
+                    } else if synth_thinking.is_empty() {
+                        final_reasoning.clone()
+                    } else {
+                        format!("{final_reasoning}\n{synth_thinking}")
+                    };
+                    emit_live(&combined_thinking, &synth_content, &traces, should_db);
+                    last_sse_emit = Some(now);
+                    if should_db {
+                        last_db_emit = Some(now);
+                    }
+                }
+            })
+            .await
+        {
+            total_in += synth_turn.prompt_tokens;
+            total_out += synth_turn.completion_tokens;
+            if !synth_turn.reasoning.is_empty() {
+                if !final_reasoning.is_empty() {
+                    final_reasoning.push('\n');
+                }
+                final_reasoning.push_str(&synth_turn.reasoning);
+            }
+            if !synth_turn.content.trim().is_empty() {
+                final_content = synth_turn.content;
+            }
+            emit_live(&final_reasoning, &final_content, &traces, true);
+        }
+    }
+
+    if final_content.trim().is_empty() {
+        final_content = format!("{} 已完成 {} 次工具调用，但模型未返回总结文本。请展开上方工具调用记录查看结果。", bot_name, traces.len());
     }
 
     // 独立 FinishCheck 完成度核验（仅在执行了工具且非取消/停滞/安静/失败回合触发，最多自动续跑 1 次）
@@ -836,11 +1476,38 @@ pub async fn run_autonomous_bot_turn_with_work(
                     "role": "user",
                     "content": format!("[FinishCheck] 仍缺少：{missing}。请立即补齐并给出最终结论；若无法完成请说明原因。"),
                 }));
-                if let Ok(cont_turn) = state.ai_client.chat_with_tools(&cfg, &messages, &tools).await {
+                let mut cont_content = String::new();
+                let mut last_sse_emit: Option<Instant> = None;
+                let mut last_db_emit: Option<Instant> = None;
+                if let Ok(cont_turn) = state
+                    .ai_client
+                    .chat_with_tools_stream(&cfg, &messages, &tools, |c_delta, _| {
+                        if cancel.load(Ordering::Relaxed) || c_delta.is_empty() {
+                            return;
+                        }
+                        cont_content.push_str(c_delta);
+                        let now = Instant::now();
+                        let should_sse = last_sse_emit
+                            .map(|t| now.duration_since(t) >= Duration::from_millis(60))
+                            .unwrap_or(true);
+                        if should_sse {
+                            let should_db = last_db_emit
+                                .map(|t| now.duration_since(t) >= Duration::from_millis(800))
+                                .unwrap_or(false);
+                            emit_live(&final_reasoning, &cont_content, &traces, should_db);
+                            last_sse_emit = Some(now);
+                            if should_db {
+                                last_db_emit = Some(now);
+                            }
+                        }
+                    })
+                    .await
+                {
                     total_in += cont_turn.prompt_tokens;
                     total_out += cont_turn.completion_tokens;
                     if !cont_turn.content.trim().is_empty() {
                         final_content = cont_turn.content;
+                        emit_live(&final_reasoning, &final_content, &traces, true);
                     }
                 }
             }
@@ -856,13 +1523,7 @@ pub async fn run_autonomous_bot_turn_with_work(
             );
         }
     }
-    if let Ok(mut map) = state.bot_cancels.lock() {
-        map.remove(&bot_id);
-    }
-    state.publish_sse(
-        "activity",
-        json!({ "botId": bot_id, "chatKind": chat_kind, "chatId": chat_id, "partId": part_id, "sessionKey": session_key, "state": "idle" }),
-    );
+    clear_work_activity();
 
     // 触发后台预压缩（65% 水位 / 90% TTL 到期）与记忆复盘游标推进（每 20 轮自动复盘）
     crate::compaction::observe_after_turn(

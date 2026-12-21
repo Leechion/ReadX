@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.3"
+version = "2.5.1"
 edition = "2021"
 license = "MIT"
 
@@ -57,5 +57,5 @@ windows = { version = "0.60", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-wry = "0.50"
+wry = { version = "0.50", features = ["transparent"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

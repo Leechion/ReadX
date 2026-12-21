@@ -15,7 +15,9 @@ export type ScreenId =
   | 'presentation'
   | 'latex'
   | 'calendar'
-  | 'research';
+  | 'lab'
+  | 'research'
+  | 'mail';
 
 export const RAIL_ITEMS: ReadonlyArray<{
   id: ScreenId;
@@ -31,7 +33,9 @@ export const RAIL_ITEMS: ReadonlyArray<{
   { id: 'presentation', label: '演示稿', icon: 'slides', shortcut: 'Ctrl+6' },
   { id: 'latex', label: 'LaTeX Studio', icon: 'code', shortcut: 'Ctrl+7' },
   { id: 'calendar', label: '阅读日历', icon: 'cal', shortcut: 'Ctrl+8' },
-  { id: 'research', label: '研究工作台', icon: 'desk', shortcut: 'Ctrl+9' },
+  { id: 'lab', label: 'ReadX Lab', icon: 'bot', shortcut: 'Ctrl+9' },
+  { id: 'research', label: '研究工作台', icon: 'desk', shortcut: 'Ctrl+0' },
+  { id: 'mail', label: '邮箱', icon: 'mail', shortcut: 'Ctrl+E' },
 ];
 
 const THEME_LABELS: Record<ThemeChoice, string> = {

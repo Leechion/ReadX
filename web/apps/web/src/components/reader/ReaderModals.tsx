@@ -13,6 +13,7 @@ import { FlashcardsDialog } from '../FlashcardsDialog';
 import { GlossaryDialog } from '../GlossaryDialog';
 import { ListeningDialog } from '../ListeningDialog';
 import { ParagraphActions, type SelectedParagraph } from '../ParagraphActions';
+import { Icon } from '../ui/Icon';
 import type { PendingSelection } from '../PDFView';
 import { Button, IconButton } from '../ui/Primitives';
 
@@ -321,10 +322,14 @@ export const ReaderModals = memo(function ReaderModals({
               </button>
             ))}
             {pending.marginAllowed && pending.annotation.page && pending.annotation.locator?.kind === 'pdf' && pending.annotation.locator.rects?.length ? (
-              <button type="button" disabled={saving} onClick={onOpenMarginFromPending}>✎ 写笔记</button>
+              <button type="button" disabled={saving} onClick={onOpenMarginFromPending} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Icon name="pen" size={12} />
+                <span>写笔记</span>
+              </button>
             ) : null}
-            <button type="button" disabled={saving || !documentKey} onClick={onOpenIdeaFromPending}>
-              💡 存为想法
+            <button type="button" disabled={saving || !documentKey} onClick={onOpenIdeaFromPending} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Icon name="lightbulb" size={12} />
+              <span>存为想法</span>
             </button>
             <button onClick={onAskAIFromPending}>问 AI</button>
           </div>

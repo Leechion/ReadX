@@ -209,6 +209,9 @@ export const SWEEP = {
  */
 export const SWEEP_CSS = `
 html[data-sweep] { view-transition-name: root !important; }
+html[data-sweep] *,
+html[data-sweep] *::before,
+html[data-sweep] *::after { transition: none !important; }
 html[data-sweep] [data-sweep-unnamed] { view-transition-name: none !important; }
 html[data-sweep] [data-glass-gather] { view-transition-name: sweep-lean !important; }
 html[data-sweep] [data-sweep-band] { view-transition-name: sweep-band !important; }
@@ -900,7 +903,8 @@ function turnBehindWave({ point, keep, under, span, above, work, change, S, from
     let { gather, haze } = now
     if (phase === 'waiting' || phase === 'snap') {
       // (Over the beat as well: the page must not stand still while the blow waits.)
-      const pull = clamp((time - began) / (S.gather + S.beat))
+      const waitMs = S.gather + S.beat
+      const pull = waitMs > 0 ? clamp((time - began) / waitMs) : 1
       // The page goes on leaning in after the slide has ended, from where the slide left it on
       // to `hold`, faster as it goes; a slide that took it further keeps it there.
       gather = leanFrom + Math.max(0, S.hold - leanFrom) * ease(pull) * pull
@@ -1106,6 +1110,12 @@ export type SweepOptions = {
    * a palette of its own) without touching `SWEEP`. `from` and `colors` above win over it.
    */
   tune?: Partial<typeof SWEEP>
+  /** Whether to run the WebGL2 page-lean distortion snapshot around `at`. Default: `true`. */
+  lean?: boolean
+  /** Whether to walk the DOM to suppress existing `view-transition-name` values. Default: `true`. */
+  unname?: boolean
+  /** Pixel ratio cap for the band canvas (smooth gradient crests look identical at 1). Default: `Math.min(2, devicePixelRatio || 1)`. */
+  dpr?: number
   /**
    * What the page waits on. It leans in for as long as this takes (`SWEEP.gather` ms at the
    * least, so that the lean is seen however soon the work is done), and the band leaves when it settles.
@@ -1145,11 +1155,13 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
   const root = document.documentElement
   const W = innerWidth
   const H = innerHeight
-  const dpr = Math.min(2, devicePixelRatio || 1)
+  const dpr = own.dpr ? clamp(own.dpr, 0.5, 2) : Math.min(2, devicePixelRatio || 1)
+  const useLean = own.lean !== false
+  const useUnname = own.unname !== false
 
   // (A lean that a scroll ended on the way has left the page: the sweep starts one of its own, flat.)
   const held = taken?.lean.canvas.isConnected ? taken : null
-  let lean: PageLean | null = held ? held.lean : leanAround(point, span, keep, above)
+  let lean: PageLean | null = held ? held.lean : useLean ? leanAround(point, span, keep, above) : null
   const leanFrom = held?.gather ?? 0
   const hazeFrom = held?.haze ?? 0
   const sunk = sinking(keep, point, S.sink, leanFrom)
@@ -1340,7 +1352,7 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
     phase = 'turn'
     // The page under the lean is about to be another page: its picture stays as it is.
     lean?.still()
-    unname(unnamed)
+    if (useUnname) unname(unnamed)
     root.setAttribute('data-sweep', '')
     // What a ring comes out from under is a layer of its own, over the band.
     if (over) keep?.setAttribute('data-sweep-kept', '')
@@ -1349,7 +1361,7 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
     const vt = document.startViewTransition(async () => {
       changed = Promise.resolve().then(change)
       late = !(await Promise.race([changed.then(() => true, () => true), wait(FREEZE).then(() => false)]))
-      if (!late) unname(unnamed)
+      if (!late && useUnname) unname(unnamed)
     })
     transition = vt
     vt.finished.catch(() => {}).then(settle)
@@ -1452,7 +1464,8 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
     let crest = { along: 0, ring: 0 }
     if (phase === 'waiting' || phase === 'snap') {
       // (Over the beat as well: the page must not stand still while the blow waits.)
-      const pull = clamp((time - began) / (S.gather + S.beat))
+      const waitMs = S.gather + S.beat
+      const pull = waitMs > 0 ? clamp((time - began) / waitMs) : 1
       // The page goes on leaning in after the slide has ended, from where the slide left it on
       // to `hold`, faster as it goes; a slide that took it further keeps it there.
       gather = leanFrom + Math.max(0, S.hold - leanFrom) * ease(pull) * pull

@@ -45,7 +45,7 @@ pub struct RealtimeLatexSession {
     pub edit_tx: mpsc::Sender<Value>,
 }
 
-pub const APP_VERSION: &str = "2.1.3-rust";
+pub const APP_VERSION: &str = "2.5.1-rust";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -95,6 +95,7 @@ pub struct AppState {
     pub active_bot_activities: Mutex<HashMap<String, Value>>,
     pub job_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub bot_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub group_epochs: Mutex<HashMap<String, u64>>,
     pub lan_share: Mutex<Option<LanShareRuntime>>,
     pub book_downloads: Mutex<HashMap<String, BookDownloadRecord>>,
     pub realtime_sessions: Mutex<HashMap<String, RealtimeLatexSession>>,
@@ -116,6 +117,7 @@ impl AppState {
              PRAGMA foreign_keys = ON;",
         )?;
         ensure_schema_if_fresh(&conn)?;
+        ensure_mail_schema(&conn)?;
 
         let (sse_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
@@ -129,6 +131,7 @@ impl AppState {
             active_bot_activities: Mutex::new(HashMap::new()),
             job_cancels: Mutex::new(HashMap::new()),
             bot_cancels: Mutex::new(HashMap::new()),
+            group_epochs: Mutex::new(HashMap::new()),
             lan_share: Mutex::new(None),
             book_downloads: Mutex::new(HashMap::new()),
             realtime_sessions: Mutex::new(HashMap::new()),
@@ -143,6 +146,89 @@ impl AppState {
             payload,
             boot_id: self.boot_id.clone(),
         });
+    }
+
+    pub fn bump_group_epoch(&self, group_id: &str) -> u64 {
+        let mut map = self.group_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        let next = map.get(group_id).copied().unwrap_or(0).saturating_add(1);
+        map.insert(group_id.to_string(), next);
+        next
+    }
+
+    pub fn current_group_epoch(&self, group_id: &str) -> u64 {
+        self.group_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(group_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 立即中断指定课题群内所有正在执行的智能体回合与接力链，返回取消数量。
+    pub fn cancel_group_runs(&self, group_id: &str, members: &[String]) -> usize {
+        self.bump_group_epoch(group_id);
+        let mut stopped = 0usize;
+        let scoped_prefix = format!("{group_id}::");
+        let mut target_bots: Vec<String> = members.to_vec();
+
+        if let Ok(mut acts) = self.active_bot_activities.lock() {
+            let mut to_remove = Vec::new();
+            for (k, v) in acts.iter() {
+                let in_grp = v["roomId"].as_str() == Some(group_id)
+                    || (v["chatKind"].as_str() == Some("group") && v["chatId"].as_str() == Some(group_id))
+                    || v["chatId"].as_str().is_some_and(|cid| cid.starts_with(&scoped_prefix))
+                    || k.starts_with(&scoped_prefix);
+                if in_grp {
+                    if let Some(bid) = v["botId"].as_str() {
+                        if !target_bots.iter().any(|m| m == bid) {
+                            target_bots.push(bid.to_string());
+                        }
+                    }
+                    to_remove.push((k.clone(), v.clone()));
+                }
+            }
+            for (k, v) in to_remove {
+                acts.remove(&k);
+                self.publish_sse(
+                    "activity",
+                    json!({
+                        "botId": v["botId"].as_str().unwrap_or(""),
+                        "chatKind": v["chatKind"].as_str().unwrap_or("group"),
+                        "chatId": v["chatId"].as_str().unwrap_or(group_id),
+                        "partId": v["partId"].as_str().unwrap_or("part_1"),
+                        "sessionKey": v["sessionKey"].as_str().unwrap_or(""),
+                        "roomId": group_id,
+                        "state": "idle",
+                    }),
+                );
+            }
+        }
+
+        if let Ok(map) = self.bot_cancels.lock() {
+            for (k, flag) in map.iter() {
+                if k.starts_with(&scoped_prefix) || target_bots.iter().any(|m| m == k) {
+                    flag.store(true, Ordering::Relaxed);
+                    stopped += 1;
+                }
+            }
+        }
+
+        if let Ok(conn) = self.db_lock() {
+            let now = now_iso();
+            let _ = conn.execute(
+                "UPDATE researchbot_works SET status='stopped', error_message='已被用户新指令或中断操作停止', updated_at=?1, finished_at=?1 WHERE room_id=?2 AND status IN ('working','queued')",
+                params![now, group_id],
+            );
+            let _ = conn.execute(
+                "UPDATE researchbot_waits SET status='resolved', resolved_at=?1 WHERE room_id=?2 AND status='open'",
+                params![now, group_id],
+            );
+            let _ = conn.execute(
+                "UPDATE researchbot_messages SET status='done', content=CASE WHEN content='' THEN '（已中断）' ELSE content END WHERE chat_kind='group' AND chat_id=?1 AND status='streaming'",
+                params![group_id],
+            );
+        }
+        stopped
     }
 
     pub fn db_lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -361,7 +447,14 @@ pub fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
             }
         }
     }
-    // 5. 最后兜底：用户本地数据目录
+    // 5. 最后兜底：macOS 优先复用 ~/Library/Application Support/ReadX（如已存在），否则使用用户本地数据目录
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let app_support = PathBuf::from(home).join("Library").join("Application Support").join("ReadX");
+        if looks_like_data_root(&app_support) {
+            return app_support;
+        }
+    }
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
@@ -395,6 +488,7 @@ pub fn resolve_static_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("web-dist"));
             if let Some(p1) = dir.parent() {
+                candidates.push(p1.join("Resources").join("web-dist"));
                 candidates.push(p1.join("web-dist"));
                 if let Some(p2) = p1.parent() {
                     candidates.push(p2.join("web-dist"));
@@ -402,10 +496,19 @@ pub fn resolve_static_dir(explicit: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    // 4. 当前工作目录（仓库根 web-dist/ 或前端构建产物）
+    // 4. 当前工作目录（优先使用最新构建产物 web/apps/web/dist，否则使用 web-dist/）
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("web-dist"));
-        candidates.push(cwd.join("web").join("apps").join("web").join("dist"));
+        let wd = cwd.join("web-dist");
+        let dist = cwd.join("web").join("apps").join("web").join("dist");
+        let wd_mtime = std::fs::metadata(wd.join("index.html")).and_then(|m| m.modified()).ok();
+        let dist_mtime = std::fs::metadata(dist.join("index.html")).and_then(|m| m.modified()).ok();
+        if dist_mtime.is_some() && (wd_mtime.is_none() || dist_mtime > wd_mtime) {
+            candidates.insert(0, dist);
+            candidates.push(wd);
+        } else {
+            candidates.push(wd);
+            candidates.push(dist);
+        }
     }
     candidates.into_iter().find(|p| p.join("index.html").is_file())
 }
@@ -630,3 +733,90 @@ CREATE TRIGGER IF NOT EXISTS document_pages_au AFTER UPDATE ON document_pages BE
     INSERT INTO document_pages_fts(rowid, document_id, page, text) VALUES (new.rowid, new.document_id, new.page, new.text);
 END;
 "#;
+
+/// 幂等创建邮箱账号与本地缓存邮件表（兼容既有 reader.db 与全新空库，不修改已有任何表）。
+fn ensure_mail_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS mail_accounts (
+            id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL DEFAULT 'custom',
+            display_name TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL,
+            username TEXT NOT NULL DEFAULT '',
+            auth_mode TEXT NOT NULL DEFAULT 'password',
+            secret_enc TEXT NOT NULL DEFAULT '',
+            imap_host TEXT NOT NULL,
+            imap_port INTEGER NOT NULL DEFAULT 993,
+            imap_security TEXT NOT NULL DEFAULT 'tls',
+            smtp_host TEXT NOT NULL,
+            smtp_port INTEGER NOT NULL DEFAULT 465,
+            smtp_security TEXT NOT NULL DEFAULT 'tls',
+            signature TEXT NOT NULL DEFAULT '',
+            color TEXT NOT NULL DEFAULT '#2563eb',
+            folders_json TEXT NOT NULL DEFAULT '[]',
+            last_synced_at TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS mail_messages (
+            id TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+            folder TEXT NOT NULL DEFAULT 'INBOX',
+            folder_role TEXT NOT NULL DEFAULT 'inbox',
+            uid INTEGER NOT NULL DEFAULT 0,
+            message_id TEXT NOT NULL DEFAULT '',
+            subject TEXT NOT NULL DEFAULT '',
+            sender_name TEXT NOT NULL DEFAULT '',
+            sender_email TEXT NOT NULL DEFAULT '',
+            to_addrs TEXT NOT NULL DEFAULT '',
+            cc_addrs TEXT NOT NULL DEFAULT '',
+            date_header TEXT NOT NULL DEFAULT '',
+            sent_at TEXT NOT NULL DEFAULT '',
+            snippet TEXT NOT NULL DEFAULT '',
+            body_text TEXT NOT NULL DEFAULT '',
+            body_html TEXT NOT NULL DEFAULT '',
+            is_read INTEGER NOT NULL DEFAULT 0,
+            is_starred INTEGER NOT NULL DEFAULT 0,
+            has_attachments INTEGER NOT NULL DEFAULT 0,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_mail_messages_uid
+            ON mail_messages(account_id, folder, uid) WHERE uid > 0;
+        CREATE INDEX IF NOT EXISTS idx_mail_messages_account_folder
+            ON mail_messages(account_id, folder_role, sent_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_mail_messages_sent_at
+            ON mail_messages(sent_at DESC);
+        "#,
+    )?;
+    let has_oauth_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('mail_accounts') WHERE name = 'oauth_json'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_oauth_col {
+        let _ = conn.execute(
+            "ALTER TABLE mail_accounts ADD COLUMN oauth_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+    }
+    let has_triage_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('mail_messages') WHERE name = 'triage_state_json'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_triage_col {
+        let _ = conn.execute(
+            "ALTER TABLE mail_messages ADD COLUMN triage_state_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+    }
+    Ok(())
+}

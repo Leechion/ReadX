@@ -1,7 +1,9 @@
 html.readx-island-window,
-.readx-island-window body,
-.readx-island-window #root {
+html.readx-island-window body,
+html.readx-island-window #root {
   background: transparent !important;
+  background-color: transparent !important;
+  color-scheme: dark !important;
   overflow: hidden !important;
   margin: 0;
   padding: 0;
@@ -67,19 +69,133 @@ html.readx-island-window,
   box-sizing: border-box;
 }
 
+.rx-os-island-wrap.is-notch {
+  padding: 0;
+}
+
+.rx-os-island.is-notch {
+  max-width: none;
+  width: 100%;
+  background: #000000;
+  border-radius: 0 0 14px 14px;
+  box-shadow: none;
+}
+
+.rx-os-island.is-notch.is-done {
+  max-width: none;
+}
+
+.rx-os-island.is-notch .rx-os-island-pill {
+  height: var(--notch-h, 32px);
+  padding: 0 11px;
+  gap: 0;
+}
+
+.rx-os-island-notch-gap {
+  flex: 1 0 var(--notch-w, 179px);
+  width: var(--notch-w, 179px);
+  height: 100%;
+  pointer-events: none;
+}
+
+/* LED Dot-Matrix Ticker Marquee underneath the physical MacBook notch */
+.rx-os-led-ticker {
+  position: relative;
+  height: 24px;
+  padding: 0 10px 3px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  cursor: pointer;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+}
+
+.rx-os-led-track {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  will-change: transform;
+  animation: rx-os-led-scroll var(--ticker-dur, 12s) linear infinite;
+}
+
+.rx-os-led-ticker:hover .rx-os-led-track {
+  animation-play-state: paused;
+}
+
+.rx-os-led-text {
+  font-family: "SF Mono", "JetBrains Mono", "PingFang SC", ui-monospace, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #5eead4;
+  text-shadow: 0 0 6px rgba(94, 234, 212, 0.55);
+}
+
+.rx-os-led-ticker.is-alert .rx-os-led-text {
+  color: #86efac;
+  text-shadow: 0 0 6px rgba(134, 239, 172, 0.6);
+}
+
+.rx-os-led-ticker.is-done .rx-os-led-text {
+  color: #e4e4e7;
+  text-shadow: 0 0 5px rgba(255, 255, 255, 0.4);
+}
+
+.rx-os-led-sep {
+  display: inline-block;
+  margin: 0 18px;
+  font-size: 8px;
+  color: rgba(94, 234, 212, 0.45);
+}
+
+@keyframes rx-os-led-scroll {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+.rx-os-island.is-notch.is-expanded {
+  width: 100%;
+  max-width: none;
+  padding-top: var(--notch-h, 32px);
+  border-radius: 0 0 22px 22px;
+  box-shadow:
+    0 14px 34px rgba(0, 0, 0, 0.45),
+    0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+.rx-os-island.is-notch.is-expanded .rx-os-island-pill {
+  height: 38px;
+  padding: 0 14px;
+  gap: 10px;
+}
+
 .rx-os-island-avatar {
   flex: none;
   width: 22px;
   height: 22px;
-  border-radius: 6px;
-  background: #27272a;
+  border-radius: 7px;
+  background: transparent;
   color: #fafafa;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 11px;
   font-weight: 700;
-  overflow: hidden;
+  overflow: visible;
+  transform-origin: 50% 75%;
+}
+
+.rx-os-island-avatar.is-working {
+  animation: rx-os-avatar-bob 1.5s ease-in-out infinite;
+  filter: drop-shadow(0 0 6px rgba(94, 234, 212, 0.45));
+}
+
+@keyframes rx-os-avatar-bob {
+  0%, 100% { transform: translateY(0) rotate(-3deg) scale(1); }
+  35% { transform: translateY(-2.2px) rotate(4deg) scale(1.06); }
+  65% { transform: translateY(0.6px) rotate(-2deg) scale(0.98); }
 }
 
 .rx-os-island-label {

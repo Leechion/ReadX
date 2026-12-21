@@ -507,52 +507,62 @@ pub fn is_config_ready(cfg: &AiProviderConfig) -> bool {
     }
 }
 
-/// 解析 OpenAI 兼容 SSE 流（支持正文增量、reasoning_content、增量 tool_calls 与 usage）。
-pub fn parse_openai_sse_turn(raw: &str) -> Result<(String, String, Vec<ToolCallRequest>, i64, i64)> {
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut tc_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut prompt_tokens = 0i64;
-    let mut completion_tokens = 0i64;
+#[derive(Default)]
+struct OpenAiSseAccumulator {
+    content: String,
+    reasoning: String,
+    tc_map: BTreeMap<usize, (String, String, String)>,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
 
-    for line in raw.lines() {
+impl OpenAiSseAccumulator {
+    fn consume_line(&mut self, line: &str) -> Result<Option<(String, String)>> {
         let trimmed = line.trim();
         let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
+            return Ok(None);
         };
         let payload = data.trim();
         if payload.is_empty() || payload == "[DONE]" {
-            continue;
+            return Ok(None);
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
-            continue;
+            return Ok(None);
         };
         if let Some(err_msg) = v.pointer("/error/message").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
             return Err(anyhow!("接口返回错误：{err_msg}"));
         }
         if let Some(u) = v.get("usage") {
             if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_i64()) {
-                prompt_tokens = p;
+                self.prompt_tokens = p;
             }
             if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_i64()) {
-                completion_tokens = c;
+                self.completion_tokens = c;
             }
         }
         let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
-            continue;
+            return Ok(None);
         };
+        let mut c_delta = String::new();
+        let mut r_delta = String::new();
         let delta = choice.get("delta").or_else(|| choice.get("message"));
         if let Some(d) = delta {
             if let Some(c) = d.get("content").and_then(|x| x.as_str()) {
-                content.push_str(c);
+                if !c.is_empty() {
+                    self.content.push_str(c);
+                    c_delta.push_str(c);
+                }
             }
             if let Some(r) = d.get("reasoning_content").and_then(|x| x.as_str()) {
-                reasoning.push_str(r);
+                if !r.is_empty() {
+                    self.reasoning.push_str(r);
+                    r_delta.push_str(r);
+                }
             }
             if let Some(tcs) = d.get("tool_calls").and_then(|x| x.as_array()) {
                 for (fallback_idx, tc) in tcs.iter().enumerate() {
                     let idx = tc.get("index").and_then(|x| x.as_u64()).map(|n| n as usize).unwrap_or(fallback_idx);
-                    let entry = tc_map.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                    let entry = self.tc_map.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
                     if let Some(id) = tc.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                         entry.0 = id.to_string();
                     }
@@ -565,26 +575,172 @@ pub fn parse_openai_sse_turn(raw: &str) -> Result<(String, String, Vec<ToolCallR
                 }
             }
         }
+        if !c_delta.is_empty() || !r_delta.is_empty() {
+            Ok(Some((c_delta, r_delta)))
+        } else {
+            Ok(None)
+        }
     }
 
-    let tool_calls: Vec<ToolCallRequest> = tc_map
-        .into_values()
-        .filter(|(_, name, _)| !name.is_empty())
-        .enumerate()
-        .map(|(i, (id, name, args))| ToolCallRequest {
-            id: if id.is_empty() { format!("call_{i}") } else { id },
-            name,
-            arguments: if args.trim().is_empty() { "{}".into() } else { args },
-        })
-        .collect();
+    fn finish(self) -> (String, String, Vec<ToolCallRequest>, i64, i64) {
+        let tool_calls: Vec<ToolCallRequest> = self
+            .tc_map
+            .into_values()
+            .filter(|(_, name, _)| !name.is_empty())
+            .enumerate()
+            .map(|(i, (id, name, args))| ToolCallRequest {
+                id: if id.is_empty() { format!("call_{i}") } else { id },
+                name,
+                arguments: if args.trim().is_empty() { "{}".into() } else { args },
+            })
+            .collect();
+        (
+            self.content.trim().to_string(),
+            self.reasoning.trim().to_string(),
+            tool_calls,
+            self.prompt_tokens,
+            self.completion_tokens,
+        )
+    }
+}
 
-    Ok((content.trim().to_string(), reasoning.trim().to_string(), tool_calls, prompt_tokens, completion_tokens))
+/// 解析 OpenAI 兼容 SSE 流（支持正文增量、reasoning_content、增量 tool_calls 与 usage）。
+pub fn parse_openai_sse_turn(raw: &str) -> Result<(String, String, Vec<ToolCallRequest>, i64, i64)> {
+    let mut acc = OpenAiSseAccumulator::default();
+    for line in raw.lines() {
+        let _ = acc.consume_line(line)?;
+    }
+    Ok(acc.finish())
+}
+
+fn parse_openai_json_turn(text: &str) -> Result<(String, String, Vec<ToolCallRequest>, i64, i64)> {
+    let v: serde_json::Value = serde_json::from_str(text).context("解析 Agent 返回 JSON 失败")?;
+    let msg = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let content = msg.get("content").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let reasoning_txt = msg
+        .get("reasoning_content")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut calls = Vec::new();
+    if let Some(arr) = msg.get("tool_calls").and_then(|x| x.as_array()) {
+        for tc in arr {
+            let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let name = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arguments = tc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            if !name.is_empty() {
+                calls.push(ToolCallRequest { id, name, arguments });
+            }
+        }
+    }
+    let usage = v.get("usage");
+    let prompt_tokens = usage.and_then(|u| u.get("prompt_tokens")).and_then(|x| x.as_i64()).unwrap_or(0);
+    let completion_tokens = usage.and_then(|u| u.get("completion_tokens")).and_then(|x| x.as_i64()).unwrap_or(0);
+    Ok((content, reasoning_txt, calls, prompt_tokens, completion_tokens))
+}
+
+async fn read_openai_auto_stream<F>(
+    mut resp: reqwest::Response,
+    ct: &str,
+    mut on_delta: F,
+) -> Result<(String, String, Vec<ToolCallRequest>, i64, i64)>
+where
+    F: FnMut(&str, &str) + Send,
+{
+    let mut is_sse = ct.contains("text/event-stream");
+    let mut is_json = ct.contains("application/json");
+    let mut buf: Vec<u8> = Vec::new();
+    let mut acc = OpenAiSseAccumulator::default();
+    let mut decided = is_sse || is_json;
+
+    if is_json {
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim_start().starts_with("data:") {
+            let parsed = parse_openai_sse_turn(&text)?;
+            if !parsed.0.is_empty() || !parsed.1.is_empty() {
+                on_delta(&parsed.0, &parsed.1);
+            }
+            return Ok(parsed);
+        }
+        let parsed = parse_openai_json_turn(&text)?;
+        if !parsed.0.is_empty() || !parsed.1.is_empty() {
+            on_delta(&parsed.0, &parsed.1);
+        }
+        return Ok(parsed);
+    }
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| anyhow!("读取 AI 流式响应失败：{e}"))? {
+        if chunk.is_empty() {
+            continue;
+        }
+        buf.extend_from_slice(&chunk);
+        if !decided {
+            if let Some(&first_non_ws) = buf.iter().find(|b| !b.is_ascii_whitespace()) {
+                decided = true;
+                if first_non_ws == b'{' || first_non_ws == b'[' {
+                    is_json = true;
+                } else {
+                    is_sse = true;
+                }
+            }
+        }
+        if is_json {
+            continue;
+        }
+        while let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=nl_pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some((c_delta, r_delta)) = acc.consume_line(&line)? {
+                on_delta(&c_delta, &r_delta);
+            }
+        }
+    }
+
+    if is_json || (!is_sse && !buf.is_empty() && buf.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|&b| b == b'{' || b == b'[')) {
+        let text = String::from_utf8_lossy(&buf);
+        let parsed = parse_openai_json_turn(&text)?;
+        if !parsed.0.is_empty() || !parsed.1.is_empty() {
+            on_delta(&parsed.0, &parsed.1);
+        }
+        return Ok(parsed);
+    }
+
+    if !buf.is_empty() {
+        let tail = String::from_utf8_lossy(&buf);
+        if let Some((c_delta, r_delta)) = acc.consume_line(&tail)? {
+            on_delta(&c_delta, &r_delta);
+        }
+    }
+    Ok(acc.finish())
 }
 
 fn looks_like_stream_required_error(msg: &str) -> bool {
     let m = msg.to_lowercase();
     (m.contains("non-stream") && (m.contains("not supported") || m.contains("unsupported") || m.contains("disabled")))
-        || (m.contains("stream") && (m.contains("only") || m.contains("required") || m.contains("must be true") || m.contains("not supported")))
+        || (m.contains("stream") && (m.contains("only") || m.contains("required") || m.contains("must be true")))
+}
+
+fn looks_like_stream_unsupported_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    !m.contains("non-stream")
+        && m.contains("stream")
+        && (m.contains("not support") || m.contains("unsupported") || m.contains("disabled") || m.contains("must be false"))
 }
 
 fn looks_like_tools_unsupported_error(msg: &str) -> bool {
@@ -906,6 +1062,112 @@ impl AiClient {
         messages: &[ChatMessage],
     ) -> Result<AiReply> {
         self.chat_with_options(cfg, messages, None, None).await
+    }
+
+    pub async fn chat_stream<F>(
+        &self,
+        cfg: &AiProviderConfig,
+        messages: &[ChatMessage],
+        mut on_delta: F,
+    ) -> Result<AiReply>
+    where
+        F: FnMut(&str, &str) + Send,
+    {
+        if cfg.model.trim().is_empty() {
+            return Err(anyhow!("未配置模型名称，请先在 AI 设置中选择模型。"));
+        }
+        if Self::is_anthropic(cfg) {
+            let reply = self.chat_anthropic(cfg, messages).await?;
+            if !reply.content.is_empty() || !reply.reasoning.is_empty() {
+                on_delta(&reply.content, &reply.reasoning);
+            }
+            return Ok(reply);
+        }
+        let endpoint = Self::openai_endpoint(cfg)?;
+        let reasoning = is_reasoning_model(&cfg.model);
+        let is_wb = Self::is_workbuddy(cfg);
+        let mut use_stream = true;
+        let mut use_effort = !cfg.reasoning_effort.trim().is_empty() && (reasoning || is_wb);
+        let started = Instant::now();
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let effort = if use_effort {
+                Some(cfg.reasoning_effort.trim())
+            } else {
+                None
+            };
+            let req_body = OpenAiChatRequest {
+                model: cfg.model.trim(),
+                messages,
+                temperature: if reasoning { None } else { Some(cfg.temperature) },
+                reasoning_effort: effort,
+                response_format: None,
+                stream: use_stream,
+            };
+            let base_req = self.http.post(&endpoint).json(&req_body);
+            let (req, secret_to_redact) = self.apply_auth_headers(cfg, base_req, use_stream).await?;
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if !status.is_success() {
+                        let text = resp.text().await.unwrap_or_default();
+                        let safe = redact_secret(&text, &secret_to_redact);
+                        let clipped: String = safe.chars().take(360).collect();
+                        if use_stream && looks_like_stream_unsupported_error(&clipped) {
+                            use_stream = false;
+                            continue;
+                        }
+                        if !use_stream && looks_like_stream_required_error(&clipped) {
+                            use_stream = true;
+                            continue;
+                        }
+                        if use_effort && looks_like_reasoning_effort_error(&clipped) {
+                            use_effort = false;
+                            continue;
+                        }
+                        let err = anyhow!("上游返回 HTTP {}：{}", status.as_u16(), clipped);
+                        if attempt < 2 && Self::should_retry(status.as_u16()) {
+                            last_err = Some(err);
+                            tokio::time::sleep(Duration::from_millis(450 * (attempt as u64 + 1))).await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    let (mut content, reasoning_txt, _, _, _) =
+                        read_openai_auto_stream(resp, &ct, &mut on_delta).await?;
+                    if content.is_empty() && !reasoning_txt.is_empty() {
+                        content = reasoning_txt.clone();
+                    }
+                    if content.is_empty() {
+                        return Err(anyhow!("AI 返回结果为空（请检查模型名称是否正确）"));
+                    }
+                    return Ok(AiReply {
+                        content,
+                        reasoning: reasoning_txt,
+                        elapsed_ms: started.elapsed().as_millis(),
+                    });
+                }
+                Err(e) => {
+                    let err = anyhow!(
+                        "请求 AI 模型接口失败：{}",
+                        redact_secret(&e.to_string(), &secret_to_redact)
+                    );
+                    if attempt < 2 {
+                        last_err = Some(err);
+                        tokio::time::sleep(Duration::from_millis(450 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("AI 流式请求失败")))
     }
 
     pub async fn chat_with_options(
@@ -1306,6 +1568,20 @@ impl AiClient {
         messages: &[serde_json::Value],
         tools: &[serde_json::Value],
     ) -> Result<ToolChatTurn> {
+        self.chat_with_tools_stream(cfg, messages, tools, |_, _| {}).await
+    }
+
+    /// 流式版 OpenAI Tools/Function Calling 单轮对话：边接收 SSE 增量边通过 `on_delta(content_delta, reasoning_delta)` 回调。
+    pub async fn chat_with_tools_stream<F>(
+        &self,
+        cfg: &AiProviderConfig,
+        messages: &[serde_json::Value],
+        tools: &[serde_json::Value],
+        mut on_delta: F,
+    ) -> Result<ToolChatTurn>
+    where
+        F: FnMut(&str, &str) + Send,
+    {
         if cfg.model.trim().is_empty() {
             return Err(anyhow!("未配置模型名称"));
         }
@@ -1327,6 +1603,9 @@ impl AiClient {
                 })
                 .collect();
             let reply = self.chat_anthropic(cfg, &simple).await?;
+            if !reply.content.is_empty() || !reply.reasoning.is_empty() {
+                on_delta(&reply.content, &reply.reasoning);
+            }
             return Ok(ToolChatTurn {
                 content: reply.content,
                 reasoning: reply.reasoning,
@@ -1339,7 +1618,7 @@ impl AiClient {
 
         let endpoint = Self::openai_endpoint(cfg)?;
         let reasoning = is_reasoning_model(&cfg.model);
-        let mut use_stream = Self::is_workbuddy(cfg);
+        let mut use_stream = true;
         let mut include_tools = !tools.is_empty();
 
         for attempt in 0..3 {
@@ -1368,9 +1647,13 @@ impl AiClient {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_lowercase();
-            let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
                 let clipped: String = redact_secret(&text, &secret_to_redact).chars().take(360).collect();
+                if attempt < 2 && use_stream && looks_like_stream_unsupported_error(&clipped) {
+                    use_stream = false;
+                    continue;
+                }
                 if attempt < 2 && !use_stream && looks_like_stream_required_error(&clipped) {
                     use_stream = true;
                     continue;
@@ -1381,57 +1664,8 @@ impl AiClient {
                 }
                 return Err(anyhow!("Agent 模型返回 HTTP {}: {clipped}", status.as_u16()));
             }
-            if use_stream || ct.contains("text/event-stream") || text.trim_start().starts_with("data:") {
-                let (content, reasoning_txt, calls, prompt_tokens, completion_tokens) =
-                    parse_openai_sse_turn(&text)?;
-                return Ok(ToolChatTurn {
-                    content,
-                    reasoning: reasoning_txt,
-                    tool_calls: calls,
-                    elapsed_ms: started.elapsed().as_millis(),
-                    prompt_tokens,
-                    completion_tokens,
-                });
-            }
-            let v: serde_json::Value = serde_json::from_str(&text).context("解析 Agent 返回 JSON 失败")?;
-            let msg = v
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("message"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let content = msg.get("content").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            let reasoning_txt = msg
-                .get("reasoning_content")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let mut calls = Vec::new();
-            if let Some(arr) = msg.get("tool_calls").and_then(|x| x.as_array()) {
-                for tc in arr {
-                    let id = tc.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let name = tc
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let arguments = tc
-                        .get("function")
-                        .and_then(|f| f.get("arguments"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("{}")
-                        .to_string();
-                    if !name.is_empty() {
-                        calls.push(ToolCallRequest { id, name, arguments });
-                    }
-                }
-            }
-            let usage = v.get("usage");
-            let prompt_tokens = usage.and_then(|u| u.get("prompt_tokens")).and_then(|x| x.as_i64()).unwrap_or(0);
-            let completion_tokens = usage.and_then(|u| u.get("completion_tokens")).and_then(|x| x.as_i64()).unwrap_or(0);
-
+            let (content, reasoning_txt, calls, prompt_tokens, completion_tokens) =
+                read_openai_auto_stream(resp, &ct, &mut on_delta).await?;
             return Ok(ToolChatTurn {
                 content,
                 reasoning: reasoning_txt,
@@ -1526,5 +1760,32 @@ mod tests {
         assert_eq!(reasoning, "think");
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0].name, "read_file");
+    }
+
+    #[test]
+    fn sse_accumulator_emits_incremental_utf8_deltas() {
+        let mut acc = OpenAiSseAccumulator::default();
+        let d1 = acc
+            .consume_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先\"}}]}")
+            .unwrap();
+        assert_eq!(d1, Some(("".into(), "先".into())));
+        let d2 = acc
+            .consume_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考\"}}]}")
+            .unwrap();
+        assert_eq!(d2, Some(("".into(), "思考".into())));
+        let d3 = acc
+            .consume_line("data: {\"choices\":[{\"delta\":{\"content\":\"你好，\"}}]}")
+            .unwrap();
+        assert_eq!(d3, Some(("你好，".into(), "".into())));
+        let d4 = acc
+            .consume_line("data: {\"choices\":[{\"delta\":{\"content\":\"世界！\"}}]}")
+            .unwrap();
+        assert_eq!(d4, Some(("世界！".into(), "".into())));
+        let (content, reasoning, _, _, _) = acc.finish();
+        assert_eq!(content, "你好，世界！");
+        assert_eq!(reasoning, "先思考");
+        assert!(looks_like_stream_unsupported_error("stream is not supported for this model"));
+        assert!(!looks_like_stream_unsupported_error("non-stream mode is not supported"));
+        assert!(looks_like_stream_required_error("non-stream mode is not supported"));
     }
 }

@@ -83,9 +83,44 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "delegate_work",
             category: "team",
             direct: true,
-            summary: "向同群其他专家智能体委派子任务（幂等投递 + 死锁检测）",
-            guidance: "单一任务所有者委派子任务时使用，支持可选 idempotencyKey 防重复派发。",
-            schema: json!({ "type": "function", "function": { "name": "delegate_work", "description": "向同群其他专家智能体委派子任务并登记 calls/waits（自动 BFS 死锁检测与幂等邮箱投递）", "parameters": { "type": "object", "required": ["calleeBotId", "goal"], "properties": { "calleeBotId": { "type": "string" }, "goal": { "type": "string" }, "idempotencyKey": { "type": "string" } } } } }),
+            summary: "向同群已入群专家智能体委派子任务（未入群成员严禁委派 + 死锁检测）",
+            guidance: "仅限向当前群内成员委派子任务，支持可选 idempotencyKey 防重复派发。",
+            schema: json!({ "type": "function", "function": { "name": "delegate_work", "description": "向当前课题群已进群的其他专家智能体委派子任务（未入群 Bot 严禁委派，自动 BFS 死锁检测与幂等投递）", "parameters": { "type": "object", "required": ["calleeBotId", "goal"], "properties": { "calleeBotId": { "type": "string" }, "goal": { "type": "string" }, "idempotencyKey": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "update_experiment_plan",
+            category: "experiment",
+            direct: true,
+            summary: "创建或实时更新交互式「实验计划进度卡」（pending / in_progress / completed / error）",
+            guidance: "Engineer 依据 plan/experiment_plan.md 拆解 4-7 个具体步骤并在每步开始与完成时调用。",
+            schema: json!({
+                "type": "function",
+                "function": {
+                    "name": "update_experiment_plan",
+                    "description": "创建或更新会话内的分步实验计划进度卡片（依据 plan/experiment_plan.md 逐步标记 in_progress / completed）",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["steps"],
+                        "properties": {
+                            "title": { "type": "string", "description": "实验计划标题" },
+                            "sourcePath": { "type": "string", "description": "依据的方案路径，如 plan/experiment_plan.md" },
+                            "steps": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["title", "status"],
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "title": { "type": "string" },
+                                        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "error"] },
+                                        "detail": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
         },
         ToolSpec {
             name: "routine_no_update",
@@ -100,9 +135,9 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "tool_search",
             category: "discovery",
             direct: true,
-            summary: "按关键词检索延迟加载的专业工具（实验、账本、引用、共享SQLite、本地ACP CLI等）",
+            summary: "按关键词检索延迟加载的专业工具（实验、分支、引用、共享SQLite、本地ACP CLI等）",
             guidance: "对前 3 个高匹配工具直接附带完整 Schema，随后用 tool_call 调用。",
-            schema: json!({ "type": "function", "function": { "name": "tool_search", "description": "按关键词检索延迟加载的专业工具（如实验、worktree、引用核验、共享数据表、ACP CLI）", "parameters": { "type": "object", "properties": { "query": { "type": "string" }, "queries": { "type": "array", "items": { "type": "string" } }, "limit": { "type": "integer" } } } } }),
+            schema: json!({ "type": "function", "function": { "name": "tool_search", "description": "按关键词检索延迟加载的专业工具（如实验执行、worktree、引用核验、共享数据表、ACP CLI）", "parameters": { "type": "object", "properties": { "query": { "type": "string" }, "queries": { "type": "array", "items": { "type": "string" } }, "limit": { "type": "integer" } } } } }),
         },
         ToolSpec {
             name: "tool_describe",
@@ -141,17 +176,9 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "run_experiment",
             category: "experiment",
             direct: false,
-            summary: "零 Token 执行训练/评测命令（OOM 自动折半 batch 重试并写入不可变账本）",
+            summary: "零 Token 执行训练/评测命令（OOM 自动折半 batch 重试并提取实测指标）",
             guidance: "用于真实训练与评测记录。",
-            schema: json!({ "type": "function", "function": { "name": "run_experiment", "description": "零 Token 执行训练/评测命令（自动 OOM 折半 batch 重试、提取指标并写入不可变实验账本）", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" }, "branch": { "type": "string" }, "roleTag": { "type": "string" } } } } }),
-        },
-        ToolSpec {
-            name: "aggregate_experiment_results",
-            category: "experiment",
-            direct: false,
-            summary: "汇总不可变实验账本并生成 booktabs LaTeX 三线表",
-            guidance: "剔除否决分支并计算相对基线 Δ。",
-            schema: json!({ "type": "function", "function": { "name": "aggregate_experiment_results", "description": "确定性汇总不可变实验账本（剔除否决/异常分支、计算相对基线 Δ 并生成 booktabs LaTeX 三线表）", "parameters": { "type": "object", "properties": {} } } }),
+            schema: json!({ "type": "function", "function": { "name": "run_experiment", "description": "零 Token 执行训练/评测命令（自动 OOM 折半 batch 重试并提取真实性能指标）", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" }, "branch": { "type": "string" }, "roleTag": { "type": "string" } } } } }),
         },
         ToolSpec {
             name: "veto_branch",
@@ -216,6 +243,46 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             summary: "调用本机已安装的外部 Coding Agent CLI（claude / codex / gemini / opencode）",
             guidance: "在当前工作区执行外部 CLI 并将结果返回当前会话。",
             schema: json!({ "type": "function", "function": { "name": "acp_run_cli", "description": "通过统一 ACP 驱动调用本机已安装的外部 CLI（claude / codex / gemini / opencode / cline / kimi）", "parameters": { "type": "object", "required": ["driver", "prompt"], "properties": { "driver": { "type": "string" }, "prompt": { "type": "string" }, "timeoutSecs": { "type": "integer" } } } } }),
+        },
+        ToolSpec {
+            name: "mail_manage",
+            category: "personal",
+            direct: false,
+            summary: "管理邮箱与学术邮件（同步收件箱、识别arXiv/审稿意见、PDF一键入文献库、一键转工作台待办、起草发信）",
+            guidance: "action 支持 list_accounts / sync / list_messages / read_message / import_to_library / to_workbench / mark_read / send_mail。",
+            schema: json!({ "type": "function", "function": { "name": "mail_manage", "description": "管理已接入邮箱与学术邮件：同步邮件、筛选检索、读取正文与arXiv/审稿洞察、PDF附件或arXiv一键导入文献库、一键转研究工作台待办、以及确认后发信", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list_accounts", "sync", "list_messages", "read_message", "import_to_library", "to_workbench", "mark_read", "send_mail"] }, "accountId": { "type": "string" }, "messageId": { "type": "string" }, "unreadOnly": { "type": "boolean" }, "query": { "type": "string" }, "limit": { "type": "integer" }, "attachmentIndex": { "type": "integer" }, "allPdf": { "type": "boolean" }, "arxivIds": { "type": "array", "items": { "type": "string" } }, "urls": { "type": "array", "items": { "type": "string" } }, "customTitle": { "type": "string" }, "priority": { "type": "string" }, "due": { "type": "string" }, "includeDeadline": { "type": "boolean" }, "to": { "type": "array", "items": { "type": "string" } }, "subject": { "type": "string" }, "bodyText": { "type": "string" }, "confirmSend": { "type": "boolean" } } } } }),
+        },
+        ToolSpec {
+            name: "workbench_manage",
+            category: "personal",
+            direct: false,
+            summary: "管理研究工作台（研究待办增删改查、专注日志、学业论文进度、截稿倒计时、研究灵感Ideas）",
+            guidance: "action 支持 get_summary / list_todos / add_todo / complete_todo / update_todo / delete_todo / add_log / list_papers / upsert_paper / add_deadline / list_ideas / add_idea。",
+            schema: json!({ "type": "function", "function": { "name": "workbench_manage", "description": "读取与管理研究工作台：待办事项、专注时长记录、学业发表论文、截稿倒计时与研究灵感（实时同步前端工作台）", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["get_summary", "list_todos", "add_todo", "complete_todo", "update_todo", "delete_todo", "add_log", "list_papers", "upsert_paper", "add_deadline", "list_ideas", "add_idea"] }, "todoId": { "type": "string" }, "title": { "type": "string" }, "newTitle": { "type": "string" }, "priority": { "type": "string", "enum": ["high", "medium", "low"] }, "due": { "type": "string" }, "notes": { "type": "string" }, "done": { "type": "boolean" }, "includeDone": { "type": "boolean" }, "text": { "type": "string" }, "minutes": { "type": "integer" }, "venue": { "type": "string" }, "year": { "type": "string" }, "role": { "type": "string" }, "status": { "type": "string" }, "shortName": { "type": "string" }, "deadlineDate": { "type": "string" }, "primaryLabel": { "type": "string" }, "question": { "type": "string" }, "hypothesis": { "type": "string" }, "method": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "library_manage",
+            category: "personal",
+            direct: false,
+            summary: "管理 ReadX 文献库与批注（列出/检索文献、查看精读笔记、改阅读状态、增查批注、arXiv/URL导入论文）",
+            guidance: "action 支持 list_documents / search / get_document / update_status / list_annotations / add_annotation / import_url_or_arxiv。",
+            schema: json!({ "type": "function", "function": { "name": "library_manage", "description": "跨模块管理 ReadX 文献库：按状态列出文献、全文搜索、查看单篇元数据与精读记录、更新阅读状态、管理批注、或通过 arXiv ID / PDF URL 导入新论文", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list_documents", "search", "get_document", "update_status", "list_annotations", "add_annotation", "import_url_or_arxiv"] }, "documentKey": { "type": "string" }, "query": { "type": "string" }, "status": { "type": "string" }, "limit": { "type": "integer" }, "page": { "type": "integer" }, "quote": { "type": "string" }, "note": { "type": "string" }, "input": { "type": "string" }, "title": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "readx_overview",
+            category: "personal",
+            direct: false,
+            summary: "全域总览与定时任务管理（汇总文献/未读邮件/待办/LaTeX项目/科研课题群进度，增删周期性巡检计划）",
+            guidance: "action 支持 dashboard / latex_projects / lab_groups / list_schedules / create_schedule / delete_schedule。",
+            schema: json!({ "type": "function", "function": { "name": "readx_overview", "description": "获取 ReadX 全域仪表盘、LaTeX 论文编译状态、ReadX Lab 课题群进度，以及创建或删除周期性后台巡检任务", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["dashboard", "latex_projects", "lab_groups", "list_schedules", "create_schedule", "delete_schedule"] }, "title": { "type": "string" }, "prompt": { "type": "string" }, "intervalSec": { "type": "integer" }, "targetKind": { "type": "string" }, "targetId": { "type": "string" }, "scheduleId": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "notify_user",
+            category: "personal",
+            direct: false,
+            summary: "发送即时桌面通知与灵动岛提醒，或设置未来指定分钟/时间点的后台定时提醒",
+            guidance: "传 message 立即提醒；若附带 delayMinutes 或 remindAt (RFC3339) 则安排后台准点弹窗提醒。",
+            schema: json!({ "type": "function", "function": { "name": "notify_user", "description": "向用户发送系统原生通知与桌面灵动岛提醒（即使关闭主窗口在后台驻留也可准点触发）", "parameters": { "type": "object", "required": ["message"], "properties": { "title": { "type": "string" }, "message": { "type": "string" }, "delayMinutes": { "type": "integer" }, "remindAt": { "type": "string" }, "targetScreen": { "type": "string", "enum": ["lab", "mail", "research", "library", "latex"] } } } } }),
         },
     ]
 }

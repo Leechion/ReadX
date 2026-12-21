@@ -1660,10 +1660,14 @@ pub async fn skills_lock_verify_handler(State(state): State<Arc<AppState>>) -> i
     }
 }
 
-/// 一键初始化 7 人科研团队（Chief/Scout/Architect/Engineer/Runner/Critic/Writer）并自动分配科研 Skill。
-pub async fn seed_research_team_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// 确保指定的科研角色 Bot 在 `researchbot_bots` 表中已初始化，并按用户实际勾选返回成员 ID 列表（不强制塞入未勾选角色）。
+pub(crate) fn ensure_selected_research_bots(
+    state: &AppState,
+    requested: &[String],
+    require_chief: bool,
+) -> Vec<String> {
     let now = now_iso();
-    let existing_bots = load_bot_briefs(&state);
+    let existing_bots = load_bot_briefs(state);
     let chief_id = existing_bots
         .iter()
         .find(|b| b.id.eq_ignore_ascii_case("chief") || b.is_main)
@@ -1671,41 +1675,89 @@ pub async fn seed_research_team_handler(State(state): State<Arc<AppState>>) -> i
         .unwrap_or_else(|| "chief".to_string());
 
     let specs = [
-        ("scout", "Scout", "文献侦察", "owl", "cyan", "文献侦察（Scout）：专注 ReadX 本地书库与学术检索，提炼 SOTA 与开源基线；仅可写入 survey/，并用 register_verified_citation 登记真实引用白名单。无代码写权限与算力权限。"),
-        ("architect", "Architect", "方案架构", "star", "violet", "方案架构（Architect）：基于文献调研与历史教训提出可证伪假说与多分支实验矩阵（baseline/proposed/ablation），仅可写入 plan/ 与 results/，主动接受 Critic 对抗审查。无代码写权限。"),
-        ("engineer", "Engineer", "代码工程", "octopus", "green", "代码工程（Engineer）：唯一允许写码的成员，可自动扫描本地仓库推断训练/评测命令，并在独立 git worktree 的可变代码区改码自检；严禁触碰冻结评测区（Frozen Zone）。"),
-        ("runner", "Runner", "算力管家（零 Token）", "sprout", "magenta", "算力管家（Runner）：零 Token 本地命令执行器，不调用大模型，直接运行训练/评测命令、处理 OOM 降级，并将实测指标写入不可变实验账本并回传结果图。"),
-        ("critic", "Critic", "对抗审稿", "bear", "orange", "对抗审稿（Critic）：只读代码 Diff、实验账本与初稿，在方案预审、实验审查、初稿终审三道关卡核查数据泄露与伪影问题，必要时调用 veto_branch 一票否决。无写码权限。"),
-        ("writer", "Writer", "论文执笔", "acorn", "blue", "论文执笔（Writer）：物理沙箱严格锁定在 manuscript/ 目录，负责同步撰写 manuscript.md 与模块化 LaTeX 工程（main.tex / sections/*.tex），完成后必须调用 verify_manuscript_grounding 通过引用白名单与数值一致性双闸门核验。"),
+        ("scout", "Scout", "文献侦察", "owl", "cyan", "文献侦察（Scout）：专注 ReadX 本地书库与核心代表作检索，提炼 SOTA 与失效边界，登记真实引用白名单；方案评审打回修订轮不重复补搜文献。"),
+        ("architect", "Architect", "方案架构", "star", "violet", "方案架构（Architect）：提出正交单一机制创新点（拒绝 A+B 缝合），并撰写包含四章十三节（立项定位与科学假设、数据与预处理规范、核心方法与模型设计、实验设计与验证计划）的顶会级实验方案白皮书 plan/experiment_plan.md。"),
+        ("engineer", "Engineer", "代码工程", "octopus", "green", "代码工程（Engineer）：通读 plan/experiment_plan.md 后第一步必须调用 update_experiment_plan 创建分步实验计划进度卡，每完成一步立即更新状态（in_progress -> completed），严禁触碰冻结评测区。"),
+        ("runner", "Runner", "算力管家（零 Token）", "sprout", "magenta", "算力管家（Runner）：零 Token 命令执行器，直接运行训练/评测命令、处理 OOM 降级并提取实测性能指标。"),
+        ("critic", "Critic", "对抗审稿", "bear", "orange", "对抗审稿（Critic）：聚焦致命方法硬伤、数据泄露与证据链；同一阶段最多打回 2 次，第 2 次修订后必须收敛放行，严禁无休止要求重查文献补缺口。"),
+        ("writer", "Writer", "论文执笔", "acorn", "blue", "论文执笔（Writer）：基于已核验引用白名单与实测结果撰写 manuscript/manuscript.md 与模块化 LaTeX 稿件，完成后调用 verify_manuscript_grounding 双闸门核验。"),
     ];
 
-    let mut member_ids = vec![chief_id.clone()];
+    let mut out = Vec::new();
+    if require_chief {
+        push_unique(&mut out, chief_id.clone());
+    }
     let default_parts = json!([{ "id": "part_1", "title": "初始会话", "createdAt": now }]).to_string();
-    if let Ok(conn) = state.db_lock() {
-        for (id, name, role, shape, color, instr) in specs {
-            if let Some(found) = existing_bots
-                .iter()
-                .find(|b| b.id.eq_ignore_ascii_case(id) || b.name.eq_ignore_ascii_case(name))
-            {
-                push_unique(&mut member_ids, found.id.clone());
-                continue;
-            }
+
+    if existing_bots.is_empty() {
+        if let Ok(conn) = state.db_lock() {
             let _ = conn.execute(
-                "INSERT INTO researchbot_bots(
+                "INSERT OR IGNORE INTO researchbot_bots(
                     id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort,
                     instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id,
                     pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at,
                     presence_status, skill_ids_json
-                ) VALUES(?1,?2,?3,?4,?5,'',0,'builtin','','medium',?6,'full','','[]',0,'',0,0,0,'part_1',?7,?8,?8,'online','[]')",
-                params![id, name, role, shape, color, instr, default_parts, now],
+                ) VALUES('chief','Chief','总管统筹','whale','deepseek','',1,'builtin','','medium','科研总管（Chief）：仅在本群已进群成员范围内拆解统筹与委派（未入群 Bot 严禁委派），严守评审最多打回 2 次硬上限。','full','','[]',0,'',1,0,0,'part_1',?1,?2,?2,'online','[]')",
+                params![default_parts, now],
             );
-            push_unique(&mut member_ids, id.to_string());
         }
     }
 
-    if !list_installed_skills(&state).is_empty() {
-        let _ = auto_assign_skills_by_role_sync(&state);
+    let mut created_any = false;
+    for req in requested {
+        let r_trim = req.trim();
+        if r_trim.is_empty() {
+            continue;
+        }
+        if r_trim.eq_ignore_ascii_case("chief") || r_trim.eq_ignore_ascii_case(&chief_id) {
+            push_unique(&mut out, chief_id.clone());
+            continue;
+        }
+        if let Some(found) = existing_bots
+            .iter()
+            .find(|b| b.id.eq_ignore_ascii_case(r_trim) || b.name.eq_ignore_ascii_case(r_trim))
+        {
+            push_unique(&mut out, found.id.clone());
+            continue;
+        }
+        if let Some(&(id, name, role, shape, color, instr)) = specs
+            .iter()
+            .find(|(id, name, ..)| r_trim.eq_ignore_ascii_case(id) || r_trim.eq_ignore_ascii_case(name))
+        {
+            if let Ok(conn) = state.db_lock() {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO researchbot_bots(
+                        id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort,
+                        instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id,
+                        pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at,
+                        presence_status, skill_ids_json
+                    ) VALUES(?1,?2,?3,?4,?5,'',0,'builtin','','medium',?6,'full','','[]',0,'',0,0,0,'part_1',?7,?8,?8,'online','[]')",
+                    params![id, name, role, shape, color, instr, default_parts, now],
+                );
+                created_any = true;
+            }
+            push_unique(&mut out, id.to_string());
+        } else {
+            push_unique(&mut out, r_trim.to_string());
+        }
     }
+
+    if created_any && !list_installed_skills(state).is_empty() {
+        let _ = auto_assign_skills_by_role_sync(state);
+    }
+    out
+}
+
+/// 一键初始化 7 人科研团队（Chief/Scout/Architect/Engineer/Runner/Critic/Writer）并自动分配科研 Skill。
+pub async fn seed_research_team_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now = now_iso();
+    let full_roles: Vec<String> = ["chief", "scout", "architect", "engineer", "runner", "critic", "writer"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let member_ids = ensure_selected_research_bots(&state, &full_roles, true);
+    let chief_id = member_ids.first().cloned().unwrap_or_else(|| "chief".to_string());
+    let default_parts = json!([{ "id": "part_1", "title": "初始会话", "createdAt": now }]).to_string();
 
     let grp_name = "科研课题群";
     let existing_groups = load_groups(&state);

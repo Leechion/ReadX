@@ -4,6 +4,7 @@ import type { DSBranchCodeDiff, DSBranchFileChange, DSGroup, DSWorktreeBranch } 
 import { api } from '../../../api/client';
 import { RxSelect } from '../../ui/Primitives';
 import { FileTypeIcon } from '../../ui/FileTypeIcon';
+import { Icon } from '../../ui/Icon';
 import { LabTactileButton, LabThinkingOrb } from '../researchbot/leibox/LabLeiBoxKit';
 import { GlassTabs } from '../researchbot/leibox/liquid-glass/glass-tabs';
 
@@ -83,6 +84,19 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
   const [selectedFile, setSelectedFile] = useState('');
   const [frozenExpanded, setFrozenExpanded] = useState(false);
   const [manualReload, setManualReload] = useState(0);
+  const [fullscreenCodeOpen, setFullscreenCodeOpen] = useState(false);
+
+  useEffect(() => {
+    if (!fullscreenCodeOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setFullscreenCodeOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [fullscreenCodeOpen]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -302,6 +316,14 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
         <LabTactileButton
           variant="neutral"
           size="sm"
+          onClick={() => setFullscreenCodeOpen(true)}
+          title="打开大窗查看完整代码与 Diff"
+        >
+          ⤢ 大窗
+        </LabTactileButton>
+        <LabTactileButton
+          variant="neutral"
+          size="sm"
           onClick={() => setManualReload((n) => n + 1)}
           title="重新扫描分支与代码 Diff"
         >
@@ -396,7 +418,7 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
                   onClick={() => openFileSource(f)}
                   title={`只读查看 ${f}`}
                 >
-                  <span>🔒</span>
+                  <Icon name="lock" size={12} />
                   <span>{f}</span>
                 </button>
               ))}
@@ -414,6 +436,72 @@ export function LabCodeTab({ group, refreshTrigger = 0 }: LabCodeTabProps) {
       )}
 
       <div ref={containerRef} className="dsb-rev-editor-box" />
+
+      {fullscreenCodeOpen && (
+        <div
+          className="dsb-fs-modal-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label="代码与 Diff 大窗查看"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setFullscreenCodeOpen(false);
+          }}
+        >
+          <div className="dsb-fs-modal-card" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="dsb-fs-modal-head">
+              <div className="dsb-fs-modal-title-wrap">
+                <strong>{selectedBranch || '主工作区'}</strong>
+                <span className="dsb-fs-modal-sub">
+                  {viewMode === 'diff' ? '完整分支 Diff' : displayFile || '单文件源码'}
+                </span>
+              </div>
+              <div className="dsb-fs-modal-acts">
+                <GlassTabs<'diff' | 'code'>
+                  aria-label="大窗代码模式"
+                  size="sm"
+                  value={viewMode}
+                  onValueChange={setViewMode}
+                  className="dsb-wb-glass-tabs"
+                  highlightClassName="dsb-wb-glass-pill"
+                  options={[
+                    { value: 'diff', label: '变更 Diff' },
+                    { value: 'code', label: '单文件源码' },
+                  ]}
+                />
+                <LabTactileButton
+                  variant="neutral"
+                  size="sm"
+                  onClick={() => setFullscreenCodeOpen(false)}
+                >
+                  关闭 (Esc)
+                </LabTactileButton>
+              </div>
+            </div>
+            {changeRows.length > 0 && (
+              <div className="dsb-fs-file-strip">
+                {changeRows.map((item) => (
+                  <button
+                    key={item.path}
+                    type="button"
+                    className={`dsb-fs-file-pill${displayFile === item.path && viewMode === 'code' ? ' is-active' : ''}`}
+                    onClick={() => openFileSource(item.path)}
+                  >
+                    <span>{item.path}</span>
+                    <span className="dsb-rev-add">+{item.additions}</span>
+                    <span className="dsb-rev-del">-{item.deletions}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            <textarea
+              readOnly
+              className="dsb-fs-modal-editor"
+              value={displayText}
+              spellCheck={false}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

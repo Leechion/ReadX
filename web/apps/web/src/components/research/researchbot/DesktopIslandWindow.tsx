@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import type { ResearchBot } from '@cbct/shared';
 import { BotMark } from './CharacterMark';
+import { Icon } from '../../ui/Icon';
 import './desktop-island.css';
 
 export interface IslandTaskItem {
@@ -15,6 +16,11 @@ export interface IslandSnapshotState {
   visible: boolean;
   working: boolean;
   done: boolean;
+  alert?: boolean;
+  alertTitle?: string;
+  alertBody?: string;
+  targetScreen?: string;
+  chatId?: string;
   summary: string;
   count: number;
   primaryBot?: ResearchBot | null;
@@ -29,6 +35,12 @@ export interface IslandSnapshotState {
   };
 }
 
+interface NotchMetrics {
+  hasNotch: boolean;
+  notchWidth: number;
+  notchHeight: number;
+}
+
 interface IslandBridge {
   ready: () => void;
   publish: (state: IslandSnapshotState) => void;
@@ -36,7 +48,10 @@ interface IslandBridge {
   stop: (scope: Record<string, unknown>) => void;
   focusMain: (action: Record<string, unknown>) => void;
   onState: (cb: (state: IslandSnapshotState) => void) => () => void;
-  onCommand: (cb: (cmd: { type: string; scope?: IslandSnapshotState['stopScope']; action?: Record<string, unknown> }) => void) => () => void;
+  onMetrics?: (cb: (metrics: NotchMetrics) => void) => () => void;
+  onCommand: (
+    cb: (cmd: { type: string; scope?: IslandSnapshotState['stopScope']; action?: Record<string, unknown> }) => void,
+  ) => () => void;
 }
 
 function getIslandBridge(): IslandBridge | undefined {
@@ -52,6 +67,11 @@ export function DesktopIslandWindow() {
     count: 0,
     tasks: [],
   });
+  const [notch, setNotch] = useState<NotchMetrics>({
+    hasNotch: false,
+    notchWidth: 0,
+    notchHeight: 0,
+  });
   const [expanded, setExpanded] = useState(false);
   const [stopping, setStopping] = useState(false);
 
@@ -62,15 +82,21 @@ export function DesktopIslandWindow() {
     const unsub = bridge.onState((next) => {
       if (next) {
         setState(next);
-        if (!next.working) {
+        if (!next.working && !next.alert) {
           setExpanded(false);
           setStopping(false);
         }
       }
     });
+    const unsubMetrics = bridge.onMetrics?.((m) => {
+      if (m && typeof m.hasNotch === 'boolean') {
+        setNotch(m);
+      }
+    });
     bridge.ready();
     return () => {
       unsub();
+      unsubMetrics?.();
       document.documentElement.classList.remove('readx-island-window');
     };
   }, []);
@@ -78,15 +104,24 @@ export function DesktopIslandWindow() {
   useEffect(() => {
     const bridge = getIslandBridge();
     if (!bridge) return;
+    const topH = notch.hasNotch ? notch.notchHeight : 0;
+    const earW = 46;
     if (expanded && state.working) {
-      const h = Math.min(276, 136 + Math.max(1, state.tasks.length) * 36);
-      bridge.resize(468, h);
+      const h = Math.min(290, 128 + topH + Math.max(1, state.tasks.length) * 36);
+      bridge.resize(notch.hasNotch ? Math.max(440, notch.notchWidth + 240) : 468, h);
+    } else if (expanded && state.alert) {
+      bridge.resize(notch.hasNotch ? Math.max(440, notch.notchWidth + 240) : 452, 162 + topH);
+    } else if (notch.hasNotch) {
+      // Compact symmetric ears flanking the physical camera notch + sleek LED ticker chin underneath
+      bridge.resize(notch.notchWidth + earW * 2, notch.notchHeight + 24);
+    } else if (state.alert) {
+      bridge.resize(390, 48);
     } else if (state.done && !state.working) {
       bridge.resize(240, 48);
     } else {
       bridge.resize(340, 48);
     }
-  }, [expanded, state.working, state.done, state.tasks.length]);
+  }, [expanded, state.working, state.alert, state.done, state.tasks.length, notch]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -99,39 +134,162 @@ export function DesktopIslandWindow() {
 
   const bridge = getIslandBridge();
   const initial = (state.primaryBotName || state.primaryBot?.name || 'R').slice(0, 1).toUpperCase();
+  const clipLabel = (s: string | undefined, max: number) => {
+    const clean = (s || '').replace(/\s+/g, ' ').trim();
+    return clean.length <= max ? clean : `${clean.slice(0, Math.max(1, max - 1))}…`;
+  };
+
+  const pillText = state.working
+    ? clipLabel(state.summary, 34) || '团队成员执行中'
+    : state.alert
+      ? clipLabel(state.alertTitle || state.summary, 32) || '灵枢后台新提醒'
+      : '已完成';
+
+  const tickerText = state.working
+    ? (state.tasks.length > 0
+        ? state.tasks.map((t) => `${t.botName} · ${(t.doing || '执行中').replace(/\s+/g, ' ').trim()}`).join('   ◆   ')
+        : (state.summary || '团队成员执行中').replace(/\s+/g, ' ').trim())
+    : state.alert
+      ? `${state.alertTitle || '灵枢提醒'} · ${(state.alertBody || state.summary || '').replace(/\s+/g, ' ').trim()}`
+      : '当前任务已完成';
+  const tickerDuration = `${Math.max(8, Math.min(28, tickerText.length * 0.28))}s`;
+
+  const isExpanded = expanded && (state.working || state.alert);
 
   return (
-    <div className="rx-os-island-wrap">
+    <div
+      className={`rx-os-island-wrap${notch.hasNotch ? ' is-notch' : ''}`}
+      onMouseLeave={() => {
+        if (notch.hasNotch && expanded) setExpanded(false);
+      }}
+    >
       <div
-        className={`rx-os-island${expanded && state.working ? ' is-expanded' : ''}${state.done && !state.working ? ' is-done' : ''}`}
+        className={`rx-os-island${notch.hasNotch ? ' is-notch' : ''}${isExpanded ? ' is-expanded' : ''}${state.done && !state.working && !state.alert ? ' is-done' : ''}${state.working ? ' is-working' : ''}`}
+        style={
+          notch.hasNotch
+            ? ({
+                '--notch-w': `${notch.notchWidth}px`,
+                '--notch-h': `${notch.notchHeight}px`,
+                '--ticker-dur': tickerDuration,
+              } as CSSProperties)
+            : ({
+                '--ticker-dur': tickerDuration,
+              } as CSSProperties)
+        }
         role="status"
         aria-live="polite"
       >
         <button
           type="button"
           className="rx-os-island-pill"
+          onMouseEnter={() => {
+            if (notch.hasNotch && (state.working || state.alert) && !expanded) {
+              setExpanded(true);
+            }
+          }}
           onClick={() => {
-            if (state.working) setExpanded((v) => !v);
+            if (state.working || state.alert) setExpanded((v) => !v);
             else bridge?.focusMain({ action: 'open-details' });
           }}
         >
-          <span className="rx-os-island-avatar">
-            {state.primaryBot ? <BotMark bot={state.primaryBot} size={22} badge={false} /> : initial}
+          <span
+            className={`rx-os-island-avatar${state.working ? ' is-working' : ''}`}
+            style={state.alert ? { background: '#059669' } : undefined}
+          >
+            {state.primaryBot ? (
+              <BotMark
+                bot={state.primaryBot}
+                size={notch.hasNotch ? 20 : 22}
+                badge={false}
+                state={state.working ? 'work' : 'idle'}
+              />
+            ) : state.alert ? (
+              '灵'
+            ) : (
+              initial
+            )}
           </span>
-          <span className="rx-os-island-label">
-            {state.working ? state.summary || '团队成员执行中' : '已完成'}
-          </span>
+          {notch.hasNotch && !isExpanded ? (
+            <span className="rx-os-island-notch-gap" aria-hidden="true" />
+          ) : (
+            <span className="rx-os-island-label" title={state.summary}>
+              {pillText}
+            </span>
+          )}
           <span className="rx-os-island-right">
             {state.working ? (
               <>
                 {state.count > 1 && <span className="rx-os-island-count">{state.count}</span>}
                 <span className="rx-os-island-dot" aria-hidden="true" />
               </>
+            ) : state.alert ? (
+              <span className="rx-os-island-dot" style={{ background: '#34d399' }} aria-hidden="true" />
             ) : (
-              <span className="rx-os-island-wave" aria-hidden="true">👋</span>
+              <span className="rx-os-island-wave" aria-hidden="true">
+                <Icon name="hand" size={13} />
+              </span>
             )}
           </span>
         </button>
+
+        {notch.hasNotch && !isExpanded && (
+          <div
+            className={`rx-os-led-ticker${state.alert ? ' is-alert' : ''}${state.done && !state.working && !state.alert ? ' is-done' : ''}`}
+            title={tickerText}
+            onClick={() => {
+              if (state.working || state.alert) setExpanded(true);
+              else bridge?.focusMain({ action: 'open-details' });
+            }}
+          >
+            <div className="rx-os-led-track">
+              <span className="rx-os-led-text">{tickerText}</span>
+              <span className="rx-os-led-sep" aria-hidden="true">◆</span>
+              <span className="rx-os-led-text" aria-hidden="true">{tickerText}</span>
+              <span className="rx-os-led-sep" aria-hidden="true">◆</span>
+            </div>
+          </div>
+        )}
+
+        {state.alert && expanded && !state.working && (
+          <div className="rx-os-island-panel">
+            <div className="rx-os-island-meta">
+              <span className="rx-os-island-kicker" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Icon name="bell" size={12} />
+                <span>{state.alertTitle || '灵枢个人助理提醒'}</span>
+              </span>
+              <span className="rx-os-island-hint">后台常驻值守</span>
+            </div>
+            <div
+              style={{
+                fontSize: 12,
+                lineHeight: 1.5,
+                color: 'rgba(255,255,255,0.84)',
+                maxHeight: 74,
+                overflowY: 'auto',
+                whiteSpace: 'pre-line',
+              }}
+            >
+              {state.alertBody || state.summary}
+            </div>
+            <div className="rx-os-island-actions">
+              <button
+                type="button"
+                className="rx-os-island-ghost-btn"
+                onClick={() => {
+                  setExpanded(false);
+                  bridge?.focusMain({
+                    action: 'navigate',
+                    screen: state.targetScreen || 'lab',
+                    chatId: state.chatId || 'butler',
+                    dismissAlert: true,
+                  });
+                }}
+              >
+                唤醒窗口查看
+              </button>
+            </div>
+          </div>
+        )}
 
         {state.working && expanded && (
           <div className="rx-os-island-panel">
@@ -144,7 +302,9 @@ export function DesktopIslandWindow() {
                 <div key={t.id} className="rx-os-island-task-row">
                   {t.bot && <BotMark bot={t.bot} size={18} badge={false} />}
                   <span className="rx-os-island-task-name">{t.botName}</span>
-                  <span className="rx-os-island-task-doing">{t.doing}</span>
+                  <span className="rx-os-island-task-doing" title={t.doing}>
+                    {clipLabel(t.doing, 46)}
+                  </span>
                 </div>
               ))}
             </div>

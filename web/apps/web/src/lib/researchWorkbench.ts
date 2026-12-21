@@ -27,7 +27,7 @@ export type FocusSession = {
   id: string; minutes: number; remaining: number; endsAt: number | null; todoId: string;
   mode?: FocusMode; elapsedMs?: number; startedAt?: number | null;
 };
-export type WorkbenchTab = 'auto' | 'daily' | 'ideas' | 'academics' | 'deadlines' | 'news';
+export type WorkbenchTab = 'daily' | 'ideas' | 'deadlines' | 'news';
 export type TodoFilter = 'active' | 'today' | 'week' | 'done';
 export type WorkbenchData = {
   todos: Todo[]; logs: LogEntry[]; enrollment: string; programYears: number;
@@ -37,7 +37,7 @@ export type WorkbenchData = {
   pinnedConferences: string[]; customDeadlines: CustomConferenceDeadline[];
   activeTab: WorkbenchTab;
 };
-type LegacyData = { publications?: number; publicationRecords?: string; requirements?: string };
+type LegacyData = { publications?: number; publicationRecords?: string; requirements?: string; activeTab?: string };
 
 export const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 export function localDay(date = new Date()): string {
@@ -49,11 +49,14 @@ export const priorityLabels: Record<Todo['priority'], string> = { high: '高优�
 export const isPublished = (paper: PaperRecord) => paper.status === 'accepted' || paper.status === 'published';
 export const publicationCount = (data: WorkbenchData) => data.publicationBaseline + data.papers.filter(isPublished).length;
 
-export function normalizeWorkbench(value: Partial<WorkbenchData> & LegacyData = {}): WorkbenchData {
+export function normalizeWorkbench(value: Partial<Omit<WorkbenchData, 'activeTab'>> & LegacyData = {}): WorkbenchData {
   const papers = value.papers ?? (value.publicationRecords ?? '').split('\n').filter(line => line.trim()).map((line, index): PaperRecord => {
     const [title = '', venue = '', year = '', role = ''] = line.split(/[|｜]/).map(part => part.trim());
     return { id: `legacy-paper-${index}`, title, venue, year, role, status: 'published' };
   });
+  const rawTab = value.activeTab;
+  const activeTab: WorkbenchTab =
+    rawTab === 'ideas' || rawTab === 'deadlines' || rawTab === 'news' ? rawTab : 'daily';
   return {
     ...value,
     todos: value.todos ?? [], logs: value.logs ?? [], enrollment: value.enrollment ?? '',
@@ -64,7 +67,7 @@ export function normalizeWorkbench(value: Partial<WorkbenchData> & LegacyData = 
     focusSession: value.focusSession ?? null, focusMode: value.focusMode ?? value.focusSession?.mode ?? 'countdown', savedArticles: value.savedArticles ?? [],
     readArticleIds: value.readArticleIds ?? [], translations: value.translations ?? {},
     pinnedConferences: value.pinnedConferences ?? [], customDeadlines: value.customDeadlines ?? [],
-    activeTab: value.activeTab ?? 'daily',
+    activeTab,
   };
 }
 

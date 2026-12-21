@@ -16,16 +16,16 @@ function axisMeta(axis?: string): { label: string; tone: string } {
   }
 }
 
-function noveltyMeta(status?: string): { label: string; cls: string } {
+function noveltyMeta(status?: string): { label: string; cls: string; dot: string } {
   switch ((status || '').toLowerCase()) {
     case 'green':
-      return { label: '🟢 明确空白', cls: 'is-green' };
+      return { label: '明确空白', cls: 'is-green', dot: '#16a34a' };
     case 'yellow':
-      return { label: '🟡 邻域迁移', cls: 'is-yellow' };
+      return { label: '邻域迁移', cls: 'is-yellow', dot: '#d97706' };
     case 'red':
-      return { label: '🔴 高度撞车', cls: 'is-red' };
+      return { label: '高度撞车', cls: 'is-red', dot: '#dc2626' };
     default:
-      return { label: '⚪ 待查重', cls: 'is-muted' };
+      return { label: '待查重', cls: 'is-muted', dot: '#94a3b8' };
   }
 }
 
@@ -170,7 +170,10 @@ export function IdeaPitchCard({
                 <div className="dsb-idea-card-top">
                   <div className="dsb-idea-card-badges">
                     <span className={`dsb-idea-pill is-axis-${ax.tone}`}>{ax.label}</span>
-                    <span className={`dsb-idea-pill ${nov.cls}`}>{nov.label}</span>
+                    <span className={`dsb-idea-pill ${nov.cls}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <span style={{ width: 6, height: 6, borderRadius: 99, background: nov.dot, flexShrink: 0 }} aria-hidden="true" />
+                      <span>{nov.label}</span>
+                    </span>
                     {verdict && (
                       <span className={`dsb-idea-pill ${verdict.cls}`}>{verdict.label}</span>
                     )}

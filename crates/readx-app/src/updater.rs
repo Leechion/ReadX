@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest.yml";
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Leechion/ReadX/releases/latest";
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/Leechion/ReadX/releases/download";
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -24,6 +26,7 @@ struct PendingAsset {
     name: String,
     url: String,
     size: u64,
+    expected_sha512: Option<String>,
     latest_yml_url: Option<String>,
     downloaded_path: Option<PathBuf>,
     release_notes: String,
@@ -84,17 +87,63 @@ pub fn is_newer_version(current: &str, remote: &str) -> bool {
     }
 }
 
-fn parse_latest_yml_sha512(yml: &str) -> Option<String> {
-    for line in yml.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("sha512:") {
-            let val = rest.trim().trim_matches('\'').trim_matches('"');
-            if !val.is_empty() {
-                return Some(val.to_string());
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LatestYmlManifest {
+    version: String,
+    file: String,
+    size: u64,
+    sha512: Option<String>,
+}
+
+fn parse_latest_yml_manifest(yml: &str) -> Option<LatestYmlManifest> {
+    let mut version: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut size: u64 = 0;
+    let mut sha512: Option<String> = None;
+
+    for raw in yml.lines() {
+        let trimmed = raw.trim().trim_start_matches("- ").trim();
+        if let Some(rest) = trimmed.strip_prefix("version:") {
+            let v = rest.trim().trim_matches('\'').trim_matches('"').trim_start_matches('v').trim_start_matches('V');
+            if !v.is_empty() {
+                version = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("path:") {
+            let v = rest.trim().trim_matches('\'').trim_matches('"');
+            if !v.is_empty() {
+                file = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("url:") {
+            if file.is_none() {
+                let v = rest.trim().trim_matches('\'').trim_matches('"');
+                if !v.is_empty() {
+                    file = Some(v.to_string());
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("size:") {
+            if let Ok(n) = rest.trim().trim_matches('\'').trim_matches('"').parse::<u64>() {
+                size = n;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("sha512:") {
+            let v = rest.trim().trim_matches('\'').trim_matches('"');
+            if !v.is_empty() {
+                sha512 = Some(v.to_string());
             }
         }
     }
-    None
+
+    let ver = version?;
+    let name = file.unwrap_or_else(|| format!("ReadX-Setup-{ver}.exe"));
+    Some(LatestYmlManifest {
+        version: ver,
+        file: name,
+        size,
+        sha512,
+    })
+}
+
+fn parse_latest_yml_sha512(yml: &str) -> Option<String> {
+    parse_latest_yml_manifest(yml).and_then(|m| m.sha512)
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -127,6 +176,76 @@ pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
         }
     };
 
+    // 1. 优先直连 GitHub Releases CDN 的 latest.yml（无 API 速率限制，不会因共享出口触发 403）
+    if let Ok(yml_resp) = client.get(LATEST_YML_URL).send().await {
+        if yml_resp.status().is_success() {
+            if let Ok(yml_text) = yml_resp.text().await {
+                if let Some(manifest) = parse_latest_yml_manifest(&yml_text) {
+                    if !is_newer_version(&cur, &manifest.version) {
+                        if let Ok(mut p) = state.pending.lock() {
+                            *p = None;
+                        }
+                        let st = json!({
+                            "state": "current",
+                            "currentVersion": cur,
+                            "version": manifest.version,
+                            "message": "当前已是最新版本",
+                        });
+                        state.set_status(st.clone());
+                        return st;
+                    }
+
+                    // 有新版本：尽力拉取 Release notes（API 被限流也不影响正常更新）
+                    let release_notes = match client
+                        .get(LATEST_RELEASE_URL)
+                        .header("Accept", "application/vnd.github+json")
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => r
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v.get("body").and_then(|b| b.as_str()).map(str::to_string))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string(),
+                        _ => String::new(),
+                    };
+
+                    let dl_url = if manifest.file.starts_with("http://") || manifest.file.starts_with("https://") {
+                        manifest.file.clone()
+                    } else {
+                        format!("{RELEASE_DOWNLOAD_BASE}/v{}/{}", manifest.version, manifest.file)
+                    };
+
+                    if let Ok(mut p) = state.pending.lock() {
+                        *p = Some(PendingAsset {
+                            version: manifest.version.clone(),
+                            name: manifest.file,
+                            url: dl_url,
+                            size: manifest.size,
+                            expected_sha512: manifest.sha512,
+                            latest_yml_url: Some(LATEST_YML_URL.to_string()),
+                            downloaded_path: None,
+                            release_notes: release_notes.clone(),
+                        });
+                    }
+
+                    let st = json!({
+                        "state": "available",
+                        "currentVersion": cur,
+                        "version": manifest.version,
+                        "releaseNotes": release_notes,
+                    });
+                    state.set_status(st.clone());
+                    return st;
+                }
+            }
+        }
+    }
+
+    // 2. 回退到 GitHub REST API（仅当 latest.yml 不可达或缺失时）
     let resp = match client
         .get(LATEST_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
@@ -228,6 +347,7 @@ pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
             name,
             url,
             size,
+            expected_sha512: None,
             latest_yml_url,
             downloaded_path: None,
             release_notes: release_notes.clone(),
@@ -409,27 +529,31 @@ where
         return st;
     }
 
-    // 若 Release 附带 latest.yml 且当前为 NSIS .exe，额外核验 SHA-512
+    // 若具备预期 SHA-512（来自 latest.yml），或 Release 附带 latest.yml，则严格校验
     if dest.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-        if let Some(ref yml_url) = asset.latest_yml_url {
-            if let Ok(r) = client.get(yml_url).send().await {
-                if let Ok(yml_text) = r.text().await {
-                    if let Some(expected_b64) = parse_latest_yml_sha512(&yml_text) {
-                        let actual_b64 = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
-                        if actual_b64 != expected_b64 {
-                            let _ = std::fs::remove_file(&dest);
-                            let st = json!({
-                                "state": "error",
-                                "currentVersion": cur,
-                                "version": asset.version,
-                                "operation": "download",
-                                "message": "安装包 SHA-512 校验失败，已自动清除。",
-                            });
-                            state.set_status(st.clone());
-                            return st;
-                        }
+        let mut expected_sha = asset.expected_sha512.clone();
+        if expected_sha.is_none() {
+            if let Some(ref yml_url) = asset.latest_yml_url {
+                if let Ok(r) = client.get(yml_url).send().await {
+                    if let Ok(yml_text) = r.text().await {
+                        expected_sha = parse_latest_yml_sha512(&yml_text);
                     }
                 }
+            }
+        }
+        if let Some(expected_b64) = expected_sha {
+            let actual_b64 = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+            if actual_b64 != expected_b64 {
+                let _ = std::fs::remove_file(&dest);
+                let st = json!({
+                    "state": "error",
+                    "currentVersion": cur,
+                    "version": asset.version,
+                    "operation": "download",
+                    "message": "安装包 SHA-512 校验失败，已自动清除。",
+                });
+                state.set_status(st.clone());
+                return st;
             }
         }
     }
@@ -503,7 +627,12 @@ mod tests {
 
     #[test]
     fn extracts_sha512_from_latest_yml() {
-        let sample = "version: 2.5.0\nfiles:\n  - url: ReadX-Setup-2.5.0.exe\n    sha512: abc123==\n";
+        let sample = "version: 2.5.1\nfiles:\n  - url: ReadX-Setup-2.5.1.exe\n    sha512: abc123==\n    size: 44808969\npath: ReadX-Setup-2.5.1.exe\nsha512: abc123==\n";
+        let m = parse_latest_yml_manifest(sample).expect("manifest");
+        assert_eq!(m.version, "2.5.1");
+        assert_eq!(m.file, "ReadX-Setup-2.5.1.exe");
+        assert_eq!(m.size, 44808969);
+        assert_eq!(m.sha512.as_deref(), Some("abc123=="));
         assert_eq!(parse_latest_yml_sha512(sample).as_deref(), Some("abc123=="));
     }
 }

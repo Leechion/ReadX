@@ -3096,14 +3096,17 @@ name = "readx-app"
 version = "2.5.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "image",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "readx-server",
+ "reqwest",
  "rfd",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tao",
  "tokio",
  "tracing",

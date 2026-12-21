@@ -2,6 +2,7 @@
 
 mod bridges;
 mod macos_native;
+mod updater;
 mod win32_native;
 
 use anyhow::{Context, Result};
@@ -966,6 +967,7 @@ fn main() -> Result<()> {
     let mut pet_drag_offset: Option<(i32, i32)> = None;
     let mut latest_pet_app_state: Option<Value> = None;
     let mut prepared_backup_path: Option<(String, PathBuf)> = None;
+    let updater_state = std::sync::Arc::new(updater::UpdaterState::default());
 
     event_loop.run(move |event, window_target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1651,6 +1653,74 @@ fn main() -> Result<()> {
                             "island:command",
                             &json!({ "type": "focus", "action": payload }),
                         ));
+                    }
+                    // ---- Real GitHub Releases Auto-Updater IPC ----
+                    "upd:get-status" => {
+                        reply_to(&role, &id, &updater_state.get_status(), &launcher, &pet);
+                    }
+                    "upd:check" => {
+                        let st = updater_state.clone();
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let res = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .ok()
+                                .map(|rt| rt.block_on(updater::check_for_updates(&st)))
+                                .unwrap_or_else(|| json!({
+                                    "state": "error",
+                                    "currentVersion": updater::current_version(),
+                                    "operation": "check",
+                                    "message": "启动更新检查线程失败",
+                                }));
+                            let _ = p.send_event(UserEvent::EvalMain(emit_js("upd:status", &res)));
+                            if !id.is_empty() {
+                                let _ = p.send_event(UserEvent::EvalMain(resolve_js(&id, &res)));
+                            }
+                        });
+                    }
+                    "upd:download" => {
+                        let st = updater_state.clone();
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let p_prog = p.clone();
+                            let res = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .ok()
+                                .map(|rt| {
+                                    rt.block_on(updater::download_update(&st, |prog| {
+                                        let _ = p_prog.send_event(UserEvent::EvalMain(emit_js("upd:status", &prog)));
+                                    }))
+                                })
+                                .unwrap_or_else(|| json!({
+                                    "state": "error",
+                                    "currentVersion": updater::current_version(),
+                                    "operation": "download",
+                                    "message": "启动更新下载线程失败",
+                                }));
+                            let _ = p.send_event(UserEvent::EvalMain(emit_js("upd:status", &res)));
+                            if !id.is_empty() {
+                                let _ = p.send_event(UserEvent::EvalMain(resolve_js(&id, &res)));
+                            }
+                        });
+                    }
+                    "upd:install" => {
+                        match updater::launch_installer(&updater_state) {
+                            Ok(res) => {
+                                let _ = main_webview.evaluate_script(&emit_js("upd:status", &res));
+                                reply_to(&role, &id, &res, &launcher, &pet);
+                                let _ = proxy.send_event(UserEvent::QuitApp);
+                            }
+                            Err(e) => {
+                                let mut err_st = updater_state.get_status();
+                                err_st["state"] = json!("error");
+                                err_st["operation"] = json!("install");
+                                err_st["message"] = json!(e);
+                                let _ = main_webview.evaluate_script(&emit_js("upd:status", &err_st));
+                                reply_to(&role, &id, &err_st, &launcher, &pet);
+                            }
+                        }
                     }
                     // ---- Capture Protocol Registration ----
                     "capture:enable" => {

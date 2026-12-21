@@ -4,6 +4,7 @@
 pub fn build_window_init_script(token: &str, role: &str) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
     let role_json = serde_json::to_string(role).unwrap_or_else(|_| "\"main\"".into());
+    let ver_json = serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"2.5.1\"".into());
     let is_main = role == "main";
 
     format!(
@@ -11,6 +12,7 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
   if (window.__CBCT_V2__) return;
   var _token = {token_json};
   var _role = {role_json};
+  var _appVersion = {ver_json};
 
   Object.defineProperty(window, '__CBCT_V2__', {{
     value: Object.freeze({{
@@ -200,14 +202,14 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
           var ready = Boolean(rt && (rt.ready || (rt.render && rt.render.ready)));
           return {{
             installed: ready,
-            version: '2.1.3-rust',
+            version: _appVersion + '-rust',
             root: (rt && rt.resourcesRoot) || '',
             bundledWithApp: true,
             error: ready ? '' : ((rt && (rt.pythonError || (rt.render && rt.render.error))) || '未检测到 LeePDF 引擎')
           }};
         }})
         .catch(function() {{
-          return {{ installed: false, version: '2.1.3-rust', root: '', bundledWithApp: true, error: '无法连接本地引擎状态接口' }};
+          return {{ installed: false, version: _appVersion + '-rust', root: '', bundledWithApp: true, error: '无法连接本地引擎状态接口' }};
         }});
     }}
     window.__READX_TRANSLATE_PACK__ = {{
@@ -218,13 +220,12 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
       onProgress: function(cb) {{ return onChannel('tp:progress', cb); }}
     }};
 
-    // 7. 桌面更新状态桥
-    var _updStatus = {{ state: 'current', currentVersion: '2.1.3-rust', version: '2.1.3-rust', message: '当前为纯 Rust 原生版本' }};
+    // 7. 桌面更新状态桥（真实 GitHub Releases 检查 / 下载 / 校验 / 静默安装）
     window.__READX_DESKTOP_UPDATES__ = {{
-      getStatus: function() {{ return Promise.resolve(_updStatus); }},
-      check: function() {{ return Promise.resolve(_updStatus); }},
-      download: function() {{ return Promise.resolve(_updStatus); }},
-      install: function() {{ return Promise.resolve(_updStatus); }},
+      getStatus: function() {{ return invokeHost('upd:get-status', null); }},
+      check: function() {{ return invokeHost('upd:check', null); }},
+      download: function() {{ return invokeHost('upd:download', null); }},
+      install: function() {{ return invokeHost('upd:install', null); }},
       onStatus: function(cb) {{ return onChannel('upd:status', cb); }}
     }};
 

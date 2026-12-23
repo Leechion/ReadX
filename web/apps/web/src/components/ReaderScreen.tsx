@@ -16,6 +16,8 @@ import { textFromPDF, usePDF, usePDFData, type PDFFindReport, type PDFFindState,
 import { ReaderPodcastBar } from './ReaderPodcastBar';
 import { ReaderCanvas } from './reader/ReaderCanvas';
 import { ReaderModals, type ActiveListeningState, type IdeaDraft, type MarginDraft, type SnipDraft } from './reader/ReaderModals';
+import { ReaderSmartOverlays } from './reader/ReaderSmartOverlays';
+import { PaperToCodeModal } from './research/PaperToCodeModal';
 import { ReaderToolbar } from './reader/ReaderToolbar';
 import { Icon } from './ui/Icon';
 interface Props {
@@ -113,6 +115,7 @@ export function ReaderScreen({
   // Modals & transient drafts
   const [marginDraft, setMarginDraft] = useState<MarginDraft | null>(null);
   const [marginBusy, setMarginBusy] = useState(false);
+  const [paperToCodeOpen, setPaperToCodeOpen] = useState(false);
   const [marginError, setMarginError] = useState('');
   const [podcastOpen, setPodcastOpen] = useState(false);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
@@ -1262,6 +1265,22 @@ export function ReaderScreen({
         onCloseSnip={() => setSnipDraft(null)}
         onRunRegionOCR={(pageNum, img, target) => void runRegionOCR(pageNum, img, target)}
       />
+      {!epub && documentKey ? (
+        <>
+          <ReaderSmartOverlays
+            documentKey={documentKey}
+            currentPage={current}
+            onJumpPage={(p) => navigatePage(p)}
+            onOpenPaperToCode={() => setPaperToCodeOpen(true)}
+          />
+          <PaperToCodeModal
+            open={paperToCodeOpen}
+            onClose={() => setPaperToCodeOpen(false)}
+            documentKey={documentKey}
+            documentTitle={selected?.title || documentKey}
+          />
+        </>
+      ) : null}
     </div>
   );
 }

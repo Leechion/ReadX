@@ -297,13 +297,14 @@ export function LatexPdfPreview({ buildId, load, syncTarget = null, onReverseSyn
     if (!pdf) return;
     setLinkStatus('');
     try {
+      const citKey = target.kind === 'citation' ? (target.key || String(target.number)) : '';
       const location =
         target.kind === 'destination'
           ? await resolvePDFDestination(pdf, target.destination, rotation)
-          : (await pdfReferenceTargets(pdf)).get(target.number);
+          : (await pdfReferenceTargets(pdf)).get(citKey);
       if (document_.current !== pdf) return;
       if (!location) {
-        setLinkStatus(`未找到参考文献 [${target.kind === 'citation' ? target.number : ''}] 位置`);
+        setLinkStatus(`未找到参考文献 [${citKey}] 位置`);
         return;
       }
       scrollToLocation(location, true);

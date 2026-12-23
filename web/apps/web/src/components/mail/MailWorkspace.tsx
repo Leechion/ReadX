@@ -1117,6 +1117,22 @@ export function MailWorkspace({
                 <button
                   type="button"
                   className="rx-mail-btn"
+                  onClick={() => {
+                    window.dispatchEvent(
+                      new CustomEvent('readx:open-rebuttal', {
+                        detail: {
+                          mailId: messageDetail.id,
+                          reviewText: messageDetail.bodyText || messageDetail.snippet || '',
+                        },
+                      }),
+                    );
+                  }}
+                >
+                  <span>Rebuttal 作战室</span>
+                </button>
+                <button
+                  type="button"
+                  className="rx-mail-btn"
                   disabled={convertingTodo}
                   onClick={() => void handleToWorkbench(messageDetail)}
                   title="将此邮件（或其中的审稿意见 / arXiv 论文）一键转入研究工作台待办"

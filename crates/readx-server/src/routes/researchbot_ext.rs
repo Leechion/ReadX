@@ -446,8 +446,8 @@ pub(crate) fn upsert_live_message_widget(
             params![serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()), mid],
         );
         conn.query_row(
-            "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at
-             FROM researchbot_messages WHERE id = ?1",
+            "SELECT m.id, m.seq, m.chat_kind, m.chat_id, m.part_id, m.sender_kind, m.sender_id, m.sender_name, m.recipient_id, m.work_id, m.reply_to_msg_id, m.thinking, m.content, m.tool_calls_json, m.widgets_json, m.attachments_json, m.reactions_json, m.usage_json, m.status, m.duration_ms, m.created_at, COALESCE(t.timeline_json, '[]')
+             FROM researchbot_messages m LEFT JOIN researchbot_message_timelines t ON t.msg_id = m.id WHERE m.id = ?1",
             params![mid],
             crate::routes::researchbot::row_to_message,
         )
@@ -965,6 +965,118 @@ pub struct LiveMessageTarget {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct BotTurnOutput {
+    pub content: String,
+    pub thinking: String,
+    pub traces: Vec<Value>,
+    pub timeline: Vec<Value>,
+    pub elapsed_ms: u128,
+}
+
+/// 严格按时间顺序记录智能体单轮中的思考、中间进度回复与工具调用，
+/// 彻底防止“下一轮思考或工具调用开始时，上一轮模型的进度回复消失”。
+#[derive(Debug, Default)]
+pub(crate) struct TimelineBuilder {
+    committed: Vec<Value>,
+    committed_texts: Vec<String>,
+}
+
+impl TimelineBuilder {
+    pub(crate) fn push_thinking(&mut self, tag: &str, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        self.committed.push(json!({
+            "id": format!("{tag}-think"),
+            "kind": "thinking",
+            "text": t,
+            "active": false,
+        }));
+    }
+
+    pub(crate) fn push_text(&mut self, tag: &str, text: &str, intermediate: bool) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        self.committed.push(json!({
+            "id": format!("{tag}-text"),
+            "kind": "text",
+            "text": t,
+            "intermediate": intermediate,
+        }));
+        self.committed_texts.push(t.to_string());
+    }
+
+    pub(crate) fn upsert_tools(&mut self, tag: &str, step_traces: &[Value]) {
+        if step_traces.is_empty() {
+            return;
+        }
+        let id = format!("{tag}-tools");
+        let seg = json!({
+            "id": id,
+            "kind": "tools",
+            "traces": step_traces,
+        });
+        if let Some(pos) = self
+            .committed
+            .iter()
+            .position(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
+        {
+            self.committed[pos] = seg;
+        } else {
+            self.committed.push(seg);
+        }
+    }
+
+    pub(crate) fn combined_content(&self, live_text: &str) -> String {
+        let live = live_text.trim();
+        if self.committed_texts.is_empty() {
+            return live.to_string();
+        }
+        let mut out = self.committed_texts.join("\n\n");
+        if !live.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(live);
+        }
+        out
+    }
+
+    pub(crate) fn snapshot_live(
+        &self,
+        tag: &str,
+        live_thinking: &str,
+        live_content: &str,
+    ) -> (Vec<Value>, String) {
+        let mut segs = self.committed.clone();
+        let lt = live_thinking.trim();
+        let lc = live_content.trim();
+        if !lt.is_empty() {
+            segs.push(json!({
+                "id": format!("{tag}-think"),
+                "kind": "thinking",
+                "text": lt,
+                "active": lc.is_empty(),
+            }));
+        }
+        if !lc.is_empty() {
+            segs.push(json!({
+                "id": format!("{tag}-text"),
+                "kind": "text",
+                "text": lc,
+                "intermediate": false,
+            }));
+        }
+        (segs, self.combined_content(live_content))
+    }
+
+    pub(crate) fn finish(&self) -> Vec<Value> {
+        self.committed.clone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_autonomous_bot_turn_with_work(
     state: Arc<AppState>,
@@ -981,11 +1093,12 @@ pub async fn run_autonomous_bot_turn_with_work(
     compute_node_id: Option<String>,
     work_id: Option<String>,
 ) -> (String, String, Vec<Value>, u128) {
-    run_autonomous_bot_turn_live(
+    let out = run_autonomous_bot_turn_live(
         state, cfg, bot_id, bot_name, system_prompt, chat_kind, chat_id, part_id, user_prompt,
         work_dir, frozen_paths, compute_node_id, work_id, None,
     )
-    .await
+    .await;
+    (out.content, out.thinking, out.traces, out.elapsed_ms)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1004,7 +1117,7 @@ pub async fn run_autonomous_bot_turn_live(
     compute_node_id: Option<String>,
     work_id: Option<String>,
     live_target: Option<LiveMessageTarget>,
-) -> (String, String, Vec<Value>, u128) {
+) -> BotTurnOutput {
     let started = Instant::now();
     let cancel = Arc::new(AtomicBool::new(false));
     let room_id_opt: Option<String> = if chat_kind == "group" {
@@ -1076,6 +1189,7 @@ pub async fn run_autonomous_bot_turn_live(
     }
     messages.push(json!({ "role": "user", "content": user_prompt }));
     let mut traces = Vec::new();
+    let mut timeline = TimelineBuilder::default();
     let mut final_content = String::new();
     let mut final_reasoning = String::new();
     let mut total_in = 0i64;
@@ -1123,7 +1237,11 @@ pub async fn run_autonomous_bot_turn_live(
         );
     };
 
-    let emit_live = |thinking_now: &str, content_now: &str, traces_now: &[Value], persist_db: bool| {
+    let emit_live = |thinking_now: &str,
+                     content_now: &str,
+                     traces_now: &[Value],
+                     timeline_now: &[Value],
+                     persist_db: bool| {
         let Some(ref tgt) = live_target else { return };
         let elapsed_ms = started.elapsed().as_millis() as i64;
         if persist_db {
@@ -1133,6 +1251,7 @@ pub async fn run_autonomous_bot_turn_live(
                     "UPDATE researchbot_messages SET thinking=?1, content=?2, tool_calls_json=?3, duration_ms=?4 WHERE id=?5",
                     params![thinking_now, content_now, traces_json, elapsed_ms, tgt.id],
                 );
+                crate::state::save_message_timeline(&conn, &tgt.id, timeline_now);
             }
         }
         state.publish_sse(
@@ -1149,6 +1268,7 @@ pub async fn run_autonomous_bot_turn_live(
                 "thinking": thinking_now,
                 "content": content_now,
                 "toolCalls": traces_now,
+                "timeline": timeline_now,
                 "widgets": [],
                 "attachments": [],
                 "reactions": [],
@@ -1196,9 +1316,17 @@ pub async fn run_autonomous_bot_turn_live(
             "elapsedMs": elapsed_ms as i64,
         });
         traces.push(trace.clone());
+        timeline.upsert_tools("acp", &traces);
+        timeline.push_text("acp", &reply, false);
         state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
         clear_work_activity();
-        return (reply, String::new(), traces, started.elapsed().as_millis());
+        return BotTurnOutput {
+            content: reply,
+            thinking: String::new(),
+            traces,
+            timeline: timeline.finish(),
+            elapsed_ms: started.elapsed().as_millis(),
+        };
     }
 
     let role_tag = crate::routes::researchbot_lab::canonical_research_role(&bot_id, &bot_name, bot_id == "chief");
@@ -1218,6 +1346,7 @@ pub async fn run_autonomous_bot_turn_live(
             final_content = "已按用户指令停止当前智能体执行。".into();
             break;
         }
+        let step_tag = format!("s{step}");
         let mut step_thinking = String::new();
         let mut step_content = String::new();
         let mut last_sse_emit: Option<Instant> = None;
@@ -1249,7 +1378,9 @@ pub async fn run_autonomous_bot_turn_live(
                     } else {
                         format!("{final_reasoning}\n{step_thinking}")
                     };
-                    emit_live(&combined_thinking, &step_content, &traces, should_db);
+                    let (live_tl, live_txt) =
+                        timeline.snapshot_live(&step_tag, &step_thinking, &step_content);
+                    emit_live(&combined_thinking, &live_txt, &traces, &live_tl, should_db);
                     last_sse_emit = Some(now);
                     if should_db {
                         last_db_emit = Some(now);
@@ -1265,11 +1396,13 @@ pub async fn run_autonomous_bot_turn_live(
                 } else {
                     final_content = format!("模型调用失败：{e}");
                 }
+                timeline.push_text(&step_tag, &final_content, false);
                 break;
             }
         };
         if cancel.load(Ordering::Relaxed) {
             final_content = "已按用户指令停止当前智能体执行。".into();
+            timeline.push_text(&step_tag, &final_content, false);
             break;
         }
         total_in += turn.prompt_tokens;
@@ -1279,20 +1412,22 @@ pub async fn run_autonomous_bot_turn_live(
                 final_reasoning.push('\n');
             }
             final_reasoning.push_str(&turn.reasoning);
+            timeline.push_thinking(&step_tag, &turn.reasoning);
         }
         if turn.tool_calls.is_empty() {
-            final_content = turn.content;
-            emit_live(&final_reasoning, &final_content, &traces, true);
+            timeline.push_text(&step_tag, &turn.content, false);
+            final_content = timeline.combined_content("");
+            let tl_now = timeline.finish();
+            emit_live(&final_reasoning, &final_content, &traces, &tl_now, true);
             break;
         }
-        // 工具调用前的短暂过渡文本归入思考过程，保持最终答复气泡只呈现正式结论
-        if turn.reasoning.trim().is_empty() && !turn.content.trim().is_empty() {
-            if !final_reasoning.is_empty() {
-                final_reasoning.push('\n');
-            }
-            final_reasoning.push_str(turn.content.trim());
+        // 完整保留本轮工具调用前模型的中间进度回复，后续思考与工具调用将紧接在其下方展开，绝不覆盖或消失
+        if !turn.content.trim().is_empty() {
+            timeline.push_text(&step_tag, &turn.content, true);
         }
-        emit_live(&final_reasoning, "", &traces, true);
+        let persisted_content = timeline.combined_content("");
+        let tl_now = timeline.finish();
+        emit_live(&final_reasoning, &persisted_content, &traces, &tl_now, true);
         let assistant_tcs: Vec<Value> = turn
             .tool_calls
             .iter()
@@ -1300,9 +1435,11 @@ pub async fn run_autonomous_bot_turn_live(
             .collect();
         messages.push(json!({ "role": "assistant", "content": turn.content, "tool_calls": assistant_tcs }));
 
+        let mut step_traces: Vec<Value> = Vec::new();
         for tc in turn.tool_calls {
             if cancel.load(Ordering::Relaxed) {
                 final_content = "已按用户指令停止当前智能体执行。".into();
+                timeline.push_text(&format!("{step_tag}-cancel"), &final_content, false);
                 break;
             }
             // 3 步停滞自动检测（防止相同工具调用死循环）
@@ -1312,6 +1449,7 @@ pub async fn run_autonomous_bot_turn_live(
                     if crate::routes::researchbot_lab::record_work_progress(&conn, wid, &sig) {
                         stagnated = true;
                         final_content = format!("检测到连续 3 步重复调用 `{}` 无新进展，已自动暂停任务等待用户决策。", tc.name);
+                        timeline.push_text(&format!("{step_tag}-stagnate"), &final_content, false);
                         break;
                     }
                 }
@@ -1321,14 +1459,20 @@ pub async fn run_autonomous_bot_turn_live(
             publish_work_activity(&doing_label);
             let tool_label = clip_island_text(&doing_label, 42);
             let running_idx = traces.len();
-            traces.push(json!({
+            let step_running_idx = step_traces.len();
+            let running_trace = json!({
                 "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
                 "status": "running",
                 "summary": "执行中…",
                 "detail": "",
                 "elapsedMs": 0,
-            }));
-            emit_live(&final_reasoning, "", &traces, true);
+            });
+            traces.push(running_trace.clone());
+            step_traces.push(running_trace);
+            timeline.upsert_tools(&step_tag, &step_traces);
+            let cur_content = timeline.combined_content("");
+            let tl_now = timeline.finish();
+            emit_live(&final_reasoning, &cur_content, &traces, &tl_now, true);
 
             let st_c = state.clone();
             let bid_c = bot_id.clone();
@@ -1374,8 +1518,12 @@ pub async fn run_autonomous_bot_turn_live(
                 "elapsedMs": elapsed,
             });
             traces[running_idx] = trace.clone();
+            step_traces[step_running_idx] = trace.clone();
+            timeline.upsert_tools(&step_tag, &step_traces);
             state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
-            emit_live(&final_reasoning, "", &traces, true);
+            let cur_content = timeline.combined_content("");
+            let tl_now = timeline.finish();
+            emit_live(&final_reasoning, &cur_content, &traces, &tl_now, true);
             messages.push(json!({
                 "role": "tool", "tool_call_id": tc.id,
                 "content": readx_ai::truncate_context_chars(&output, 6000),
@@ -1386,7 +1534,7 @@ pub async fn run_autonomous_bot_turn_live(
         }
     }
 
-    // 工具循环结束或达到步数上限时若仍未生成正文，强制以无工具模式汇总一次，避免只返回“已完成 N 次工具调用”。
+    // 工具循环结束或达到步数上限时若仍未生成最终结论，强制以无工具模式汇总一次，保留所有中间进度消息。
     if !cancel.load(Ordering::Relaxed)
         && !stagnated
         && final_content.trim().is_empty()
@@ -1429,7 +1577,9 @@ pub async fn run_autonomous_bot_turn_live(
                     } else {
                         format!("{final_reasoning}\n{synth_thinking}")
                     };
-                    emit_live(&combined_thinking, &synth_content, &traces, should_db);
+                    let (live_tl, live_txt) =
+                        timeline.snapshot_live("synth", &synth_thinking, &synth_content);
+                    emit_live(&combined_thinking, &live_txt, &traces, &live_tl, should_db);
                     last_sse_emit = Some(now);
                     if should_db {
                         last_db_emit = Some(now);
@@ -1445,16 +1595,21 @@ pub async fn run_autonomous_bot_turn_live(
                     final_reasoning.push('\n');
                 }
                 final_reasoning.push_str(&synth_turn.reasoning);
+                timeline.push_thinking("synth", &synth_turn.reasoning);
             }
             if !synth_turn.content.trim().is_empty() {
-                final_content = synth_turn.content;
+                timeline.push_text("synth", &synth_turn.content, false);
             }
-            emit_live(&final_reasoning, &final_content, &traces, true);
+            final_content = timeline.combined_content("");
+            let tl_now = timeline.finish();
+            emit_live(&final_reasoning, &final_content, &traces, &tl_now, true);
         }
     }
 
     if final_content.trim().is_empty() {
-        final_content = format!("{} 已完成 {} 次工具调用，但模型未返回总结文本。请展开上方工具调用记录查看结果。", bot_name, traces.len());
+        let fallback_msg = format!("{} 已完成 {} 次工具调用，但模型未返回总结文本。请展开上方工具调用记录查看结果。", bot_name, traces.len());
+        timeline.push_text("fallback", &fallback_msg, false);
+        final_content = timeline.combined_content("");
     }
 
     // 独立 FinishCheck 完成度核验（仅在执行了工具且非取消/停滞/安静/失败回合触发，最多自动续跑 1 次）
@@ -1510,7 +1665,9 @@ pub async fn run_autonomous_bot_turn_live(
                             } else {
                                 format!("{final_reasoning}\n{cont_thinking}")
                             };
-                            emit_live(&combined_thinking, &cont_content, &traces, should_db);
+                            let (live_tl, live_txt) =
+                                timeline.snapshot_live("fc", &cont_thinking, &cont_content);
+                            emit_live(&combined_thinking, &live_txt, &traces, &live_tl, should_db);
                             last_sse_emit = Some(now);
                             if should_db {
                                 last_db_emit = Some(now);
@@ -1526,18 +1683,18 @@ pub async fn run_autonomous_bot_turn_live(
                             final_reasoning.push('\n');
                         }
                         final_reasoning.push_str(&cont_turn.reasoning);
+                        timeline.push_thinking("fc", &cont_turn.reasoning);
                     }
                     if cont_turn.tool_calls.is_empty() {
                         if !cont_turn.content.trim().is_empty() {
-                            final_content = cont_turn.content;
-                            emit_live(&final_reasoning, &final_content, &traces, true);
+                            timeline.push_text("fc", &cont_turn.content, false);
+                            final_content = timeline.combined_content("");
+                            let tl_now = timeline.finish();
+                            emit_live(&final_reasoning, &final_content, &traces, &tl_now, true);
                         }
                     } else if !cancel.load(Ordering::Relaxed) {
-                        if cont_turn.reasoning.trim().is_empty() && !cont_turn.content.trim().is_empty() {
-                            if !final_reasoning.is_empty() {
-                                final_reasoning.push('\n');
-                            }
-                            final_reasoning.push_str(cont_turn.content.trim());
+                        if !cont_turn.content.trim().is_empty() {
+                            timeline.push_text("fc", &cont_turn.content, true);
                         }
                         let assistant_tcs: Vec<Value> = cont_turn
                             .tool_calls
@@ -1555,6 +1712,7 @@ pub async fn run_autonomous_bot_turn_live(
                             "content": if cont_turn.content.is_empty() { Value::Null } else { Value::String(cont_turn.content.clone()) },
                             "tool_calls": assistant_tcs,
                         }));
+                        let mut fc_step_traces: Vec<Value> = Vec::new();
                         for tc in &cont_turn.tool_calls {
                             if cancel.load(Ordering::Relaxed) {
                                 break;
@@ -1564,11 +1722,17 @@ pub async fn run_autonomous_bot_turn_live(
                             publish_work_activity(&doing_label);
                             let tool_label = clip_island_text(&doing_label, 42);
                             let running_idx = traces.len();
-                            traces.push(json!({
+                            let fc_idx = fc_step_traces.len();
+                            let running_trace = json!({
                                 "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
                                 "status": "running", "summary": "执行中…", "detail": "", "elapsedMs": 0,
-                            }));
-                            emit_live(&final_reasoning, "", &traces, true);
+                            });
+                            traces.push(running_trace.clone());
+                            fc_step_traces.push(running_trace);
+                            timeline.upsert_tools("fc", &fc_step_traces);
+                            let cur_content = timeline.combined_content("");
+                            let tl_now = timeline.finish();
+                            emit_live(&final_reasoning, &cur_content, &traces, &tl_now, true);
 
                             let st_c = state.clone();
                             let bid_c = bot_id.clone();
@@ -1595,8 +1759,12 @@ pub async fn run_autonomous_bot_turn_live(
                                 "elapsedMs": elapsed,
                             });
                             traces[running_idx] = trace.clone();
+                            fc_step_traces[fc_idx] = trace.clone();
+                            timeline.upsert_tools("fc", &fc_step_traces);
                             state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
-                            emit_live(&final_reasoning, "", &traces, true);
+                            let cur_content = timeline.combined_content("");
+                            let tl_now = timeline.finish();
+                            emit_live(&final_reasoning, &cur_content, &traces, &tl_now, true);
                             messages.push(json!({
                                 "role": "tool", "tool_call_id": tc.id,
                                 "content": readx_ai::truncate_context_chars(&output, 6000),
@@ -1608,18 +1776,29 @@ pub async fn run_autonomous_bot_turn_live(
                                 "role": "user",
                                 "content": "补充核查工具已执行完毕，请不要再调用工具，直接输出完整最终结论。",
                             }));
+                            let mut fin_thinking = String::new();
                             let mut fin_content = String::new();
                             let mut fin_sse: Option<Instant> = None;
                             if let Ok(fin_turn) = state
                                 .ai_client
-                                .chat_with_tools_stream(&cfg, &messages, &[], |c_delta, _| {
-                                    if cancel.load(Ordering::Relaxed) || c_delta.is_empty() {
+                                .chat_with_tools_stream(&cfg, &messages, &[], |c_delta, r_delta| {
+                                    if cancel.load(Ordering::Relaxed) {
                                         return;
                                     }
-                                    fin_content.push_str(c_delta);
+                                    if !r_delta.is_empty() {
+                                        fin_thinking.push_str(r_delta);
+                                    }
+                                    if !c_delta.is_empty() {
+                                        fin_content.push_str(c_delta);
+                                    }
+                                    if c_delta.is_empty() && r_delta.is_empty() {
+                                        return;
+                                    }
                                     let now = Instant::now();
                                     if fin_sse.map(|t| now.duration_since(t) >= Duration::from_millis(60)).unwrap_or(true) {
-                                        emit_live(&final_reasoning, &fin_content, &traces, false);
+                                        let (live_tl, live_txt) =
+                                            timeline.snapshot_live("fc-fin", &fin_thinking, &fin_content);
+                                        emit_live(&final_reasoning, &live_txt, &traces, &live_tl, false);
                                         fin_sse = Some(now);
                                     }
                                 })
@@ -1627,9 +1806,18 @@ pub async fn run_autonomous_bot_turn_live(
                             {
                                 total_in += fin_turn.prompt_tokens;
                                 total_out += fin_turn.completion_tokens;
+                                if !fin_turn.reasoning.is_empty() {
+                                    if !final_reasoning.is_empty() {
+                                        final_reasoning.push('\n');
+                                    }
+                                    final_reasoning.push_str(&fin_turn.reasoning);
+                                    timeline.push_thinking("fc-fin", &fin_turn.reasoning);
+                                }
                                 if !fin_turn.content.trim().is_empty() {
-                                    final_content = fin_turn.content;
-                                    emit_live(&final_reasoning, &final_content, &traces, true);
+                                    timeline.push_text("fc-fin", &fin_turn.content, false);
+                                    final_content = timeline.combined_content("");
+                                    let tl_now = timeline.finish();
+                                    emit_live(&final_reasoning, &final_content, &traces, &tl_now, true);
                                 }
                             }
                         }
@@ -1679,7 +1867,13 @@ pub async fn run_autonomous_bot_turn_live(
             .await;
         });
     }
-    (final_content, final_reasoning, traces, started.elapsed().as_millis())
+    BotTurnOutput {
+        content: final_content,
+        thinking: final_reasoning,
+        traces,
+        timeline: timeline.finish(),
+        elapsed_ms: started.elapsed().as_millis(),
+    }
 }
 
 pub fn spawn_schedule_runner(state: Arc<AppState>) {
@@ -1754,12 +1948,17 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                         &target_id,
                         None,
                     );
-                    let (reply, reasoning, traces, ms) = run_autonomous_bot_turn(
+                    let turn_out = run_autonomous_bot_turn_live(
                         st.clone(), cfg, target_id.clone(), target_id.clone(),
                         crate::lab_prompt::build_lab_schedule_prompt(),
                         target_kind.clone(), target_id.clone(), part_id.clone(),
-                        effective_prompt, wd, vec![], None,
+                        effective_prompt, wd, vec![], None, None, None,
                     ).await;
+                    let reply = turn_out.content;
+                    let reasoning = turn_out.thinking;
+                    let traces = turn_out.traces;
+                    let tl = turn_out.timeline;
+                    let ms = turn_out.elapsed_ms;
                     let msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
                     let created = now_iso();
                     let seq: i64 = st
@@ -1789,6 +1988,7 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                                  VALUES(?1, ?2, ?3, ?4, ?5, 'bot', ?4, ?4, ?6, ?7, ?8, ?9, ?10, ?11)",
                                 params![msg_id, seq, target_kind, target_id, part_id, reasoning, reply, serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into()), status, ms as i64, created],
                             );
+                            crate::state::save_message_timeline(&conn, &msg_id, &tl);
                         }
                         let _ = conn.execute(
                             "UPDATE researchbot_schedules SET last_status = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1801,7 +2001,7 @@ pub fn spawn_schedule_runner(state: Arc<AppState>) {
                             json!({
                                 "id": msg_id, "seq": seq, "chatKind": target_kind, "chatId": target_id, "partId": part_id,
                                 "senderKind": "bot", "senderId": target_id, "senderName": target_id,
-                                "thinking": reasoning, "content": reply, "toolCalls": traces, "widgets": [],
+                                "thinking": reasoning, "content": reply, "toolCalls": traces, "timeline": tl, "widgets": [],
                                 "attachments": [], "reactions": [], "usage": null, "status": status,
                                 "quiet": false,
                                 "durationMs": ms as i64, "createdAt": created,
@@ -2156,7 +2356,7 @@ pub async fn message_reaction(State(state): State<Arc<AppState>>, Path(id): Path
         );
         updated_msg = conn
             .query_row(
-                "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at FROM researchbot_messages WHERE id = ?1",
+                "SELECT m.id, m.seq, m.chat_kind, m.chat_id, m.part_id, m.sender_kind, m.sender_id, m.sender_name, m.recipient_id, m.work_id, m.reply_to_msg_id, m.thinking, m.content, m.tool_calls_json, m.widgets_json, m.attachments_json, m.reactions_json, m.usage_json, m.status, m.duration_ms, m.created_at, COALESCE(t.timeline_json, '[]') FROM researchbot_messages m LEFT JOIN researchbot_message_timelines t ON t.msg_id = m.id WHERE m.id = ?1",
                 params![id],
                 row_to_message,
             )
@@ -2784,6 +2984,47 @@ mod secretbox_tests {
         assert!(open_secret(&key, "OTHER_TOKEN", &sealed).is_err());
         // 兼容无前缀的旧明文
         assert_eq!(open_secret(&key, "HF_TOKEN", "plain-legacy").unwrap(), "plain-legacy");
+    }
+
+    #[test]
+    fn timeline_builder_preserves_intermediate_replies_across_steps() {
+        let mut tb = TimelineBuilder::default();
+        // Step 0: 思考 -> 中间进度回复 -> 工具调用
+        tb.push_thinking("s0", "先检索用户的本地文献库");
+        tb.push_text("s0", "我先帮你检查一下本地文献库和会议截稿日。", true);
+        tb.upsert_tools(
+            "s0",
+            &[json!({ "id": "tc1", "tool": "readx_overview", "status": "running" })],
+        );
+        // 工具运行期间：中间回复必须仍然保留，绝不被清空
+        assert_eq!(tb.combined_content(""), "我先帮你检查一下本地文献库和会议截稿日。");
+        tb.upsert_tools(
+            "s0",
+            &[json!({ "id": "tc1", "tool": "readx_overview", "status": "ok" })],
+        );
+
+        // Step 1 开始新一轮思考（尚无新正文）：Step 0 的回复必须保留在新思考块之前！
+        let (live_tl, live_txt) = tb.snapshot_live("s1", "查到了 13 篇论文，继续分析", "");
+        assert_eq!(live_txt, "我先帮你检查一下本地文献库和会议截稿日。");
+        let kinds: Vec<&str> = live_tl
+            .iter()
+            .filter_map(|v| v.get("kind").and_then(|x| x.as_str()))
+            .collect();
+        assert_eq!(kinds, vec!["thinking", "text", "tools", "thinking"]);
+        assert_eq!(live_tl[1]["text"], "我先帮你检查一下本地文献库和会议截稿日。");
+        assert_eq!(live_tl[3]["active"], true);
+
+        // Step 1 完成最终答复
+        tb.push_thinking("s1", "查到了 13 篇论文，继续分析");
+        tb.push_text("s1", "已整理完成：当前共有 13 篇论文。", false);
+        let final_tl = tb.finish();
+        let final_kinds: Vec<&str> = final_tl
+            .iter()
+            .filter_map(|v| v.get("kind").and_then(|x| x.as_str()))
+            .collect();
+        assert_eq!(final_kinds, vec!["thinking", "text", "tools", "thinking", "text"]);
+        assert!(tb.combined_content("").contains("我先帮你检查一下本地文献库和会议截稿日。"));
+        assert!(tb.combined_content("").contains("已整理完成：当前共有 13 篇论文。"));
     }
 }
 

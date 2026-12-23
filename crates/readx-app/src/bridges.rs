@@ -150,6 +150,8 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     resize: function(width, height) {{ postHost('island:resize', {{ width: width, height: height }}); }},
     stop: function(scope) {{ postHost('island:stop', scope || {{}}); }},
     focusMain: function(action) {{ postHost('island:focus-main', action || {{}}); }},
+    dismiss: function() {{ postHost('island:dismiss', null); }},
+    smartCapture: function(payload) {{ postHost('island:smart-capture', payload || {{}}); }},
     onState: function(cb) {{ return onChannel('island:state', cb); }},
     onMetrics: function(cb) {{ return onChannel('island:metrics', cb); }},
     onCommand: function(cb) {{ return onChannel('island:command', cb); }}
@@ -170,6 +172,8 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     beginDragY: function(screenY) {{ return invokeHost('dock:begin-drag-y', typeof screenY === 'number' && isFinite(screenY) ? {{ screenY: screenY }} : null); }},
     stepDragY: function(screenY) {{ return invokeHost('dock:step-drag-y', typeof screenY === 'number' && isFinite(screenY) ? {{ screenY: screenY }} : null); }},
     endDragY: function() {{ return invokeHost('dock:end-drag-y', null); }},
+    captureScreen: function() {{ return invokeHost('dock:capture-screen', null); }},
+    onSnip: function(cb) {{ return onChannel('dock:snip', cb); }},
     onCommand: function(cb) {{ return onChannel('dock:command', cb); }},
     onTheme: function(cb) {{ return onChannel('dock:theme', cb); }},
     onSeats: function(cb) {{ return onChannel('dock:seats', cb); }},
@@ -260,6 +264,8 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
       hideToBackground: function() {{ postHost('app:hide-to-background', null); }},
       quitApp: function() {{ postHost('app:quit', null); }},
       onNavigate: function(cb) {{ return onChannel('app:navigate', cb); }},
+      onSpotlight: function(cb) {{ return onChannel('app:spotlight', cb); }},
+      captureScreen: function() {{ return invokeHost('app:capture-screen', null); }},
       onSettingsChanged: function(cb) {{ return onChannel('app:settings-changed', cb); }}
     }};
   }}

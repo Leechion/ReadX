@@ -12,6 +12,7 @@ import { AppDialog } from './AppDialog';
 import { ProcessingPolicySettings } from './ProcessingPolicySettings';
 import { SyncSettingsPane } from './SyncSettingsDialog';
 import { Icon } from './ui/Icon';
+import { OfflineModelPanel } from './research/AutomationHubPanel';
 import { RxGlassSlider, RxGlassSwitch, RxReasoningEffort } from './leibox';
 import { Button, IconButton, RxSelect, Segmented } from './ui/Primitives';
 import { PENDANT_MASCOTS, usePendantMascot, type PendantMascotId } from './slack/pendantMascots';
@@ -641,8 +642,10 @@ export function AISettingsDialog({
             <>
               <div>
                 <h5>AI 服务</h5>
-                <div className="rx-settings-sub">翻译、问答、精读默认都用这里的配置，下方也可设置文档识别（OCR）引擎。</div>
+                <div className="rx-settings-sub">翻译、问答、精读默认都用这里的配置，下方也可设置纯本地离线模式与文档识别（OCR）引擎。</div>
               </div>
+
+              <OfflineModelPanel compact />
 
               <div className="rx-prov-grid" role="group" aria-label="常用服务商">
                 {PRESETS.map((preset) => {

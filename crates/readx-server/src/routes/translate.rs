@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
@@ -1043,6 +1043,148 @@ fn file_signature(path: &std::path::Path) -> String {
     }
 }
 
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// 检测已落盘译文 PDF 是否为旧版纯 Rust `cjk_pdf` 兜底产物（不含 MathJax/Typst 公式渲染）。
+/// 纯 Rust 兜底固定写入未压缩字体字典 `/BaseFont/ReadXCJK`；LeePDF/RPR 渲染产物使用
+/// `SourceHanSerifSC` 或 Typst 嵌入字体，绝不会包含该标记。
+/// 按 `(路径, 文件长度+mtime)` 缓存判定结果，避免 PDF.js Range 请求重复扫盘。
+fn is_rust_fallback_pdf(path: &std::path::Path) -> bool {
+    let sig = file_signature(path);
+    if sig.is_empty() {
+        return false;
+    }
+    let cache_key = format!("{}|{sig}", path.display());
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache_mutex = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(map) = cache_mutex.lock() {
+        if let Some(&cached) = map.get(&cache_key) {
+            return cached;
+        }
+    }
+    let is_fallback = match std::fs::read(path) {
+        Ok(bytes) => {
+            contains_subslice(&bytes, b"/BaseFont/ReadXCJK")
+                || contains_subslice(&bytes, b"/BaseFont /ReadXCJK")
+        }
+        Err(_) => false,
+    };
+    if let Ok(mut map) = cache_mutex.lock() {
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert(cache_key, is_fallback);
+    }
+    is_fallback
+}
+
+fn is_document_job_running(state: &AppState, key: &str) -> bool {
+    let resolved = crate::lee_pipeline::resolve_job_key_for_document(state, key);
+    let in_memory = state
+        .job_cancels
+        .lock()
+        .map(|m| m.contains_key(key) || (!resolved.is_empty() && m.contains_key(&resolved)))
+        .unwrap_or(false);
+    if in_memory {
+        return true;
+    }
+    crate::lee_pipeline::load_job_for_api(state, &resolved)
+        .is_some_and(|job| job.status == "running")
+}
+
+fn pdf_upgrade_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 当磁盘上的整本译文 PDF 是纯 Rust 兜底产物（`/BaseFont/ReadXCJK`，无法渲染数学公式），
+/// 且当前 LeePDF / `RprEngine`（MathJax + fontkit）已经就绪时，自动在原地原子升级为公式排版成品。
+async fn upgrade_fallback_translated_pdf_if_ready(
+    state: &Arc<AppState>,
+    key: &str,
+    output_path: &std::path::Path,
+) -> bool {
+    if !output_path.is_file() || !is_rust_fallback_pdf(output_path) || is_document_job_running(state, key) {
+        return false;
+    }
+    let lock = pdf_upgrade_lock(key);
+    let _guard = lock.lock().await;
+    if !output_path.is_file() || !is_rust_fallback_pdf(output_path) || is_document_job_running(state, key) {
+        return false;
+    }
+
+    // 1) 若存在完整 Lee 任务落盘文件，优先跑 Python render-only（Typst + rpr_fit + 原文清理）
+    if let Ok(Some((target_path, _))) = crate::lee_pipeline::rerender_lee_document(state, key).await {
+        if target_path.is_file() && !is_rust_fallback_pdf(&target_path) {
+            tracing::info!(
+                target: "readx::render",
+                "已自动将纯 Rust 兜底译文 PDF 升级为 Lee render-only 成品: {key}"
+            );
+            return true;
+        }
+    }
+
+    // 2) 否则使用 RprEngine（Node + fontkit + MathJax）基于已有 ocr-layout 逐框升级渲染
+    let Some(engine) = RprEngine::probe(&state.cfg.data_root).engine else {
+        return false;
+    };
+    let Some(src_pdf) = state.find_pdf_file(key) else {
+        return false;
+    };
+    let overlay_pages = build_overlay_pages_from_layout(state, key);
+    if !overlay_pages.iter().any(|p| !p.blocks.is_empty()) {
+        return false;
+    }
+    let out_buf = output_path.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || engine.render_document(&src_pdf, &overlay_pages, &out_buf))
+        .await;
+    match res {
+        Ok(Ok(rep)) => {
+            let meta = json!({
+                "pages": rep.pages,
+                "blocks": rep.blocks,
+                "skipped": 0,
+                "overflow": rep.overflow,
+                "collisions": rep.collisions,
+                "failedMath": rep.failed_math,
+                "bytes": rep.bytes,
+                "mode": "rpr-pdf",
+                "engine": ENGINE_NAME,
+            });
+            let _ = state.save_app_state_value(&format!("translated-pdf-meta:{key}"), &meta);
+            tracing::info!(
+                target: "readx::render",
+                "已自动将纯 Rust 兜底译文 PDF 升级为 LeePDF(MathJax) 排版: {key} (pages={}, blocks={}, failed_math={})",
+                rep.pages,
+                rep.blocks,
+                rep.failed_math
+            );
+            true
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(
+                target: "readx::render",
+                "自动升级纯 Rust 兜底译文 PDF 失败，继续提供现有文件 ({key}): {e}"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "readx::render",
+                "自动升级纯 Rust 兜底译文 PDF 任务异常 ({key}): {e}"
+            );
+            false
+        }
+    }
+}
+
 fn overlay_signature(key: &str, page: i64, src_sig: &str, ov: &OverlayPage, backend: &str) -> String {
     use std::fmt::Write as _;
     let mut s = format!(
@@ -1294,38 +1436,35 @@ pub async fn translated_page_render(
 
     if !want_svg {
         // 1) 若最终精排整本译文 PDF 已就绪且无正在运行的重译任务，直接抽取精排成品对应页，
-        // 避免返回翻译中途遗留的临时预览页。
+        // 避免返回翻译中途遗留的临时预览页；若现有整本 PDF 是旧版纯 Rust 兜底产物且 RPR
+        // 引擎现已就绪，则跳过旧兜底文件，交给下方单页 RPR(MathJax) 现场渲染。
         if page > 0 {
             let final_pdf = state.cfg.library_dir().join(format!("{key}-translated.pdf"));
-            let job_running = {
-                let resolved = crate::lee_pipeline::resolve_job_key_for_document(&state, &key);
-                state
-                    .job_cancels
-                    .lock()
-                    .map(|m| m.contains_key(&key) || (!resolved.is_empty() && m.contains_key(&resolved)))
-                    .unwrap_or(false)
-            };
+            let job_running = is_document_job_running(&state, &key);
             if final_pdf.is_file() && !job_running {
                 if let Some(rpr) = RprEngine::probe(&state.cfg.data_root).engine {
-                    let sig = file_signature(&final_pdf);
-                    let cache_dir = state
-                        .cfg
-                        .data_root
-                        .join("app")
-                        .join("data")
-                        .join("v2")
-                        .join("translated-pages")
-                        .join(&key);
-                    let _ = std::fs::create_dir_all(&cache_dir);
-                    let page_cache = cache_dir.join(format!("final-p{page:04}-{}.pdf", &sha256_hex(&sig)[..16]));
-                    if !page_cache.is_file() {
-                        let pc_b = page_cache.clone();
-                        let fp_b = final_pdf.clone();
-                        let _ = tokio::task::spawn_blocking(move || rpr.extract_page(&fp_b, page as u32, &pc_b)).await;
-                    }
-                    if let Ok(bytes) = tokio::fs::read(&page_cache).await {
-                        if !bytes.is_empty() {
-                            return pdf_bytes_response(bytes);
+                    let skip_fallback = overlay_page.is_some() && is_rust_fallback_pdf(&final_pdf);
+                    if !skip_fallback {
+                        let sig = file_signature(&final_pdf);
+                        let cache_dir = state
+                            .cfg
+                            .data_root
+                            .join("app")
+                            .join("data")
+                            .join("v2")
+                            .join("translated-pages")
+                            .join(&key);
+                        let _ = std::fs::create_dir_all(&cache_dir);
+                        let page_cache = cache_dir.join(format!("final-p{page:04}-{}.pdf", &sha256_hex(&sig)[..16]));
+                        if !page_cache.is_file() {
+                            let pc_b = page_cache.clone();
+                            let fp_b = final_pdf.clone();
+                            let _ = tokio::task::spawn_blocking(move || rpr.extract_page(&fp_b, page as u32, &pc_b)).await;
+                        }
+                        if let Ok(bytes) = tokio::fs::read(&page_cache).await {
+                            if !bytes.is_empty() {
+                                return pdf_bytes_response(bytes);
+                            }
                         }
                     }
                 }
@@ -1338,11 +1477,9 @@ pub async fn translated_page_render(
                     }
                 }
             }
-            // 3) 若后台 Lee 任务正在运行（或已有 Lee 任务目录但本页尚未排完），与 Go 一致返回 404，
+            // 3) 若后台 Lee 任务正在运行且本页尚未排完，与 Go 一致返回 404，
             //    让前端继续展示实时译文预览并在 1.2s 后重拉，绝不返回旧缓存或未译完的降级页锁死轮询。
-            let has_lee_job = job_running
-                || !crate::lee_pipeline::resolve_job_key_for_document(&state, &key).is_empty();
-            if has_lee_job {
+            if job_running {
                 return api_err(StatusCode::NOT_FOUND, "该页译文尚未排版完成").into_response();
             }
         }
@@ -2830,8 +2967,12 @@ pub async fn translated_pdf_post(
         .unwrap_or(false);
     let output_path = state.cfg.library_dir().join(format!("{key}-translated.pdf"));
 
-    // 若后台 LeePDF 已生成整本译文 PDF 且非强制重排，直接交付（与 Go handleTranslatedPDF 一致）
-    if !force && output_path.is_file() {
+    let fallback_upgradeable = output_path.is_file()
+        && is_rust_fallback_pdf(&output_path)
+        && RprEngine::probe(&state.cfg.data_root).ready();
+
+    // 若后台 LeePDF 已生成整本译文 PDF 且非强制重排（且非待升级的纯 Rust 兜底文件），直接交付
+    if !force && !fallback_upgradeable && output_path.is_file() {
         if let Some(layout_doc) = crate::lee_pipeline::load_layout_doc(&state, &key) {
             let bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
             if bytes > 0 {
@@ -2861,7 +3002,7 @@ pub async fn translated_pdf_post(
 
     // 若存在已落盘的 Lee OCR + 译文清单且需要重新排版/尚未产出成品，优先本地跑 Python `render-only`
     // （rpr_fit + role_min + pikepdf_text_strip + Typst，与 Go 终排 100% 一致，且不消耗 AI Token）
-    if force || !output_path.is_file() {
+    if force || fallback_upgradeable || !output_path.is_file() {
         match crate::lee_pipeline::rerender_lee_document(&state, &key).await {
             Ok(Some((target_path, page_count))) => {
                 let bytes = std::fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
@@ -2951,7 +3092,7 @@ pub async fn translated_pdf_post(
     let meta_key = format!("translated-pdf-meta:{key}");
 
     // 命中缓存：输出文件存在且输入签名（源 PDF + 全部页面译文 + OCR 布局）未变化
-    if !force && output_path.is_file() {
+    if !force && !fallback_upgradeable && output_path.is_file() {
         if let Ok(Some(meta)) = state.load_app_state_value(&meta_key) {
             if meta.get("signature").and_then(|v| v.as_str()) == Some(sig.as_str()) {
                 let bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
@@ -3034,21 +3175,23 @@ pub async fn translated_pdf_get(
     Path(key): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let candidates = [
-        state.cfg.library_dir().join(format!("{key}-translated.pdf")),
-        state
-            .cfg
-            .data_root
-            .join("app")
-            .join("data")
-            .join("v2")
-            .join("translated-pdfs")
-            .join(format!("{key}.pdf")),
-    ];
-    for candidate in &candidates {
-        if candidate.is_file() {
-            return serve_file_with_range(candidate, "application/pdf", &headers);
+    let primary = state.cfg.library_dir().join(format!("{key}-translated.pdf"));
+    if primary.is_file() {
+        if is_rust_fallback_pdf(&primary) {
+            let _ = upgrade_fallback_translated_pdf_if_ready(&state, &key, &primary).await;
         }
+        return serve_file_with_range(&primary, "application/pdf", &headers);
+    }
+    let legacy = state
+        .cfg
+        .data_root
+        .join("app")
+        .join("data")
+        .join("v2")
+        .join("translated-pdfs")
+        .join(format!("{key}.pdf"));
+    if legacy.is_file() {
+        return serve_file_with_range(&legacy, "application/pdf", &headers);
     }
     api_err(StatusCode::NOT_FOUND, "尚未导出整本译文 PDF").into_response()
 }
@@ -3234,5 +3377,23 @@ mod tests {
             .unwrap();
         }
         assert_eq!(resolve_page_translation(&conn, "doc1", 3, page), "乙。\n\n甲。");
+    }
+
+    #[test]
+    fn rust_fallback_pdf_detection_identifies_readxcjk_only() {
+        let dir = std::env::temp_dir().join(format!("readx-fallback-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fallback = dir.join("fallback.pdf");
+        let rpr = dir.join("rpr.pdf");
+        std::fs::write(&fallback, b"%PDF-1.7\n<< /Type /Font /BaseFont/ReadXCJK >>\n%%EOF").unwrap();
+        std::fs::write(
+            &rpr,
+            b"%PDF-1.7\n<< /Type /Font /BaseFont/HOUQHK+SourceHanSerifSC-Regular >>\n%%EOF",
+        )
+        .unwrap();
+        assert!(is_rust_fallback_pdf(&fallback));
+        assert!(!is_rust_fallback_pdf(&rpr));
+        assert!(!is_rust_fallback_pdf(&dir.join("missing.pdf")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,6 +16,21 @@ import {
   type WorkbenchData,
 } from '../../lib/researchWorkbench';
 import { Icon } from '../ui/Icon';
+import {
+  FeedPrefsModal,
+  ModalImageCarousel,
+  ReadmeLangBar,
+  RepoDigestPanel,
+  RepoHealthCard,
+  RepoPapersBar,
+  SimilarReposStrip,
+  type GitHubFeedPrefs,
+  type ReadmeLangVariant,
+  type RepoBadgeItem,
+  type RepoDigestData,
+  type RepoHealthData,
+  type RepoPaperLink,
+} from './GitHubFeedExtras';
 import './github-feed.css';
 
 export interface GitHubRepoCard {
@@ -40,6 +55,7 @@ export interface GitHubRepoCard {
   pushedAt: string;
   ogImageUrl: string;
   readmeImageUrl?: string;
+  readmeImages?: string[];
 }
 
 export interface GitHubUserProfile {
@@ -345,26 +361,80 @@ const RepoCover = memo(function RepoCover({
   ratio?: string;
   showBadge?: boolean;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const hasReadmeImg = Boolean(repo.readmeImageUrl) && !imgFailed;
+  const rawList = useMemo(() => {
+    const arr = Array.isArray(repo.readmeImages) && repo.readmeImages.length > 0
+      ? repo.readmeImages
+      : repo.readmeImageUrl
+        ? [repo.readmeImageUrl]
+        : [];
+    return arr.filter(Boolean);
+  }, [repo.readmeImageUrl, repo.readmeImages]);
+
+  const [broken, setBroken] = useState<Set<string>>(() => new Set());
+  const [imgIdx, setImgIdx] = useState(0);
 
   useEffect(() => {
-    setImgFailed(false);
+    setBroken(new Set());
+    setImgIdx(0);
   }, [repo.id, repo.readmeImageUrl]);
 
-  if (hasReadmeImg) {
+  const valid = rawList.filter((u) => !broken.has(u));
+  const safeIdx = Math.max(0, Math.min(imgIdx, Math.max(0, valid.length - 1)));
+  const curUrl = valid[safeIdx];
+
+  if (curUrl) {
     return (
       <div className="ghf-cover ghf-cover-is-img">
         <img
-          src={repo.readmeImageUrl}
+          src={curUrl}
           alt={repo.fullName}
           className="ghf-cover-img"
           referrerPolicy="no-referrer"
           decoding="async"
-          onError={() => setImgFailed(true)}
+          onError={() => {
+            setBroken((prev) => {
+              const next = new Set(prev);
+              next.add(curUrl);
+              return next;
+            });
+          }}
         />
         {showBadge && repo.language && (
           <span className="ghf-cover-badge">{repo.language}</span>
+        )}
+        {valid.length > 1 && (
+          <>
+            <span className="ghf-card-multi-badge">
+              {safeIdx + 1}/{valid.length}
+            </span>
+            <button
+              type="button"
+              className="ghf-card-img-nav is-prev"
+              aria-label="上一张预览图"
+              onClick={(e) => {
+                e.stopPropagation();
+                setImgIdx((safeIdx - 1 + valid.length) % valid.length);
+              }}
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              className="ghf-card-img-nav is-next"
+              aria-label="下一张预览图"
+              onClick={(e) => {
+                e.stopPropagation();
+                setImgIdx((safeIdx + 1) % valid.length);
+              }}
+            >
+              ›
+            </button>
+            <div className="ghf-card-dots" aria-hidden="true">
+              {valid.map((u, i) => (
+                <span key={u} className={`ghf-card-dot ${i === safeIdx ? 'is-active' : ''}`} />
+              ))}
+            </div>
+          </>
         )}
       </div>
     );
@@ -405,21 +475,44 @@ const GitHubMark = ({ size = 15 }: { size?: number }) => (
 const RepoWaterfallCard = memo(function RepoWaterfallCard({
   repo,
   saved,
+  focused = false,
   onOpen,
   onOpenAuthor,
   onToggleSave,
   onAskLingshu,
+  onMuteRepo,
 }: {
   repo: GitHubRepoCard;
   saved: boolean;
+  focused?: boolean;
   onOpen: (repo: GitHubRepoCard) => void;
   onOpenAuthor: (login: string, avatar?: string) => void;
   onToggleSave: (repo: GitHubRepoCard) => void;
   onAskLingshu?: (repo: GitHubRepoCard) => void;
+  onMuteRepo?: (repo: GitHubRepoCard) => void;
 }) {
   const ratio = pickAspectRatio(repo.id);
   return (
-    <article className="ghf-card" onClick={() => onOpen(repo)}>
+    <article
+      className={`ghf-card ${focused ? 'is-kbd-focused' : ''}`}
+      data-repo-id={repo.id}
+      style={{ position: 'relative' }}
+      onClick={() => onOpen(repo)}
+    >
+      {onMuteRepo && (
+        <button
+          type="button"
+          className="ghf-card-mute-btn"
+          title="不感兴趣（不再展示此项目）"
+          aria-label={`屏蔽项目 ${repo.fullName}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onMuteRepo(repo);
+          }}
+        >
+          ×
+        </button>
+      )}
       <RepoCover repo={repo} ratio={ratio} />
       <div className="ghf-card-body">
         <h3 className="ghf-card-title">{repo.name}</h3>
@@ -522,10 +615,52 @@ export function GitHubFeedView({
   const [authorHasMore, setAuthorHasMore] = useState(false);
   const [authorLoading, setAuthorLoading] = useState(false);
   const [authorError, setAuthorError] = useState('');
+  const [authorFollowing, setAuthorFollowing] = useState(false);
+
+  // #1 #2 #4 #5 #7 #8 #10 增强状态
+  const [prefs, setPrefs] = useState<GitHubFeedPrefs>({
+    customChannels: [],
+    mutedTerms: [],
+    mutedRepos: [],
+    mutedLanguages: [],
+  });
+  const [activeCustomChannelId, setActiveCustomChannelId] = useState<string | null>(null);
+  const [prefsModalTab, setPrefsModalTab] = useState<'channels' | 'mute' | null>(null);
+  const [lastMutedRepo, setLastMutedRepo] = useState<string | null>(null);
+
+  const [readmeFile, setReadmeFile] = useState('README.md');
+  const [readmeImages, setReadmeImages] = useState<string[]>([]);
+  const [carouselIdx, setCarouselIdx] = useState(0);
+  const [readmePapers, setReadmePapers] = useState<RepoPaperLink[]>([]);
+  const [readmeLangs, setReadmeLangs] = useState<ReadmeLangVariant[]>([]);
+  const [readmeDetectedLang, setReadmeDetectedLang] = useState('other');
+  const [repoBadges, setRepoBadges] = useState<RepoBadgeItem[]>([]);
+  const [aiTranslatedMd, setAiTranslatedMd] = useState<string | null>(null);
+  const [aiLang, setAiLang] = useState<string | null>(null);
+  const [translatingReadme, setTranslatingReadme] = useState(false);
+  const [translateError, setTranslateError] = useState('');
+
+  const [digest, setDigest] = useState<RepoDigestData | null>(null);
+  const [digestLoading, setDigestLoading] = useState(false);
+  const [digestError, setDigestError] = useState('');
+
+  const [health, setHealth] = useState<RepoHealthData | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+
+  const [similarRepos, setSimilarRepos] = useState<GitHubRepoCard[]>([]);
+  const [similarLoading, setSimilarLoading] = useState(false);
+
+  const [socialStarred, setSocialStarred] = useState(false);
+  const [socialFollowing, setSocialFollowing] = useState(false);
+  const [socialBusy, setSocialBusy] = useState(false);
+  const [socialError, setSocialError] = useState('');
+
+  const [kbdIndex, setKbdIndex] = useState(-1);
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const reqGenRef = useRef(0);
   const authMenuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const savedIdSet = useMemo(() => new Set(savedItems.map((x) => x.id)), [savedItems]);
 
@@ -543,6 +678,20 @@ export function GitHubFeedView({
         setAuthorized(Boolean(res?.authorized));
         setTokenHint(res?.tokenHint || '');
         setAuthUser(res?.user ?? null);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    void request<GitHubFeedPrefs>('/v1/github/prefs')
+      .then((res) => {
+        if (res && typeof res === 'object') {
+          setPrefs({
+            customChannels: Array.isArray(res.customChannels) ? res.customChannels : [],
+            mutedTerms: Array.isArray(res.mutedTerms) ? res.mutedTerms : [],
+            mutedRepos: Array.isArray(res.mutedRepos) ? res.mutedRepos : [],
+            mutedLanguages: Array.isArray(res.mutedLanguages) ? res.mutedLanguages : [],
+          });
+        }
       })
       .catch(() => {
         /* ignore */
@@ -617,7 +766,52 @@ export function GitHubFeedView({
   useEffect(() => {
     if (!authorView) return;
     void fetchAuthorRepos(authorView.login, authorSort, 1, false);
-  }, [authorView, authorSort, fetchAuthorRepos]);
+    if (authorized) {
+      void request<{ following?: boolean }>(
+        `/v1/github/social?owner=${encodeURIComponent(authorView.login)}`,
+      )
+        .then((res) => setAuthorFollowing(Boolean(res?.following)))
+        .catch(() => setAuthorFollowing(false));
+    } else {
+      setAuthorFollowing(false);
+    }
+  }, [authorView, authorSort, authorized, fetchAuthorRepos]);
+
+  const savePrefs = useCallback((next: GitHubFeedPrefs) => {
+    setPrefs(next);
+    if (
+      activeCustomChannelId &&
+      !next.customChannels.some((c) => c.id === activeCustomChannelId)
+    ) {
+      setActiveCustomChannelId(null);
+    }
+    void request('/v1/github/prefs', {
+      method: 'PUT',
+      body: next,
+    }).catch(() => {
+      /* ignore */
+    });
+  }, [activeCustomChannelId]);
+
+  const handleMuteRepo = useCallback(
+    (repo: GitHubRepoCard) => {
+      const fn = repo.fullName;
+      if (!fn) return;
+      if (prefs.mutedRepos.includes(fn)) return;
+      savePrefs({ ...prefs, mutedRepos: [fn, ...prefs.mutedRepos] });
+      setLastMutedRepo(fn);
+    },
+    [prefs, savePrefs],
+  );
+
+  const handleUndoMuteRepo = useCallback(() => {
+    if (!lastMutedRepo) return;
+    savePrefs({
+      ...prefs,
+      mutedRepos: prefs.mutedRepos.filter((x) => x !== lastMutedRepo),
+    });
+    setLastMutedRepo(null);
+  }, [lastMutedRepo, prefs, savePrefs]);
 
   const handleSaveAuthToken = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -685,9 +879,14 @@ export function GitHubFeedView({
     [persistSaved],
   );
 
+  const activeCustomChannel = useMemo(
+    () => prefs.customChannels.find((c) => c.id === activeCustomChannelId) ?? null,
+    [prefs.customChannels, activeCustomChannelId],
+  );
+
   const fetchFeed = useCallback(
     async (opts: { targetPage: number; append: boolean; refresh?: boolean }) => {
-      if (category === 'saved') return;
+      if (category === 'saved' && !activeCustomChannel) return;
       const gen = ++reqGenRef.current;
       if (opts.append) setLoadingMore(true);
       else setLoading(true);
@@ -701,15 +900,16 @@ export function GitHubFeedView({
           note?: string;
           error?: string;
         };
-        if (category === 'starred') {
+        if (category === 'starred' && !activeCustomChannel) {
           res = await request(`/v1/github/starred?page=${opts.targetPage}`);
         } else {
           const qs = new URLSearchParams({
-            category,
+            category: activeCustomChannel ? 'discover' : category,
             window: timeWindow,
             page: String(opts.targetPage),
           });
-          if (activeQuery) qs.set('q', activeQuery);
+          const effectiveQ = activeQuery || activeCustomChannel?.query || '';
+          if (effectiveQ) qs.set('q', effectiveQ);
           if (opts.refresh) qs.set('refresh', '1');
           res = await request(`/v1/github/feed?${qs.toString()}`);
         }
@@ -736,13 +936,14 @@ export function GitHubFeedView({
         }
       }
     },
-    [category, timeWindow, activeQuery],
+    [category, timeWindow, activeQuery, activeCustomChannel],
   );
 
   useEffect(() => {
-    if (category === 'saved') return;
+    if (category === 'saved' && !activeCustomChannel) return;
+    setKbdIndex(-1);
     void fetchFeed({ targetPage: 1, append: false });
-  }, [category, timeWindow, activeQuery, fetchFeed]);
+  }, [category, timeWindow, activeQuery, activeCustomChannel, fetchFeed]);
 
   // 触底自动加载下一页
   useEffect(() => {
@@ -761,7 +962,57 @@ export function GitHubFeedView({
     return () => observer.disconnect();
   }, [category, hasMore, loading, loadingMore, page, fetchFeed]);
 
-  // 打开卡片详情时拉取 README
+  const loadRepoReadme = useCallback(
+    async (repo: GitHubRepoCard, file?: string, aliveRef?: { current: boolean }) => {
+      setReadmeLoading(true);
+      setReadmeError('');
+      try {
+        const qs = new URLSearchParams({
+          owner: repo.owner,
+          repo: repo.name,
+          branch: repo.defaultBranch || 'main',
+        });
+        if (file) qs.set('file', file);
+        const res = await request<{
+          markdown: string;
+          branch?: string;
+          file?: string;
+          images?: string[];
+          papers?: RepoPaperLink[];
+          languages?: ReadmeLangVariant[];
+          badges?: RepoBadgeItem[];
+          detectedLang?: string;
+        }>(`/v1/github/readme?${qs.toString()}`);
+        if (aliveRef && !aliveRef.current) return;
+        setReadme(res?.markdown || '');
+        if (res?.branch) setReadmeBranch(res.branch);
+        if (res?.file) setReadmeFile(res.file);
+        if (!file) {
+          const imgs = Array.isArray(res?.images) && res.images.length > 0
+            ? res.images
+            : repo.readmeImages?.length
+              ? repo.readmeImages
+              : repo.readmeImageUrl
+                ? [repo.readmeImageUrl]
+                : [];
+          setReadmeImages(imgs);
+          setReadmePapers(Array.isArray(res?.papers) ? res.papers : []);
+          setReadmeLangs(Array.isArray(res?.languages) ? res.languages : []);
+          setRepoBadges(Array.isArray(res?.badges) ? res.badges : []);
+        }
+        if (res?.detectedLang) setReadmeDetectedLang(res.detectedLang);
+      } catch (err) {
+        if (aliveRef && !aliveRef.current) return;
+        setReadme('');
+        setReadmeError(err instanceof Error ? err.message : '拉取 README 失败');
+      } finally {
+        if (!aliveRef || aliveRef.current) setReadmeLoading(false);
+      }
+    },
+    [],
+  );
+
+  // 打开卡片详情时并发拉取 README（含论文/多图/多语言）、健康度、相似推荐、社交状态
   useEffect(() => {
     if (!selected) return;
     setCopiedClone(false);
@@ -769,47 +1020,353 @@ export function GitHubFeedView({
     setReadme('');
     setReadmeError('');
     setReadmeBranch(selected.defaultBranch || 'main');
-    setReadmeLoading(true);
-    let alive = true;
-    const qs = new URLSearchParams({
-      owner: selected.owner,
-      repo: selected.name,
-      branch: selected.defaultBranch || 'main',
-    });
-    void request<{ markdown: string; branch?: string }>(
-      `/v1/github/readme?${qs.toString()}`,
+    setReadmeFile('README.md');
+    setReadmeImages(
+      selected.readmeImages?.length
+        ? selected.readmeImages
+        : selected.readmeImageUrl
+          ? [selected.readmeImageUrl]
+          : [],
+    );
+    setCarouselIdx(0);
+    setReadmePapers([]);
+    setReadmeLangs([]);
+    setReadmeDetectedLang('other');
+    setRepoBadges([]);
+    setAiTranslatedMd(null);
+    setAiLang(null);
+    setTranslateError('');
+    setDigest(null);
+    setDigestError('');
+    setHealth(null);
+    setHealthLoading(true);
+    setSimilarRepos([]);
+    setSimilarLoading(true);
+    setSocialStarred(false);
+    setSocialFollowing(false);
+    setSocialError('');
+
+    const aliveRef = { current: true };
+    void loadRepoReadme(selected, undefined, aliveRef);
+
+    // #10 健康度与 Release
+    void request<RepoHealthData>(
+      `/v1/github/health?owner=${encodeURIComponent(selected.owner)}&repo=${encodeURIComponent(selected.name)}`,
     )
       .then((res) => {
-        if (!alive) return;
-        setReadme(res?.markdown || '');
-        if (res?.branch) setReadmeBranch(res.branch);
+        if (aliveRef.current && res) setHealth(res);
       })
-      .catch((err) => {
-        if (!alive) return;
-        setReadme('');
-        setReadmeError(err instanceof Error ? err.message : '拉取 README 失败');
-      })
+      .catch(() => {})
       .finally(() => {
-        if (alive) setReadmeLoading(false);
+        if (aliveRef.current) setHealthLoading(false);
       });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelected(null);
-    };
-    window.addEventListener('keydown', onKey);
+
+    // #7 相似项目推荐
+    const simQs = new URLSearchParams({
+      owner: selected.owner,
+      repo: selected.name,
+    });
+    if (selected.topics.length > 0) simQs.set('topics', selected.topics.slice(0, 3).join(','));
+    if (selected.language) simQs.set('language', selected.language);
+    void request<{ items?: GitHubRepoCard[] }>(`/v1/github/similar?${simQs.toString()}`)
+      .then((res) => {
+        if (aliveRef.current && Array.isArray(res?.items)) setSimilarRepos(res.items);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (aliveRef.current) setSimilarLoading(false);
+      });
+
+    // #8 GitHub 真实 Star / Follow 状态
+    if (authorized) {
+      void request<{ starred?: boolean; following?: boolean }>(
+        `/v1/github/social?owner=${encodeURIComponent(selected.owner)}&repo=${encodeURIComponent(selected.name)}`,
+      )
+        .then((res) => {
+          if (!aliveRef.current) return;
+          setSocialStarred(Boolean(res?.starred));
+          setSocialFollowing(Boolean(res?.following));
+        })
+        .catch(() => {});
+    }
+
     return () => {
-      alive = false;
-      window.removeEventListener('keydown', onKey);
+      aliveRef.current = false;
     };
-  }, [selected]);
+  }, [selected, authorized, loadRepoReadme]);
+
+  const handleTranslateReadme = useCallback(
+    async (targetCode: string) => {
+      if (!selected || !readme) return;
+      setTranslatingReadme(true);
+      setTranslateError('');
+      try {
+        const res = await request<{ markdown?: string; targetLang?: string }>(
+          '/v1/github/readme/translate',
+          {
+            method: 'POST',
+            body: {
+              owner: selected.owner,
+              repo: selected.name,
+              file: readmeFile,
+              targetLang: targetCode,
+              markdown: readme,
+            },
+          },
+        );
+        if (res?.markdown) {
+          setAiTranslatedMd(res.markdown);
+          setAiLang(targetCode);
+        }
+      } catch (err) {
+        setTranslateError(err instanceof Error ? err.message : '翻译 README 失败');
+      } finally {
+        setTranslatingReadme(false);
+      }
+    },
+    [selected, readme, readmeFile],
+  );
+
+  const handleGenerateDigest = useCallback(
+    async (force = false) => {
+      if (!selected) return;
+      setDigestLoading(true);
+      setDigestError('');
+      try {
+        const res = await request<{ digest?: RepoDigestData; badges?: RepoBadgeItem[] }>(
+          '/v1/github/digest',
+          {
+            method: 'POST',
+            body: {
+              owner: selected.owner,
+              repo: selected.name,
+              description: selected.description,
+              language: selected.language,
+              license: selected.license,
+              stars: selected.stars,
+              topics: selected.topics,
+              markdown: readme,
+              force,
+            },
+          },
+        );
+        if (res?.digest) setDigest(res.digest);
+        if (Array.isArray(res?.badges) && res.badges.length > 0) setRepoBadges(res.badges);
+      } catch (err) {
+        setDigestError(err instanceof Error ? err.message : 'AI 速读生成失败');
+      } finally {
+        setDigestLoading(false);
+      }
+    },
+    [selected, readme],
+  );
+
+  const handleToggleGitHubStar = useCallback(
+    async (repo: GitHubRepoCard) => {
+      if (!authorized) {
+        setAuthError('请先授权 GitHub 账号（勾选 public_repo 权限）即可实时同步 Star');
+        setAuthModalOpen(true);
+        return;
+      }
+      setSocialBusy(true);
+      setSocialError('');
+      const wantStar = !socialStarred;
+      try {
+        await request('/v1/github/star', {
+          method: wantStar ? 'PUT' : 'DELETE',
+          body: { owner: repo.owner, repo: repo.name },
+        });
+        setSocialStarred(wantStar);
+        const delta = wantStar ? 1 : -1;
+        setSelected((cur) =>
+          cur && cur.id === repo.id ? { ...cur, stars: Math.max(0, cur.stars + delta) } : cur,
+        );
+        setItems((list) =>
+          list.map((r) => (r.id === repo.id ? { ...r, stars: Math.max(0, r.stars + delta) } : r)),
+        );
+      } catch (err) {
+        setSocialError(err instanceof Error ? err.message : 'Star 同步失败');
+      } finally {
+        setSocialBusy(false);
+      }
+    },
+    [authorized, socialStarred],
+  );
+
+  const handleToggleGitHubFollow = useCallback(
+    async (username: string, isAuthorPage = false) => {
+      if (!authorized) {
+        setAuthError('请先授权 GitHub 账号（勾选 user:follow 权限）即可关注作者');
+        setAuthModalOpen(true);
+        return;
+      }
+      setSocialBusy(true);
+      setSocialError('');
+      const curState = isAuthorPage ? authorFollowing : socialFollowing;
+      const wantFollow = !curState;
+      try {
+        await request('/v1/github/follow', {
+          method: wantFollow ? 'PUT' : 'DELETE',
+          body: { username },
+        });
+        if (isAuthorPage) setAuthorFollowing(wantFollow);
+        else setSocialFollowing(wantFollow);
+      } catch (err) {
+        setSocialError(err instanceof Error ? err.message : '关注操作失败');
+      } finally {
+        setSocialBusy(false);
+      }
+    },
+    [authorized, authorFollowing, socialFollowing],
+  );
 
   const displayedItems = useMemo(() => {
-    if (category !== 'saved') return items;
-    const q = activeQuery.trim().toLowerCase();
-    if (!q) return savedItems;
-    return savedItems.filter((r) =>
-      `${r.fullName} ${r.description} ${r.language} ${r.topics.join(' ')}`.toLowerCase().includes(q),
-    );
-  }, [category, items, savedItems, activeQuery]);
+    if (category === 'saved' && !activeCustomChannel) {
+      const q = activeQuery.trim().toLowerCase();
+      if (!q) return savedItems;
+      return savedItems.filter((r) =>
+        `${r.fullName} ${r.description} ${r.language} ${r.topics.join(' ')}`.toLowerCase().includes(q),
+      );
+    }
+    const mutedRepoSet = new Set(prefs.mutedRepos.map((x) => x.toLowerCase()));
+    const mutedLangSet = new Set(prefs.mutedLanguages.map((x) => x.toLowerCase()));
+    const mutedTerms = prefs.mutedTerms.map((x) => x.toLowerCase());
+    return items.filter((r) => {
+      if (mutedRepoSet.has(r.fullName.toLowerCase())) return false;
+      if (r.language && mutedLangSet.has(r.language.toLowerCase())) return false;
+      if (mutedTerms.length > 0) {
+        const hay = `${r.fullName} ${r.description} ${r.topics.join(' ')}`.toLowerCase();
+        if (mutedTerms.some((t) => hay.includes(t))) return false;
+      }
+      return true;
+    });
+  }, [category, activeCustomChannel, items, savedItems, activeQuery, prefs]);
+
+  // #7 键盘快捷刷屏：列表 J/K/Enter/S 与 `/` 搜索；详情弹窗 ←/→ 切图、J/K 切仓库、S 收藏、G Star、Esc 关闭
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (authModalOpen || prefsModalTab) {
+        if (e.key === 'Escape') {
+          setAuthModalOpen(false);
+          setPrefsModalTab(null);
+        }
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const editable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean((e.target as HTMLElement | null)?.isContentEditable);
+      if (editable) return;
+
+      const activeList = authorView ? authorRepos : displayedItems;
+
+      if (selected) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSelected(null);
+          return;
+        }
+        if (e.key === 'ArrowLeft' && readmeImages.length > 1) {
+          e.preventDefault();
+          setCarouselIdx((i) => (i - 1 + readmeImages.length) % readmeImages.length);
+          return;
+        }
+        if (e.key === 'ArrowRight' && readmeImages.length > 1) {
+          e.preventDefault();
+          setCarouselIdx((i) => (i + 1) % readmeImages.length);
+          return;
+        }
+        if (e.key === 'j' || e.key === 'J') {
+          const curIdx = activeList.findIndex((r) => r.id === selected.id);
+          if (curIdx >= 0 && curIdx + 1 < activeList.length) {
+            e.preventDefault();
+            setSelected(activeList[curIdx + 1]!);
+          }
+          return;
+        }
+        if (e.key === 'k' || e.key === 'K') {
+          const curIdx = activeList.findIndex((r) => r.id === selected.id);
+          if (curIdx > 0) {
+            e.preventDefault();
+            setSelected(activeList[curIdx - 1]!);
+          }
+          return;
+        }
+        if (e.key === 's' || e.key === 'S') {
+          e.preventDefault();
+          toggleSave(selected);
+          return;
+        }
+        if (e.key === 'g' || e.key === 'G') {
+          e.preventDefault();
+          void handleToggleGitHubStar(selected);
+          return;
+        }
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (activeList.length === 0) return;
+      if (e.key === 'j' || e.key === 'J') {
+        e.preventDefault();
+        setKbdIndex((prev) => {
+          const next = Math.min(activeList.length - 1, prev + 1);
+          const id = activeList[next]?.id;
+          if (id != null) {
+            document.querySelector(`[data-repo-id="${id}"]`)?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'nearest',
+            });
+          }
+          return next;
+        });
+        return;
+      }
+      if (e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        setKbdIndex((prev) => {
+          const next = Math.max(0, prev <= 0 ? 0 : prev - 1);
+          const id = activeList[next]?.id;
+          if (id != null) {
+            document.querySelector(`[data-repo-id="${id}"]`)?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'nearest',
+            });
+          }
+          return next;
+        });
+        return;
+      }
+      if (e.key === 'Enter' && kbdIndex >= 0 && activeList[kbdIndex]) {
+        e.preventDefault();
+        setSelected(activeList[kbdIndex]!);
+        return;
+      }
+      if ((e.key === 's' || e.key === 'S') && kbdIndex >= 0 && activeList[kbdIndex]) {
+        e.preventDefault();
+        toggleSave(activeList[kbdIndex]!);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    selected,
+    authModalOpen,
+    prefsModalTab,
+    authorView,
+    authorRepos,
+    displayedItems,
+    readmeImages.length,
+    kbdIndex,
+    toggleSave,
+    handleToggleGitHubStar,
+  ]);
 
   const handleAddTodo = (repo: GitHubRepoCard) => {
     const today = localDay(new Date());
@@ -877,11 +1434,12 @@ export function GitHubFeedView({
           >
             <Icon name="search" size={15} />
             <input
+              ref={searchInputRef}
               type="text"
               className="ghf-search-input"
               value={searchDraft}
               onChange={(e) => setSearchDraft(e.target.value)}
-              placeholder="搜 GitHub 项目、技术栈或方向…"
+              placeholder="搜 GitHub 项目、技术栈或方向…（按 / 聚焦）"
             />
             {(searchDraft || activeQuery) && (
               <button
@@ -1029,10 +1587,11 @@ export function GitHubFeedView({
               key={c.key}
               type="button"
               role="tab"
-              aria-selected={!authorView && category === c.key}
-              className={`ghf-chip ${!authorView && category === c.key ? 'is-active' : ''}`}
+              aria-selected={!authorView && !activeCustomChannelId && category === c.key}
+              className={`ghf-chip ${!authorView && !activeCustomChannelId && category === c.key ? 'is-active' : ''}`}
               onClick={() => {
                 setAuthorView(null);
+                setActiveCustomChannelId(null);
                 setCategory(c.key);
               }}
             >
@@ -1042,20 +1601,59 @@ export function GitHubFeedView({
               )}
             </button>
           ))}
+          {prefs.customChannels.map((ch) => (
+            <button
+              key={ch.id}
+              type="button"
+              role="tab"
+              aria-selected={!authorView && activeCustomChannelId === ch.id}
+              className={`ghf-chip ${!authorView && activeCustomChannelId === ch.id ? 'is-active' : ''}`}
+              title={`自定义频道查询：${ch.query}`}
+              onClick={() => {
+                setAuthorView(null);
+                setActiveCustomChannelId(ch.id);
+              }}
+            >
+              <span>{ch.label}</span>
+            </button>
+          ))}
           {authorized && (
             <button
               type="button"
               role="tab"
-              aria-selected={!authorView && category === 'starred'}
-              className={`ghf-chip ${!authorView && category === 'starred' ? 'is-active' : ''}`}
+              aria-selected={!authorView && !activeCustomChannelId && category === 'starred'}
+              className={`ghf-chip ${!authorView && !activeCustomChannelId && category === 'starred' ? 'is-active' : ''}`}
               onClick={() => {
                 setAuthorView(null);
+                setActiveCustomChannelId(null);
                 setCategory('starred');
               }}
             >
               <span>我的 Star</span>
             </button>
           )}
+          <button
+            type="button"
+            className="ghf-chip ghf-chip-action"
+            title="新增自定义科研/技术频道"
+            onClick={() => setPrefsModalTab('channels')}
+          >
+            <span>+ 频道</span>
+          </button>
+          <button
+            type="button"
+            className="ghf-chip ghf-chip-action"
+            title="管理屏蔽词与不感兴趣的仓库"
+            onClick={() => setPrefsModalTab('mute')}
+          >
+            <span>屏蔽</span>
+            {prefs.mutedTerms.length + prefs.mutedRepos.length + prefs.mutedLanguages.length > 0 && (
+              <span className="ghf-chip-count">
+                {prefs.mutedTerms.length + prefs.mutedRepos.length + prefs.mutedLanguages.length}
+              </span>
+            )}
+          </button>
+          <span className="ghf-kbd-hint">J/K 切换 · Enter 详情 · S 收藏</span>
         </div>
       </div>
 
@@ -1095,6 +1693,15 @@ export function GitHubFeedView({
               </div>
             </div>
             <div className="ghf-author-actions">
+              <button
+                type="button"
+                className={`ghf-mini-btn ${authorFollowing ? 'is-done' : 'is-primary'}`}
+                style={{ height: 32, padding: '0 14px', fontSize: 12.5 }}
+                disabled={socialBusy}
+                onClick={() => void handleToggleGitHubFollow(authorView.login, true)}
+              >
+                {authorFollowing ? '✓ 已关注' : '+ 关注作者'}
+              </button>
               <div className="ghf-window-seg" role="group" aria-label="仓库排序">
                 <button
                   type="button"
@@ -1172,6 +1779,18 @@ export function GitHubFeedView({
       ) : (
         <>
 
+      {lastMutedRepo && (
+        <div className="ghf-banner">
+          <span>已隐藏「{lastMutedRepo}」，以后刷屏不再显示。</span>
+          <button
+            type="button"
+            className="ghf-mini-btn"
+            onClick={handleUndoMuteRepo}
+          >
+            撤销
+          </button>
+        </div>
+      )}
       {noteText && <div className="ghf-banner">{noteText}</div>}
       {errorText && (
         <div className="ghf-banner is-error">
@@ -1212,15 +1831,17 @@ export function GitHubFeedView({
         </div>
       ) : (
         <div className="ghf-masonry">
-          {displayedItems.map((repo) => (
+          {displayedItems.map((repo, idx) => (
             <RepoWaterfallCard
               key={repo.id}
               repo={repo}
               saved={savedIdSet.has(repo.id)}
+              focused={idx === kbdIndex}
               onOpen={setSelected}
               onOpenAuthor={openAuthorProfile}
               onToggleSave={toggleSave}
               onAskLingshu={handleAskLingshuRepo}
+              onMuteRepo={category !== 'saved' ? handleMuteRepo : undefined}
             />
           ))}
         </div>
@@ -1286,11 +1907,11 @@ export function GitHubFeedView({
             </label>
             <a
               className="ghf-auth-link"
-              href="https://github.com/settings/tokens/new?scopes=read:user&description=ReadX"
+              href="https://github.com/settings/tokens/new?scopes=read:user,public_repo,user:follow&description=ReadX"
               target="_blank"
               rel="noopener noreferrer"
             >
-              前往 GitHub 生成 Token（仅需勾选 read:user）↗
+              前往 GitHub 生成 Token（建议勾选 read:user、public_repo、user:follow 以支持一键 Star/关注）↗
             </a>
             {authError && <div className="ghf-banner is-error">{authError}</div>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
@@ -1313,6 +1934,15 @@ export function GitHubFeedView({
         </div>
       )}
 
+      {prefsModalTab && (
+        <FeedPrefsModal
+          prefs={prefs}
+          initialTab={prefsModalTab}
+          onSave={savePrefs}
+          onClose={() => setPrefsModalTab(null)}
+        />
+      )}
+
       {/* 小红书双栏详情弹窗 */}
       {selected && (
         <div
@@ -1327,9 +1957,13 @@ export function GitHubFeedView({
             onClick={(e) => e.stopPropagation()}
           >
             <aside className="ghf-modal-left">
-              <div className="ghf-modal-cover">
-                <RepoCover repo={selected} ratio="16 / 10" showBadge={false} />
-              </div>
+              <ModalImageCarousel
+                images={readmeImages}
+                activeIdx={carouselIdx}
+                onChangeIdx={setCarouselIdx}
+                repoName={selected.fullName}
+                fallback={<RepoCover repo={selected} ratio="16 / 10" showBadge={false} />}
+              />
 
               <div className="ghf-stats-grid">
                 <div className="ghf-stat">
@@ -1345,6 +1979,32 @@ export function GitHubFeedView({
                   <span>Issues</span>
                 </div>
               </div>
+
+              {/* #8 真实一键 Star & Follow 同步 GitHub 账号 */}
+              <div className="ghf-social-row">
+                <button
+                  type="button"
+                  className={`ghf-action-btn ${socialStarred ? 'is-primary' : ''}`}
+                  disabled={socialBusy}
+                  title="实时同步到你的 GitHub Star（快捷键 G）"
+                  onClick={() => void handleToggleGitHubStar(selected)}
+                >
+                  <span>{socialStarred ? '★ 已 Star' : '☆ Star'}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`ghf-action-btn ${socialFollowing ? 'is-primary' : ''}`}
+                  disabled={socialBusy}
+                  title={`关注 GitHub 作者 @${selected.owner}`}
+                  onClick={() => void handleToggleGitHubFollow(selected.owner, false)}
+                >
+                  <span>{socialFollowing ? '✓ 已关注' : '+ 关注作者'}</span>
+                </button>
+              </div>
+              {socialError && <div className="ghf-inline-err">{socialError}</div>}
+
+              {/* #10 项目健康度、12 周提交脉冲与最新 Release */}
+              <RepoHealthCard health={health} loading={healthLoading} />
 
               <div className="ghf-modal-meta">
                 {selected.language && <span>主语言：{selected.language}</span>}
@@ -1440,6 +2100,39 @@ export function GitHubFeedView({
               </header>
 
               <div className="ghf-modal-scroll">
+                {/* #1 发现关联论文 · 一键导入书架 */}
+                <RepoPapersBar papers={readmePapers} />
+
+                {/* #2 规则复现标签 + AI 中文种草速读 */}
+                <RepoDigestPanel
+                  badges={repoBadges}
+                  digest={digest}
+                  loading={digestLoading}
+                  error={digestError}
+                  onGenerate={(force) => void handleGenerateDigest(force)}
+                />
+
+                {/* #2 README 多语言切换（原生变体 + AI 多语互译） */}
+                {readme && (
+                  <ReadmeLangBar
+                    nativeLanguages={readmeLangs}
+                    activeFile={readmeFile}
+                    aiLang={aiLang}
+                    translating={translatingReadme}
+                    translateError={translateError}
+                    detectedLang={readmeDetectedLang}
+                    onSelectNativeFile={(file) => {
+                      if (selected) void loadRepoReadme(selected, file);
+                    }}
+                    onTranslateTo={(code) => void handleTranslateReadme(code)}
+                    onClearAiTranslation={() => {
+                      setAiTranslatedMd(null);
+                      setAiLang(null);
+                      setTranslateError('');
+                    }}
+                  />
+                )}
+
                 {readmeLoading ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 6 }}>
                     <div className="ghf-skel-block" style={{ height: 22, width: '50%', borderRadius: 6 }} />
@@ -1447,9 +2140,9 @@ export function GitHubFeedView({
                     <div className="ghf-skel-block" style={{ height: 14, width: '84%', borderRadius: 6 }} />
                     <div className="ghf-skel-block" style={{ height: 14, width: '76%', borderRadius: 6 }} />
                   </div>
-                ) : readme ? (
+                ) : aiTranslatedMd || readme ? (
                   <ReadmeMarkdown
-                    content={readme}
+                    content={aiTranslatedMd || readme}
                     fullName={selected.fullName}
                     branch={readmeBranch}
                   />
@@ -1459,6 +2152,13 @@ export function GitHubFeedView({
                     <span>{readmeError || '可点击左下角「打开 GitHub」查看详情。'}</span>
                   </div>
                 )}
+
+                {/* #7 相似项目推荐 */}
+                <SimilarReposStrip
+                  items={similarRepos}
+                  loading={similarLoading}
+                  onSelectRepo={(repo) => setSelected(repo)}
+                />
               </div>
             </section>
           </div>

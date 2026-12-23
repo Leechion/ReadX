@@ -13,6 +13,7 @@ pub mod cjk_pdf;
 pub mod compaction;
 pub mod conference_deadlines;
 pub mod finish_check;
+pub mod http_client;
 pub mod lab_prompt;
 pub mod lee_pipeline;
 pub mod mail;
@@ -27,7 +28,8 @@ pub mod state;
 
 use crate::auth::{require_bearer, security_headers_and_cors};
 use crate::routes::{
-    ai, documents, external, latex, latex_ext, mail as mail_routes, meta, ocr as ocr_routes, reading, researchbot,
+    ai, automation_ecosystem, documents, external, latex, latex_ext, mail as mail_routes, meta,
+    ocr as ocr_routes, reader_intelligence, reading, research_workflows, researchbot,
     researchbot_ext, researchbot_lab, researchbot_skills, translate, voice_zotero,
 };
 use crate::state::{AppState, ServerConfig};
@@ -836,6 +838,41 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/github/feed", get(crate::routes::github_feed::github_feed_get))
         .route("/github/readme", get(crate::routes::github_feed::github_readme_get))
         .route(
+            "/github/readme/translate",
+            post(crate::routes::github_feed_ext::github_readme_translate_post),
+        )
+        .route(
+            "/github/digest",
+            post(crate::routes::github_feed_ext::github_digest_post),
+        )
+        .route(
+            "/github/prefs",
+            get(crate::routes::github_feed_ext::github_prefs_get)
+                .put(crate::routes::github_feed_ext::github_prefs_put),
+        )
+        .route(
+            "/github/similar",
+            get(crate::routes::github_feed_ext::github_similar_get),
+        )
+        .route(
+            "/github/social",
+            get(crate::routes::github_feed_ext::github_social_get),
+        )
+        .route(
+            "/github/star",
+            put(crate::routes::github_feed_ext::github_star_put)
+                .delete(crate::routes::github_feed_ext::github_star_delete),
+        )
+        .route(
+            "/github/follow",
+            put(crate::routes::github_feed_ext::github_follow_put)
+                .delete(crate::routes::github_feed_ext::github_follow_delete),
+        )
+        .route(
+            "/github/health",
+            get(crate::routes::github_feed_ext::github_health_get),
+        )
+        .route(
             "/github/saved",
             get(crate::routes::github_feed::github_saved_get)
                 .put(crate::routes::github_feed::github_saved_put),
@@ -848,6 +885,93 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/github/user", get(crate::routes::github_feed::github_user_repos_get))
         .route("/github/starred", get(crate::routes::github_feed::github_starred_get))
+        // ---- Features #1-#12: Reader Intelligence, Matrix, Spotlight, Workflows, Automation, Offline AI ----
+        .route(
+            "/documents/{key}/references-index",
+            get(reader_intelligence::document_references_index),
+        )
+        .route(
+            "/documents/{key}/region-preview",
+            get(reader_intelligence::document_region_preview),
+        )
+        .route(
+            "/documents/{key}/math-index",
+            get(reader_intelligence::document_math_index),
+        )
+        .route(
+            "/documents/{key}/math-derive",
+            post(reader_intelligence::document_math_derive),
+        )
+        .route(
+            "/evidence-matrix",
+            get(reader_intelligence::evidence_matrix_list),
+        )
+        .route(
+            "/evidence-matrix/{id}",
+            delete(reader_intelligence::evidence_matrix_delete),
+        )
+        .route(
+            "/evidence-matrix/extract",
+            post(reader_intelligence::evidence_matrix_extract),
+        )
+        .route(
+            "/evidence-matrix/export-latex",
+            post(reader_intelligence::evidence_matrix_export_latex),
+        )
+        .route(
+            "/search/spotlight",
+            get(reader_intelligence::spotlight_search),
+        )
+        .route(
+            "/desktop/snip-analyze",
+            post(research_workflows::desktop_snip_analyze),
+        )
+        .route(
+            "/capture/smart-url",
+            post(research_workflows::capture_smart_url),
+        )
+        .route(
+            "/documents/{key}/paper-to-code",
+            post(research_workflows::document_paper_to_code),
+        )
+        .route(
+            "/latex/projects/{id}/simulate-review",
+            post(research_workflows::latex_simulate_review),
+        )
+        .route(
+            "/rebuttal/generate",
+            post(research_workflows::rebuttal_generate),
+        )
+        .route(
+            "/workbench/weekly-report",
+            post(research_workflows::workbench_weekly_report),
+        )
+        .route(
+            "/automation/rules",
+            get(automation_ecosystem::automation_rules_get)
+                .put(automation_ecosystem::automation_rules_put),
+        )
+        .route(
+            "/automation/rules/run",
+            post(automation_ecosystem::automation_rules_run),
+        )
+        .route(
+            "/notifications/webhooks",
+            get(automation_ecosystem::webhooks_get).put(automation_ecosystem::webhooks_put),
+        )
+        .route(
+            "/notifications/webhooks/test",
+            post(automation_ecosystem::webhooks_test),
+        )
+        .route(
+            "/ai/local-models/probe",
+            get(automation_ecosystem::ai_local_models_probe),
+        )
+        .route(
+            "/ai/offline-mode",
+            get(automation_ecosystem::ai_offline_mode_get)
+                .put(automation_ecosystem::ai_offline_mode_put),
+        )
         .fallback(api_not_found)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -856,6 +980,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/healthz", get(meta::healthz))
+        .route(
+            "/v1/calendar/subscribe.ics",
+            get(automation_ecosystem::calendar_subscribe_ics),
+        )
         .nest("/v1", api_v1)
         .fallback(any(serve_static))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))

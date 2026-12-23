@@ -41,6 +41,10 @@ pub enum GlobalHookEvent {
     AltState {
         held: bool,
     },
+    /// Feature #4: 全局快捷键 Alt+Shift+S 截屏问灵枢
+    GlobalSnipHotkey,
+    /// Feature #6: 全局快捷键 Alt+Shift+K 唤出跨源混合 Spotlight 搜索
+    GlobalSpotlightHotkey,
 }
 
 pub enum TrayAction {
@@ -306,7 +310,22 @@ mod win_impl {
                             }
                         }
                     } else if is_down {
-                        if st.alt_down_since.is_some() {
+                        // 检查全局组合热键：Alt+Shift+S（截屏问灵枢）/ Alt+Shift+K（全局 Spotlight）
+                        let alt_down = st.alt_down_since.is_some()
+                            || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                        let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        if alt_down && shift_down && (vk == 0x53 || vk == 0x4B) {
+                            st.alt_cancelled = true;
+                            if st.alt_shown {
+                                st.alt_shown = false;
+                                (st.emit)(GlobalHookEvent::AltCancel);
+                            }
+                            if vk == 0x53 {
+                                (st.emit)(GlobalHookEvent::GlobalSnipHotkey);
+                            } else {
+                                (st.emit)(GlobalHookEvent::GlobalSpotlightHotkey);
+                            }
+                        } else if st.alt_down_since.is_some() {
                             st.alt_cancelled = true;
                             if st.alt_shown {
                                 st.alt_shown = false;
@@ -686,6 +705,92 @@ mod win_impl {
         let hwnd = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
         TrayHandle { hwnd }
     }
+
+    /// Feature #4: 纯 Win32 GDI 屏幕截取并编码为 PNG Base64（<40ms，无需外部截图工具）
+    pub fn capture_screen_png_base64() -> Option<String> {
+        use base64::Engine as _;
+        use image::ImageEncoder;
+        use windows::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+        unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN);
+            let h = GetSystemMetrics(SM_CYSCREEN);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp.into());
+            let ok = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY).is_ok();
+
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            if ok {
+                let mut bi = BITMAPINFO::default();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = w;
+                bi.bmiHeader.biHeight = -h; // top-down
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB.0;
+                let _ = GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                );
+            }
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            if !ok {
+                return None;
+            }
+
+            // BGRA -> RGBA，超大高分屏 2x 轻度降采样保证传输速度
+            let (out_w, out_h, rgba) = if w > 1920 {
+                let nw = (w / 2) as usize;
+                let nh = (h / 2) as usize;
+                let mut out = vec![0u8; nw * nh * 4];
+                for y in 0..nh {
+                    for x in 0..nw {
+                        let src_i = ((y * 2) * (w as usize) + (x * 2)) * 4;
+                        let dst_i = (y * nw + x) * 4;
+                        out[dst_i] = bgra[src_i + 2];
+                        out[dst_i + 1] = bgra[src_i + 1];
+                        out[dst_i + 2] = bgra[src_i];
+                        out[dst_i + 3] = 255;
+                    }
+                }
+                (nw as u32, nh as u32, out)
+            } else {
+                for px in bgra.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+                (w as u32, h as u32, bgra)
+            };
+
+            let mut png_bytes = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+            encoder
+                .write_image(&rgba, out_w, out_h, image::ExtendedColorType::Rgba8)
+                .ok()?;
+            Some(base64::engine::general_purpose::STANDARD.encode(png_bytes))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -723,11 +828,14 @@ mod win_impl {
     pub fn start_system_tray<F: Fn(TrayAction) + Send + Sync + 'static>(_emit: F) -> TrayHandle {
         TrayHandle {}
     }
+    pub fn capture_screen_png_base64() -> Option<String> {
+        None
+    }
 }
 
 pub use win_impl::{
-    enumerate_monitors, get_cursor_pos, read_clipboard_text, set_click_through,
-    show_window_no_activate, start_global_hooks, start_system_tray,
+    capture_screen_png_base64, enumerate_monitors, get_cursor_pos, read_clipboard_text,
+    set_click_through, show_window_no_activate, start_global_hooks, start_system_tray,
 };
 
 pub fn start_tray_into_proxy<T: Send + 'static>(

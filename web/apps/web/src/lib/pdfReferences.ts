@@ -10,7 +10,7 @@ export interface PDFLocation {
 
 export type PDFLinkTarget =
   | { kind: 'destination'; destination: string | unknown[] }
-  | { kind: 'citation'; number: number };
+  | { kind: 'citation'; number: number; key?: string };
 
 export interface PDFSourceLink {
   id: string;
@@ -81,22 +81,34 @@ export function textCitationLinks(layer: HTMLElement, bounds: DOMRect, native: P
   }
   const normalized = normalizeFindTextWithOffsets(joined);
   const links: PDFSourceLink[] = [];
-  for (const match of normalized.text.matchAll(/\[\s*(\d{1,4})(?:\s*[,;–—-]\s*\d{1,4})*\s*\]/g)) {
-    for (const citation of match[0].matchAll(/\d{1,4}/g)) {
+  const bracketRe = /\[\s*(?:\d{1,4}|[A-Za-z]{1,8}\d{2}[A-Za-z0-9+\-]{0,4})(?:\s*[,，;；–—-]\s*(?:\d{1,4}|[A-Za-z]{1,8}\d{2}[A-Za-z0-9+\-]{0,4}))*\s*\]/g;
+  const itemRe = /\d{1,4}|[A-Za-z]{1,8}\d{2}[A-Za-z0-9+\-]{0,4}/g;
+  for (const match of normalized.text.matchAll(bracketRe)) {
+    for (const citation of match[0].matchAll(itemRe)) {
+      const token = citation[0];
       const numberStart = match.index + citation.index;
-      const start = normalized.starts[numberStart]!, end = normalized.ends[numberStart + citation[0].length - 1]!;
+      const start = normalized.starts[numberStart]!, end = normalized.ends[numberStart + token.length - 1]!;
       const first = nodes.findIndex((node, i) => start >= offsets[i]! && start < offsets[i]! + node.length);
       const last = nodes.findIndex((node, i) => end > offsets[i]! && end <= offsets[i]! + node.length);
       if (first < 0 || last < 0) continue;
       const range = layer.ownerDocument.createRange();
       range.setStart(nodes[first]!, start - offsets[first]!);
       range.setEnd(nodes[last]!, end - offsets[last]!);
+      const numeric = /^\d{1,4}$/.test(token) ? Number(token) : 0;
       for (const [index, rect] of Array.from(range.getClientRects()).entries()) {
         if (rect.width <= 0 || rect.height <= 0 || bounds.width <= 0 || bounds.height <= 0) continue;
         const x = (rect.left - bounds.left) / bounds.width, y = (rect.top - bounds.top) / bounds.height;
         const width = rect.width / bounds.width, height = rect.height / bounds.height;
         if (native.some((link) => x + width / 2 >= link.x && x + width / 2 <= link.x + link.width && y + height / 2 >= link.y && y + height / 2 <= link.y + link.height)) continue;
-        links.push({ id: `citation-${numberStart}-${index}`, x, y, width, height, label: `跳转到参考文献 [${citation[0]}]`, target: { kind: 'citation', number: Number(citation[0]) } });
+        links.push({
+          id: `citation-${numberStart}-${index}`,
+          x,
+          y,
+          width,
+          height,
+          label: `跳转到参考文献 [${token}]`,
+          target: { kind: 'citation', number: numeric, key: token },
+        });
       }
     }
   }
@@ -130,13 +142,13 @@ function pdfTextLines(page: PDFPageProxy, content: TextContent): PDFTextLine[] {
   return lines;
 }
 
-const referenceIndexes = new WeakMap<PDFDocumentProxy, Promise<Map<number, PDFLocation>>>();
+const referenceIndexes = new WeakMap<PDFDocumentProxy, Promise<Map<string, PDFLocation>>>();
 
-export function pdfReferenceTargets(document: PDFDocumentProxy): Promise<Map<number, PDFLocation>> {
+export function pdfReferenceTargets(document: PDFDocumentProxy): Promise<Map<string, PDFLocation>> {
   const cached = referenceIndexes.get(document);
   if (cached) return cached;
   const pending = (async () => {
-    const targets = new Map<number, PDFLocation>();
+    const targets = new Map<string, PDFLocation>();
     let inReferences = false;
     for (let number = 1; number <= document.numPages; number++) {
       const page = await document.getPage(number);
@@ -144,10 +156,10 @@ export function pdfReferenceTargets(document: PDFDocumentProxy): Promise<Map<num
         if (/^(?:\d+(?:\.\d+)*[.\s]+)?(?:references|bibliography|literature cited|参考文献)\s*[:：]?$/i.test(line.text)) { inReferences = true; continue; }
         if (!inReferences) continue;
         if (/^(?:(?:appendix|supplementary)\b|附录)/i.test(line.text)) { inReferences = false; continue; }
-        const match = /^\s*(?:\[\s*(\d{1,4})\s*\]|(\d{1,4})[.)])(?:\s|$)/.exec(line.text);
+        const match = /^\s*(?:\[\s*(\d{1,4}|[A-Za-z][A-Za-z0-9+\-]{1,14})\s*\]|(\d{1,4})[.)])(?:\s|$)/.exec(line.text);
         if (!match) continue;
-        const citation = Number(match[1] ?? match[2]);
-        if (!targets.has(citation)) targets.set(citation, { page: number, x: line.x, y: line.y });
+        const key = (match[1] ?? match[2] ?? '').trim();
+        if (key && !targets.has(key)) targets.set(key, { page: number, x: line.x, y: line.y });
       }
     }
     return targets;

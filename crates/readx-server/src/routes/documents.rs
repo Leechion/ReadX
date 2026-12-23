@@ -1736,6 +1736,19 @@ pub async fn upload_publications(
                     .unwrap_or("")
                     .to_string();
                 let has_err = item.get("error").and_then(|e| e.as_str()).is_some();
+                if !has_err {
+                    if let Some(dk) = item
+                        .get("document")
+                        .and_then(|d| d.get("key"))
+                        .and_then(|k| k.as_str())
+                    {
+                        crate::routes::automation_ecosystem::trigger_document_automation(
+                            state_bg.clone(),
+                            "on_import_pdf",
+                            dk.to_string(),
+                        );
+                    }
+                }
                 let _ = tx
                     .send(Ok(Event::default().data(
                         json!({

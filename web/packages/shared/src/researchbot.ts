@@ -231,6 +231,11 @@ export interface DSMessageUsage {
   outputTokens: number;
 }
 
+export type DSTimelineSegment =
+  | { id: string; kind: 'thinking'; text: string; active?: boolean }
+  | { id: string; kind: 'text'; text: string; intermediate?: boolean }
+  | { id: string; kind: 'tools'; traces: DSToolCallTrace[] };
+
 export interface DSMessage {
   id: string;
   seq: number;
@@ -246,6 +251,7 @@ export interface DSMessage {
   thinking?: string;
   content: string;
   toolCalls?: DSToolCallTrace[];
+  timeline?: DSTimelineSegment[];
   widgets?: DSWidgetCard[];
   attachments?: DSMessageAttachment[];
   reactions?: DSMessageReaction[];

@@ -49,7 +49,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
 }
 
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("ReadX-Rust/2.5.3 (mailto:readx@local)")
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -60,9 +60,9 @@ fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
                 return attempt.error(msg);
             }
             attempt.follow()
-        }))
-        .build()
-        .unwrap_or_default()
+        }));
+    let (builder, _) = crate::http_client::apply_system_proxy(builder);
+    builder.build().unwrap_or_default()
 }
 
 fn is_safe_public_url(url: &str) -> Result<reqwest::Url, String> {

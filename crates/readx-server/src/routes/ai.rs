@@ -46,7 +46,7 @@ pub(crate) fn load_cfg(state: &AppState) -> AiProviderConfig {
             .display()
             .to_string();
     }
-    cfg
+    crate::routes::automation_ecosystem::apply_offline_override(state, cfg)
 }
 
 pub(crate) fn saved_connection_key(state: &AppState, provider: &str, base_url: &str) -> String {

@@ -40,6 +40,8 @@ interface DockBridge {
   beginDragY: (screenY?: number) => Promise<{ yOffset: number } | null>;
   stepDragY: (screenY?: number) => Promise<{ yOffset: number } | null>;
   endDragY: () => Promise<{ yOffset: number } | null>;
+  captureScreen?: () => Promise<{ imageBase64?: string | null } | null>;
+  onSnip?: (cb: (payload: { imageBase64?: string; source?: string }) => void) => () => void;
   onCommand: (cb: (cmd: { type?: string }) => void) => () => void;
   onTheme: (cb: (theme: string) => void) => () => void;
   onSeats?: (cb: (seats: string[]) => void) => () => void;
@@ -110,7 +112,17 @@ function mergeMessages(existing: DSMessage[], incoming: DSMessage[]): DSMessage[
   for (const m of incoming) {
     const prev = map.get(m.id);
     if (prev && prev.status === 'done' && m.status === 'streaming') continue;
-    map.set(m.id, prev ? { ...prev, ...m } : m);
+    map.set(
+      m.id,
+      prev
+        ? {
+            ...prev,
+            ...m,
+            toolCalls: m.toolCalls?.length ? m.toolCalls : prev.toolCalls,
+            timeline: m.timeline?.length ? m.timeline : prev.timeline,
+          }
+        : m,
+    );
   }
   return Array.from(map.values()).sort((a, b) => {
     if (a.seq > 0 && b.seq > 0 && a.seq !== b.seq) return a.seq - b.seq;
@@ -293,6 +305,51 @@ export function LingshuDockWindow() {
   const [errorText, setErrorText] = useState('');
   const [pinned, setPinned] = useState<boolean>(loadPinned);
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [snipImage, setSnipImage] = useState<string | null>(null);
+  const [snipBusy, setSnipBusy] = useState(false);
+
+  // Feature #4: 监听全局 Alt+Shift+S 截屏事件，自动展开灵枢小窗并预览截图
+  useEffect(() => {
+    const offSnip = bridge?.onSnip?.((payload) => {
+      if (payload?.imageBase64) {
+        setSnipImage(payload.imageBase64);
+        setActiveBotId((prev) => prev || DEFAULT_BOT_ID);
+      }
+    });
+    return () => { offSnip?.(); };
+  }, [bridge]);
+
+  const handleTriggerScreenSnip = async () => {
+    setErrorText('');
+    const res = await bridge?.captureScreen?.();
+    if (res?.imageBase64) {
+      setSnipImage(res.imageBase64);
+    } else {
+      setErrorText('桌面截图仅在 Windows 客户端内可用');
+    }
+  };
+
+  const handleAnalyzeSnip = async (mode: 'formula' | 'chart' | 'error' | 'general') => {
+    if (!snipImage || !activeBot || snipBusy) return;
+    setSnipBusy(true);
+    setErrorText('');
+    try {
+      await api.desktopSnipAnalyze({
+        imageBase64: snipImage,
+        mode,
+        prompt: draft.trim(),
+        sendToLingshu: true,
+        botId: activeBot.id,
+      });
+      setSnipImage(null);
+      setDraft('');
+      await loadMessages(activeBot.id, activePartId);
+    } catch (e) {
+      setErrorText(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSnipBusy(false);
+    }
+  };
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -535,11 +592,16 @@ export function LingshuDockWindow() {
     return () => window.clearTimeout(timer);
   }, [activeBotId, activePartId, loadMessages]);
 
-  // Auto-scroll to bottom on new messages / streaming chunks
+  // Auto-scroll to bottom on new messages / streaming chunks / timeline segments
   useEffect(() => {
     if (!expanded) return;
     messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-  }, [expanded, activeMessages.length, activeMessages[activeMessages.length - 1]?.content?.length]);
+  }, [
+    expanded,
+    activeMessages.length,
+    activeMessages[activeMessages.length - 1]?.content?.length,
+    activeMessages[activeMessages.length - 1]?.timeline?.length,
+  ]);
 
   // Real-time SSE subscription for live streaming, activity dots & roster updates
   useEffect(() => {
@@ -1175,7 +1237,55 @@ export function LingshuDockWindow() {
                       <div className="rx-dock-bubble-user">{msg.content}</div>
                     ) : (
                       <div className="rx-dock-bubble-bot">
-                        {msg.content ? (
+                        {msg.timeline && msg.timeline.length > 0 ? (
+                          <div className="rx-dock-timeline">
+                            {msg.timeline.map((seg) => {
+                              if (seg.kind === 'thinking') {
+                                if (!seg.text) return null;
+                                const activeThink = msg.status === 'streaming' && Boolean(seg.active);
+                                return (
+                                  <details
+                                    key={seg.id}
+                                    className="rx-dock-think"
+                                    open={activeThink || undefined}
+                                  >
+                                    <summary className="rx-dock-think-sum">
+                                      {activeThink && (
+                                        <span className="rx-dock-dots" aria-hidden="true">
+                                          <span /><span /><span />
+                                        </span>
+                                      )}
+                                      <span>{activeThink ? '继续思考中…' : '思考过程'}</span>
+                                    </summary>
+                                    <div className="rx-dock-think-body">{seg.text}</div>
+                                  </details>
+                                );
+                              }
+                              if (seg.kind === 'tools') {
+                                if (!seg.traces?.length) return null;
+                                return (
+                                  <div key={seg.id} className="rx-dock-tools">
+                                    {seg.traces.map((tc) => (
+                                      <span
+                                        key={tc.id}
+                                        className={`rx-dock-tool-chip is-${tc.status}`}
+                                        title={tc.summary || tc.tool}
+                                      >
+                                        <span className="rx-dock-tool-dot" />
+                                        <span>{tc.label || tc.tool}</span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div key={seg.id} className="rx-dock-tl-text">
+                                  <DockMarkdown text={seg.text} />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : msg.content ? (
                           <DockMarkdown text={msg.content} />
                         ) : msg.status === 'streaming' ? (
                           <span className="rx-dock-dots" aria-label="思考中">
@@ -1200,9 +1310,44 @@ export function LingshuDockWindow() {
 
           {errorText && <div className="rx-dock-error">{errorText}</div>}
 
+          {/* Feature #4: 截屏问灵枢预览与快捷模式 */}
+          {snipImage ? (
+            <div style={{ margin: '0 12px 8px', padding: 8, borderRadius: 12, border: '1px solid rgba(128,128,136,0.24)', background: 'rgba(128,128,136,0.08)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5 }}>
+                <strong>已捕获屏幕截图（Alt+Shift+S）</strong>
+                <button type="button" style={{ border: 'none', background: 'none', cursor: 'pointer', color: 'inherit' }} onClick={() => setSnipImage(null)}>✕</button>
+              </div>
+              <img src={`data:image/png;base64,${snipImage}`} alt="截屏预览" style={{ width: '100%', maxHeight: 110, objectFit: 'cover', borderRadius: 8 }} />
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="rx-sp-btn is-primary" style={{ padding: '3px 9px', fontSize: 11 }} disabled={snipBusy} onClick={() => void handleAnalyzeSnip('formula')}>
+                  {snipBusy ? '识别中…' : '公式转 LaTeX'}
+                </button>
+                <button type="button" className="rx-sp-btn" style={{ padding: '3px 9px', fontSize: 11 }} disabled={snipBusy} onClick={() => void handleAnalyzeSnip('chart')}>
+                  图表解读
+                </button>
+                <button type="button" className="rx-sp-btn" style={{ padding: '3px 9px', fontSize: 11 }} disabled={snipBusy} onClick={() => void handleAnalyzeSnip('error')}>
+                  报错诊断
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {/* Pill Composer */}
           <div className="rx-dock-composer-wrap">
             <div className={`rx-dock-composer ${draft.includes('\n') ? 'is-multiline' : ''}`}>
+              <button
+                type="button"
+                className="rx-dock-send-btn"
+                style={{ width: 28, height: 28, opacity: 0.72, marginRight: 2 }}
+                title="截屏问灵枢（全局热键 Alt+Shift+S）"
+                aria-label="截屏问灵枢"
+                onClick={() => void handleTriggerScreenSnip()}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                  <circle cx="12" cy="13" r="4" />
+                </svg>
+              </button>
               <textarea
                 ref={inputRef}
                 className="rx-dock-input"

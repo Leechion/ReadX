@@ -1,0 +1,355 @@
+/* ReadX Features #1-#12 — Minimalist Black/White Liquid Glass Superpowers */
+
+.rx-sp-card {
+  background: var(--glass-surface, rgba(255, 255, 255, 0.88));
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.12));
+  border-radius: 14px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  color: var(--ink, #111113);
+}
+
+[data-theme='dark'] .rx-sp-card {
+  background: rgba(20, 20, 24, 0.92);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: #f4f4f6;
+}
+
+.rx-sp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.14));
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+.rx-sp-btn:hover:not(:disabled) {
+  background: rgba(128, 128, 136, 0.12);
+}
+.rx-sp-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.rx-sp-btn.is-primary {
+  background: #111113;
+  color: #ffffff;
+  border-color: #111113;
+}
+.rx-sp-btn.is-primary:hover:not(:disabled) {
+  background: #27272a;
+}
+[data-theme='dark'] .rx-sp-btn.is-primary {
+  background: #f4f4f6;
+  color: #111113;
+  border-color: #f4f4f6;
+}
+[data-theme='dark'] .rx-sp-btn.is-primary:hover:not(:disabled) {
+  background: #e4e4e7;
+}
+
+.rx-sp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.12));
+  background: rgba(128, 128, 136, 0.08);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.rx-sp-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.44);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.rx-sp-modal {
+  width: min(1080px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #ffffff;
+  color: #111113;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+[data-theme='dark'] .rx-sp-modal {
+  background: #16161a;
+  color: #f4f4f6;
+}
+
+.rx-sp-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border, rgba(17, 17, 19, 0.1));
+}
+
+.rx-sp-modal-body {
+  padding: 16px 18px;
+  overflow: auto;
+  flex: 1;
+}
+
+/* #1 Hover Peek Card — 100% 不透明实底，确保叠在密排论文正文上方绝对清晰 */
+.rx-hover-peek {
+  position: fixed;
+  z-index: 1150;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  max-height: min(420px, calc(100vh - 28px));
+  overflow-y: auto;
+  padding: 12px 14px;
+  pointer-events: auto;
+  background: #ffffff !important;
+  color: #111113 !important;
+  border: 1px solid rgba(17, 17, 19, 0.18) !important;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.2), 0 2px 8px rgba(0, 0, 0, 0.08) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  animation: rxSpFadeIn 120ms ease-out;
+}
+[data-theme='dark'] .rx-hover-peek {
+  background: #16161a !important;
+  color: #f4f4f6 !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65) !important;
+}
+.rx-hover-peek-bib-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rx-hover-peek-bib-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(17, 17, 19, 0.1);
+  background: #f7f7f9;
+}
+.rx-hover-peek-bib-item.is-focused {
+  border-color: #111113;
+  background: #ffffff;
+}
+[data-theme='dark'] .rx-hover-peek-bib-item {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: #1f1f25;
+}
+[data-theme='dark'] .rx-hover-peek-bib-item.is-focused {
+  border-color: #f4f4f6;
+  background: #26262e;
+}
+.rx-hover-peek-img {
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 136, 0.18);
+  background: #ffffff;
+  margin: 8px 0;
+}
+
+/* #2 Math Inspector Floating Bar & Drawer — 100% 不透明实底 */
+.rx-math-dock-bar {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rx-math-dock-bar .rx-sp-card {
+  background: #ffffff !important;
+  color: #111113 !important;
+  border: 1px solid rgba(17, 17, 19, 0.18) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.rx-math-dock-bar .rx-sp-card.is-primary {
+  background: #111113 !important;
+  color: #ffffff !important;
+  border-color: #111113 !important;
+}
+[data-theme='dark'] .rx-math-dock-bar .rx-sp-card {
+  background: #16161a !important;
+  color: #f4f4f6 !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+[data-theme='dark'] .rx-math-dock-bar .rx-sp-card.is-primary {
+  background: #f4f4f6 !important;
+  color: #111113 !important;
+  border-color: #f4f4f6 !important;
+}
+
+.rx-math-drawer {
+  position: fixed;
+  right: 22px;
+  bottom: 66px;
+  z-index: 950;
+  width: min(460px, calc(100vw - 36px));
+  max-height: min(680px, calc(100vh - 110px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #ffffff !important;
+  color: #111113 !important;
+  border: 1px solid rgba(17, 17, 19, 0.18) !important;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  animation: rxSpFadeIn 150ms ease-out;
+}
+[data-theme='dark'] .rx-math-drawer {
+  background: #16161a !important;
+  color: #f4f4f6 !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.68) !important;
+}
+
+.rx-math-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, rgba(17, 17, 19, 0.08));
+}
+
+.rx-math-pill {
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.12));
+  background: rgba(128, 128, 136, 0.06);
+  font-size: 12px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rx-math-pill.is-active {
+  border-color: currentColor;
+  background: rgba(128, 128, 136, 0.18);
+  font-weight: 600;
+}
+
+/* #3 Evidence Matrix Table */
+.rx-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.rx-matrix-table th,
+.rx-matrix-table td {
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.1));
+  padding: 9px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+.rx-matrix-table th {
+  background: rgba(128, 128, 136, 0.08);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.rx-page-cite-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.16));
+  background: rgba(128, 128, 136, 0.1);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.rx-page-cite-btn:hover {
+  background: #111113;
+  color: #ffffff;
+}
+[data-theme='dark'] .rx-page-cite-btn:hover {
+  background: #f4f4f6;
+  color: #111113;
+}
+
+/* #6 Spotlight Results in CommandPalette */
+.rx-spotlight-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.rx-spotlight-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.rx-spotlight-row:hover {
+  background: rgba(128, 128, 136, 0.1);
+  border-color: var(--border, rgba(17, 17, 19, 0.1));
+}
+
+/* #10 / #11 / #12 Workbench & Settings Grid */
+.rx-sp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+}
+.rx-sp-section {
+  padding: 14px 16px;
+}
+.rx-sp-input {
+  width: 100%;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.16));
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+}
+.rx-sp-textarea {
+  width: 100%;
+  min-height: 110px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(17, 17, 19, 0.16));
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  resize: vertical;
+}
+
+@keyframes rxSpFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}

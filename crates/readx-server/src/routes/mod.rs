@@ -1,13 +1,17 @@
 pub mod ai;
+pub mod automation_ecosystem;
 pub mod documents;
 pub mod external;
 pub mod github_feed;
+pub mod github_feed_ext;
 pub mod latex;
 pub mod latex_ext;
 pub mod mail;
 pub mod meta;
 pub mod ocr;
+pub mod reader_intelligence;
 pub mod reading;
+pub mod research_workflows;
 pub mod researchbot;
 pub mod researchbot_ext;
 pub mod researchbot_lab;

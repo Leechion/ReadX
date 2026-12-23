@@ -149,6 +149,22 @@ export function LatexToolbar({
         <button
           type="button"
           className="latex-more-btn"
+          onClick={() => {
+            window.dispatchEvent(
+              new CustomEvent('readx:open-simulated-review', {
+                detail: { projectId: project.id, file: project.mainFile },
+              }),
+            );
+          }}
+          title="3 位风格化审稿人带行号模拟审稿"
+        >
+          <Icon name="sparkles" size={13} />
+          <span>模拟审稿</span>
+        </button>
+
+        <button
+          type="button"
+          className="latex-more-btn"
           onClick={onOpenRebuttalDiff}
           title="审稿 Rebuttal 回复起草与可视化 latexdiff 对比"
         >

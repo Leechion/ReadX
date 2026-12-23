@@ -236,6 +236,7 @@ export function PDFDocumentView({
   inkColor = 'rose',
   onRegionSnip,
   onInkCommit,
+  isTranslated = false,
 }: {
   document: PDFDocumentProxy;
   documentKey?: string;
@@ -261,6 +262,7 @@ export function PDFDocumentView({
   inkColor?: string;
   onRegionSnip?: (data: { page: number; imageBase64: string }) => void;
   onInkCommit?: (data: { page: number; strokes: AnnotationStroke[] }) => Promise<void> | void;
+  isTranslated?: boolean;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const slots = useRef(new Map<number, HTMLDivElement>());
@@ -538,6 +540,7 @@ export function PDFDocumentView({
                   inkColor={inkColor}
                   onRegionSnip={onRegionSnip}
                   onInkCommit={onInkCommit}
+                  isTranslated={isTranslated}
                   continuousPage
                   scrollRoot={scrollRoot}
                   zoomLevel={zoom}

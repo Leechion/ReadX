@@ -14,6 +14,7 @@ import { ResearchDaily } from './research/ResearchDaily';
 import { ResearchIdeas, type GraphIdeaPrefill } from './research/ResearchIdeas';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { GitHubFeedView } from './research/GitHubFeedView';
+import { AutomationHubPanel } from './research/AutomationHubPanel';
 import { Icon, type IconName } from './ui/Icon';
 import { IconButton } from './ui/Primitives';
 import './research-workbench.css';
@@ -27,6 +28,7 @@ const WORKBENCH_NAV_ITEMS: ReadonlyArray<{
   { value: 'ideas', label: '研究想法', icon: 'lightbulb' },
   { value: 'deadlines', label: '截稿倒计时', icon: 'clock' },
   { value: 'news', label: 'GitHub 刷刷', icon: 'compass' },
+  { value: 'automation', label: '周报与自动化', icon: 'sparkles' },
 ];
 
 export function ResearchWorkbench({
@@ -64,7 +66,7 @@ export function ResearchWorkbench({
   const pageRef = useRef<HTMLElement>(null);
   const rawTab = data.activeTab as string;
   const tab: WorkbenchTab =
-    rawTab === 'ideas' || rawTab === 'deadlines' || rawTab === 'news' ? rawTab : 'daily';
+    rawTab === 'ideas' || rawTab === 'deadlines' || rawTab === 'news' || rawTab === 'automation' ? rawTab : 'daily';
   const session = data.focusSession;
   const day = localDay(new Date(now));
   const todayMinutes = totalFocusMinutes(data.logs.filter(log => log.day === day));
@@ -220,8 +222,14 @@ export function ResearchWorkbench({
             now={now}
             onOpenLatexProject={onOpenLatexProject}
           />
-        ) : (
+        ) : tab === 'news' ? (
           <GitHubFeedView setData={setData} />
+        ) : (
+          <AutomationHubPanel
+            onOpenPresentationSlides={(title, slides) => {
+              window.dispatchEvent(new CustomEvent('readx:open-weekly-slides', { detail: { title, slides } }));
+            }}
+          />
         )}
       </main>
     </div>

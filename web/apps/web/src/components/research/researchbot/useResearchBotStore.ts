@@ -86,6 +86,7 @@ export function upsertMergeSessionMessages(existing: DSMessage[], incoming: DSMe
       ...prev,
       ...next,
       toolCalls: next.toolCalls?.length ? next.toolCalls : prev.toolCalls,
+      timeline: next.timeline?.length ? next.timeline : prev.timeline,
       widgets: next.widgets?.length ? next.widgets : prev.widgets,
       attachments: next.attachments?.length ? next.attachments : prev.attachments,
       reactions: next.reactions ?? prev.reactions,

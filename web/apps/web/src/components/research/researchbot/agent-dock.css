@@ -691,3 +691,88 @@ html.readx-dock-window #root {
   border-radius: 9999px;
   background: var(--dock-surface-hover);
 }
+
+/* ---------- Interleaved Agent Timeline inside Dock ---------- */
+.rx-dock-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rx-dock-think {
+  border-radius: 10px;
+  border: 1px solid var(--dock-border);
+  background: var(--dock-surface-hover);
+  padding: 4px 9px;
+  font-size: 11.5px;
+  color: var(--dock-ink-muted);
+}
+
+.rx-dock-think-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-weight: 600;
+  list-style: none;
+  user-select: none;
+}
+
+.rx-dock-think-sum::-webkit-details-marker {
+  display: none;
+}
+
+.rx-dock-think-body {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--dock-border);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 150px;
+  overflow-y: auto;
+  line-height: 1.48;
+  font-size: 11.5px;
+  color: var(--dock-ink-muted);
+}
+
+.rx-dock-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.rx-dock-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--dock-border);
+  background: var(--dock-surface);
+  color: var(--dock-ink-muted);
+  font-size: 11px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rx-dock-tool-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dock-ink-faint);
+  flex-shrink: 0;
+}
+
+.rx-dock-tool-chip.is-running .rx-dock-tool-dot {
+  background: #10b981;
+}
+
+.rx-dock-tool-chip.is-error .rx-dock-tool-dot {
+  background: #ef4444;
+}
+
+.rx-dock-tl-text {
+  display: block;
+}

@@ -80,7 +80,7 @@ fn save_encrypted_auth(state: &AppState, plain_token: &str, user: &Value) -> Res
         .map_err(|e| e.to_string())
 }
 
-fn resolve_github_token(state: &AppState) -> Option<String> {
+pub(crate) fn resolve_github_token(state: &AppState) -> Option<String> {
     let (saved, _) = load_saved_auth(state);
     if saved.is_some() {
         return saved;
@@ -92,7 +92,7 @@ fn resolve_github_token(state: &AppState) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn apply_gh_headers(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
+pub(crate) fn apply_gh_headers(req: reqwest::RequestBuilder, token: Option<&str>) -> reqwest::RequestBuilder {
     let mut r = req
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
@@ -131,7 +131,7 @@ fn map_user_profile(v: &Value) -> Value {
     })
 }
 
-async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+pub(crate) async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
     let mut buf = Vec::with_capacity(max_bytes.min(32 * 1024));
     while let Ok(Some(chunk)) = resp.chunk().await {
         let remain = max_bytes.saturating_sub(buf.len());
@@ -152,7 +152,7 @@ async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize
     }
 }
 
-async fn enrich_items_with_readme_covers(items: &mut [Value]) {
+pub(crate) async fn enrich_items_with_readme_covers(items: &mut [Value]) {
     let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let mut handles = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
@@ -161,23 +161,26 @@ async fn enrich_items_with_readme_covers(items: &mut [Value]) {
         let sem_c = sem.clone();
         handles.push(tokio::spawn(async move {
             if full.is_empty() {
-                return (idx, None);
+                return (idx, Vec::new());
             }
             let _permit = sem_c.acquire_owned().await.ok();
-            let img = fetch_readme_cover_url(&full, &br).await;
-            (idx, img)
+            let imgs = fetch_readme_cover_urls(&full, &br).await;
+            (idx, imgs)
         }));
     }
     for h in handles {
-        if let Ok((idx, Some(img_url))) = h.await {
-            if let Some(obj) = items.get_mut(idx).and_then(|v| v.as_object_mut()) {
-                obj.insert("readmeImageUrl".into(), json!(img_url));
+        if let Ok((idx, imgs)) = h.await {
+            if !imgs.is_empty() {
+                if let Some(obj) = items.get_mut(idx).and_then(|v| v.as_object_mut()) {
+                    obj.insert("readmeImageUrl".into(), json!(imgs[0]));
+                    obj.insert("readmeImages".into(), json!(imgs));
+                }
             }
         }
     }
 }
 
-fn is_valid_gh_seg(s: &str) -> bool {
+pub(crate) fn is_valid_gh_seg(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
         && s.chars()
@@ -194,22 +197,13 @@ fn readme_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn readme_img_cache() -> &'static Mutex<HashMap<String, (Instant, Option<String>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<String>)>>> = OnceLock::new();
+fn readme_img_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cover_http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_millis(3200))
-                .user_agent("ReadX-GitHub-Feed/2.5.3")
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+pub(crate) fn cover_http_client() -> reqwest::Client {
+    crate::http_client::public_client(Duration::from_secs(5), "ReadX-GitHub-Feed/2.5.3")
 }
 
 fn is_badge_or_junk_url(url: &str, alt: &str) -> bool {
@@ -339,12 +333,29 @@ fn looks_like_raster_image(url: &str) -> bool {
         || low.contains("cdn.")
 }
 
-/// 从 README Markdown 中提取第一张适合作为小红书卡片封面的真实展示图/截图。
-fn extract_readme_cover_image(md: &str, full_name: &str, branch: &str) -> Option<String> {
+/// 从 README Markdown 中提取最多 `max_count` 张非徽章真实展示图/动图（优先 demo/preview/screenshot）。
+pub(crate) fn extract_readme_images(
+    md: &str,
+    full_name: &str,
+    branch: &str,
+    max_count: usize,
+) -> Vec<String> {
     let mut raster_candidates: Vec<String> = Vec::new();
-    let mut svg_fallback: Option<String> = None;
+    let mut svg_fallbacks: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
 
-    // 1. 扫描 HTML <img ... src="...">（按字节 ASCII 忽略大小写，避免 Unicode to_lowercase 改变字节偏移）
+    let mut push_url = |resolved: String| {
+        if !seen.insert(resolved.clone()) {
+            return;
+        }
+        if looks_like_raster_image(&resolved) {
+            raster_candidates.push(resolved);
+        } else if resolved.to_lowercase().contains(".svg") && svg_fallbacks.len() < 2 {
+            svg_fallbacks.push(resolved);
+        }
+    };
+
+    // 1. 扫描 HTML <img ... src="...">（按字节 ASCII 忽略大小写）
     let mut scan_idx = 0usize;
     while scan_idx < md.len() {
         let Some(rel_pos) = md.as_bytes()[scan_idx..]
@@ -380,11 +391,7 @@ fn extract_readme_cover_image(md: &str, full_name: &str, branch: &str) -> Option
             if is_badge_or_junk_url(&resolved, tag) {
                 continue;
             }
-            if looks_like_raster_image(&resolved) {
-                raster_candidates.push(resolved);
-            } else if svg_fallback.is_none() && resolved.to_lowercase().contains(".svg") {
-                svg_fallback = Some(resolved);
-            }
+            push_url(resolved);
         }
     }
 
@@ -403,7 +410,6 @@ fn extract_readme_cover_image(md: &str, full_name: &str, branch: &str) -> Option
         };
         let raw_url = &url_start[..end];
         mscan = &url_start[end + 1..];
-        // 跳过 [![badge](img)](link) 的外层链接徽章
         if raw_url.trim().starts_with("http") && is_badge_or_junk_url(raw_url, alt) {
             continue;
         }
@@ -411,26 +417,43 @@ fn extract_readme_cover_image(md: &str, full_name: &str, branch: &str) -> Option
             if is_badge_or_junk_url(&resolved, alt) {
                 continue;
             }
-            if looks_like_raster_image(&resolved) {
-                raster_candidates.push(resolved);
-            } else if svg_fallback.is_none() && resolved.to_lowercase().contains(".svg") {
-                svg_fallback = Some(resolved);
-            }
+            push_url(resolved);
         }
     }
 
-    // 优先选择包含 demo/preview/screenshot/banner 的图片，否则取第一张非徽章位图
-    let preferred_kw = ["screenshot", "preview", "demo", "showcase", "banner", "cover", "hero", "ui"];
-    if let Some(best) = raster_candidates.iter().find(|u| {
+    // 把包含 demo/preview/screenshot/banner 的核心展示图排在首位
+    let preferred_kw = [
+        "screenshot",
+        "preview",
+        "demo",
+        "showcase",
+        "banner",
+        "cover",
+        "hero",
+        "overview",
+        "pipeline",
+        "framework",
+        "arch",
+        "ui",
+    ];
+    if let Some(best_idx) = raster_candidates.iter().position(|u| {
         let low = u.to_lowercase();
         preferred_kw.iter().any(|k| low.contains(k))
     }) {
-        return Some(best.clone());
+        if best_idx > 0 {
+            let best = raster_candidates.remove(best_idx);
+            raster_candidates.insert(0, best);
+        }
     }
-    raster_candidates.into_iter().next().or(svg_fallback)
+
+    if raster_candidates.is_empty() {
+        svg_fallbacks.into_iter().take(max_count).collect()
+    } else {
+        raster_candidates.into_iter().take(max_count).collect()
+    }
 }
 
-async fn fetch_readme_cover_url(full_name: &str, default_branch: &str) -> Option<String> {
+async fn fetch_readme_cover_urls(full_name: &str, default_branch: &str) -> Vec<String> {
     let key = full_name.to_string();
     if let Ok(guard) = readme_img_cache().lock() {
         if let Some((at, cached)) = guard.get(&key) {
@@ -446,14 +469,14 @@ async fn fetch_readme_cover_url(full_name: &str, default_branch: &str) -> Option
     } else {
         default_branch.trim()
     };
-    let mut found: Option<String> = None;
+    let mut found: Vec<String> = Vec::new();
     for filename in ["README.md", "readme.md", "README.MD"] {
         let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{branch}/{filename}");
         if let Ok(resp) = client.get(&raw_url).send().await {
             if resp.status().is_success() {
                 if let Some(text) = read_response_text_capped(resp, 96 * 1024).await {
-                    let snippet: String = text.chars().take(24_000).collect();
-                    found = extract_readme_cover_image(&snippet, full_name, branch);
+                    let snippet: String = text.chars().take(32_000).collect();
+                    found = extract_readme_images(&snippet, full_name, branch, 4);
                     break;
                 }
             }
@@ -469,17 +492,51 @@ async fn fetch_readme_cover_url(full_name: &str, default_branch: &str) -> Option
     found
 }
 
-fn http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .user_agent("ReadX-GitHub-Feed/2.5.3")
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+pub(crate) fn http_client() -> reqwest::Client {
+    crate::http_client::public_client(Duration::from_secs(15), "ReadX-GitHub-Feed/2.5.3")
+}
+
+/// 发起任意 HTTP 方法的 GitHub API 请求（自动走系统代理 + 代理失败直连回退 + 空请求体补 Content-Length: 0）。
+pub(crate) async fn send_github_method(
+    method: reqwest::Method,
+    url: &str,
+    token: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    let used_proxy = crate::http_client::detect_system_proxy();
+    let build = |client: reqwest::Client| {
+        let mut req = apply_gh_headers(client.request(method.clone(), url), token);
+        if matches!(method, reqwest::Method::PUT | reqwest::Method::DELETE) {
+            req = req.header("Content-Length", "0");
+        }
+        req
+    };
+    let first = build(http_client()).send().await;
+    match first {
+        Ok(resp) => Ok(resp),
+        Err(err1) => {
+            if used_proxy.is_some() {
+                let fallback = build(crate::http_client::direct_client(
+                    Duration::from_secs(12),
+                    "ReadX-GitHub-Feed/2.5.3",
+                ))
+                .send()
+                .await;
+                match fallback {
+                    Ok(resp) => Ok(resp),
+                    Err(_) => Err(crate::http_client::format_reqwest_error(&err1)),
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let retry = build(http_client()).send().await;
+                retry.map_err(|err2| crate::http_client::format_reqwest_error(&err2))
+            }
+        }
+    }
+}
+
+/// 发起 GitHub GET 请求：自动走系统代理；若代理不可达则回退直连重试一次，若直连瞬断则自动重试一次。
+pub(crate) async fn send_github_get(url: &str, token: Option<&str>) -> Result<reqwest::Response, String> {
+    send_github_method(reqwest::Method::GET, url, token).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -496,6 +553,7 @@ pub struct ReadmeQuery {
     pub owner: String,
     pub repo: String,
     pub branch: Option<String>,
+    pub file: Option<String>,
 }
 
 fn build_search_query(category: &str, custom_q: &str, window: &str) -> String {
@@ -531,7 +589,7 @@ fn build_search_query(category: &str, custom_q: &str, window: &str) -> String {
     match category {
         "ai" => format!("(llm OR agent OR rag OR transformer) pushed:>{pushed_recent} stars:>50"),
         "cv" => format!(
-            "(\"computer vision\" OR \"medical imaging\" OR diffusion OR \"gaussian splatting\" OR cbct) pushed:>{pushed_recent} stars:>20"
+            "(vision OR medical OR diffusion OR 3dgs OR segmentation OR cbct) pushed:>{pushed_recent} stars:>15"
         ),
         "rust" => format!("language:rust created:>{since} stars:>10"),
         "python" => format!("language:python (pytorch OR ml OR research OR llm) created:>{since} stars:>15"),
@@ -541,7 +599,7 @@ fn build_search_query(category: &str, custom_q: &str, window: &str) -> String {
     }
 }
 
-fn map_repo_item(v: &Value) -> Option<Value> {
+pub(crate) fn map_repo_item(v: &Value) -> Option<Value> {
     let id = v.get("id")?.as_u64()?;
     let full_name = v.get("full_name")?.as_str()?;
     let name = v.get("name").and_then(|x| x.as_str()).unwrap_or(full_name);
@@ -636,9 +694,7 @@ pub(crate) async fn search_github_feed_internal(
         .append_pair("page", &page.to_string());
 
     let gh_token = resolve_github_token(state);
-    let req = apply_gh_headers(http_client().get(url), gh_token.as_deref());
-
-    let resp = match req.send().await {
+    let resp = match send_github_get(url.as_str(), gh_token.as_deref()).await {
         Ok(r) => r,
         Err(err) => {
             if let Ok(guard) = feed_cache().lock() {
@@ -745,6 +801,26 @@ pub(crate) async fn fetch_github_readme_internal(
     raw_repo: &str,
     raw_branch: &str,
 ) -> (StatusCode, Value) {
+    fetch_github_readme_with_file(state, raw_owner, raw_repo, raw_branch, None).await
+}
+
+fn is_safe_readme_file(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.len() > 140 || trimmed.starts_with('/') || trimmed.contains("..") {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+}
+
+pub(crate) async fn fetch_github_readme_with_file(
+    state: &AppState,
+    raw_owner: &str,
+    raw_repo: &str,
+    raw_branch: &str,
+    raw_file: Option<&str>,
+) -> (StatusCode, Value) {
     let owner = raw_owner.trim();
     let repo = raw_repo.trim();
     let requested_branch = if raw_branch.trim().is_empty() {
@@ -752,6 +828,18 @@ pub(crate) async fn fetch_github_readme_internal(
     } else {
         raw_branch.trim()
     };
+    let requested_file = raw_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("./").trim_start_matches('/'));
+    if let Some(f) = requested_file {
+        if !is_safe_readme_file(f) {
+            return (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "README 文件路径无效" }),
+            );
+        }
+    }
     let valid_seg = is_valid_gh_seg;
     if !valid_seg(owner) || !valid_seg(repo) {
         return (
@@ -760,9 +848,12 @@ pub(crate) async fn fetch_github_readme_internal(
         );
     }
 
-    let key = format!("{owner}/{repo}");
+    let cache_key = format!(
+        "{owner}/{repo}|{}",
+        requested_file.unwrap_or("__default__")
+    );
     if let Ok(guard) = readme_cache().lock() {
-        if let Some((at, val)) = guard.get(&key) {
+        if let Some((at, val)) = guard.get(&cache_key) {
             if at.elapsed() < README_CACHE_TTL {
                 return (StatusCode::OK, val.clone());
             }
@@ -781,15 +872,21 @@ pub(crate) async fn fetch_github_readme_internal(
         }
     }
 
-    let mut fetched_raw: Option<(String, String, &'static str)> = None;
+    let mut fetched_raw: Option<(String, String, String, &'static str)> = None;
+    let candidate_files: Vec<&str> = if let Some(f) = requested_file {
+        vec![f]
+    } else {
+        vec!["README.md", "readme.md", "README.MD", "Readme.md", "README.rst", "README"]
+    };
+
     'outer: for br in &candidate_branches {
-        for filename in ["README.md", "readme.md", "README.MD", "Readme.md", "README.rst", "README"] {
+        for filename in &candidate_files {
             let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{br}/{filename}");
             if let Ok(resp) = client.get(&raw_url).send().await {
                 if resp.status().is_success() {
                     if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
                         if !text.trim().is_empty() {
-                            fetched_raw = Some((text, br.clone(), "raw"));
+                            fetched_raw = Some((text, br.clone(), (*filename).to_string(), "raw"));
                             break 'outer;
                         }
                     }
@@ -799,7 +896,7 @@ pub(crate) async fn fetch_github_readme_internal(
     }
 
     // 若 raw 直链未命中，回退到 GitHub REST API
-    if fetched_raw.is_none() {
+    if fetched_raw.is_none() && requested_file.is_none() {
         let url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
         let mut req = client
             .get(&url)
@@ -812,25 +909,43 @@ pub(crate) async fn fetch_github_readme_internal(
             if resp.status().is_success() {
                 if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
                     if !text.trim().is_empty() {
-                        fetched_raw = Some((text, requested_branch.to_string(), "api"));
+                        fetched_raw = Some((text, requested_branch.to_string(), "README.md".into(), "api"));
                     }
                 }
             }
         }
     }
 
-    let Some((raw, used_branch, source)) = fetched_raw else {
+    let Some((raw, used_branch, used_file, source)) = fetched_raw else {
         return (
             StatusCode::OK,
             json!({
                 "owner": owner,
                 "repo": repo,
                 "branch": requested_branch,
+                "file": requested_file.unwrap_or("README.md"),
                 "markdown": "",
+                "images": [],
+                "papers": [],
+                "languages": [],
+                "badges": [],
+                "detectedLang": "other",
                 "missing": true,
             }),
         );
     };
+
+    let images = extract_readme_images(&raw, &full_name, &used_branch, 10);
+    let papers = crate::routes::github_feed_ext::extract_repo_papers(&raw);
+    let badges = crate::routes::github_feed_ext::infer_repo_badges(&raw, "", "", 0);
+    let detected_lang = crate::routes::github_feed_ext::detect_readme_lang(&raw);
+    let languages = crate::routes::github_feed_ext::discover_readme_languages(
+        &raw,
+        &full_name,
+        &used_branch,
+        &used_file,
+    )
+    .await;
 
     let max_chars = 60_000;
     let truncated = raw.chars().count() > max_chars;
@@ -847,7 +962,13 @@ pub(crate) async fn fetch_github_readme_internal(
         "owner": owner,
         "repo": repo,
         "branch": used_branch,
+        "file": used_file,
         "markdown": markdown,
+        "images": images,
+        "papers": papers,
+        "badges": badges,
+        "detectedLang": detected_lang,
+        "languages": languages,
         "truncated": truncated,
         "source": source,
     });
@@ -855,21 +976,22 @@ pub(crate) async fn fetch_github_readme_internal(
         if guard.len() > 80 {
             guard.clear();
         }
-        guard.insert(key, (Instant::now(), payload.clone()));
+        guard.insert(cache_key, (Instant::now(), payload.clone()));
     }
     (StatusCode::OK, payload)
 }
 
-/// GET /v1/github/readme?owner=...&repo=...&branch=...
+/// GET /v1/github/readme?owner=...&repo=...&branch=...&file=...
 pub async fn github_readme_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReadmeQuery>,
 ) -> impl IntoResponse {
-    let (code, payload) = fetch_github_readme_internal(
+    let (code, payload) = fetch_github_readme_with_file(
         &state,
         &q.owner,
         &q.repo,
         q.branch.as_deref().unwrap_or("main"),
+        q.file.as_deref(),
     )
     .await;
     (code, Json(payload))
@@ -937,8 +1059,7 @@ pub async fn github_auth_get(State(state): State<Arc<AppState>>) -> impl IntoRes
             );
         }
         // 若只有 token 缺缓存资料，顺手向 GitHub 拉取一次并加密持久化
-        let req = apply_gh_headers(http_client().get("https://api.github.com/user"), Some(&tok));
-        if let Ok(resp) = req.send().await {
+        if let Ok(resp) = send_github_get("https://api.github.com/user", Some(&tok)).await {
             if resp.status().is_success() {
                 if let Ok(raw) = resp.json::<Value>().await {
                     let profile = map_user_profile(&raw);
@@ -976,8 +1097,7 @@ pub async fn github_auth_put(
         );
     }
 
-    let req = apply_gh_headers(http_client().get("https://api.github.com/user"), Some(&token));
-    let resp = match req.send().await {
+    let resp = match send_github_get("https://api.github.com/user", Some(&token)).await {
         Ok(r) => r,
         Err(err) => {
             return (
@@ -1078,7 +1198,6 @@ pub async fn github_user_repos_get(
     }
 
     let gh_token = resolve_github_token(&state);
-    let client = http_client();
     let profile_url = format!("https://api.github.com/users/{login}");
     let repos_url = if sort_mode == "stars" {
         format!("https://api.github.com/users/{login}/repos?per_page=100&sort=pushed&page={page}")
@@ -1087,8 +1206,8 @@ pub async fn github_user_repos_get(
     };
 
     let (prof_res, repos_res) = tokio::join!(
-        apply_gh_headers(client.get(&profile_url), gh_token.as_deref()).send(),
-        apply_gh_headers(client.get(&repos_url), gh_token.as_deref()).send()
+        send_github_get(&profile_url, gh_token.as_deref()),
+        send_github_get(&repos_url, gh_token.as_deref())
     );
 
     let profile = match prof_res {
@@ -1164,7 +1283,7 @@ pub async fn github_starred_get(
     };
     let page = q.page.unwrap_or(1).clamp(1, 10);
     let url = format!("https://api.github.com/user/starred?per_page=24&page={page}");
-    let resp = match apply_gh_headers(http_client().get(&url), Some(&tok)).send().await {
+    let resp = match send_github_get(&url, Some(&tok)).await {
         Ok(r) => r,
         Err(err) => {
             return (

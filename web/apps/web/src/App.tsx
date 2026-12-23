@@ -52,6 +52,16 @@ const MailWorkspace = lazy(() =>
     default: module.MailWorkspace,
   })),
 );
+const EvidenceMatrixModal = lazy(() =>
+  import('./components/research/EvidenceMatrixModal').then((module) => ({
+    default: module.EvidenceMatrixModal,
+  })),
+);
+const ReviewRebuttalModal = lazy(() =>
+  import('./components/research/ReviewRebuttalModal').then((module) => ({
+    default: module.ReviewRebuttalModal,
+  })),
+);
 const loadSlackWorkspace = () => import('./components/slack/SlackWorkspace');
 const SlackWorkspace = lazy(() => loadSlackWorkspace().then((module) => ({ default: module.SlackWorkspace })));
 import { ModePendant, type WorkspaceMode } from './components/slack/ModePendant';
@@ -170,6 +180,20 @@ export default function App() {
   const [settingsTarget, setSettingsTarget] = useState<{ tab: SettingsTab; focusSection?: 'ocr' } | null>(null);
   const [onboardingReopenNonce, setOnboardingReopenNonce] = useState(0);
   const [commandOpen, setCommandOpen] = useState(false);
+  const [evidenceMatrixOpen, setEvidenceMatrixOpen] = useState(false);
+  const [reviewRebuttalState, setReviewRebuttalState] = useState<{
+    open: boolean;
+    mode: 'review' | 'rebuttal';
+    projectId?: string;
+    file?: string;
+    mailId?: string;
+    reviewText?: string;
+  }>({ open: false, mode: 'review' });
+  const [weeklySlidesModal, setWeeklySlidesModal] = useState<{
+    title: string;
+    slides: Array<{ id: string; kind: string; title: string; subtitle?: string; bullets: string[] }>;
+  } | null>(null);
+  const [captureToast, setCaptureToast] = useState('');
   const [activeJobCount, setActiveJobCount] = useState(0);
   const [launcherRequest, setLauncherRequest] = useState<LauncherOpenRequest | null>(null);
   const [launcherError, setLauncherError] = useState('');
@@ -740,27 +764,111 @@ export default function App() {
     window.addEventListener('readx:open-lab-group', onOpenLabGroup);
 
     const appBridge = (window as unknown as {
-      __READX_APP__?: { onNavigate?: (cb: (nav: { screen?: string; chatId?: string }) => void) => () => void };
+      __READX_APP__?: {
+        onNavigate?: (cb: (nav: { screen?: string; chatId?: string }) => void) => () => void;
+        onSpotlight?: (cb: () => void) => () => void;
+      };
     }).__READX_APP__;
     const offAppNav = appBridge?.onNavigate ? appBridge.onNavigate(jumpToTarget) : undefined;
+    const offSpotlight = appBridge?.onSpotlight
+      ? appBridge.onSpotlight(() => {
+          setMode('research');
+          setCommandOpen(true);
+        })
+      : undefined;
 
     const islandBridge = (window as unknown as {
       __READX_ISLAND__?: {
-        onCommand?: (cb: (cmd: { type?: string; action?: { action?: string; screen?: string; chatId?: string } }) => void) => () => void;
+        onCommand?: (
+          cb: (cmd: {
+            type?: string;
+            action?: { action?: string; screen?: string; chatId?: string };
+            payload?: { url?: string; kind?: string; label?: string; action?: 'import_translate' | 'bookmark_github' };
+          }) => void,
+        ) => () => void;
       };
     }).__READX_ISLAND__;
     const offIsland = islandBridge?.onCommand
       ? islandBridge.onCommand((cmd) => {
           if (cmd?.type === 'focus' && cmd.action?.action === 'navigate') {
             jumpToTarget({ screen: cmd.action.screen, chatId: cmd.action.chatId });
+          } else if (cmd?.type === 'smart-capture' && cmd.payload?.url) {
+            const p = cmd.payload;
+            const targetUrl = p.url ?? '';
+            if (!targetUrl) return;
+            setCaptureToast(`正在处理 ${p.label || targetUrl}…`);
+            void api
+              .captureSmartUrl({ url: targetUrl, action: p.action })
+              .then(() => {
+                if (p.kind === 'github' || p.action === 'bookmark_github') {
+                  researchWorkbench.setData((cur) => ({ ...cur, activeTab: 'news' }));
+                  setScreen('research');
+                  setCaptureToast(`已收藏仓库 ${p.label || ''} 到 GitHub 刷刷`);
+                } else {
+                  setScreen('library');
+                  setCaptureToast(`已导入论文 ${p.label || ''} 并开始后台处理`);
+                }
+                window.setTimeout(() => setCaptureToast(''), 4200);
+              })
+              .catch((err) => {
+                setCaptureToast(`捕获失败：${err instanceof Error ? err.message : String(err)}`);
+                window.setTimeout(() => setCaptureToast(''), 4500);
+              });
           }
         })
       : undefined;
 
+    const onOpenMatrix = () => setEvidenceMatrixOpen(true);
+    const onOpenRebuttal = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mailId?: string; reviewText?: string }>).detail;
+      setReviewRebuttalState({
+        open: true,
+        mode: 'rebuttal',
+        mailId: detail?.mailId,
+        reviewText: detail?.reviewText,
+      });
+    };
+    const onOpenSimReview = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ projectId?: string; file?: string }>).detail;
+      setReviewRebuttalState({
+        open: true,
+        mode: 'review',
+        projectId: detail?.projectId,
+        file: detail?.file,
+      });
+    };
+    const onOpenWbTab = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tab?: 'daily' | 'ideas' | 'deadlines' | 'news' | 'automation' }>).detail;
+      if (detail?.tab) {
+        researchWorkbench.setData((cur) => ({ ...cur, activeTab: detail.tab! }));
+      }
+    };
+    const onOpenWeeklySlides = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        title: string;
+        slides: Array<{ id: string; kind: string; title: string; subtitle?: string; bullets: string[] }>;
+      }>).detail;
+      if (detail?.slides?.length) {
+        setWeeklySlidesModal(detail);
+      }
+    };
+
+    window.addEventListener('readx:open-evidence-matrix', onOpenMatrix);
+    window.addEventListener('readx:open-rebuttal', onOpenRebuttal);
+    window.addEventListener('readx:open-simulated-review', onOpenSimReview);
+    window.addEventListener('readx:open-workbench-tab', onOpenWbTab);
+    window.addEventListener('readx:open-weekly-slides', onOpenWeeklySlides);
+
     return () => {
       window.removeEventListener('readx:ask-lingshu', onAskLingshu);
       window.removeEventListener('readx:open-lab-group', onOpenLabGroup);
+      window.removeEventListener('readx:open-evidence-matrix', onOpenMatrix);
+      window.removeEventListener('readx:open-rebuttal', onOpenRebuttal);
+      window.removeEventListener('readx:open-simulated-review', onOpenSimReview);
+      window.removeEventListener('readx:open-workbench-tab', onOpenWbTab);
+      window.removeEventListener('readx:open-weekly-slides', onOpenWeeklySlides);
       offAppNav?.();
+      offSpotlight?.();
       offIsland?.();
     };
   }, [anyPopup]);
@@ -1152,9 +1260,12 @@ export default function App() {
             onClose={() => setCommandOpen(false)}
             documents={launcherDocuments}
             onOpenDocument={openDocument}
+            onOpenDocumentAtPage={(docKey, targetPage) => citeInDocument({ key: docKey, page: targetPage })}
             onScreen={setScreen}
             onImport={() => setImportFiles([])}
             onSettings={() => setSettingsTarget({ tab: 'ai' })}
+            onOpenEvidenceMatrix={() => setEvidenceMatrixOpen(true)}
+            onOpenReviewRebuttal={() => setReviewRebuttalState({ open: true, mode: 'review' })}
             onOpenOnboarding={() => {
               if (screen === 'reader' || screen === 'latex' || screen === 'lab') setScreen('library');
               setOnboardingReopenNonce((n) => n + 1);
@@ -1162,6 +1273,71 @@ export default function App() {
             onThemeChange={theme.setTheme}
             onSkinChange={theme.setSkin}
           />
+        ) : null}
+        {evidenceMatrixOpen ? (
+          <Suspense fallback={null}>
+            <EvidenceMatrixModal
+              open={evidenceMatrixOpen}
+              onClose={() => setEvidenceMatrixOpen(false)}
+              documents={launcherDocuments}
+              onJumpToDocumentPage={(docKey, targetPage) => citeInDocument({ key: docKey, page: targetPage || 1 })}
+            />
+          </Suspense>
+        ) : null}
+        {reviewRebuttalState.open ? (
+          <Suspense fallback={null}>
+            <ReviewRebuttalModal
+              open={reviewRebuttalState.open}
+              onClose={() => setReviewRebuttalState((s) => ({ ...s, open: false }))}
+              initialMode={reviewRebuttalState.mode}
+              latexProjectId={reviewRebuttalState.projectId}
+              latexFile={reviewRebuttalState.file}
+              initialMailId={reviewRebuttalState.mailId}
+              initialReviewText={reviewRebuttalState.reviewText}
+            />
+          </Suspense>
+        ) : null}
+        {weeklySlidesModal ? (
+          <div className="rx-sp-modal-backdrop" role="dialog" aria-modal="true" aria-label="组会周报幻灯片预览" onMouseDown={(e) => { if (e.target === e.currentTarget) setWeeklySlidesModal(null); }}>
+            <div className="rx-sp-card rx-sp-modal" onMouseDown={(e) => e.stopPropagation()}>
+              <div className="rx-sp-modal-head">
+                <div>
+                  <strong style={{ fontSize: 15 }}>{weeklySlidesModal.title}</strong>
+                  <div style={{ fontSize: 12, opacity: 0.7 }}>已生成 {weeklySlidesModal.slides.length} 页组会汇报幻灯片大纲</div>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="rx-sp-btn is-primary"
+                    onClick={() => {
+                      setWeeklySlidesModal(null);
+                      setScreen('presentation');
+                    }}
+                  >
+                    进入汇报工作台精修
+                  </button>
+                  <button type="button" className="rx-sp-btn" onClick={() => setWeeklySlidesModal(null)}>关闭</button>
+                </div>
+              </div>
+              <div className="rx-sp-modal-body" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 14 }}>
+                {weeklySlidesModal.slides.map((sl, idx) => (
+                  <div key={sl.id} className="rx-sp-card" style={{ padding: 16, minHeight: 190, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontSize: 11, opacity: 0.6 }}>SLIDE {idx + 1}</div>
+                    <strong style={{ fontSize: 15 }}>{sl.title}</strong>
+                    {sl.subtitle ? <div style={{ fontSize: 12, opacity: 0.75 }}>{sl.subtitle}</div> : null}
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, lineHeight: 1.6 }}>
+                      {sl.bullets.map((b, bi) => <li key={bi}>{b}</li>)}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : null}
+        {captureToast ? (
+          <div className="rx-sp-card" style={{ position: 'fixed', left: '50%', bottom: 26, transform: 'translateX(-50%)', zIndex: 1300, padding: '8px 16px', fontSize: 13 }}>
+            {captureToast}
+          </div>
         ) : null}
         {!anyPopup && phase.kind === 'ready' ? (
           <OnboardingGuide

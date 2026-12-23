@@ -316,6 +316,14 @@ export function CompareWorkspace({ documents, categories = [], metaItems = {}, o
             >
               SOTA 基准汇总 ({sotaRows.length})
             </button>
+            <button
+              type="button"
+              className="px-3 py-1 rounded-md cursor-pointer transition text-ink-muted hover:text-ink"
+              onClick={() => window.dispatchEvent(new CustomEvent('readx:open-evidence-matrix'))}
+              title="自定义抽取列，AI 批量抽取带页码溯源的证据矩阵并写入 LaTeX 工程"
+            >
+              AI 证据矩阵 ↗
+            </button>
           </div>
           <div className="compare-header-meta"><strong>2–4 <small>篇 / 全书架</small></strong><span>7 个对照维度 · LaTeX booktabs 导出</span></div>
         </div>

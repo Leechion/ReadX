@@ -1281,6 +1281,9 @@ pub(crate) fn normalize_reactions(raw: &str) -> Vec<Value> {
 }
 
 pub(crate) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let timeline_raw = r
+        .get::<_, String>(21)
+        .unwrap_or_else(|_| "[]".to_string());
     Ok(json!({
         "id": r.get::<_, String>(0)?,
         "seq": r.get::<_, i64>(1)?,
@@ -1303,6 +1306,7 @@ pub(crate) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "status": r.get::<_, String>(18)?,
         "durationMs": r.get::<_, i64>(19)?,
         "createdAt": r.get::<_, String>(20)?,
+        "timeline": parse_json_or(&timeline_raw, json!([])),
     }))
 }
 
@@ -1321,11 +1325,11 @@ pub async fn messages_get(
     };
     let mut msgs = Vec::new();
     let sql = if pid.is_empty() {
-        "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at
-         FROM researchbot_messages WHERE chat_kind = ?1 AND chat_id = ?2 ORDER BY seq ASC, created_at ASC LIMIT ?3"
+        "SELECT m.id, m.seq, m.chat_kind, m.chat_id, m.part_id, m.sender_kind, m.sender_id, m.sender_name, m.recipient_id, m.work_id, m.reply_to_msg_id, m.thinking, m.content, m.tool_calls_json, m.widgets_json, m.attachments_json, m.reactions_json, m.usage_json, m.status, m.duration_ms, m.created_at, COALESCE(t.timeline_json, '[]')
+         FROM researchbot_messages m LEFT JOIN researchbot_message_timelines t ON t.msg_id = m.id WHERE m.chat_kind = ?1 AND m.chat_id = ?2 ORDER BY m.seq ASC, m.created_at ASC LIMIT ?3"
     } else {
-        "SELECT id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at
-         FROM researchbot_messages WHERE chat_kind = ?1 AND chat_id = ?2 AND part_id = ?3 ORDER BY seq ASC, created_at ASC LIMIT ?4"
+        "SELECT m.id, m.seq, m.chat_kind, m.chat_id, m.part_id, m.sender_kind, m.sender_id, m.sender_name, m.recipient_id, m.work_id, m.reply_to_msg_id, m.thinking, m.content, m.tool_calls_json, m.widgets_json, m.attachments_json, m.reactions_json, m.usage_json, m.status, m.duration_ms, m.created_at, COALESCE(t.timeline_json, '[]')
+         FROM researchbot_messages m LEFT JOIN researchbot_message_timelines t ON t.msg_id = m.id WHERE m.chat_kind = ?1 AND m.chat_id = ?2 AND m.part_id = ?3 ORDER BY m.seq ASC, m.created_at ASC LIMIT ?4"
     };
     if let Ok(mut stmt) = conn.prepare(sql) {
         let iter = if pid.is_empty() {
@@ -1545,6 +1549,7 @@ pub async fn messages_post(
                 "thinking": "",
                 "content": "",
                 "toolCalls": [],
+                "timeline": [],
                 "widgets": [],
                 "attachments": [],
                 "reactions": [],
@@ -1587,7 +1592,7 @@ pub async fn messages_post(
             (st_bg.cfg.data_root.clone(), vec![], None)
         };
 
-        let (content, thinking, traces, elapsed_u128) = crate::routes::researchbot_ext::run_autonomous_bot_turn_live(
+        let turn_out = crate::routes::researchbot_ext::run_autonomous_bot_turn_live(
             st_bg.clone(),
             cfg,
             bot_id.clone(),
@@ -1608,6 +1613,11 @@ pub async fn messages_post(
             }),
         )
         .await;
+        let content = turn_out.content;
+        let thinking = turn_out.thinking;
+        let traces = turn_out.traces;
+        let timeline = turn_out.timeline;
+        let elapsed_u128 = turn_out.elapsed_ms;
         let status = if content.starts_with("模型调用失败：") { "error" } else { "done" };
         let elapsed = elapsed_u128 as i64;
         let traces_json = serde_json::to_string(&traces).unwrap_or_else(|_| "[]".into());
@@ -1631,6 +1641,7 @@ pub async fn messages_post(
                 "UPDATE researchbot_messages SET thinking=?1, content=?2, tool_calls_json=?3, status=?4, duration_ms=?5 WHERE id=?6",
                 params![thinking, content, traces_json, status, elapsed, reply_id],
             );
+            crate::state::save_message_timeline(&conn, &reply_id, &timeline);
         }
         st_bg.publish_sse(
             "message",
@@ -1646,6 +1657,7 @@ pub async fn messages_post(
                 "thinking": thinking,
                 "content": content,
                 "toolCalls": traces,
+                "timeline": timeline,
                 "widgets": saved_widgets,
                 "attachments": [],
                 "reactions": [],

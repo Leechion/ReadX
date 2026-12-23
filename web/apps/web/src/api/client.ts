@@ -2838,6 +2838,222 @@ export const api = {
       themesDir: string;
       themes: Array<{ id: string; name: string; appearance: 'light' | 'dark'; colors: Record<string, string> }>;
     }>('/v1/themes', { signal }),
+  // ---- Features #1-#12 Superpowers API ----
+  referencesIndex: (key: string, signal?: AbortSignal) =>
+    request<{
+      documentKey: string;
+      bibliography: Record<string, { num: string; text: string; page: number }>;
+      figures: Array<{ kind: 'figure' | 'table'; num: string; label: string; caption: string; page: number; normBox?: [number, number, number, number] | null }>;
+      equations: Array<{ num: string; latex: string; page: number; normBox?: [number, number, number, number] | null }>;
+      sections: Array<{ num: string; title: string; page: number }>;
+    }>(`/v1/documents/${encodeURIComponent(key)}/references-index`, { signal }),
+  regionPreviewUrl: (key: string, page: number, box: [number, number, number, number], translated = false) => {
+    const { apiBase, token } = bootstrap();
+    const qs = new URLSearchParams({
+      page: String(page),
+      box: box.map((v) => v.toFixed(4)).join(','),
+      translated: translated ? 'true' : 'false',
+    });
+    if (token) qs.set('token', token);
+    return `${apiBase}/v1/documents/${encodeURIComponent(key)}/region-preview?${qs.toString()}`;
+  },
+  regionPreviewBlobUrl: async (key: string, page: number, box: [number, number, number, number], translated = false, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({
+      page: String(page),
+      box: box.map((v) => v.toFixed(4)).join(','),
+      translated: translated ? 'true' : 'false',
+    });
+    const res = await authenticatedFetch(
+      `/v1/documents/${encodeURIComponent(key)}/region-preview?${qs.toString()}`,
+      { signal },
+    );
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  },
+  mathIndex: (key: string, signal?: AbortSignal) =>
+    request<{
+      documentKey: string;
+      formulas: Array<{
+        id: string;
+        page: number;
+        latex: string;
+        display: boolean;
+        normBox?: [number, number, number, number] | null;
+        context: string;
+        symbols: string[];
+      }>;
+      symbolOrigins: Record<string, { symbol: string; page: number; excerpt: string }>;
+    }>(`/v1/documents/${encodeURIComponent(key)}/math-index`, { signal }),
+  mathDerive: (key: string, body: { latex: string; page?: number; context?: string; symbolHints?: unknown[] }) =>
+    request<{ ok: boolean; latex: string; derivation: string; model: string }>(
+      `/v1/documents/${encodeURIComponent(key)}/math-derive`,
+      { method: 'POST', body },
+    ),
+  evidenceMatrices: (signal?: AbortSignal) =>
+    request<{
+      matrices: Array<{
+        id: string;
+        name: string;
+        columns: string[];
+        rows: Array<{
+          documentKey: string;
+          title: string;
+          year?: number | null;
+          venue?: string;
+          cells: Record<string, { value: string; page?: number | null; quote?: string }>;
+        }>;
+        updatedAt: string;
+      }>;
+    }>('/v1/evidence-matrix', { signal }),
+  evidenceMatrixExtract: (body: { documentKeys: string[]; columns: string[]; name?: string; matrixId?: string }) =>
+    request<{ ok: boolean; matrix: {
+      id: string;
+      name: string;
+      columns: string[];
+      rows: Array<{
+        documentKey: string;
+        title: string;
+        year?: number | null;
+        venue?: string;
+        cells: Record<string, { value: string; page?: number | null; quote?: string }>;
+      }>;
+      updatedAt: string;
+    } }>('/v1/evidence-matrix/extract', { method: 'POST', body }),
+  evidenceMatrixDelete: (id: string) =>
+    request<{ deleted: boolean }>(`/v1/evidence-matrix/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  evidenceMatrixExportLatex: (body: { matrixId: string; latexProjectId?: string; filePath?: string }) =>
+    request<{ ok: boolean; latex: string; writtenPath?: string | null }>('/v1/evidence-matrix/export-latex', {
+      method: 'POST',
+      body,
+    }),
+  spotlightSearch: (q: string, limit = 30, sources?: string, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ q, limit: String(limit) });
+    if (sources) qs.set('sources', sources);
+    return request<{
+      query: string;
+      counts: Record<string, number>;
+      hits: Array<{
+        kind: 'paper' | 'translation' | 'annotation' | 'memory' | 'mail' | 'latex';
+        id: string;
+        title: string;
+        subtitle: string;
+        snippet: string;
+        score: number;
+        documentKey?: string;
+        page?: number;
+        mailId?: string;
+        projectId?: string;
+        filePath?: string;
+      }>;
+    }>(`/v1/search/spotlight?${qs.toString()}`, { signal });
+  },
+  desktopSnipAnalyze: (body: { imageBase64: string; mode: 'formula' | 'chart' | 'error' | 'general'; prompt?: string; sendToLingshu?: boolean; botId?: string }) =>
+    request<{ ok: boolean; mode: string; modeLabel: string; content: string; model: string; postedMessageId?: string | null }>(
+      '/v1/desktop/snip-analyze',
+      { method: 'POST', body },
+    ),
+  captureSmartUrl: (body: { url: string; action?: 'detect' | 'import_translate' | 'bookmark_github' }) =>
+    request<Record<string, unknown>>('/v1/capture/smart-url', { method: 'POST', body }),
+  paperToCode: (key: string, body: { action: 'discover' | 'audit' | 'scaffold'; repoFullName?: string; focus?: string }) =>
+    request<{
+      ok: boolean;
+      inlineMentions?: string[];
+      repositories?: Array<{ fullName: string; url: string; description: string; stars: number; language: string; official: boolean; source: string }>;
+      repo?: string;
+      inspectedFiles?: string[];
+      auditReport?: string;
+      savedDir?: string;
+      files?: Array<{ name: string; content: string }>;
+      model?: string;
+    }>(`/v1/documents/${encodeURIComponent(key)}/paper-to-code`, { method: 'POST', body }),
+  latexSimulateReview: (projectId: string, body: { file?: string; venue?: string }) =>
+    request<{
+      ok: boolean;
+      projectId: string;
+      file: string;
+      venue: string;
+      review: {
+        metaSummary?: string;
+        reviewers?: Array<{
+          name: string;
+          score: number;
+          confidence: number;
+          strengths: string[];
+          issues: Array<{ line: number; severity: string; issue: string; suggestion: string }>;
+        }>;
+      };
+      model: string;
+    }>(`/v1/latex/projects/${encodeURIComponent(projectId)}/simulate-review`, { method: 'POST', body }),
+  rebuttalGenerate: (body: { mailId?: string; reviewText?: string; venue?: string; paperTitle?: string }) =>
+    request<{
+      ok: boolean;
+      supportingRefs: Array<{ key: string; title: string; authors: string; year: number; venue: string }>;
+      rebuttal: {
+        points?: Array<{ id: string; reviewer: string; severity: string; summary: string; strategy: string; responseEn: string; citedDocs?: string[] }>;
+        fullRebuttalMarkdown?: string;
+      };
+      model: string;
+    }>('/v1/rebuttal/generate', { method: 'POST', body }),
+  workbenchWeeklyReport: (body: { days?: number; title?: string; useAi?: boolean }) =>
+    request<{
+      title: string;
+      markdown: string;
+      slides: Array<{ id: string; kind: string; title: string; subtitle?: string; bullets: string[] }>;
+      stats: { papers: number; annotations: number; experiments: number; completedTodos: number; activeTodos: number };
+      aiEnhanced: boolean;
+      generatedAt: string;
+    }>('/v1/workbench/weekly-report', { method: 'POST', body }),
+  automationRulesGet: (signal?: AbortSignal) =>
+    request<{
+      rules: Array<{
+        id: string;
+        name: string;
+        enabled: boolean;
+        trigger: 'on_import_pdf' | 'on_translate_done' | 'manual';
+        matchKeywords: string[];
+        actions: string[];
+        targetShelf: string;
+        description: string;
+      }>;
+      logs: Array<{
+        id: string;
+        ruleId: string;
+        ruleName: string;
+        trigger: string;
+        documentKey: string;
+        documentTitle: string;
+        actionsRun: string[];
+        status: string;
+        detail: string;
+        createdAt: string;
+      }>;
+    }>('/v1/automation/rules', { signal }),
+  automationRulesPut: (rules: unknown[]) =>
+    request<{ ok: boolean; rules: unknown[] }>('/v1/automation/rules', { method: 'PUT', body: { rules } }),
+  automationRulesRun: (body: { documentKey: string; ruleId?: string; trigger?: string }) =>
+    request<{ ok: boolean; executed: unknown[] }>('/v1/automation/rules/run', { method: 'POST', body }),
+  webhooksGet: (signal?: AbortSignal) =>
+    request<{
+      webhooks: Array<{ id: string; name: string; kind: 'feishu' | 'wecom' | 'bark' | 'custom'; url: string; enabled: boolean; remindDays: number[] }>;
+      icsUrl: string;
+    }>('/v1/notifications/webhooks', { signal }),
+  webhooksPut: (webhooks: unknown[]) =>
+    request<{ ok: boolean; webhooks: unknown[] }>('/v1/notifications/webhooks', { method: 'PUT', body: { webhooks } }),
+  webhooksTest: (hook: { id: string; name: string; kind: string; url: string; enabled: boolean; remindDays: number[] }) =>
+    request<{ ok: boolean; message: string }>('/v1/notifications/webhooks/test', { method: 'POST', body: hook }),
+  localModelsProbe: (signal?: AbortSignal) =>
+    request<{
+      anyOnline: boolean;
+      engines: Array<{ id: string; label: string; baseUrl: string; online: boolean; modelCount: number; models: Array<{ id: string; engine: string; baseUrl: string; sizeGb: number; quantization: string; parameterSize: string }> }>;
+      models: Array<{ id: string; engine: string; baseUrl: string; sizeGb: number; quantization: string; parameterSize: string }>;
+    }>('/v1/ai/local-models/probe', { signal }),
+  offlineModeGet: (signal?: AbortSignal) =>
+    request<{ enabled: boolean; engine: string; baseUrl: string; model: string; allowCloudFallback: boolean }>(
+      '/v1/ai/offline-mode',
+      { signal },
+    ),
+  offlineModePut: (cfg: { enabled: boolean; engine: string; baseUrl: string; model: string; allowCloudFallback: boolean }) =>
+    request<{ ok: boolean; config: typeof cfg }>('/v1/ai/offline-mode', { method: 'PUT', body: cfg }),
   researchbotSubscribe: async (
     onEvent: (event: DSSSEEvent) => void,
     signal: AbortSignal,

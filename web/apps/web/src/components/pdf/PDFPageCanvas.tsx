@@ -34,6 +34,7 @@ export function PDFPageCanvas({
   inkColor = 'rose',
   onRegionSnip,
   onInkCommit,
+  isTranslated = false,
 }: {
   document: PDFDocumentProxy;
   documentKey?: string;
@@ -57,6 +58,7 @@ export function PDFPageCanvas({
   inkColor?: string;
   onRegionSnip?: (data: { page: number; imageBase64: string }) => void;
   onInkCommit?: (data: { page: number; strokes: AnnotationStroke[] }) => Promise<void> | void;
+  isTranslated?: boolean;
 }) {
   const [loadedParagraphLayout, setLoadedParagraphLayout] = useState<{ document: PDFDocumentProxy; page: number; layout: PDFLayout | null } | null>(null);
   const paragraphLayout = documentKey
@@ -212,7 +214,9 @@ export function PDFPageCanvas({
         });
         previousRender.current = renderDone.catch(() => undefined);
         await renderDone;
-        const nativeLinks = await pdfPageLinks(pdfPage).catch(() => []);
+        const rawNativeLinks = await pdfPageLinks(pdfPage).catch(() => []);
+        // 译文 PDF 保留的原文内部链接坐标已与中文排版错位，仅保留外链并改由文本层重新对齐生成引用热区
+        const nativeLinks = isTranslated ? rawNativeLinks.filter((l) => Boolean(l.url)) : rawNativeLinks;
         if (!cancelled && textLayer.current && paper.current) {
           const citations = textCitationLinks(textLayer.current, paper.current.getBoundingClientRect(), nativeLinks);
           setSourceLinks([...nativeLinks, ...citations]);
@@ -232,7 +236,7 @@ export function PDFPageCanvas({
       render?.cancel();
       layer?.cancel();
     };
-  }, [document, page, width, activeZoom]);
+  }, [document, page, width, activeZoom, isTranslated]);
 
   useEffect(() => {
     if (!continuousPage) container.current?.scrollTo(0, 0);

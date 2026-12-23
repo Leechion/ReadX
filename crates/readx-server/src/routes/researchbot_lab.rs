@@ -3491,14 +3491,19 @@ pub fn spawn_group_research_relay_with_epoch(
                 json!({
                     "id": reply_id, "seq": seq, "chatKind": "group", "chatId": group_id, "partId": part_id,
                     "senderKind": "bot", "senderId": bot_id, "senderName": bot_name,
-                    "thinking": "", "content": "", "toolCalls": [], "widgets": [],
+                    "thinking": "", "content": "", "toolCalls": [], "timeline": [], "widgets": [],
                     "attachments": [], "reactions": [], "usage": null, "status": "streaming",
                     "durationMs": 0, "createdAt": ts,
                 }),
             );
 
+            let live_tgt = Some(crate::routes::researchbot_ext::LiveMessageTarget {
+                id: reply_id.clone(),
+                seq,
+                created_at: ts.clone(),
+            });
             // 若当前轮到 Runner 且配置了真实命令，先零 Token 自动执行实测再汇报
-            let (content, thinking, traces, elapsed_u128, mut extra_widgets) = if speaker_role == "runner" && (!g.train_cmd.trim().is_empty() || !g.eval_cmd.trim().is_empty()) {
+            let (content, thinking, traces, timeline, elapsed_u128, mut extra_widgets) = if speaker_role == "runner" && (!g.train_cmd.trim().is_empty() || !g.eval_cmd.trim().is_empty()) {
                 let cmd = if !g.eval_cmd.trim().is_empty() { g.eval_cmd.clone() } else { g.train_cmd.clone() };
                 let repo = if g.repo_path.trim().is_empty() { wd.clone() } else { PathBuf::from(&g.repo_path) };
                 let st_c = state.clone();
@@ -3517,24 +3522,29 @@ pub fn spawn_group_research_relay_with_epoch(
                             "【零 Token 实测完成】exit={} · 耗时 {}s · OOM 降级 {} 次 · 冻结区完整={}\n实测指标：`{}`",
                             res["exitCode"], res["runtimeSec"], res["oomDowngrades"], res["frozenIntact"], res["metrics"]
                         );
-                        (summary, String::new(), vec![json!({ "id": "runner_exec", "tool": "run_experiment", "status": if res["success"].as_bool().unwrap_or(false) { "ok" } else { "error" }, "summary": res["command"] })], (res["runtimeSec"].as_f64().unwrap_or(0.0) * 1000.0) as u128, Vec::new())
+                        let trs = vec![json!({ "id": "runner_exec", "tool": "run_experiment", "status": if res["success"].as_bool().unwrap_or(false) { "ok" } else { "error" }, "summary": res["command"] })];
+                        let tl = vec![
+                            json!({ "id": "runner-tools", "kind": "tools", "traces": trs }),
+                            json!({ "id": "runner-text", "kind": "text", "text": summary, "intermediate": false }),
+                        ];
+                        (summary, String::new(), trs, tl, (res["runtimeSec"].as_f64().unwrap_or(0.0) * 1000.0) as u128, Vec::new())
                     }
                     None => {
-                        let (c, t, tr, el) = crate::routes::researchbot_ext::run_autonomous_bot_turn_with_work(
+                        let out = crate::routes::researchbot_ext::run_autonomous_bot_turn_live(
                             state.clone(), cfg, bot_id.clone(), bot_name.clone(), sys_prompt,
                             "group".into(), group_id.clone(), part_id.clone(), cur_prompt.clone(),
-                            wd, g.frozen_paths.clone(), cnode, work_id.clone(),
+                            wd, g.frozen_paths.clone(), cnode, work_id.clone(), live_tgt,
                         ).await;
-                        (c, t, tr, el, Vec::new())
+                        (out.content, out.thinking, out.traces, out.timeline, out.elapsed_ms, Vec::new())
                     }
                 }
             } else {
-                let (c, t, tr, el) = crate::routes::researchbot_ext::run_autonomous_bot_turn_with_work(
+                let out = crate::routes::researchbot_ext::run_autonomous_bot_turn_live(
                     state.clone(), cfg, bot_id.clone(), bot_name.clone(), sys_prompt,
                     "group".into(), group_id.clone(), part_id.clone(), cur_prompt.clone(),
-                    wd, g.frozen_paths.clone(), cnode, work_id.clone(),
+                    wd, g.frozen_paths.clone(), cnode, work_id.clone(), live_tgt,
                 ).await;
-                (c, t, tr, el, Vec::new())
+                (out.content, out.thinking, out.traces, out.timeline, out.elapsed_ms, Vec::new())
             };
 
             let epoch_changed = state.current_group_epoch(&group_id) != expected_epoch;
@@ -3623,13 +3633,14 @@ pub fn spawn_group_research_relay_with_epoch(
                         status, elapsed_u128 as i64, reply_id
                     ],
                 );
+                crate::state::save_message_timeline(&conn, &reply_id, &timeline);
             }
             state.publish_sse(
                 "message",
                 json!({
                     "id": reply_id, "seq": seq, "chatKind": "group", "chatId": group_id, "partId": part_id,
                     "senderKind": "bot", "senderId": bot_id, "senderName": bot_name,
-                    "thinking": thinking, "content": content, "toolCalls": traces, "widgets": merged_widgets,
+                    "thinking": thinking, "content": content, "toolCalls": traces, "timeline": timeline, "widgets": merged_widgets,
                     "attachments": [], "reactions": [], "usage": null, "status": status,
                     "durationMs": elapsed_u128 as i64, "createdAt": ts,
                 }),

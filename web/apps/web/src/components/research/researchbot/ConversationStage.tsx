@@ -549,7 +549,7 @@ export function ConversationStage({
   const lastMsg = messages[messages.length - 1];
   const lastMsgId = lastMsg?.id ?? '';
   const lastMsgStreamSig = lastMsg
-    ? `${lastMsg.id}:${lastMsg.thinking?.length ?? 0}:${lastMsg.content?.length ?? 0}:${lastMsg.toolCalls?.length ?? 0}:${(lastMsg.widgets ?? []).map((w) => `${w.id}:${w.status}:${w.rawJson?.length ?? 0}`).join(',')}:${lastMsg.status ?? ''}`
+    ? `${lastMsg.id}:${lastMsg.thinking?.length ?? 0}:${lastMsg.content?.length ?? 0}:${lastMsg.toolCalls?.length ?? 0}:${lastMsg.timeline?.length ?? 0}:${(lastMsg.widgets ?? []).map((w) => `${w.id}:${w.status}:${w.rawJson?.length ?? 0}`).join(',')}:${lastMsg.status ?? ''}`
     : '';
   const prevMsgCountRef = useRef(0);
   const prevLastMsgIdRef = useRef('');
@@ -814,6 +814,10 @@ export function ConversationStage({
 
             const sender = botsById[msg.senderId ?? ''] ?? activeBot;
             const isAdmin = Boolean(activeGroup && sender && activeGroup.adminBotId === sender.id);
+            const timelineSegments = Array.isArray(msg.timeline) && msg.timeline.length > 0 ? msg.timeline : null;
+            const lastTextSegIdx = timelineSegments
+              ? timelineSegments.reduce((acc, seg, si) => (seg.kind === 'text' ? si : acc), -1)
+              : -1;
             const isThinkingOpen =
               openThinkingIds[msg.id] !== undefined
                 ? Boolean(openThinkingIds[msg.id])
@@ -823,7 +827,11 @@ export function ConversationStage({
             const hasPendingApproval = Boolean(
               msg.widgets?.some((w) => w.kind === 'approval' && w.status === 'pending'),
             );
-            const hasTraceActivity = Boolean((showThinking && msg.thinking) || msg.toolCalls?.length);
+            const hasTraceActivity = Boolean(
+              (showThinking && msg.thinking) ||
+                msg.toolCalls?.length ||
+                (timelineSegments && timelineSegments.length > 0),
+            );
             const showReplyBubble =
               Boolean(msg.content) ||
               planWidgets.length > 0 ||
@@ -831,42 +839,67 @@ export function ConversationStage({
               Boolean(msg.attachments?.length) ||
               hasPendingApproval ||
               msg.status === 'error';
+            const showTimelineTailExtras =
+              Boolean(timelineSegments) &&
+              lastTextSegIdx < 0 &&
+              (planWidgets.length > 0 ||
+                otherWidgets.length > 0 ||
+                Boolean(msg.attachments?.length) ||
+                hasPendingApproval ||
+                msg.status === 'error');
+
+            const renderMessageFoot = () => (
+              <div className="dsb-msg-foot">
+                {msg.reactions?.length ? (
+                  <div className="dsb-reacts">
+                    {msg.reactions.map((r, ri) => {
+                      const count = Array.isArray(r.users) ? r.users.length : 1;
+                      return (
+                        <button
+                          key={`${r.emoji}-${ri}`}
+                          type="button"
+                          className="dsb-react-pill"
+                          onClick={() => onReaction(msg.id, r.emoji)}
+                        >
+                          {r.emoji} {count}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                <div className="dsb-msg-tools">
+                  <button
+                    type="button"
+                    onClick={() => void copyMessage(msg)}
+                    title="复制全文"
+                  >
+                    {copyFeedback?.id === msg.id ? (copyFeedback.ok ? '已复制' : '复制失败') : '复制'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReplyTarget(msg)}
+                    title="引用回复"
+                  >
+                    引用
+                  </button>
+                  {QUICK_EMOJIS.map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      onClick={() => onReaction(msg.id, em)}
+                      title={em}
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
 
             return (
               <div key={msg.id} className="dsb-bot-turn">
                 {showPartSep && <div className="dsb-part-sep"><span>新段落</span></div>}
                 {showSep && <span className="bt-time">{dayDividerLabel(msg.createdAt)}</span>}
-
-                {/* Collapsible Thinking Row (思考过程) */}
-                {showThinking && msg.thinking ? (
-                  <div className="dsb-thinking-wrap">
-                    <button
-                      type="button"
-                      className="dsb-thinking-toggle"
-                      onClick={() =>
-                        setOpenThinkingIds((p) => ({ ...p, [msg.id]: !p[msg.id] }))
-                      }
-                    >
-                      <LabThinkingBadge active={msg.status === 'streaming'} />
-                      <span>思考过程</span>
-                      {msg.durationMs ? (
-                        <span className="dsb-think-ms">
-                          {Math.max(1, Math.round(msg.durationMs / 1000))}s
-                        </span>
-                      ) : null}
-                      <span className={`dsb-think-chev ${isThinkingOpen ? 'is-open' : ''}`}>›</span>
-                    </button>
-                    {isThinkingOpen && <div className="dsb-thinking-body">{msg.thinking}</div>}
-                  </div>
-                ) : null}
-
-                {/* Compact Tool Activity Group (Antigravity-style embedded) */}
-                {msg.toolCalls?.length ? (
-                  <ToolActivityGroup
-                    traces={msg.toolCalls}
-                    streaming={msg.status === 'streaming'}
-                  />
-                ) : null}
 
                 {/* Group speaker header */}
                 {activeChat.kind === 'group' && sender ? (
@@ -885,7 +918,7 @@ export function ConversationStage({
                   </div>
                 ) : null}
 
-                {/* Initial quiet progress line before first thinking/tool step arrives */}
+                {/* Initial quiet progress line before first thinking/tool/text step arrives */}
                 {msg.status === 'streaming' && !msg.content && !hasTraceActivity && !hasPendingApproval && planWidgets.length === 0 ? (
                   <div className="dsb-thinking-wrap">
                     <div className="dsb-thinking-toggle" style={{ cursor: 'default' }}>
@@ -895,135 +928,311 @@ export function ConversationStage({
                   </div>
                 ) : null}
 
-                {/* Assistant Bubble (shown once real reply content / widgets / approval arrives) */}
-                {showReplyBubble ? (
-                <div className="dsb-bot-msg-row">
-                  {activeChat.kind === 'group' && <div className="dsb-bot-lead-spacer" />}
-                  <div className="dsb-bot-col">
-                    <LabBorderBeam
-                      active={msg.status === 'streaming'}
-                      size="sm"
-                      borderRadius={16}
-                      className="dsb-bubble-beam"
-                    >
-                      <div
-                        className={`bt-bubble ${flatLayout ? 'is-flat' : ''} ${msg.status === 'error' ? 'is-error' : ''}`}
-                      >
-                        {planWidgets.length > 0 ? (
-                          <div className="dsb-widgets-stack" style={{ marginBottom: msg.content ? 10 : 0 }}>
-                            {planWidgets.map((w) => (
-                              <DeepViewCard
-                                key={w.id}
-                                messageId={msg.id}
-                                messageStatus={msg.status}
-                                widget={w}
-                                groupId={activeGroup?.id}
-                                botsById={botsById}
-                                onAnswer={onAnswerWidget}
-                                onOpenDrawerTab={onOpenDrawerTab}
-                                onOpenLatexProject={onOpenLatexProject}
-                                onPrefillDraft={onPrefillDraft}
-                                onRefresh={onRefresh}
-                              />
-                            ))}
+                {/* 按真实时间线交错渲染：思考 -> 中间进度回复（永久保留）-> 工具调用 -> 下一段思考 -> 最终回复 */}
+                {timelineSegments ? (
+                  <>
+                    {timelineSegments.map((seg, si) => {
+                      if (seg.kind === 'thinking') {
+                        if (!showThinking || !seg.text) return null;
+                        const tKey = `${msg.id}:${seg.id}`;
+                        const segActive = msg.status === 'streaming' && Boolean(seg.active);
+                        const segOpen =
+                          openThinkingIds[tKey] !== undefined
+                            ? Boolean(openThinkingIds[tKey])
+                            : segActive;
+                        return (
+                          <div key={seg.id} className="dsb-thinking-wrap">
+                            <button
+                              type="button"
+                              className="dsb-thinking-toggle"
+                              onClick={() =>
+                                setOpenThinkingIds((p) => ({
+                                  ...p,
+                                  [tKey]: !(p[tKey] !== undefined ? p[tKey] : segActive),
+                                }))
+                              }
+                            >
+                              <LabThinkingBadge active={segActive} />
+                              <span>{segActive ? '继续思考中' : '思考过程'}</span>
+                              <span className={`dsb-think-chev ${segOpen ? 'is-open' : ''}`}>›</span>
+                            </button>
+                            {segOpen && <div className="dsb-thinking-body">{seg.text}</div>}
                           </div>
-                        ) : null}
+                        );
+                      }
 
-                        {msg.status === 'streaming' && !msg.content && hasPendingApproval ? (
-                          <div className="dsb-stream-orb-row">
-                            <LabThinkingOrb state="listening" size={20} color="#f59e0b" />
-                            <span className="dsb-stream-orb-text">等待你批准操作…</span>
-                          </div>
-                        ) : msg.content ? (
-                          <RichMarkdownBody content={msg.content} botsByName={botsByName} />
-                        ) : null}
+                      if (seg.kind === 'tools') {
+                        if (!seg.traces?.length) return null;
+                        const segRunning =
+                          msg.status === 'streaming' &&
+                          seg.traces.some((t) => t.status === 'running');
+                        return (
+                          <ToolActivityGroup
+                            key={seg.id}
+                            traces={seg.traces}
+                            streaming={segRunning}
+                          />
+                        );
+                      }
 
-                        {msg.attachments?.length ? (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-                            {msg.attachments.map((att, ai) =>
-                              att.kind === 'image' ? (
-                                <ArtifactImage key={ai} groupId={activeGroup?.id} att={att} />
-                              ) : (
-                                <span key={ai} className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                                  <Icon name="file" size={13} />
-                                  <span>{att.name}</span>
-                                </span>
-                              ),
-                            )}
-                          </div>
-                        ) : null}
-
-                        {otherWidgets.length > 0 ? (
-                          <div className="dsb-widgets-stack">
-                            {otherWidgets.map((w) => (
-                              <DeepViewCard
-                                key={w.id}
-                                messageId={msg.id}
-                                messageStatus={msg.status}
-                                widget={w}
-                                groupId={activeGroup?.id}
-                                botsById={botsById}
-                                onAnswer={onAnswerWidget}
-                                onOpenDrawerTab={onOpenDrawerTab}
-                                onOpenLatexProject={onOpenLatexProject}
-                                onPrefillDraft={onPrefillDraft}
-                                onRefresh={onRefresh}
-                              />
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                    </LabBorderBeam>
-
-                    {/* Reactions + Hover Tools */}
-                    <div className="dsb-msg-foot">
-                      {msg.reactions?.length ? (
-                        <div className="dsb-reacts">
-                          {msg.reactions.map((r, ri) => {
-                            const count = Array.isArray(r.users) ? r.users.length : 1;
-                            return (
-                              <button
-                                key={`${r.emoji}-${ri}`}
-                                type="button"
-                                className="dsb-react-pill"
-                                onClick={() => onReaction(msg.id, r.emoji)}
+                      const isLastText = si === lastTextSegIdx;
+                      const isActiveStreamSeg =
+                        msg.status === 'streaming' && si === timelineSegments.length - 1;
+                      return (
+                        <div key={seg.id} className="dsb-bot-msg-row">
+                          {activeChat.kind === 'group' && <div className="dsb-bot-lead-spacer" />}
+                          <div className="dsb-bot-col">
+                            <LabBorderBeam
+                              active={isActiveStreamSeg}
+                              size="sm"
+                              borderRadius={16}
+                              className="dsb-bubble-beam"
+                            >
+                              <div
+                                className={`bt-bubble ${flatLayout ? 'is-flat' : ''} ${msg.status === 'error' && isLastText ? 'is-error' : ''}`}
                               >
-                                {r.emoji} {count}
-                              </button>
-                            );
-                          })}
+                                {isLastText && planWidgets.length > 0 ? (
+                                  <div className="dsb-widgets-stack" style={{ marginBottom: 10 }}>
+                                    {planWidgets.map((w) => (
+                                      <DeepViewCard
+                                        key={w.id}
+                                        messageId={msg.id}
+                                        messageStatus={msg.status}
+                                        widget={w}
+                                        groupId={activeGroup?.id}
+                                        botsById={botsById}
+                                        onAnswer={onAnswerWidget}
+                                        onOpenDrawerTab={onOpenDrawerTab}
+                                        onOpenLatexProject={onOpenLatexProject}
+                                        onPrefillDraft={onPrefillDraft}
+                                        onRefresh={onRefresh}
+                                      />
+                                    ))}
+                                  </div>
+                                ) : null}
+
+                                <RichMarkdownBody content={seg.text} botsByName={botsByName} />
+
+                                {isLastText && msg.attachments?.length ? (
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                                    {msg.attachments.map((att, ai) =>
+                                      att.kind === 'image' ? (
+                                        <ArtifactImage key={ai} groupId={activeGroup?.id} att={att} />
+                                      ) : (
+                                        <span key={ai} className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                          <Icon name="file" size={13} />
+                                          <span>{att.name}</span>
+                                        </span>
+                                      ),
+                                    )}
+                                  </div>
+                                ) : null}
+
+                                {isLastText && otherWidgets.length > 0 ? (
+                                  <div className="dsb-widgets-stack">
+                                    {otherWidgets.map((w) => (
+                                      <DeepViewCard
+                                        key={w.id}
+                                        messageId={msg.id}
+                                        messageStatus={msg.status}
+                                        widget={w}
+                                        groupId={activeGroup?.id}
+                                        botsById={botsById}
+                                        onAnswer={onAnswerWidget}
+                                        onOpenDrawerTab={onOpenDrawerTab}
+                                        onOpenLatexProject={onOpenLatexProject}
+                                        onPrefillDraft={onPrefillDraft}
+                                        onRefresh={onRefresh}
+                                      />
+                                    ))}
+                                  </div>
+                                ) : null}
+                              </div>
+                            </LabBorderBeam>
+                            {isLastText && msg.status !== 'streaming' ? renderMessageFoot() : null}
+                          </div>
                         </div>
-                      ) : null}
-                      <div className="dsb-msg-tools">
-                        <button
-                          type="button"
-                          onClick={() => void copyMessage(msg)}
-                          title="复制全文"
-                        >
-                          {copyFeedback?.id === msg.id ? (copyFeedback.ok ? '已复制' : '复制失败') : '复制'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setReplyTarget(msg)}
-                          title="引用回复"
-                        >
-                          引用
-                        </button>
-                        {QUICK_EMOJIS.map((em) => (
-                          <button
-                            key={em}
-                            type="button"
-                            onClick={() => onReaction(msg.id, em)}
-                            title={em}
+                      );
+                    })}
+
+                    {/* 尚未产生正文段但已有待审批/卡片/附件时，兜底挂载到当前时间线末尾 */}
+                    {showTimelineTailExtras ? (
+                      <div className="dsb-bot-msg-row">
+                        {activeChat.kind === 'group' && <div className="dsb-bot-lead-spacer" />}
+                        <div className="dsb-bot-col">
+                          <LabBorderBeam
+                            active={msg.status === 'streaming'}
+                            size="sm"
+                            borderRadius={16}
+                            className="dsb-bubble-beam"
                           >
-                            {em}
-                          </button>
-                        ))}
+                            <div className={`bt-bubble ${flatLayout ? 'is-flat' : ''} ${msg.status === 'error' ? 'is-error' : ''}`}>
+                              {planWidgets.length > 0 ? (
+                                <div className="dsb-widgets-stack">
+                                  {planWidgets.map((w) => (
+                                    <DeepViewCard
+                                      key={w.id}
+                                      messageId={msg.id}
+                                      messageStatus={msg.status}
+                                      widget={w}
+                                      groupId={activeGroup?.id}
+                                      botsById={botsById}
+                                      onAnswer={onAnswerWidget}
+                                      onOpenDrawerTab={onOpenDrawerTab}
+                                      onOpenLatexProject={onOpenLatexProject}
+                                      onPrefillDraft={onPrefillDraft}
+                                      onRefresh={onRefresh}
+                                    />
+                                  ))}
+                                </div>
+                              ) : null}
+                              {msg.status === 'streaming' && hasPendingApproval ? (
+                                <div className="dsb-stream-orb-row">
+                                  <LabThinkingOrb state="listening" size={20} color="#f59e0b" />
+                                  <span className="dsb-stream-orb-text">等待你批准操作…</span>
+                                </div>
+                              ) : null}
+                              {otherWidgets.length > 0 ? (
+                                <div className="dsb-widgets-stack">
+                                  {otherWidgets.map((w) => (
+                                    <DeepViewCard
+                                      key={w.id}
+                                      messageId={msg.id}
+                                      messageStatus={msg.status}
+                                      widget={w}
+                                      groupId={activeGroup?.id}
+                                      botsById={botsById}
+                                      onAnswer={onAnswerWidget}
+                                      onOpenDrawerTab={onOpenDrawerTab}
+                                      onOpenLatexProject={onOpenLatexProject}
+                                      onPrefillDraft={onPrefillDraft}
+                                      onRefresh={onRefresh}
+                                    />
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                          </LabBorderBeam>
+                        </div>
                       </div>
-                    </div>
-                  </div>
-                </div>
-                ) : null}
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    {/* 历史无 timeline 字段消息的兼容渲染 */}
+                    {showThinking && msg.thinking ? (
+                      <div className="dsb-thinking-wrap">
+                        <button
+                          type="button"
+                          className="dsb-thinking-toggle"
+                          onClick={() =>
+                            setOpenThinkingIds((p) => ({ ...p, [msg.id]: !p[msg.id] }))
+                          }
+                        >
+                          <LabThinkingBadge active={msg.status === 'streaming'} />
+                          <span>思考过程</span>
+                          {msg.durationMs ? (
+                            <span className="dsb-think-ms">
+                              {Math.max(1, Math.round(msg.durationMs / 1000))}s
+                            </span>
+                          ) : null}
+                          <span className={`dsb-think-chev ${isThinkingOpen ? 'is-open' : ''}`}>›</span>
+                        </button>
+                        {isThinkingOpen && <div className="dsb-thinking-body">{msg.thinking}</div>}
+                      </div>
+                    ) : null}
+
+                    {msg.toolCalls?.length ? (
+                      <ToolActivityGroup
+                        traces={msg.toolCalls}
+                        streaming={msg.status === 'streaming'}
+                      />
+                    ) : null}
+
+                    {showReplyBubble ? (
+                      <div className="dsb-bot-msg-row">
+                        {activeChat.kind === 'group' && <div className="dsb-bot-lead-spacer" />}
+                        <div className="dsb-bot-col">
+                          <LabBorderBeam
+                            active={msg.status === 'streaming'}
+                            size="sm"
+                            borderRadius={16}
+                            className="dsb-bubble-beam"
+                          >
+                            <div
+                              className={`bt-bubble ${flatLayout ? 'is-flat' : ''} ${msg.status === 'error' ? 'is-error' : ''}`}
+                            >
+                              {planWidgets.length > 0 ? (
+                                <div className="dsb-widgets-stack" style={{ marginBottom: msg.content ? 10 : 0 }}>
+                                  {planWidgets.map((w) => (
+                                    <DeepViewCard
+                                      key={w.id}
+                                      messageId={msg.id}
+                                      messageStatus={msg.status}
+                                      widget={w}
+                                      groupId={activeGroup?.id}
+                                      botsById={botsById}
+                                      onAnswer={onAnswerWidget}
+                                      onOpenDrawerTab={onOpenDrawerTab}
+                                      onOpenLatexProject={onOpenLatexProject}
+                                      onPrefillDraft={onPrefillDraft}
+                                      onRefresh={onRefresh}
+                                    />
+                                  ))}
+                                </div>
+                              ) : null}
+
+                              {msg.status === 'streaming' && !msg.content && hasPendingApproval ? (
+                                <div className="dsb-stream-orb-row">
+                                  <LabThinkingOrb state="listening" size={20} color="#f59e0b" />
+                                  <span className="dsb-stream-orb-text">等待你批准操作…</span>
+                                </div>
+                              ) : msg.content ? (
+                                <RichMarkdownBody content={msg.content} botsByName={botsByName} />
+                              ) : null}
+
+                              {msg.attachments?.length ? (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                                  {msg.attachments.map((att, ai) =>
+                                    att.kind === 'image' ? (
+                                      <ArtifactImage key={ai} groupId={activeGroup?.id} att={att} />
+                                    ) : (
+                                      <span key={ai} className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                        <Icon name="file" size={13} />
+                                        <span>{att.name}</span>
+                                      </span>
+                                    ),
+                                  )}
+                                </div>
+                              ) : null}
+
+                              {otherWidgets.length > 0 ? (
+                                <div className="dsb-widgets-stack">
+                                  {otherWidgets.map((w) => (
+                                    <DeepViewCard
+                                      key={w.id}
+                                      messageId={msg.id}
+                                      messageStatus={msg.status}
+                                      widget={w}
+                                      groupId={activeGroup?.id}
+                                      botsById={botsById}
+                                      onAnswer={onAnswerWidget}
+                                      onOpenDrawerTab={onOpenDrawerTab}
+                                      onOpenLatexProject={onOpenLatexProject}
+                                      onPrefillDraft={onPrefillDraft}
+                                      onRefresh={onRefresh}
+                                    />
+                                  ))}
+                                </div>
+                              ) : null}
+                            </div>
+                          </LabBorderBeam>
+                          {renderMessageFoot()}
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
               </div>
             );
           })}

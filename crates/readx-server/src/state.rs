@@ -790,6 +790,11 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
             ON mail_messages(account_id, folder_role, sent_at DESC);
         CREATE INDEX IF NOT EXISTS idx_mail_messages_sent_at
             ON mail_messages(sent_at DESC);
+        CREATE TABLE IF NOT EXISTS researchbot_message_timelines (
+            msg_id TEXT PRIMARY KEY,
+            timeline_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
         "#,
     )?;
     let has_oauth_col: bool = conn
@@ -819,4 +824,19 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 幂等持久化单条智能体消息的有序时间线（独立侧表，不修改原版 v25 `researchbot_messages` 结构）。
+pub fn save_message_timeline(conn: &Connection, msg_id: &str, timeline: &[Value]) {
+    if msg_id.is_empty() || timeline.is_empty() {
+        return;
+    }
+    let raw = serde_json::to_string(timeline).unwrap_or_else(|_| "[]".into());
+    let now = chrono::Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "INSERT INTO researchbot_message_timelines(msg_id, timeline_json, updated_at)
+         VALUES(?1, ?2, ?3)
+         ON CONFLICT(msg_id) DO UPDATE SET timeline_json = excluded.timeline_json, updated_at = excluded.updated_at",
+        rusqlite::params![msg_id, raw, now],
+    );
 }

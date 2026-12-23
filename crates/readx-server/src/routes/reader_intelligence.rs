@@ -1,0 +1,2074 @@
+//! 阅读器智能感知与跨源知识检索路由（Features #1, #2, #3, #6）：
+//! - #1 Hover 悬浮预览索引：参考文献 [N]、图表 Fig/Table、公式 Eq、章节 Sec 索引 + PDF 区域高清截图
+//! - #2 公式点击交互：全篇公式坐标/LaTeX 索引、符号首次定义溯源、AI 逐步推导
+//! - #3 跨论文结构化证据矩阵：批量抽取 + 页码溯源 + LaTeX booktabs 表格直推 LaTeX Studio
+//! - #6 全局跨源本地混合搜索（Spotlight）：论文原文 + 中文译文 + 高亮批注 + 灵枢记忆 + 邮件 + LaTeX 工程
+
+use crate::routes::ai::load_cfg;
+use crate::state::{api_err, now_iso, AppState};
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use readx_ai::{is_config_ready, ChatMessage};
+use readx_core::models::sha256_hex;
+use regex::Regex;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use uuid::Uuid;
+
+// ============================================================================
+// #1 Hover Citation / Figure / Table / Equation / Section Index + Region Preview
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefBibItem {
+    pub num: String,
+    pub text: String,
+    pub page: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefFigureItem {
+    pub kind: String, // "figure" | "table"
+    pub num: String,
+    pub label: String,
+    pub caption: String,
+    pub page: i64,
+    /// 归一化 [x0, y0, x1, y1] (0..1) 坐标，用于裁剪 PDF 区域预览
+    pub norm_box: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefEquationItem {
+    pub num: String,
+    pub latex: String,
+    pub page: i64,
+    pub norm_box: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefSectionItem {
+    pub num: String,
+    pub title: String,
+    pub page: i64,
+}
+
+fn load_doc_pages_ordered(state: &AppState, key: &str) -> Vec<(i64, String)> {
+    let Ok(conn) = state.db_lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT page, text FROM document_pages WHERE document_id = ?1 ORDER BY page ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![key], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for r in rows.flatten() {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_references_from_text_and_layout(
+    pages: &[(i64, String)],
+    layout_val: Option<&Value>,
+) -> (
+    HashMap<String, RefBibItem>,
+    Vec<RefFigureItem>,
+    Vec<RefEquationItem>,
+    Vec<RefSectionItem>,
+) {
+    static RE_BIB_LINE: OnceLock<Regex> = OnceLock::new();
+    static RE_FIG_CAP: OnceLock<Regex> = OnceLock::new();
+    static RE_TAB_CAP: OnceLock<Regex> = OnceLock::new();
+    static RE_EQ_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_SEC_HEAD: OnceLock<Regex> = OnceLock::new();
+
+    let re_bib = RE_BIB_LINE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*\[(\d{1,3})\]\s+(.{12,600})").unwrap()
+    });
+    let re_fig = RE_FIG_CAP.get_or_init(|| {
+        Regex::new(r"(?i)(?:Figure|Fig\.?|图)\s*(\d+[a-z]?)\s*[:.．：]\s*(.{6,500})").unwrap()
+    });
+    let re_tab = RE_TAB_CAP.get_or_init(|| {
+        Regex::new(r"(?i)(?:Table|Tab\.?|表)\s*(\d+[a-z]?)\s*[:.．：]\s*(.{6,500})").unwrap()
+    });
+    let re_eq = RE_EQ_NUM.get_or_init(|| {
+        Regex::new(r"\((\d{1,3})\)\s*$").unwrap()
+    });
+    let re_sec = RE_SEC_HEAD.get_or_init(|| {
+        Regex::new(r"(?m)^(\d+(?:\.\d+){0,2})\.?\s+([A-Z\u4e00-\u9fa5][^\n]{2,90})$").unwrap()
+    });
+
+    let mut bib: HashMap<String, RefBibItem> = HashMap::new();
+    let mut figures: Vec<RefFigureItem> = Vec::new();
+    let mut seen_fig: HashSet<String> = HashSet::new();
+    let mut equations: Vec<RefEquationItem> = Vec::new();
+    let mut seen_eq: HashSet<String> = HashSet::new();
+    let mut sections: Vec<RefSectionItem> = Vec::new();
+    let mut seen_sec: HashSet<String> = HashSet::new();
+
+    // 1) 从 ocr-layout 中提取带精确坐标的图表、公式与参考文献块
+    if let Some(lv) = layout_val {
+        if let Some(lpages) = lv.get("pages").and_then(|v| v.as_array()) {
+            for pg in lpages {
+                let pnum = pg.get("page").and_then(|v| v.as_i64()).unwrap_or(0);
+                let lw = pg.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let lh = pg.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let Some(blocks) = pg.get("blocks").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                // 收集本页 figure/image/table 区域用于与 caption 关联
+                let mut visual_boxes: Vec<(String, [f64; 4])> = Vec::new();
+                for blk in blocks {
+                    let kind = blk.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    if matches!(kind.as_str(), "figure" | "image" | "table" | "chart") {
+                        if let Some(nb) = normalize_block_box(blk, lw, lh) {
+                            visual_boxes.push((kind, nb));
+                        }
+                    }
+                }
+                for blk in blocks {
+                    let kind = blk.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    let src = blk.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let tr = blk.get("translated").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let display = if !tr.is_empty() { tr } else { src };
+                    let nb = normalize_block_box(blk, lw, lh);
+
+                    if kind.contains("caption") || re_fig.is_match(src) || re_tab.is_match(src) {
+                        if let Some(cap) = re_fig.captures(src).or_else(|| re_fig.captures(tr)) {
+                            let num = cap[1].to_string();
+                            let fk = format!("figure:{num}");
+                            if seen_fig.insert(fk) {
+                                let crop = find_nearest_visual_box(&visual_boxes, nb, false)
+                                    .or(nb);
+                                figures.push(RefFigureItem {
+                                    kind: "figure".into(),
+                                    num: num.clone(),
+                                    label: format!("Fig. {num}"),
+                                    caption: truncate_chars(display, 380),
+                                    page: pnum,
+                                    norm_box: crop,
+                                });
+                            }
+                        } else if let Some(cap) = re_tab.captures(src).or_else(|| re_tab.captures(tr)) {
+                            let num = cap[1].to_string();
+                            let fk = format!("table:{num}");
+                            if seen_fig.insert(fk) {
+                                let crop = find_nearest_visual_box(&visual_boxes, nb, true)
+                                    .or(nb);
+                                figures.push(RefFigureItem {
+                                    kind: "table".into(),
+                                    num: num.clone(),
+                                    label: format!("Table {num}"),
+                                    caption: truncate_chars(display, 380),
+                                    page: pnum,
+                                    norm_box: crop,
+                                });
+                            }
+                        }
+                    }
+
+                    if matches!(kind.as_str(), "formula" | "equation" | "display_formula") {
+                        let num = re_eq
+                            .captures(src)
+                            .map(|c| c[1].to_string())
+                            .unwrap_or_else(|| format!("{}", equations.len() + 1));
+                        if seen_eq.insert(num.clone()) {
+                            equations.push(RefEquationItem {
+                                num,
+                                latex: clean_math_delims(src),
+                                page: pnum,
+                                norm_box: nb,
+                            });
+                        }
+                    }
+
+                    if matches!(kind.as_str(), "heading" | "section_title" | "title") {
+                        if let Some(cap) = re_sec.captures(src) {
+                            let num = cap[1].to_string();
+                            if seen_sec.insert(num.clone()) {
+                                sections.push(RefSectionItem {
+                                    num,
+                                    title: truncate_chars(display, 140),
+                                    page: pnum,
+                                });
+                            }
+                        }
+                    }
+
+                    // 参考文献块
+                    if kind.contains("ref") || src.starts_with('[') {
+                        for cap in re_bib.captures_iter(src) {
+                            let num = cap[1].to_string();
+                            bib.entry(num.clone()).or_insert_with(|| RefBibItem {
+                                num,
+                                text: collapse_ws(&cap[2]),
+                                page: pnum,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) 从全文补全参考文献（兼容 [1] IEEE/CVPR、1. MICCAI/LNCS/Springer、[CGMM23] AMS/Alpha 三种格式）
+    static RE_REF_HEADING: OnceLock<Regex> = OnceLock::new();
+    static RE_BIB_ANY: OnceLock<Regex> = OnceLock::new();
+    let re_ref_heading = RE_REF_HEADING.get_or_init(|| {
+        Regex::new(r"(?im)^\s*(?:\d+(?:\.\d+)?\.?\s+)?(?:references|bibliography|literature cited|参考文献)\s*[:：]?\s*$").unwrap()
+    });
+    // 匹配：[58] ... / [58]\n... / 58. Author... / [CGMM23] ... / [CGMM23]\n...
+    let re_bib_any = RE_BIB_ANY.get_or_init(|| {
+        Regex::new(r"^\s*(?:\[(\d{1,4})\]|(\d{1,4})[.)]|\[([A-Za-z][A-Za-z0-9+\-]{1,14})\])(?:\s+(.*)|\s*)$").unwrap()
+    });
+
+    // 找到 References 标题所在页及页内字符偏移（支持半页开始 References，如 MICCAI 第 9 页下半页）
+    let mut ref_start: Option<(i64, usize)> = None;
+    for (pnum, text) in pages {
+        if let Some(m) = re_ref_heading.find(text) {
+            ref_start = Some((*pnum, m.end()));
+            break;
+        }
+    }
+    // 兜底：若未找到显式标题，扫描后半文档
+    let fallback_start_page = ((pages.len() * 6) / 10).max(1) as i64;
+
+    let mut cur_key: Option<String> = None;
+    let mut cur_page: i64 = 1;
+    let mut cur_buf = String::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BibStyle {
+        Unknown,
+        Bracket,
+        Dotted,
+        Alpha,
+    }
+    let mut detected_style = if !bib.is_empty() {
+        BibStyle::Bracket
+    } else {
+        BibStyle::Unknown
+    };
+    let mut max_dot_num: u32 = 0;
+    let flush_bib = |key_opt: &mut Option<String>,
+                     page_val: i64,
+                     buf: &mut String,
+                     out: &mut HashMap<String, RefBibItem>| {
+        if let Some(k) = key_opt.take() {
+            let clean = clean_pdf_bib_text(buf);
+            if clean.chars().count() >= 12 {
+                out.entry(k.clone()).or_insert_with(|| RefBibItem {
+                    num: k,
+                    text: truncate_chars(&clean, 460),
+                    page: page_val,
+                });
+            }
+            buf.clear();
+        }
+    };
+
+    for (pnum, text) in pages {
+        let in_ref_section = match ref_start {
+            Some((rp, _)) => *pnum >= rp,
+            None => *pnum >= fallback_start_page,
+        };
+        if in_ref_section {
+            let slice = match ref_start {
+                Some((rp, off)) if *pnum == rp => text.get(off..).unwrap_or(""),
+                _ => text.as_str(),
+            };
+            let normalized = slice.replace("\r\n", "\n");
+            let lines: Vec<&str> = normalized.lines().collect();
+            let mut idx = 0usize;
+            while idx < lines.len() {
+                let line = lines[idx];
+                let trimmed = line.trim();
+                // 跳过 LNCS / arXiv 常见的页眉页码行（例如单独一行的 "10" / "Feng Yuan et al."）
+                if trimmed.is_empty()
+                    || (trimmed.len() <= 4 && trimmed.chars().all(|c| c.is_ascii_digit()))
+                {
+                    idx += 1;
+                    continue;
+                }
+                if trimmed.ends_with(" et al.") && trimmed.len() <= 42 && !trimmed.contains(':') {
+                    idx += 1;
+                    continue;
+                }
+                if let Some(cap) = re_bib_any.captures(line) {
+                    let bracket_num = cap.get(1).map(|m| m.as_str());
+                    let dot_num = cap.get(2).map(|m| m.as_str());
+                    let alpha_key = cap.get(3).map(|m| m.as_str());
+                    let rest = cap.get(4).map(|m| m.as_str()).unwrap_or("").trim();
+
+                    // 过滤误判：年份 "2023."、跨行页码 "374. Springer (2025)" 及与已识别风格冲突的编号
+                    let accept = if let Some(dn) = dot_num {
+                        let parsed_n = dn.parse::<u32>().unwrap_or(0);
+                        let style_ok = matches!(detected_style, BibStyle::Unknown | BibStyle::Dotted);
+                        let seq_ok = parsed_n >= 1
+                            && parsed_n <= 400
+                            && ((max_dot_num == 0 && parsed_n <= 10)
+                                || (max_dot_num > 0
+                                    && parsed_n > max_dot_num.saturating_sub(2)
+                                    && parsed_n <= max_dot_num + 15));
+                        let content_ok = if ref_start.is_some() {
+                            rest.len() >= 6
+                                || (rest.is_empty()
+                                    && idx + 1 < lines.len()
+                                    && lines[idx + 1].trim().len() >= 8)
+                        } else {
+                            rest.len() >= 24 && (rest.contains(',') || rest.contains(':'))
+                        };
+                        style_ok && seq_ok && content_ok
+                    } else if let Some(bn) = bracket_num {
+                        let parsed_n = bn.parse::<u32>().unwrap_or(0);
+                        parsed_n >= 1 && parsed_n <= 600
+                    } else {
+                        true
+                    };
+
+                    if accept {
+                        if let Some(k) = bracket_num.or(dot_num).or(alpha_key) {
+                            if bracket_num.is_some() {
+                                detected_style = BibStyle::Bracket;
+                            } else if alpha_key.is_some() {
+                                detected_style = BibStyle::Alpha;
+                            } else if let Some(dn) = dot_num {
+                                detected_style = BibStyle::Dotted;
+                                if let Ok(n) = dn.parse::<u32>() {
+                                    if n > max_dot_num {
+                                        max_dot_num = n;
+                                    }
+                                }
+                            }
+                            flush_bib(&mut cur_key, cur_page, &mut cur_buf, &mut bib);
+                            cur_key = Some(k.to_string());
+                            cur_page = *pnum;
+                            cur_buf = rest.to_string();
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
+                if cur_key.is_some() {
+                    if cur_buf.len() < 520 {
+                        if cur_buf.ends_with('-') && trimmed.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+                            cur_buf.pop();
+                            cur_buf.push_str(trimmed);
+                        } else {
+                            if !cur_buf.is_empty() {
+                                cur_buf.push(' ');
+                            }
+                            cur_buf.push_str(trimmed);
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        }
+
+        for cap in re_fig.captures_iter(text) {
+            let num = cap[1].to_string();
+            if seen_fig.insert(format!("figure:{num}")) {
+                figures.push(RefFigureItem {
+                    kind: "figure".into(),
+                    num: num.clone(),
+                    label: format!("Fig. {num}"),
+                    caption: truncate_chars(&collapse_ws(&cap[0]), 380),
+                    page: *pnum,
+                    norm_box: None,
+                });
+            }
+        }
+        for cap in re_tab.captures_iter(text) {
+            let num = cap[1].to_string();
+            if seen_fig.insert(format!("table:{num}")) {
+                figures.push(RefFigureItem {
+                    kind: "table".into(),
+                    num: num.clone(),
+                    label: format!("Table {num}"),
+                    caption: truncate_chars(&collapse_ws(&cap[0]), 380),
+                    page: *pnum,
+                    norm_box: None,
+                });
+            }
+        }
+        for cap in re_sec.captures_iter(text) {
+            let num = cap[1].to_string();
+            if seen_sec.insert(num.clone()) {
+                sections.push(RefSectionItem {
+                    num,
+                    title: truncate_chars(&collapse_ws(&cap[0]), 140),
+                    page: *pnum,
+                });
+            }
+        }
+    }
+    flush_bib(&mut cur_key, cur_page, &mut cur_buf, &mut bib);
+
+    figures.sort_by_key(|f| (f.page, f.num.clone()));
+    equations.sort_by_key(|e| (e.page, e.num.parse::<i64>().unwrap_or(999)));
+    sections.sort_by_key(|s| (s.page, s.num.clone()));
+    (bib, figures, equations, sections)
+}
+
+fn normalize_block_box(blk: &Value, lw: f64, lh: f64) -> Option<[f64; 4]> {
+    if lw <= 1.0 || lh <= 1.0 {
+        return None;
+    }
+    let arr = blk
+        .get("box")
+        .or_else(|| blk.get("bbox"))
+        .and_then(|v| v.as_array())?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let x0 = (arr[0].as_f64()? / lw).clamp(0.0, 1.0);
+    let y0 = (arr[1].as_f64()? / lh).clamp(0.0, 1.0);
+    let x1 = (arr[2].as_f64()? / lw).clamp(0.0, 1.0);
+    let y1 = (arr[3].as_f64()? / lh).clamp(0.0, 1.0);
+    if x1 <= x0 + 0.005 || y1 <= y0 + 0.005 {
+        return None;
+    }
+    Some([x0, y0, x1, y1])
+}
+
+fn find_nearest_visual_box(
+    visuals: &[(String, [f64; 4])],
+    caption_box: Option<[f64; 4]>,
+    prefer_table: bool,
+) -> Option<[f64; 4]> {
+    let cb = caption_box?;
+    let mut best: Option<(f64, [f64; 4])> = None;
+    for (kind, vb) in visuals {
+        if prefer_table && kind != "table" {
+            continue;
+        }
+        if !prefer_table && kind == "table" {
+            continue;
+        }
+        // 水平重叠优先 + 垂直距离最近
+        let h_overlap = (vb[2].min(cb[2]) - vb[0].max(cb[0])).max(0.0);
+        let v_dist = if vb[3] <= cb[1] {
+            cb[1] - vb[3]
+        } else if cb[3] <= vb[1] {
+            vb[1] - cb[3]
+        } else {
+            0.0
+        };
+        if v_dist > 0.35 {
+            continue;
+        }
+        let score = v_dist - h_overlap * 0.2;
+        if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+            best = Some((score, *vb));
+        }
+    }
+    best.map(|(_, vb)| {
+        // 合并图框与少量边距，让悬停预览更完整
+        [
+            (vb[0] - 0.015).max(0.0),
+            (vb[1] - 0.015).max(0.0),
+            (vb[2] + 0.015).min(1.0),
+            (vb[3] + 0.015).min(1.0),
+        ]
+    })
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_pdf_bib_text(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| match c {
+            '\u{0015}' => '–',
+            '\u{001b}' => 'f',
+            '\u{001c}' => 'f',
+            c if c.is_control() && c != '\n' && c != '\t' => ' ',
+            other => other,
+        })
+        .collect();
+    collapse_ws(&cleaned)
+}
+
+/// 当 `document_pages` 中有空页（尤其是被跳过翻译的参考文献尾页）时，直接通过本地 PyMuPDF
+/// 抽取原始 PDF 文本补齐，按 `(key, pdf_size:mtime)` 内存缓存，避免重复解析。
+fn extract_pdf_pages_via_fitz(data_root: &std::path::Path, pdf_path: &std::path::Path) -> Vec<(i64, String)> {
+    let Ok((py, site)) = crate::lee_pipeline::resolve_lee_python(data_root) else {
+        return Vec::new();
+    };
+    let script = r#"
+import sys, json, fitz
+doc = fitz.open(sys.argv[1])
+out = [[i + 1, doc[i].get_text("text")] for i in range(len(doc))]
+sys.stdout.write(json.dumps(out, ensure_ascii=False))
+"#;
+    let mut cmd = Command::new(&py);
+    cmd.arg("-c").arg(script).arg(pdf_path);
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    if !site.trim().is_empty() {
+        cmd.env("PYTHONPATH", site);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<(i64, String)>>(&output.stdout).unwrap_or_default()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn clean_math_delims(s: &str) -> String {
+    let t = s.trim();
+    let t = t
+        .strip_prefix("$$")
+        .and_then(|x| x.strip_suffix("$$"))
+        .or_else(|| t.strip_prefix("\\[").and_then(|x| x.strip_suffix("\\]")))
+        .or_else(|| t.strip_prefix("\\(").and_then(|x| x.strip_suffix("\\)")))
+        .or_else(|| t.strip_prefix('$').and_then(|x| x.strip_suffix('$')))
+        .unwrap_or(t);
+    t.trim().to_string()
+}
+
+/// GET /v1/documents/{key}/references-index
+pub async fn document_references_index(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    static REF_CACHE: OnceLock<std::sync::Mutex<HashMap<String, Value>>> = OnceLock::new();
+    let pdf_opt = state.find_pdf_file(&key);
+    let pdf_sig = pdf_opt
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{}", m.len(), mt)
+        })
+        .unwrap_or_default();
+    let cache_key = format!("v2|{key}|{pdf_sig}");
+    let cache = REF_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&cache_key) {
+            return Json(hit.clone());
+        }
+    }
+
+    let mut pages = load_doc_pages_ordered(&state, &key);
+    let layout_val = state
+        .load_app_state_value(&format!("ocr-layout:{key}"))
+        .ok()
+        .flatten();
+    let (mut bib, mut figures, mut equations, mut sections) =
+        extract_references_from_text_and_layout(&pages, layout_val.as_ref());
+
+    // 若库中 document_pages 存在空尾页（如 LeePDF 跳过翻译的 References 页）或未抽出足够参考文献，
+    // 直接从原 PDF 抽出真实全页文本补齐（不修改只读原库，仅内存中解析并缓存）。
+    let has_empty_tail = pages.iter().rev().take(4).any(|(_, t)| t.trim().is_empty());
+    if (bib.len() < 3 || has_empty_tail || pages.is_empty()) && pdf_opt.is_some() {
+        let data_root = state.cfg.data_root.clone();
+        let pdf_path = pdf_opt.unwrap();
+        if let Ok(pdf_pages) = tokio::task::spawn_blocking(move || extract_pdf_pages_via_fitz(&data_root, &pdf_path)).await {
+            if !pdf_pages.is_empty() {
+                // 优先用原 PDF 文本补全空页或替换参考文献扫描源
+                let mut merged: BTreeMap<i64, String> = pages.into_iter().collect();
+                for (pnum, txt) in pdf_pages {
+                    let existing_len = merged.get(&pnum).map(|s| s.trim().len()).unwrap_or(0);
+                    if existing_len < 60 || txt.len() > existing_len + 120 {
+                        merged.insert(pnum, txt);
+                    }
+                }
+                pages = merged.into_iter().collect();
+                let res2 = extract_references_from_text_and_layout(&pages, layout_val.as_ref());
+                bib = res2.0;
+                figures = res2.1;
+                equations = res2.2;
+                sections = res2.3;
+            }
+        }
+    }
+
+    let payload = json!({
+        "documentKey": key,
+        "bibliography": bib,
+        "figures": figures,
+        "equations": equations,
+        "sections": sections,
+    });
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(cache_key, payload.clone());
+    }
+    Json(payload)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegionPreviewQuery {
+    pub page: i64,
+    #[serde(default, rename = "box")]
+    pub norm_box: String,
+    #[serde(default)]
+    pub translated: Option<bool>,
+}
+
+/// GET /v1/documents/{key}/region-preview?page=1&box=x0,y0,x1,y1
+/// 使用本地 PyMuPDF 按归一化坐标裁剪高清 PNG（带磁盘缓存），供 Hover 图表/公式悬停预览使用。
+pub async fn document_region_preview(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Query(q): Query<RegionPreviewQuery>,
+) -> Response {
+    if q.page < 1 {
+        return api_err(StatusCode::BAD_REQUEST, "页码必须 >= 1").into_response();
+    }
+    let coords: Vec<f64> = q
+        .norm_box
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .collect();
+    if coords.len() != 4 {
+        return api_err(StatusCode::BAD_REQUEST, "box 需要 4 个归一化坐标 x0,y0,x1,y1").into_response();
+    }
+    let (x0, y0, x1, y1) = (
+        coords[0].clamp(0.0, 1.0),
+        coords[1].clamp(0.0, 1.0),
+        coords[2].clamp(0.0, 1.0),
+        coords[3].clamp(0.0, 1.0),
+    );
+    if x1 <= x0 + 0.005 || y1 <= y0 + 0.005 {
+        return api_err(StatusCode::BAD_REQUEST, "裁剪区域无效").into_response();
+    }
+
+    let pdf_path = if q.translated.unwrap_or(false) {
+        let tr = state.cfg.library_dir().join(format!("{key}-translated.pdf"));
+        if tr.is_file() {
+            Some(tr)
+        } else {
+            state.find_pdf_file(&key)
+        }
+    } else {
+        state.find_pdf_file(&key)
+    };
+    let Some(pdf_path) = pdf_path else {
+        return api_err(StatusCode::NOT_FOUND, "未找到 PDF 文件").into_response();
+    };
+
+    let cache_dir = state
+        .cfg
+        .data_root
+        .join("app")
+        .join("data")
+        .join("v2")
+        .join("region-previews")
+        .join(&key);
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let sig = sha256_hex(&format!(
+        "{}|{}|{:.4},{:.4},{:.4},{:.4}",
+        pdf_path.display(),
+        q.page,
+        x0,
+        y0,
+        x1,
+        y1
+    ));
+    let cache_path = cache_dir.join(format!("p{:04}-{}.png", q.page, &sig[..16]));
+    if let Ok(bytes) = tokio::fs::read(&cache_path).await {
+        if !bytes.is_empty() {
+            return png_bytes_response(bytes);
+        }
+    }
+
+    let data_root = state.cfg.data_root.clone();
+    let out_path = cache_path.clone();
+    let page_num = q.page;
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let (py, site) = crate::lee_pipeline::resolve_lee_python(&data_root)?;
+        let script = r#"
+import sys, fitz
+pdf, out_png = sys.argv[1], sys.argv[2]
+page_idx = int(sys.argv[3]) - 1
+x0, y0, x1, y1 = [float(v) for v in sys.argv[4:8]]
+doc = fitz.open(pdf)
+if page_idx < 0 or page_idx >= len(doc):
+    raise SystemExit("page out of range")
+p = doc[page_idx]
+r = p.rect
+clip = fitz.Rect(r.x0 + x0 * r.width, r.y0 + y0 * r.height, r.x0 + x1 * r.width, r.y0 + y1 * r.height)
+pix = p.get_pixmap(clip=clip, dpi=180)
+pix.save(out_png)
+"#;
+        let mut cmd = Command::new(&py);
+        cmd.arg("-c")
+            .arg(script)
+            .arg(&pdf_path)
+            .arg(&out_path)
+            .arg(page_num.to_string())
+            .arg(format!("{x0:.5}"))
+            .arg(format!("{y0:.5}"))
+            .arg(format!("{x1:.5}"))
+            .arg(format!("{y1:.5}"));
+        if !site.trim().is_empty() {
+            cmd.env("PYTHONPATH", site);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd.status()?;
+        if !status.success() {
+            anyhow::bail!("PyMuPDF 区域截图失败 (exit {:?})", status.code());
+        }
+        Ok(std::fs::read(&out_path)?)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(bytes)) if !bytes.is_empty() => png_bytes_response(bytes),
+        Ok(Err(e)) => api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("预览裁剪失败: {e}")).into_response(),
+        _ => api_err(StatusCode::INTERNAL_SERVER_ERROR, "预览裁剪异常").into_response(),
+    }
+}
+
+fn png_bytes_response(bytes: Vec<u8>) -> Response {
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    resp
+}
+
+// ============================================================================
+// #2 Click-to-Inspect Math Formula Index + Symbol Origins + AI Derivation
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MathFormulaEntry {
+    pub id: String,
+    pub page: i64,
+    pub latex: String,
+    pub display: bool,
+    pub norm_box: Option<[f64; 4]>,
+    pub context: String,
+    pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolOrigin {
+    pub symbol: String,
+    pub page: i64,
+    pub excerpt: String,
+}
+
+pub(crate) fn scan_latex_formulas(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'\\' && i + 1 < n {
+            if bytes[i + 1] == b'(' || bytes[i + 1] == b'[' {
+                let display = bytes[i + 1] == b'[';
+                let close = if display { "\\]" } else { "\\)" };
+                if let Some(rel) = text[i + 2..].find(close) {
+                    let body = text[i + 2..i + 2 + rel].trim();
+                    if !body.is_empty() {
+                        out.push((body.to_string(), display));
+                    }
+                    i = i + 2 + rel + 2;
+                    continue;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            if i + 1 < n && bytes[i + 1] == b'$' {
+                if let Some(rel) = text[i + 2..].find("$$") {
+                    let body = text[i + 2..i + 2 + rel].trim();
+                    if !body.is_empty() {
+                        out.push((body.to_string(), true));
+                    }
+                    i = i + 2 + rel + 2;
+                    continue;
+                }
+            } else if let Some(rel) = text[i + 1..].find('$') {
+                let body = text[i + 1..i + 1 + rel].trim();
+                if !body.is_empty() && !body.contains('\n') && body.len() <= 600 {
+                    out.push((body.to_string(), false));
+                    i = i + 1 + rel + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn extract_math_symbols(latex: &str) -> Vec<String> {
+    static RE_SYM: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SYM.get_or_init(|| {
+        Regex::new(r"\\(?:mathcal|mathbb|mathbf|boldsymbol|mathrm|tilde|hat|bar)\{[A-Za-z]\}(?:_\{?[A-Za-z0-9]+\}?)?|\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|theta|lambda|mu|sigma|phi|psi|omega|tau|eta|rho|Delta|Sigma|Omega|Phi|Psi|Theta|Lambda)(?:_\{?[A-Za-z0-9]+\}?)?|\b[A-Za-z](?:_\{?[A-Za-z0-9]{1,4}\}?)?\b").unwrap()
+    });
+    let stop: HashSet<&str> = [
+        "in", "to", "top", "cdot", "times", "text", "frac", "sum", "prod", "exp", "log", "sin",
+        "cos", "min", "max", "arg", "left", "right", "quad", "qquad", "tag", "label", "rm", "bf",
+        "it", "big", "Big", "mathrm", "mathbf", "mathbb", "mathcal", "operatorname", "end", "begin",
+        "a", "an", "and", "or", "if", "for", "of", "by", "as",
+    ]
+    .into_iter()
+    .collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for m in re.find_iter(latex) {
+        let s = m.as_str().trim();
+        if s.is_empty() || stop.contains(s) {
+            continue;
+        }
+        if seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
+fn find_symbol_origins(
+    symbols: &HashSet<String>,
+    corpus: &[(i64, String)],
+) -> HashMap<String, SymbolOrigin> {
+    let mut out = HashMap::new();
+    let def_markers = [
+        "denote", "where ", "let ", "represents", "defined as", "stands for", "is the ", "are the ",
+        "表示", "记为", "其中", "定义为", "代表", "是", "为",
+    ];
+    for sym in symbols {
+        let mut fallback: Option<(i64, String)> = None;
+        for (page, text) in corpus {
+            for sent in text.split(['.', '。', '\n', ';', '；']) {
+                let s = sent.trim();
+                if s.len() < 8 || !s.contains(sym.as_str()) {
+                    continue;
+                }
+                let low = s.to_lowercase();
+                if def_markers.iter().any(|m| low.contains(m)) {
+                    out.insert(
+                        sym.clone(),
+                        SymbolOrigin {
+                            symbol: sym.clone(),
+                            page: *page,
+                            excerpt: truncate_chars(&collapse_ws(s), 220),
+                        },
+                    );
+                    break;
+                } else if fallback.is_none() {
+                    fallback = Some((*page, truncate_chars(&collapse_ws(s), 220)));
+                }
+            }
+            if out.contains_key(sym) {
+                break;
+            }
+        }
+        if !out.contains_key(sym) {
+            if let Some((page, excerpt)) = fallback {
+                out.insert(
+                    sym.clone(),
+                    SymbolOrigin {
+                        symbol: sym.clone(),
+                        page,
+                        excerpt,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+/// 过滤纯作者单位/脚注上标（如 `^{1}`, `^{1,2,3}`, `^{1,*}`），避免混入公式检视器。
+fn is_trivial_affiliation_latex(latex: &str) -> bool {
+    static RE_AFFIL: OnceLock<Regex> = OnceLock::new();
+    let re = RE_AFFIL.get_or_init(|| {
+        Regex::new(r"^\s*\^\{?[\d,\s*†‡§¶]+\}?\s*$").unwrap()
+    });
+    re.is_match(latex)
+}
+
+/// GET /v1/documents/{key}/math-index
+pub async fn document_math_index(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    let pages = load_doc_pages_ordered(&state, &key);
+    let layout_val = state
+        .load_app_state_value(&format!("ocr-layout:{key}"))
+        .ok()
+        .flatten();
+
+    let mut formulas: Vec<MathFormulaEntry> = Vec::new();
+    let mut corpus: Vec<(i64, String)> = Vec::new();
+    let mut all_symbols: HashSet<String> = HashSet::new();
+    let mut seq = 0usize;
+
+    if let Some(lv) = layout_val.as_ref() {
+        if let Some(lpages) = lv.get("pages").and_then(|v| v.as_array()) {
+            for pg in lpages {
+                let pnum = pg.get("page").and_then(|v| v.as_i64()).unwrap_or(0);
+                let lw = pg.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let lh = pg.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let Some(blocks) = pg.get("blocks").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for blk in blocks {
+                    let kind = blk.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    let src = blk.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let tr = blk.get("translated").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let combined = if !tr.is_empty() { tr } else { src };
+                    if !combined.is_empty() {
+                        corpus.push((pnum, format!("{tr}\n{src}")));
+                    }
+                    let nb = normalize_block_box(blk, lw, lh);
+                    if matches!(kind.as_str(), "formula" | "equation" | "display_formula") && !src.is_empty() {
+                        let latex = clean_math_delims(src);
+                        let syms = extract_math_symbols(&latex);
+                        for s in &syms {
+                            all_symbols.insert(s.clone());
+                        }
+                        seq += 1;
+                        formulas.push(MathFormulaEntry {
+                            id: format!("m-{pnum}-{seq}"),
+                            page: pnum,
+                            latex,
+                            display: true,
+                            norm_box: nb,
+                            context: truncate_chars(combined, 240),
+                            symbols: syms,
+                        });
+                        continue;
+                    }
+                    let scanned = scan_latex_formulas(combined);
+                    let scanned = if scanned.is_empty() {
+                        scan_latex_formulas(src)
+                    } else {
+                        scanned
+                    };
+                    for (latex, display) in scanned {
+                        if latex.len() < 2 || is_trivial_affiliation_latex(&latex) {
+                            continue;
+                        }
+                        let syms = extract_math_symbols(&latex);
+                        for s in &syms {
+                            all_symbols.insert(s.clone());
+                        }
+                        seq += 1;
+                        formulas.push(MathFormulaEntry {
+                            id: format!("m-{pnum}-{seq}"),
+                            page: pnum,
+                            latex,
+                            display,
+                            norm_box: nb,
+                            context: truncate_chars(combined, 240),
+                            symbols: syms,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if corpus.is_empty() {
+        corpus = pages.clone();
+    }
+    if formulas.is_empty() {
+        for (pnum, text) in &pages {
+            for (latex, display) in scan_latex_formulas(text) {
+                if latex.len() < 2 || is_trivial_affiliation_latex(&latex) {
+                    continue;
+                }
+                let syms = extract_math_symbols(&latex);
+                for s in &syms {
+                    all_symbols.insert(s.clone());
+                }
+                seq += 1;
+                formulas.push(MathFormulaEntry {
+                    id: format!("m-{pnum}-{seq}"),
+                    page: *pnum,
+                    latex,
+                    display,
+                    norm_box: None,
+                    context: truncate_chars(&collapse_ws(text), 200),
+                    symbols: syms,
+                });
+            }
+        }
+    }
+
+    let symbol_origins = find_symbol_origins(&all_symbols, &corpus);
+    Json(json!({
+        "documentKey": key,
+        "formulas": formulas,
+        "symbolOrigins": symbol_origins,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MathDeriveRequest {
+    pub latex: String,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub symbol_hints: Vec<Value>,
+}
+
+/// POST /v1/documents/{key}/math-derive
+pub async fn document_math_derive(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(req): Json<MathDeriveRequest>,
+) -> Response {
+    let latex = req.latex.trim();
+    if latex.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少公式 LaTeX 内容").into_response();
+    }
+    let title: String = state
+        .db_lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT title FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or_else(|| key.clone());
+
+    let cfg = load_cfg(&state);
+    if !is_config_ready(&cfg) {
+        return api_err(
+            StatusCode::CONFLICT,
+            "尚未配置 AI 模型（可在设置中配置云端 API 或开启本地 Ollama 离线模式）",
+        )
+        .into_response();
+    }
+    let hints_txt = if req.symbol_hints.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n前文符号首次定义线索：\n{}",
+            serde_json::to_string_pretty(&req.symbol_hints).unwrap_or_default()
+        )
+    };
+    let messages = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: "你是灵枢科研数学推导助手。请使用清晰、严谨的中文分步解释给定论文公式：\
+1) **核心直觉**（一句话说明公式在干什么）；\
+2) **符号逐项拆解**（列出每个变量的维度与物理/数学含义）；\
+3) **分步推导与关键变形**（用 LaTeX 展示中间步骤）；\
+4) **与算法/复杂度的关系**。公式请用 $...$ 或 $$...$$ 包裹。"
+                .into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: format!(
+                "论文：{title}\n页码：第 {} 页\n目标公式：$$\n{latex}\n$$\n上下文：{}\n{hints_txt}",
+                req.page.unwrap_or(1),
+                truncate_chars(&req.context, 900),
+            ),
+        },
+    ];
+    match state.ai_client.chat(&cfg, &messages).await {
+        Ok(reply) => Json(json!({
+            "ok": true,
+            "latex": latex,
+            "derivation": reply.content,
+            "model": cfg.model,
+        }))
+        .into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, format!("公式推导失败: {e}")).into_response(),
+    }
+}
+
+// ============================================================================
+// #3 Cross-Paper Structured Evidence Matrix + LaTeX booktabs Export
+// ============================================================================
+
+const EVIDENCE_MATRICES_KEY: &str = "evidence-matrices-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceCell {
+    pub value: String,
+    #[serde(default)]
+    pub page: Option<i64>,
+    #[serde(default)]
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceRow {
+    pub document_key: String,
+    pub title: String,
+    #[serde(default)]
+    pub year: Option<i64>,
+    #[serde(default)]
+    pub venue: String,
+    pub cells: BTreeMap<String, EvidenceCell>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceMatrix {
+    pub id: String,
+    pub name: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<EvidenceRow>,
+    pub updated_at: String,
+}
+
+fn load_matrices(state: &AppState) -> Vec<EvidenceMatrix> {
+    state
+        .load_app_state_value(EVIDENCE_MATRICES_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<Vec<EvidenceMatrix>>(v).ok())
+        .unwrap_or_default()
+}
+
+fn save_matrices(state: &AppState, matrices: &[EvidenceMatrix]) {
+    if let Ok(v) = serde_json::to_value(matrices) {
+        let _ = state.save_app_state_value(EVIDENCE_MATRICES_KEY, &v);
+    }
+}
+
+/// GET /v1/evidence-matrix
+pub async fn evidence_matrix_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let matrices = load_matrices(&state);
+    Json(json!({ "matrices": matrices }))
+}
+
+/// DELETE /v1/evidence-matrix/{id}
+pub async fn evidence_matrix_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let mut matrices = load_matrices(&state);
+    let before = matrices.len();
+    matrices.retain(|m| m.id != id);
+    save_matrices(&state, &matrices);
+    Json(json!({ "deleted": before != matrices.len() }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceExtractRequest {
+    pub document_keys: Vec<String>,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub matrix_id: Option<String>,
+}
+
+/// POST /v1/evidence-matrix/extract
+pub async fn evidence_matrix_extract(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<EvidenceExtractRequest>,
+) -> Response {
+    if req.document_keys.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "请至少选择一篇论文").into_response();
+    }
+    let columns: Vec<String> = if req.columns.is_empty() {
+        vec![
+            "核心方法".into(),
+            "数据集".into(),
+            "主要指标与结果".into(),
+            "时间/显存复杂度".into(),
+            "局限性".into(),
+        ]
+    } else {
+        req.columns
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+
+    let cfg = load_cfg(&state);
+    let ai_ready = is_config_ready(&cfg);
+    let mut rows = Vec::new();
+
+    for doc_key in req.document_keys.iter().take(20) {
+        let (title, year, venue) = state
+            .db_lock()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT title, year, COALESCE(venue, '') FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+                    params![doc_key],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .unwrap_or_else(|| (doc_key.clone(), None, String::new()));
+
+        let pages = load_doc_pages_ordered(&state, doc_key);
+        let mut excerpt = String::new();
+        for (pnum, text) in pages.iter().take(8) {
+            excerpt.push_str(&format!(
+                "\n--- [Page {pnum}] ---\n{}\n",
+                truncate_chars(&collapse_ws(text), 900)
+            ));
+        }
+
+        let mut cells: BTreeMap<String, EvidenceCell> = BTreeMap::new();
+        if ai_ready && !excerpt.trim().is_empty() {
+            let cols_json = serde_json::to_string(&columns).unwrap_or_default();
+            let messages = vec![
+                ChatMessage {
+                    role: "system".into(),
+                    content: "你是学术文献证据矩阵抽取引擎。严格输出合法 JSON 对象，键为请求的列名，值为 {\"value\": \"简明中文结论(<=80字)\", \"page\": 整数页码或null, \"quote\": \"原文依据片段(<=100字)\"}。不要输出任何 markdown 代码块或额外解释。".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: format!(
+                        "论文标题：{title}\n需要抽取的列：{cols_json}\n论文带页码摘录：\n{}",
+                        truncate_chars(&excerpt, 6500)
+                    ),
+                },
+            ];
+            if let Ok(reply) = state.ai_client.chat(&cfg, &messages).await {
+                if let Some(parsed) = extract_json_object(&reply.content) {
+                    for col in &columns {
+                        if let Some(obj) = parsed.get(col) {
+                            let val = obj
+                                .get("value")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_else(|| obj.as_str().unwrap_or("—"))
+                                .trim()
+                                .to_string();
+                            let page = obj.get("page").and_then(|v| v.as_i64());
+                            let quote = obj
+                                .get("quote")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            cells.insert(
+                                col.clone(),
+                                EvidenceCell {
+                                    value: if val.is_empty() { "未提及".into() } else { val },
+                                    page,
+                                    quote,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 若无 AI 或个别列未抽出，基于正文关键词规则兜底定位页码与摘要
+        for col in &columns {
+            if cells.contains_key(col) {
+                continue;
+            }
+            let (val, page, quote) = heuristic_extract_column(col, &pages);
+            cells.insert(col.clone(), EvidenceCell { value: val, page, quote });
+        }
+
+        rows.push(EvidenceRow {
+            document_key: doc_key.clone(),
+            title,
+            year,
+            venue,
+            cells,
+        });
+    }
+
+    let matrix = EvidenceMatrix {
+        id: req
+            .matrix_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("mx-{}", &Uuid::new_v4().simple().to_string()[..12])),
+        name: if req.name.trim().is_empty() {
+            format!("跨论文证据矩阵（{} 篇）", rows.len())
+        } else {
+            req.name.trim().to_string()
+        },
+        columns,
+        rows,
+        updated_at: now_iso(),
+    };
+
+    let mut all = load_matrices(&state);
+    all.retain(|m| m.id != matrix.id);
+    all.insert(0, matrix.clone());
+    all.truncate(30);
+    save_matrices(&state, &all);
+
+    Json(json!({ "ok": true, "matrix": matrix })).into_response()
+}
+
+fn heuristic_extract_column(col: &str, pages: &[(i64, String)]) -> (String, Option<i64>, String) {
+    let low_col = col.to_lowercase();
+    let kws: &[&str] = if low_col.contains("数据") || low_col.contains("dataset") {
+        &["dataset", "imagenet", "coco", "benchmark", "cifar", "ade20k", "brats", "数据集"]
+    } else if low_col.contains("指标") || low_col.contains("结果") || low_col.contains("metric") {
+        &["accuracy", "top-1", "psnr", "ssim", "fid", "miou", "dice", "f1", "outperforms"]
+    } else if low_col.contains("复杂") || low_col.contains("cost") || low_col.contains("speed") {
+        &["o(n", "complexity", "flops", "throughput", "latency", "memory", "linear"]
+    } else if low_col.contains("局限") || low_col.contains("limit") {
+        &["limitation", "future work", "drawback", "however", "bottleneck", "局限"]
+    } else {
+        &["propose", "introduce", "method", "architecture", "framework", "approach"]
+    };
+    for (pnum, text) in pages {
+        for sent in text.split(['.', '。', '\n']) {
+            let clean = collapse_ws(sent);
+            if clean.len() < 18 {
+                continue;
+            }
+            let low = clean.to_lowercase();
+            if kws.iter().any(|k| low.contains(k)) {
+                let s = truncate_chars(&clean, 100);
+                return (s.clone(), Some(*pnum), truncate_chars(&clean, 140));
+            }
+        }
+    }
+    ("待补充（配置 AI 后可自动精抽）".into(), pages.first().map(|(p, _)| *p), String::new())
+}
+
+pub(crate) fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() || v.is_array() {
+            return Some(v);
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end > start {
+        serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
+    } else {
+        None
+    }
+}
+
+fn escape_latex_cell(s: &str) -> String {
+    s.replace('\\', "\\textbackslash{}")
+        .replace('&', "\\&")
+        .replace('%', "\\%")
+        .replace('#', "\\#")
+        .replace('_', "\\_")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+        .replace('^', "\\^{}")
+        .replace('~', "\\~{}")
+}
+
+pub(crate) fn render_matrix_booktabs_latex(matrix: &EvidenceMatrix) -> String {
+    let col_spec = format!("l{}", "p{3.2cm}".repeat(matrix.columns.len()));
+    let mut out = String::new();
+    out.push_str("% Requires \\usepackage{booktabs}\n");
+    out.push_str("\\begin{table*}[t]\n\\centering\n\\small\n");
+    out.push_str(&format!(
+        "\\caption{{{}}}\n\\label{{tab:{}}}\n",
+        escape_latex_cell(&matrix.name),
+        matrix.id.replace('-', "_")
+    ));
+    out.push_str(&format!("\\begin{{tabular}}{{{col_spec}}}\n\\toprule\n"));
+    out.push_str("\\textbf{Paper}");
+    for col in &matrix.columns {
+        out.push_str(" & \\textbf{");
+        out.push_str(&escape_latex_cell(col));
+        out.push('}');
+    }
+    out.push_str(" \\\\\n\\midrule\n");
+    for row in &matrix.rows {
+        let short_title = truncate_chars(&row.title, 36);
+        let year_sfx = row.year.map(|y| format!(" ({y})")).unwrap_or_default();
+        out.push_str(&escape_latex_cell(&format!("{short_title}{year_sfx}")));
+        for col in &matrix.columns {
+            let cell = row.cells.get(col);
+            let txt = cell.map(|c| c.value.as_str()).unwrap_or("—");
+            out.push_str(" & ");
+            out.push_str(&escape_latex_cell(txt));
+        }
+        out.push_str(" \\\\\n");
+    }
+    out.push_str("\\bottomrule\n\\end{tabular}\n\\end{table*}\n");
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceExportLatexRequest {
+    pub matrix_id: String,
+    #[serde(default)]
+    pub latex_project_id: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+/// POST /v1/evidence-matrix/export-latex
+pub async fn evidence_matrix_export_latex(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<EvidenceExportLatexRequest>,
+) -> Response {
+    let matrices = load_matrices(&state);
+    let Some(matrix) = matrices.into_iter().find(|m| m.id == req.matrix_id) else {
+        return api_err(StatusCode::NOT_FOUND, "未找到对应的证据矩阵").into_response();
+    };
+    let latex = render_matrix_booktabs_latex(&matrix);
+    let mut written_path: Option<String> = None;
+
+    if let Some(proj_id) = req.latex_project_id.filter(|s| !s.trim().is_empty()) {
+        let exists: bool = state
+            .db_lock()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM latex_projects WHERE id = ?1 LIMIT 1",
+                    params![proj_id],
+                    |_| Ok(true),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .unwrap_or(false);
+        if exists {
+            let rdir = state.cfg.latex_projects_dir().join(&proj_id);
+            let rel = req
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(".."))
+                .unwrap_or("tables/evidence_matrix.tex");
+            let full = rdir.join(rel);
+            if let Some(p) = full.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if std::fs::write(&full, &latex).is_ok() {
+                written_path = Some(rel.to_string());
+            }
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "latex": latex,
+        "writtenPath": written_path,
+    }))
+    .into_response()
+}
+
+// ============================================================================
+// #6 Global Cross-Source Local Hybrid Spotlight Search
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct SpotlightQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub sources: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpotlightHit {
+    pub kind: String, // "paper" | "translation" | "annotation" | "memory" | "mail" | "latex"
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub snippet: String,
+    pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mail_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+}
+
+fn char_bigrams(s: &str) -> HashSet<String> {
+    let chars: Vec<char> = s
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let mut set = HashSet::new();
+    if chars.len() == 1 {
+        set.insert(chars[0].to_string());
+        return set;
+    }
+    for w in chars.windows(2) {
+        set.insert(format!("{}{}", w[0], w[1]));
+    }
+    set
+}
+
+pub(crate) fn hybrid_text_score(query: &str, text: &str) -> f64 {
+    let q_low = query.trim().to_lowercase();
+    if q_low.is_empty() || text.trim().is_empty() {
+        return 0.0;
+    }
+    let t_low = text.to_lowercase();
+    let mut score = 0.0;
+    // 1) 精确短语匹配（BM25 主权）
+    if t_low.contains(&q_low) {
+        score += 5.0;
+    }
+    // 2) 分词覆盖度
+    let tokens: Vec<&str> = q_low
+        .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    if !tokens.is_empty() {
+        let mut hits = 0usize;
+        for tok in &tokens {
+            if t_low.contains(tok) {
+                hits += 1;
+            }
+        }
+        score += 3.5 * (hits as f64 / tokens.len() as f64);
+    }
+    // 3) 字符 2-gram 模糊语义召回（对中文与拼写变体特别有效）
+    let q_bg = char_bigrams(&q_low);
+    if !q_bg.is_empty() {
+        let t_sample = truncate_chars(&t_low, 1600);
+        let t_bg = char_bigrams(&t_sample);
+        let inter = q_bg.intersection(&t_bg).count() as f64;
+        let recall = inter / (q_bg.len() as f64);
+        if recall >= 0.45 {
+            score += recall * 2.5;
+        }
+    }
+    score
+}
+
+fn build_snippet(query: &str, text: &str) -> String {
+    let clean = collapse_ws(text);
+    let q_low = query.trim().to_lowercase();
+    let low = clean.to_lowercase();
+    if let Some(pos) = low.find(&q_low) {
+        let start = clean.floor_char_boundary(pos.saturating_sub(50));
+        let end = clean.ceil_char_boundary((pos + q_low.len() + 130).min(clean.len()));
+        let prefix = if start > 0 { "…" } else { "" };
+        let suffix = if end < clean.len() { "…" } else { "" };
+        format!("{prefix}{}{suffix}", &clean[start..end])
+    } else {
+        truncate_chars(&clean, 170)
+    }
+}
+
+/// GET /v1/search/spotlight?q=...&limit=30
+pub async fn spotlight_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SpotlightQuery>,
+) -> impl IntoResponse {
+    let query = q.q.trim();
+    if query.is_empty() {
+        return Json(json!({ "query": "", "hits": [], "counts": {} }));
+    }
+    let limit = q.limit.unwrap_or(36).clamp(1, 100);
+    let allowed: Option<HashSet<String>> = q.sources.as_ref().map(|s| {
+        s.split(',')
+            .map(|x| x.trim().to_lowercase())
+            .filter(|x| !x.is_empty())
+            .collect()
+    });
+    let want = |k: &str| allowed.as_ref().map(|s| s.contains(k)).unwrap_or(true);
+
+    let mut hits: Vec<SpotlightHit> = Vec::new();
+    let mut doc_titles: HashMap<String, String> = HashMap::new();
+
+    if let Ok(conn) = state.db_lock() {
+        // 先加载文档标题映射
+        if let Ok(mut stmt) = conn.prepare("SELECT key, title, COALESCE(translated_title, ''), COALESCE(authors, ''), COALESCE(venue, '') FROM documents") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (key, title, tr_title, authors, venue) in rows.flatten() {
+                    let display_title = if !tr_title.trim().is_empty() {
+                        format!("{title} · {tr_title}")
+                    } else {
+                        title.clone()
+                    };
+                    doc_titles.insert(key.clone(), title.clone());
+                    if want("paper") {
+                        let s = hybrid_text_score(query, &format!("{display_title} {authors} {venue}"));
+                        if s >= 1.8 {
+                            hits.push(SpotlightHit {
+                                kind: "paper".into(),
+                                id: format!("doc:{key}"),
+                                title,
+                                subtitle: if !venue.is_empty() { venue } else { "书库论文".into() },
+                                snippet: if !tr_title.is_empty() { tr_title } else { truncate_chars(&authors, 120) },
+                                score: s + 1.5,
+                                document_key: Some(key),
+                                page: Some(1),
+                                mail_id: None,
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1) 论文原文页（document_pages）
+        if want("paper") {
+            if let Ok(mut stmt) = conn.prepare("SELECT document_id, page, text FROM document_pages LIMIT 4000") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    let mut per_doc: HashMap<String, usize> = HashMap::new();
+                    for (doc_id, page, text) in rows.flatten() {
+                        let s = hybrid_text_score(query, &text);
+                        if s >= 2.2 {
+                            let c = per_doc.entry(doc_id.clone()).or_insert(0);
+                            if *c >= 3 {
+                                continue;
+                            }
+                            *c += 1;
+                            let title = doc_titles
+                                .get(&doc_id)
+                                .cloned()
+                                .unwrap_or_else(|| doc_id.clone());
+                            hits.push(SpotlightHit {
+                                kind: "paper".into(),
+                                id: format!("page:{doc_id}:{page}"),
+                                title,
+                                subtitle: format!("论文正文 · 第 {page} 页"),
+                                snippet: build_snippet(query, &text),
+                                score: s,
+                                document_key: Some(doc_id),
+                                page: Some(page),
+                                mail_id: None,
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 中文译文（translations）
+        if want("translation") {
+            if let Ok(mut stmt) = conn.prepare("SELECT document_id, para_hash, target FROM translations LIMIT 5000") {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                }) {
+                    let mut per_doc: HashMap<String, usize> = HashMap::new();
+                    for (doc_id, ph, target) in rows.flatten() {
+                        let s = hybrid_text_score(query, &target);
+                        if s >= 2.4 {
+                            let c = per_doc.entry(doc_id.clone()).or_insert(0);
+                            if *c >= 2 {
+                                continue;
+                            }
+                            *c += 1;
+                            let page = ph
+                                .strip_prefix("page:")
+                                .and_then(|n| n.parse::<i64>().ok())
+                                .unwrap_or(1);
+                            let title = doc_titles
+                                .get(&doc_id)
+                                .cloned()
+                                .unwrap_or_else(|| doc_id.clone());
+                            hits.push(SpotlightHit {
+                                kind: "translation".into(),
+                                id: format!("tr:{doc_id}:{ph}"),
+                                title,
+                                subtitle: format!("中文译文 · 第 {page} 页"),
+                                snippet: build_snippet(query, &target),
+                                score: s + 0.3,
+                                document_key: Some(doc_id),
+                                page: Some(page),
+                                mail_id: None,
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) 高亮批注与笔记（annotations）
+        if want("annotation") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, document_id, page, COALESCE(quote, ''), COALESCE(note, '') FROM annotations LIMIT 3000",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                }) {
+                    for (id, doc_id, page, quote, note) in rows.flatten() {
+                        let combined = format!("{note} {quote}");
+                        let s = hybrid_text_score(query, &combined);
+                        if s >= 2.0 {
+                            let title = doc_titles
+                                .get(&doc_id)
+                                .cloned()
+                                .unwrap_or_else(|| doc_id.clone());
+                            hits.push(SpotlightHit {
+                                kind: "annotation".into(),
+                                id: format!("ann:{id}"),
+                                title,
+                                subtitle: format!("高亮批注 · 第 {page} 页"),
+                                snippet: build_snippet(query, &combined),
+                                score: s + 0.8,
+                                document_key: Some(doc_id),
+                                page: Some(page),
+                                mail_id: None,
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) 灵枢长期记忆（researchbot_memories）
+        if want("memory") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, COALESCE(scope, ''), COALESCE(kind, ''), COALESCE(content, '') FROM researchbot_memories WHERE enabled = 1 LIMIT 2000",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for (id, scope, kind, content) in rows.flatten() {
+                        let s = hybrid_text_score(query, &content);
+                        if s >= 2.0 {
+                            let first_line = content
+                                .lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("灵枢长期记忆");
+                            hits.push(SpotlightHit {
+                                kind: "memory".into(),
+                                id: format!("mem:{id}"),
+                                title: truncate_chars(first_line, 72),
+                                subtitle: format!("灵枢记忆 · {scope}/{kind}"),
+                                snippet: build_snippet(query, &content),
+                                score: s + 0.5,
+                                document_key: None,
+                                page: None,
+                                mail_id: None,
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5) 邮箱邮件（mail_messages）
+        if want("mail") {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, COALESCE(subject, ''), COALESCE(sender_name, ''), COALESCE(sender_email, ''), COALESCE(snippet, ''), COALESCE(body_text, '') FROM mail_messages ORDER BY sent_at DESC LIMIT 1000",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                }) {
+                    for (id, subject, sname, semail, snip, body) in rows.flatten() {
+                        let from = if !sname.trim().is_empty() {
+                            format!("{sname} <{semail}>")
+                        } else {
+                            semail
+                        };
+                        let combined = format!("{subject} {from} {snip} {}", truncate_chars(&body, 800));
+                        let s = hybrid_text_score(query, &combined);
+                        if s >= 2.0 {
+                            hits.push(SpotlightHit {
+                                kind: "mail".into(),
+                                id: format!("mail:{id}"),
+                                title: if subject.trim().is_empty() {
+                                    "(无主题邮件)".into()
+                                } else {
+                                    subject
+                                },
+                                subtitle: format!("邮件 · {from}"),
+                                snippet: build_snippet(query, if !body.is_empty() { &body } else { &snip }),
+                                score: s + 0.4,
+                                document_key: None,
+                                page: None,
+                                mail_id: Some(id),
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6) LaTeX 工程与源码文件（latex_projects）
+        if want("latex") {
+            let projects: Vec<(String, String)> = conn
+                .prepare("SELECT id, title FROM latex_projects LIMIT 100")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            drop(conn);
+            for (pid, pname) in projects {
+                let root = state.cfg.latex_projects_dir().join(&pid);
+                let s_name = hybrid_text_score(query, &pname);
+                if s_name >= 1.8 {
+                    hits.push(SpotlightHit {
+                        kind: "latex".into(),
+                        id: format!("latex:{pid}"),
+                        title: pname.clone(),
+                        subtitle: "LaTeX 工程".into(),
+                        snippet: root.display().to_string(),
+                        score: s_name + 0.8,
+                        document_key: None,
+                        page: None,
+                        mail_id: None,
+                        project_id: Some(pid.clone()),
+                        file_path: None,
+                    });
+                }
+                if root.is_dir() {
+                    for entry in walkdir::WalkDir::new(&root)
+                        .max_depth(3)
+                        .into_iter()
+                        .flatten()
+                        .take(80)
+                    {
+                        if !entry.file_type().is_file() {
+                            continue;
+                        }
+                        let ext = entry
+                            .path()
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("");
+                        if !matches!(ext, "tex" | "bib" | "md") {
+                            continue;
+                        }
+                        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+                            continue;
+                        };
+                        let s = hybrid_text_score(query, &truncate_chars(&content, 4000));
+                        if s >= 2.2 {
+                            let rel = entry
+                                .path()
+                                .strip_prefix(&root)
+                                .map(|p| p.display().to_string().replace('\\', "/"))
+                                .unwrap_or_default();
+                            hits.push(SpotlightHit {
+                                kind: "latex".into(),
+                                id: format!("latex:{pid}:{rel}"),
+                                title: format!("{pname} / {rel}"),
+                                subtitle: "LaTeX 源码".into(),
+                                snippet: build_snippet(query, &content),
+                                score: s + 0.2,
+                                document_key: None,
+                                page: None,
+                                mail_id: None,
+                                project_id: Some(pid.clone()),
+                                file_path: Some(rel),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(limit);
+
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for h in &hits {
+        *counts.entry(h.kind.clone()).or_insert(0) += 1;
+    }
+
+    Json(json!({
+        "query": query,
+        "hits": hits,
+        "counts": counts,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_latex_and_symbol_extraction_handles_padded_math() {
+        let s = "应用查询 $ Q \\in \\mathbb{R}^{N \\times d} $ 时带来 $ \\mathcal{O}(N^2) $ 开销，并推广为 $ \\mathcal{F}_W(\\cdot) $。";
+        let formulas = scan_latex_formulas(s);
+        assert_eq!(formulas.len(), 3);
+        assert_eq!(formulas[0].0, r"Q \in \mathbb{R}^{N \times d}");
+        let syms = extract_math_symbols(&formulas[0].0);
+        assert!(syms.contains(&"Q".to_string()));
+        assert!(syms.contains(&r"\mathbb{R}".to_string()));
+    }
+
+    #[test]
+    fn extract_references_parses_bib_figures_and_sections() {
+        let pages = vec![
+            (1, "1. Introduction\nFigure 1: Illustration of Softmax attention.\nTable 1: Main results on ImageNet.".into()),
+            (10, "References\n[58] Vaswani et al. Attention is all you need. NeurIPS 2017.\n[31] Katharopoulos et al. Transformers are RNNs. ICML 2020.".into()),
+        ];
+        let (bib, figs, _eqs, secs) = extract_references_from_text_and_layout(&pages, None);
+        assert!(bib.contains_key("58"));
+        assert!(bib.contains_key("31"));
+        assert_eq!(figs.len(), 2);
+        assert_eq!(secs.len(), 1);
+
+        // MICCAI / Springer LNCS dotted format + AMS alpha keys
+        let lncs_pages = vec![
+            (9, "Discussion.\nReferences\n1. Huo, J., Ourselin, S.: SAM-i2i medical translation. arXiv (2024)\n2. Kim, J.: Adaptive latent diffusion model. WACV (2024)".into()),
+            (10, "[CGMM23]\nOliver Clarke, Kevin Grace. Matroid stratifications of hypergraph varieties. IMRN 2023.".into()),
+        ];
+        let (bib2, _, _, _) = extract_references_from_text_and_layout(&lncs_pages, None);
+        assert!(bib2.contains_key("1"));
+        assert!(bib2.contains_key("2"));
+        assert!(bib2.contains_key("CGMM23"));
+    }
+
+    #[test]
+    fn booktabs_latex_export_escapes_special_chars() {
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "指标".into(),
+            EvidenceCell {
+                value: "84.2% Top-1 & O(N)".into(),
+                page: Some(5),
+                quote: String::new(),
+            },
+        );
+        let mx = EvidenceMatrix {
+            id: "mx-test".into(),
+            name: "ViT_3 Benchmark".into(),
+            columns: vec!["指标".into()],
+            rows: vec![EvidenceRow {
+                document_key: "doc-1".into(),
+                title: "ViT^3".into(),
+                year: Some(2025),
+                venue: "arXiv".into(),
+                cells,
+            }],
+            updated_at: "2026-01-01".into(),
+        };
+        let tex = render_matrix_booktabs_latex(&mx);
+        assert!(tex.contains("\\toprule"));
+        assert!(tex.contains("84.2\\% Top-1 \\& O(N)"));
+        assert!(tex.contains("ViT\\_3 Benchmark"));
+    }
+
+    #[test]
+    fn hybrid_score_matches_chinese_and_english_queries() {
+        assert!(hybrid_text_score("测试时训练", "本文提出一种视觉测试时训练模块") > 4.0);
+        assert!(hybrid_text_score("linear attention", "Softmax and linear attention comparison") > 4.0);
+        assert_eq!(hybrid_text_score("quantum chromodynamics", "cat dog bird"), 0.0);
+    }
+}

@@ -25,13 +25,19 @@ export function PDFLinkLayer({
           width: `${link.width * 100}%`,
           height: `${link.height * 100}%`,
         };
+        const citationNum = link.target?.kind === 'citation' ? (link.target.key || String(link.target.number)) : undefined;
+        const destName =
+          link.target?.kind === 'destination' && typeof link.target.destination === 'string'
+            ? link.target.destination
+            : undefined;
         return link.target ? (
           <button
             type="button"
             key={link.id}
             className="pdf-source-link"
             style={style}
-            title={link.label}
+            data-citation-num={citationNum}
+            data-pdf-dest={destName}
             aria-label={link.label}
             onMouseUp={(event) => event.stopPropagation()}
             onClick={(event) => {
@@ -95,13 +101,14 @@ export function usePDFLinkStack({
       origin.y = Math.max(0, (scrollRoot.getBoundingClientRect().top - sourceSlot.getBoundingClientRect().top) / sourceSlot.clientHeight);
       origin.x = Math.max(0, (scrollRoot.getBoundingClientRect().left - sourceSlot.getBoundingClientRect().left) / sourceSlot.clientWidth);
     }
-    setLinkStatus(target.kind === 'citation' ? `正在定位参考文献 [${target.number}]…` : '正在定位文内目标…');
+    const citationLabel = target.kind === 'citation' ? (target.key || String(target.number)) : '';
+    setLinkStatus(target.kind === 'citation' ? `正在定位参考文献 [${citationLabel}]…` : '正在定位文内目标…');
     try {
       const location = target.kind === 'destination'
         ? await resolvePDFDestination(document, target.destination)
-        : (await pdfReferenceTargets(document)).get(target.number);
+        : (await pdfReferenceTargets(document)).get(citationLabel);
       if (currentDocument.current !== document) return;
-      if (!location) throw new Error(`没有找到参考文献 [${target.kind === 'citation' ? target.number : ''}] 的条目位置`);
+      if (!location) throw new Error(`没有找到参考文献 [${citationLabel}] 的条目位置`);
       setReturnStack((stack) => [...stack.slice(-9), origin]);
       setLinkNavigation((previous) => ({ ...location, nonce: (previous?.nonce ?? 0) + 1 }));
       onEnsurePageNear(location.page);

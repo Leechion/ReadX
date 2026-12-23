@@ -20,9 +20,10 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, Window, WindowBuilder};
 use win32_native::{
-    enumerate_monitors, get_cursor_pos, read_clipboard_text, register_capture_protocol,
-    set_click_through, show_window_no_activate, start_hooks_into_proxy, start_tray_into_proxy,
-    DisplayRect, GlobalHookEvent, TrayAction, LAUNCHER_ENABLED, LAUNCHER_VISIBLE, PET_ENABLED,
+    capture_screen_png_base64, enumerate_monitors, get_cursor_pos, read_clipboard_text,
+    register_capture_protocol, set_click_through, show_window_no_activate, start_hooks_into_proxy,
+    start_tray_into_proxy, DisplayRect, GlobalHookEvent, TrayAction, LAUNCHER_ENABLED,
+    LAUNCHER_VISIBLE, PET_ENABLED,
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -42,6 +43,8 @@ enum UserEvent {
     PersonalNotification(Value),
     WakeMain(Value),
     HideIslandAlert(u64),
+    ClipboardResearchLink(Value),
+    SnipCaptured(String),
     QuitApp,
 }
 
@@ -1085,8 +1088,32 @@ fn main() -> Result<()> {
     let mut pending_dock_open: Option<Value> = None;
     let mut bg_close_hint_shown = false;
 
-    // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动）
+    // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动 + Alt+Shift+S 截屏 + Alt+Shift+K Spotlight）
     start_hooks_into_proxy(proxy.clone(), UserEvent::Hook);
+
+    // Feature #5: 后台剪贴板科研链接感知线程（arXiv / OpenReview / DOI / GitHub -> 顶栏灵动岛一键入库/收藏）
+    {
+        let clip_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let mut last_seen = read_clipboard_text();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(950));
+                let cur = read_clipboard_text();
+                let trimmed = cur.trim();
+                if trimmed.is_empty() || trimmed == last_seen.trim() {
+                    continue;
+                }
+                last_seen = cur;
+                if let Some(link) =
+                    readx_server::routes::research_workflows::detect_research_link(last_seen.trim())
+                {
+                    if let Ok(val) = serde_json::to_value(&link) {
+                        let _ = clip_proxy.send_event(UserEvent::ClipboardResearchLink(val));
+                    }
+                }
+            }
+        });
+    }
 
     // 启动 Windows 系统托盘图标（关闭到后台时在「隐藏的图标」区域显示，点击唤回 / 右键退出）
     let tray_handle = start_tray_into_proxy(proxy.clone(), |action| match action {
@@ -1270,6 +1297,105 @@ fn main() -> Result<()> {
                     });
                 }
             }
+            Event::UserEvent(UserEvent::ClipboardResearchLink(link)) => {
+                let currently_working = latest_island_state
+                    .as_ref()
+                    .and_then(|s| s.get("working"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !currently_working {
+                    island_alert_gen = island_alert_gen.wrapping_add(1);
+                    let cur_gen = island_alert_gen;
+                    let kind = link.get("kind").and_then(|v| v.as_str()).unwrap_or("paper");
+                    let label = link.get("label").and_then(|v| v.as_str()).unwrap_or("科研链接");
+                    let kind_label = match kind {
+                        "github" => "GitHub 仓库",
+                        "arxiv" => "arXiv 论文",
+                        "openreview" => "OpenReview 论文",
+                        "doi" => "DOI 文献",
+                        _ => "PDF 论文",
+                    };
+                    let summary = if kind == "github" {
+                        format!("检测到 {label} · 点击收藏仓库")
+                    } else {
+                        format!("检测到 {label} · 一键入库翻译")
+                    };
+                    let capture_payload = json!({
+                        "visible": true,
+                        "working": false,
+                        "done": false,
+                        "alert": true,
+                        "alertTitle": format!("剪贴板检测到{kind_label}"),
+                        "alertBody": label,
+                        "quickCapture": link,
+                        "primaryBotName": "灵枢",
+                        "summary": summary,
+                        "count": 1,
+                        "tasks": [],
+                    });
+                    latest_island_state = Some(capture_payload.clone());
+                    if island.is_none() {
+                        if let Ok(created) = spawn_island_overlay(
+                            window_target,
+                            &mut web_context,
+                            &base_url,
+                            &token,
+                            proxy.clone(),
+                        ) {
+                            island = Some(created);
+                        }
+                    }
+                    if let Some(ref mut isl) = island {
+                        if isl.ready {
+                            let _ = isl.webview.evaluate_script(&emit_js("island:state", &capture_payload));
+                            isl.visible = true;
+                            position_island_top_center(&isl.window, 430.0, 148.0);
+                            isl.window.set_visible(true);
+                            isl.window.set_always_on_top(true);
+                        }
+                    }
+                    let timer_proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(14));
+                        let _ = timer_proxy.send_event(UserEvent::HideIslandAlert(cur_gen));
+                    });
+                }
+            }
+            Event::UserEvent(UserEvent::SnipCaptured(b64)) => {
+                if dock.is_none() {
+                    let y_off = desktop_settings
+                        .get("dockYOffset")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    if let Ok(created) = spawn_dock_overlay(
+                        window_target,
+                        &mut web_context,
+                        &base_url,
+                        &token,
+                        proxy.clone(),
+                        y_off,
+                    ) {
+                        dock = Some(created);
+                    }
+                }
+                let snip_payload = json!({
+                    "imageBase64": b64,
+                    "source": "global-hotkey",
+                });
+                if let Some(ref mut d) = dock {
+                    if d.ready {
+                        d.visible = true;
+                        d.expanded = true;
+                        position_dock_right_edge(&d.window, 460.0, 620.0, d.y_offset);
+                        d.window.set_visible(true);
+                        d.window.set_always_on_top(true);
+                        d.window.set_focus();
+                        let _ = d.webview.evaluate_script(&emit_js("dock:snip", &snip_payload));
+                    } else {
+                        pending_dock_open = Some(json!({ "type": "snip", "imageBase64": snip_payload["imageBase64"] }));
+                    }
+                }
+            }
             Event::UserEvent(UserEvent::HideIslandAlert(gen_id)) => {
                 if gen_id == island_alert_gen {
                     let is_alert = latest_island_state
@@ -1409,6 +1535,20 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+                GlobalHookEvent::GlobalSnipHotkey => {
+                    let snip_proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        if let Some(b64) = capture_screen_png_base64() {
+                            let _ = snip_proxy.send_event(UserEvent::SnipCaptured(b64));
+                        }
+                    });
+                }
+                GlobalHookEvent::GlobalSpotlightHotkey => {
+                    main_window.set_visible(true);
+                    main_window.set_minimized(false);
+                    main_window.set_focus();
+                    let _ = main_webview.evaluate_script(&emit_js("app:spotlight", &json!({ "open": true })));
+                }
             },
             Event::UserEvent(UserEvent::IpcMessage { role, body }) => {
                 let Ok(parsed) = serde_json::from_str::<Value>(&body) else { return };
@@ -1464,6 +1604,10 @@ fn main() -> Result<()> {
                     }
                     "app:hide-to-background" => {
                         main_window.set_visible(false);
+                    }
+                    "app:capture-screen" | "dock:capture-screen" => {
+                        let b64 = capture_screen_png_base64();
+                        reply_to(&role, &id, &json!({ "imageBase64": b64 }), &launcher, &pet, &dock);
                     }
                     "app:quit" => {
                         let _ = std::fs::remove_file(&instance_path);
@@ -1799,6 +1943,27 @@ fn main() -> Result<()> {
                         let _ = main_webview.evaluate_script(&emit_js(
                             "island:command",
                             &json!({ "type": "stop", "scope": payload }),
+                        ));
+                    }
+                    "island:dismiss" => {
+                        if let Some(ref mut isl) = island {
+                            isl.visible = false;
+                            isl.window.set_visible(false);
+                        }
+                        latest_island_state = Some(json!({ "visible": false, "working": false, "done": false, "tasks": [] }));
+                    }
+                    "island:smart-capture" => {
+                        if let Some(ref mut isl) = island {
+                            isl.visible = false;
+                            isl.window.set_visible(false);
+                        }
+                        latest_island_state = Some(json!({ "visible": false, "working": false, "done": false, "tasks": [] }));
+                        main_window.set_visible(true);
+                        main_window.set_minimized(false);
+                        main_window.set_focus();
+                        let _ = main_webview.evaluate_script(&emit_js(
+                            "island:command",
+                            &json!({ "type": "smart-capture", "payload": payload }),
                         ));
                     }
                     "island:focus-main" => {

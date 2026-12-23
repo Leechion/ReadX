@@ -312,6 +312,7 @@ export const ReaderCanvas = memo(function ReaderCanvas({
       ) : translatedPdfDocument ? (
         <PDFDocumentView
           document={translatedPdfDocument}
+          isTranslated
           zoom={translatedZoom}
           onZoomChange={onTranslatedZoomChange}
           page={Math.min(current, translatedPdfDocument.numPages)}
@@ -328,6 +329,7 @@ export const ReaderCanvas = memo(function ReaderCanvas({
       ) : liveRenderedPdfDocument ? (
         <PDFDocumentView
           document={liveRenderedPdfDocument}
+          isTranslated
           zoom={translatedZoom}
           onZoomChange={onTranslatedZoomChange}
           page={1}

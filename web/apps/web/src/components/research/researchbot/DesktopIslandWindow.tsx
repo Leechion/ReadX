@@ -19,6 +19,13 @@ export interface IslandSnapshotState {
   alert?: boolean;
   alertTitle?: string;
   alertBody?: string;
+  quickCapture?: {
+    kind: string;
+    normalizedUrl: string;
+    pdfUrl?: string | null;
+    label: string;
+    identifier: string;
+  };
   targetScreen?: string;
   chatId?: string;
   summary: string;
@@ -47,6 +54,8 @@ interface IslandBridge {
   resize: (width: number, height: number) => void;
   stop: (scope: Record<string, unknown>) => void;
   focusMain: (action: Record<string, unknown>) => void;
+  dismiss?: () => void;
+  smartCapture?: (payload: Record<string, unknown>) => void;
   onState: (cb: (state: IslandSnapshotState) => void) => () => void;
   onMetrics?: (cb: (metrics: NotchMetrics) => void) => () => void;
   onCommand: (
@@ -82,7 +91,9 @@ export function DesktopIslandWindow() {
     const unsub = bridge.onState((next) => {
       if (next) {
         setState(next);
-        if (!next.working && !next.alert) {
+        if (next.quickCapture) {
+          setExpanded(true);
+        } else if (!next.working && !next.alert) {
           setExpanded(false);
           setStopping(false);
         }
@@ -272,21 +283,53 @@ export function DesktopIslandWindow() {
               {state.alertBody || state.summary}
             </div>
             <div className="rx-os-island-actions">
-              <button
-                type="button"
-                className="rx-os-island-ghost-btn"
-                onClick={() => {
-                  setExpanded(false);
-                  bridge?.focusMain({
-                    action: 'navigate',
-                    screen: state.targetScreen || 'lab',
-                    chatId: state.chatId || 'butler',
-                    dismissAlert: true,
-                  });
-                }}
-              >
-                唤醒窗口查看
-              </button>
+              {state.quickCapture ? (
+                <>
+                  <button
+                    type="button"
+                    className="rx-os-island-ghost-btn"
+                    style={{ background: '#ffffff', color: '#111113', fontWeight: 600 }}
+                    onClick={() => {
+                      const qc = state.quickCapture!;
+                      setExpanded(false);
+                      bridge?.smartCapture?.({
+                        url: qc.normalizedUrl,
+                        kind: qc.kind,
+                        label: qc.label,
+                        action: qc.kind === 'github' ? 'bookmark_github' : 'import_translate',
+                      });
+                    }}
+                  >
+                    {state.quickCapture.kind === 'github' ? '收藏到 GitHub 刷刷' : '一键入库并翻译'}
+                  </button>
+                  <button
+                    type="button"
+                    className="rx-os-island-ghost-btn"
+                    onClick={() => {
+                      setExpanded(false);
+                      bridge?.dismiss?.();
+                    }}
+                  >
+                    忽略
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="rx-os-island-ghost-btn"
+                  onClick={() => {
+                    setExpanded(false);
+                    bridge?.focusMain({
+                      action: 'navigate',
+                      screen: state.targetScreen || 'lab',
+                      chatId: state.chatId || 'butler',
+                      dismissAlert: true,
+                    });
+                  }}
+                >
+                  唤醒窗口查看
+                </button>
+              )}
             </div>
           </div>
         )}

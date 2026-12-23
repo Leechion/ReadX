@@ -45,7 +45,7 @@ pub struct RealtimeLatexSession {
     pub edit_tx: mpsc::Sender<Value>,
 }
 
-pub const APP_VERSION: &str = "2.5.2-rust";
+pub const APP_VERSION: &str = "2.5.3-rust";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {

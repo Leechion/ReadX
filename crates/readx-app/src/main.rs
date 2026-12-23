@@ -21,8 +21,8 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, Window, WindowBuilder};
 use win32_native::{
     enumerate_monitors, get_cursor_pos, read_clipboard_text, register_capture_protocol,
-    set_click_through, show_window_no_activate, start_hooks_into_proxy, DisplayRect,
-    GlobalHookEvent, LAUNCHER_ENABLED, LAUNCHER_VISIBLE, PET_ENABLED,
+    set_click_through, show_window_no_activate, start_hooks_into_proxy, start_tray_into_proxy,
+    DisplayRect, GlobalHookEvent, TrayAction, LAUNCHER_ENABLED, LAUNCHER_VISIBLE, PET_ENABLED,
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -1088,6 +1088,13 @@ fn main() -> Result<()> {
     // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动）
     start_hooks_into_proxy(proxy.clone(), UserEvent::Hook);
 
+    // 启动 Windows 系统托盘图标（关闭到后台时在「隐藏的图标」区域显示，点击唤回 / 右键退出）
+    let tray_handle = start_tray_into_proxy(proxy.clone(), |action| match action {
+        TrayAction::ShowMain => UserEvent::WakeMain(json!({})),
+        TrayAction::OpenLab => UserEvent::WakeMain(json!({ "screen": "lab" })),
+        TrayAction::Quit => UserEvent::QuitApp,
+    });
+
     let main_id = main_window.id();
     let mut launcher_catalog = json!({ "current": "library", "groups": [] });
     let mut launcher_origin = (0i32, 0i32);
@@ -1113,10 +1120,11 @@ fn main() -> Result<()> {
                             bg_close_hint_shown = true;
                             send_native_os_notification(
                                 "ReadX 已转入后台常驻",
-                                "个人助理「灵枢」正在后台巡检邮箱与待办提醒；重开应用、点击顶部灵动岛或长按 Alt 可随时唤回窗口。",
+                                "点击系统托盘（隐藏的图标）中的 ReadX 图标、重开应用或点击灵动岛可随时唤回窗口；右键托盘图标可退出。",
                             );
                         }
                     } else {
+                        tray_handle.remove();
                         let _ = std::fs::remove_file(&instance_path);
                         *control_flow = ControlFlow::Exit;
                     }
@@ -1174,8 +1182,15 @@ fn main() -> Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::QuitApp) => {
+                tray_handle.remove();
                 let _ = std::fs::remove_file(&instance_path);
                 *control_flow = ControlFlow::Exit;
+            }
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } => {
+                main_window.set_visible(true);
+                main_window.set_minimized(false);
+                main_window.set_focus();
             }
             Event::UserEvent(UserEvent::PersonalNotification(notif)) => {
                 let title = notif

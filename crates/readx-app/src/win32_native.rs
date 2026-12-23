@@ -43,6 +43,27 @@ pub enum GlobalHookEvent {
     },
 }
 
+pub enum TrayAction {
+    ShowMain,
+    OpenLab,
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrayHandle {
+    #[cfg(windows)]
+    hwnd: isize,
+}
+
+impl TrayHandle {
+    pub fn remove(&self) {
+        #[cfg(windows)]
+        {
+            win_impl::remove_tray_window(self.hwnd);
+        }
+    }
+}
+
 pub static LAUNCHER_VISIBLE: AtomicBool = AtomicBool::new(false);
 pub static LAUNCHER_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static PET_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -380,6 +401,283 @@ mod win_impl {
             }
         });
     }
+
+    const WM_TRAY_CALLBACK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x52;
+    const TRAY_ICON_ID: u32 = 1;
+    const MENU_ID_SHOW: usize = 1001;
+    const MENU_ID_LAB: usize = 1002;
+    const MENU_ID_QUIT: usize = 1003;
+
+    struct TrayState {
+        emit: Box<dyn Fn(TrayAction) + Send + Sync>,
+        taskbar_created_msg: u32,
+        nid: windows::Win32::UI::Shell::NOTIFYICONDATAW,
+        added: bool,
+    }
+
+    static TRAY_STATE: OnceLock<Mutex<TrayState>> = OnceLock::new();
+
+    fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+        dst.fill(0);
+        for (i, unit) in text.encode_utf16().take(N.saturating_sub(1)).enumerate() {
+            dst[i] = unit;
+        }
+    }
+
+    unsafe fn add_tray_icon(st: &mut TrayState) {
+        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_MODIFY};
+        if st.added {
+            let ok = Shell_NotifyIconW(NIM_MODIFY, &st.nid).as_bool();
+            if !ok {
+                st.added = Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
+            }
+        } else {
+            st.added = Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
+        }
+    }
+
+    unsafe fn delete_tray_icon(st: &mut TrayState) {
+        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE};
+        if st.added {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
+            st.added = false;
+        }
+    }
+
+    unsafe fn show_tray_context_menu(hwnd: HWND) {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
+            SetForegroundWindow, TrackPopupMenu, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
+            TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
+        };
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_ID_SHOW, w!("显示 ReadX"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_ID_LAB, w!("打开 ReadX Lab"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_ID_QUIT, w!("退出 ReadX"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+            WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+        };
+
+        let taskbar_msg = TRAY_STATE
+            .get()
+            .and_then(|lock| lock.lock().ok().map(|st| st.taskbar_created_msg))
+            .unwrap_or(0);
+
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            if let Some(lock) = TRAY_STATE.get() {
+                if let Ok(mut st) = lock.lock() {
+                    st.added = false;
+                    add_tray_icon(&mut st);
+                }
+            }
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_TRAY_CALLBACK => {
+                let mouse_msg = (lparam.0 & 0xffff) as u32;
+                match mouse_msg {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        if let Some(lock) = TRAY_STATE.get() {
+                            if let Ok(st) = lock.lock() {
+                                (st.emit)(TrayAction::ShowMain);
+                            }
+                        }
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        show_tray_context_menu(hwnd);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xffff;
+                let action = match id {
+                    MENU_ID_SHOW => Some(TrayAction::ShowMain),
+                    MENU_ID_LAB => Some(TrayAction::OpenLab),
+                    MENU_ID_QUIT => Some(TrayAction::Quit),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    if let Some(lock) = TRAY_STATE.get() {
+                        if let Ok(st) = lock.lock() {
+                            (st.emit)(act);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if let Some(lock) = TRAY_STATE.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        delete_tray_icon(&mut st);
+                    }
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                if let Some(lock) = TRAY_STATE.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        delete_tray_icon(&mut st);
+                    }
+                }
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn remove_tray_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        if let Some(lock) = TRAY_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                unsafe {
+                    delete_tray_icon(&mut st);
+                }
+            }
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn start_system_tray<F>(emit: F) -> TrayHandle
+    where
+        F: Fn(TrayAction) + Send + Sync + 'static,
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Shell::{NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, LoadIconW, LoadImageW, RegisterClassW, RegisterWindowMessageW,
+            HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, WINDOW_STYLE, WNDCLASSW,
+            WS_EX_TOOLWINDOW,
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<isize>();
+        std::thread::spawn(move || unsafe {
+            let hmod = match GetModuleHandleW(None) {
+                Ok(m) => m,
+                Err(_) => {
+                    let _ = tx.send(0);
+                    return;
+                }
+            };
+            let hinst = HINSTANCE(hmod.0);
+            let class_name = w!("ReadXTrayMessageWindow");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            // Use a hidden top-level tool window (not HWND_MESSAGE) so it receives TaskbarCreated broadcasts.
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name,
+                w!("ReadXTray"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst),
+                None,
+            ) else {
+                let _ = tx.send(0);
+                return;
+            };
+
+            let hicon = LoadImageW(
+                Some(hinst),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+            .unwrap_or_default();
+
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ICON_ID,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAY_CALLBACK,
+                hIcon: hicon,
+                ..Default::default()
+            };
+            copy_utf16_fixed(&mut nid.szTip, "ReadX - 后台运行中（点击唤回）");
+
+            let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let _ = TRAY_STATE.set(Mutex::new(TrayState {
+                emit: Box::new(emit),
+                taskbar_created_msg,
+                nid,
+                added: false,
+            }));
+
+            if let Some(lock) = TRAY_STATE.get() {
+                if let Ok(mut st) = lock.lock() {
+                    add_tray_icon(&mut st);
+                }
+            }
+
+            let _ = tx.send(hwnd.0 as isize);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+
+        let hwnd = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
+        TrayHandle { hwnd }
+    }
 }
 
 #[cfg(not(windows))]
@@ -414,12 +712,24 @@ mod win_impl {
         String::new()
     }
     pub fn start_global_hooks<F: Fn(GlobalHookEvent) + Send + Sync + 'static>(_emit: F) {}
+    pub fn start_system_tray<F: Fn(TrayAction) + Send + Sync + 'static>(_emit: F) -> TrayHandle {
+        TrayHandle {}
+    }
 }
 
 pub use win_impl::{
     enumerate_monitors, get_cursor_pos, read_clipboard_text, set_click_through,
-    show_window_no_activate, start_global_hooks,
+    show_window_no_activate, start_global_hooks, start_system_tray,
 };
+
+pub fn start_tray_into_proxy<T: Send + 'static>(
+    proxy: EventLoopProxy<T>,
+    map: impl Fn(TrayAction) -> T + Send + Sync + 'static,
+) -> TrayHandle {
+    start_system_tray(move |act| {
+        let _ = proxy.send_event(map(act));
+    })
+}
 
 pub fn start_hooks_into_proxy<T: Send + 'static>(
     proxy: EventLoopProxy<T>,

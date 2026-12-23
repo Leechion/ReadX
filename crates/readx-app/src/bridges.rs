@@ -4,7 +4,7 @@
 pub fn build_window_init_script(token: &str, role: &str) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
     let role_json = serde_json::to_string(role).unwrap_or_else(|_| "\"main\"".into());
-    let ver_json = serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"2.5.2\"".into());
+    let ver_json = serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"2.5.3\"".into());
     let is_main = role == "main";
     let log_errors = role == "main" || role == "dock";
 

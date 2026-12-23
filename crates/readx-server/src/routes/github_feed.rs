@@ -205,7 +205,7 @@ fn cover_http_client() -> reqwest::Client {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_millis(3200))
-                .user_agent("ReadX-GitHub-Feed/2.5.2")
+                .user_agent("ReadX-GitHub-Feed/2.5.3")
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
@@ -475,7 +475,7 @@ fn http_client() -> reqwest::Client {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
-                .user_agent("ReadX-GitHub-Feed/2.5.2")
+                .user_agent("ReadX-GitHub-Feed/2.5.3")
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })

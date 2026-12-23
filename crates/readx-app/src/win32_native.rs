@@ -411,7 +411,8 @@ mod win_impl {
     struct TrayState {
         emit: Box<dyn Fn(TrayAction) + Send + Sync>,
         taskbar_created_msg: u32,
-        nid: windows::Win32::UI::Shell::NOTIFYICONDATAW,
+        hwnd_raw: isize,
+        hicon_raw: isize,
         added: bool,
     }
 
@@ -424,22 +425,40 @@ mod win_impl {
         }
     }
 
+    fn build_tray_nid(hwnd_raw: isize, hicon_raw: isize) -> windows::Win32::UI::Shell::NOTIFYICONDATAW {
+        use windows::Win32::UI::Shell::{NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP};
+        use windows::Win32::UI::WindowsAndMessaging::HICON;
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(hwnd_raw as *mut core::ffi::c_void),
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: HICON(hicon_raw as *mut core::ffi::c_void),
+            ..Default::default()
+        };
+        copy_utf16_fixed(&mut nid.szTip, "ReadX - 后台运行中（点击唤回）");
+        nid
+    }
+
     unsafe fn add_tray_icon(st: &mut TrayState) {
         use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD, NIM_MODIFY};
+        let nid = build_tray_nid(st.hwnd_raw, st.hicon_raw);
         if st.added {
-            let ok = Shell_NotifyIconW(NIM_MODIFY, &st.nid).as_bool();
+            let ok = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
             if !ok {
-                st.added = Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
+                st.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             }
         } else {
-            st.added = Shell_NotifyIconW(NIM_ADD, &st.nid).as_bool();
+            st.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
         }
     }
 
     unsafe fn delete_tray_icon(st: &mut TrayState) {
         use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE};
         if st.added {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &st.nid);
+            let nid = build_tray_nid(st.hwnd_raw, st.hicon_raw);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             st.added = false;
         }
     }
@@ -467,7 +486,7 @@ mod win_impl {
             TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
             pt.x,
             pt.y,
-            0,
+            Some(0),
             hwnd,
             None,
         );
@@ -583,7 +602,6 @@ mod win_impl {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::Shell::{NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, LoadIconW, LoadImageW, RegisterClassW, RegisterWindowMessageW,
             HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, WINDOW_STYLE, WNDCLASSW,
@@ -641,22 +659,12 @@ mod win_impl {
             .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
             .unwrap_or_default();
 
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_ICON_ID,
-                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                uCallbackMessage: WM_TRAY_CALLBACK,
-                hIcon: hicon,
-                ..Default::default()
-            };
-            copy_utf16_fixed(&mut nid.szTip, "ReadX - 后台运行中（点击唤回）");
-
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let _ = TRAY_STATE.set(Mutex::new(TrayState {
                 emit: Box::new(emit),
                 taskbar_created_msg,
-                nid,
+                hwnd_raw: hwnd.0 as isize,
+                hicon_raw: hicon.0 as isize,
                 added: false,
             }));
 

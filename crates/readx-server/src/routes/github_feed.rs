@@ -28,19 +28,56 @@ fn load_saved_auth(state: &AppState) -> (Option<String>, Option<Value>) {
         .load_app_state_value(GITHUB_AUTH_KEY)
         .ok()
         .flatten();
-    let token = val
+    let user = val
+        .as_ref()
+        .and_then(|v| v.get("user"))
+        .filter(|u| u.is_object())
+        .cloned();
+
+    // 优先读取 AES-256-GCM 密文存储的 tokenEncrypted
+    if let Some(enc) = val
+        .as_ref()
+        .and_then(|v| v.get("tokenEncrypted"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(plain) = crate::mail::decrypt_secret(&state.cfg.data_root, enc) {
+            let trimmed = plain.trim().to_string();
+            if !trimmed.is_empty() {
+                return (Some(trimmed), user);
+            }
+        }
+    }
+
+    // 兼容旧版明文 token，并在首次读取时自动原位升级为 AES-256-GCM 密文
+    let legacy_plain = val
         .as_ref()
         .and_then(|v| v.get("token"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let user = val
-        .as_ref()
-        .and_then(|v| v.get("user"))
-        .filter(|u| u.is_object())
-        .cloned();
-    (token, user)
+    if let Some(ref plain) = legacy_plain {
+        if let Ok(enc) = crate::mail::encrypt_secret(&state.cfg.data_root, plain) {
+            let _ = state.save_app_state_value(
+                GITHUB_AUTH_KEY,
+                &json!({ "tokenEncrypted": enc, "user": user }),
+            );
+        }
+    }
+    (legacy_plain, user)
+}
+
+fn save_encrypted_auth(state: &AppState, plain_token: &str, user: &Value) -> Result<(), String> {
+    let enc = crate::mail::encrypt_secret(&state.cfg.data_root, plain_token.trim())
+        .map_err(|e| e.to_string())?;
+    state
+        .save_app_state_value(
+            GITHUB_AUTH_KEY,
+            &json!({ "tokenEncrypted": enc, "user": user }),
+        )
+        .map_err(|e| e.to_string())
 }
 
 fn resolve_github_token(state: &AppState) -> Option<String> {
@@ -94,17 +131,40 @@ fn map_user_profile(v: &Value) -> Value {
     })
 }
 
+async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(32 * 1024));
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remain = max_bytes.saturating_sub(buf.len());
+        if remain == 0 {
+            break;
+        }
+        if chunk.len() <= remain {
+            buf.extend_from_slice(&chunk);
+        } else {
+            buf.extend_from_slice(&chunk[..remain]);
+            break;
+        }
+    }
+    if buf.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
 async fn enrich_items_with_readme_covers(items: &mut [Value]) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let mut handles = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         let full = item.get("fullName").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let br = item.get("defaultBranch").and_then(|v| v.as_str()).unwrap_or("main").to_string();
+        let sem_c = sem.clone();
         handles.push(tokio::spawn(async move {
-            let img = if full.is_empty() {
-                None
-            } else {
-                fetch_readme_cover_url(&full, &br).await
-            };
+            if full.is_empty() {
+                return (idx, None);
+            }
+            let _permit = sem_c.acquire_owned().await.ok();
+            let img = fetch_readme_cover_url(&full, &br).await;
             (idx, img)
         }));
     }
@@ -391,7 +451,7 @@ async fn fetch_readme_cover_url(full_name: &str, default_branch: &str) -> Option
         let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{branch}/{filename}");
         if let Ok(resp) = client.get(&raw_url).send().await {
             if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
+                if let Some(text) = read_response_text_capped(resp, 96 * 1024).await {
                     let snippet: String = text.chars().take(24_000).collect();
                     found = extract_readme_cover_image(&snippet, full_name, branch);
                     break;
@@ -536,16 +596,20 @@ fn map_repo_item(v: &Value) -> Option<Value> {
     }))
 }
 
-/// GET /v1/github/feed
-pub async fn github_feed_get(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<FeedQuery>,
-) -> impl IntoResponse {
-    let category = q.category.as_deref().unwrap_or("discover").trim().to_lowercase();
-    let custom_q = q.q.as_deref().unwrap_or("").trim().to_string();
-    let window = q.window.as_deref().unwrap_or("month").trim().to_lowercase();
-    let page = q.page.unwrap_or(1).clamp(1, 20);
-    let force_refresh = q.refresh.unwrap_or(0) != 0;
+pub(crate) async fn search_github_feed_internal(
+    state: &AppState,
+    raw_category: &str,
+    raw_custom_q: &str,
+    raw_window: &str,
+    raw_page: u32,
+    force_refresh: bool,
+) -> (StatusCode, Value) {
+    let category = raw_category.trim().to_lowercase();
+    let category = if category.is_empty() { "discover".to_string() } else { category };
+    let custom_q = raw_custom_q.trim().to_string();
+    let window = raw_window.trim().to_lowercase();
+    let window = if window.is_empty() { "month".to_string() } else { window };
+    let page = raw_page.clamp(1, 20);
 
     let cache_key = format!("{category}|{custom_q}|{window}|{page}");
     if !force_refresh {
@@ -556,7 +620,7 @@ pub async fn github_feed_get(
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("cached".into(), json!(true));
                     }
-                    return (StatusCode::OK, Json(out));
+                    return (StatusCode::OK, out);
                 }
             }
         }
@@ -571,7 +635,7 @@ pub async fn github_feed_get(
         .append_pair("per_page", "24")
         .append_pair("page", &page.to_string());
 
-    let gh_token = resolve_github_token(&state);
+    let gh_token = resolve_github_token(state);
     let req = apply_gh_headers(http_client().get(url), gh_token.as_deref());
 
     let resp = match req.send().await {
@@ -579,12 +643,12 @@ pub async fn github_feed_get(
         Err(err) => {
             if let Ok(guard) = feed_cache().lock() {
                 if let Some((_, val)) = guard.get(&cache_key) {
-                    return (StatusCode::OK, Json(val.clone()));
+                    return (StatusCode::OK, val.clone());
                 }
             }
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("连接 GitHub 失败：{err}"), "items": [] })),
+                json!({ "error": format!("连接 GitHub 失败：{err}"), "items": [] }),
             );
         }
     };
@@ -599,7 +663,7 @@ pub async fn github_feed_get(
                     obj.insert("cached".into(), json!(true));
                     obj.insert("note".into(), json!("GitHub 接口暂限流，已展示本地缓存"));
                 }
-                return (StatusCode::OK, Json(out));
+                return (StatusCode::OK, out);
             }
         }
         let msg = if status.as_u16() == 403 || status.as_u16() == 429 {
@@ -609,7 +673,7 @@ pub async fn github_feed_get(
         };
         return (
             StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": msg, "items": [] })),
+            json!({ "error": msg, "items": [] }),
         );
     }
 
@@ -618,7 +682,7 @@ pub async fn github_feed_get(
         Err(err) => {
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": format!("解析 GitHub 响应失败：{err}"), "items": [] })),
+                json!({ "error": format!("解析 GitHub 响应失败：{err}"), "items": [] }),
             );
         }
     };
@@ -655,22 +719,44 @@ pub async fn github_feed_get(
         guard.insert(cache_key, (Instant::now(), payload.clone()));
     }
 
-    (StatusCode::OK, Json(payload))
+    (StatusCode::OK, payload)
 }
 
-/// GET /v1/github/readme?owner=...&repo=...&branch=...
-pub async fn github_readme_get(
+/// GET /v1/github/feed
+pub async fn github_feed_get(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<ReadmeQuery>,
+    Query(q): Query<FeedQuery>,
 ) -> impl IntoResponse {
-    let owner = q.owner.trim();
-    let repo = q.repo.trim();
-    let requested_branch = q.branch.as_deref().unwrap_or("main").trim();
+    let (code, payload) = search_github_feed_internal(
+        &state,
+        q.category.as_deref().unwrap_or("discover"),
+        q.q.as_deref().unwrap_or(""),
+        q.window.as_deref().unwrap_or("month"),
+        q.page.unwrap_or(1),
+        q.refresh.unwrap_or(0) != 0,
+    )
+    .await;
+    (code, Json(payload))
+}
+
+pub(crate) async fn fetch_github_readme_internal(
+    state: &AppState,
+    raw_owner: &str,
+    raw_repo: &str,
+    raw_branch: &str,
+) -> (StatusCode, Value) {
+    let owner = raw_owner.trim();
+    let repo = raw_repo.trim();
+    let requested_branch = if raw_branch.trim().is_empty() {
+        "main"
+    } else {
+        raw_branch.trim()
+    };
     let valid_seg = is_valid_gh_seg;
     if !valid_seg(owner) || !valid_seg(repo) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "仓库名称格式无效" })),
+            json!({ "error": "仓库名称格式无效" }),
         );
     }
 
@@ -678,7 +764,7 @@ pub async fn github_readme_get(
     if let Ok(guard) = readme_cache().lock() {
         if let Some((at, val)) = guard.get(&key) {
             if at.elapsed() < README_CACHE_TTL {
-                return (StatusCode::OK, Json(val.clone()));
+                return (StatusCode::OK, val.clone());
             }
         }
     }
@@ -701,7 +787,7 @@ pub async fn github_readme_get(
             let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{br}/{filename}");
             if let Ok(resp) = client.get(&raw_url).send().await {
                 if resp.status().is_success() {
-                    if let Ok(text) = resp.text().await {
+                    if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
                         if !text.trim().is_empty() {
                             fetched_raw = Some((text, br.clone(), "raw"));
                             break 'outer;
@@ -719,12 +805,12 @@ pub async fn github_readme_get(
             .get(&url)
             .header("Accept", "application/vnd.github.raw+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = resolve_github_token(&state) {
+        if let Some(tok) = resolve_github_token(state) {
             req = req.bearer_auth(tok);
         }
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
+                if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
                     if !text.trim().is_empty() {
                         fetched_raw = Some((text, requested_branch.to_string(), "api"));
                     }
@@ -736,13 +822,13 @@ pub async fn github_readme_get(
     let Some((raw, used_branch, source)) = fetched_raw else {
         return (
             StatusCode::OK,
-            Json(json!({
+            json!({
                 "owner": owner,
                 "repo": repo,
                 "branch": requested_branch,
                 "markdown": "",
                 "missing": true,
-            })),
+            }),
         );
     };
 
@@ -771,7 +857,42 @@ pub async fn github_readme_get(
         }
         guard.insert(key, (Instant::now(), payload.clone()));
     }
-    (StatusCode::OK, Json(payload))
+    (StatusCode::OK, payload)
+}
+
+/// GET /v1/github/readme?owner=...&repo=...&branch=...
+pub async fn github_readme_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ReadmeQuery>,
+) -> impl IntoResponse {
+    let (code, payload) = fetch_github_readme_internal(
+        &state,
+        &q.owner,
+        &q.repo,
+        q.branch.as_deref().unwrap_or("main"),
+    )
+    .await;
+    (code, Json(payload))
+}
+
+pub(crate) fn save_github_repos_internal(
+    state: &AppState,
+    items: Vec<Value>,
+    source: &str,
+) -> Result<Vec<Value>, String> {
+    let capped: Vec<Value> = items.into_iter().take(300).collect();
+    state
+        .save_app_state_value(SAVED_REPOS_KEY, &Value::Array(capped.clone()))
+        .map_err(|e| e.to_string())?;
+    state.publish_sse(
+        "github.saved.updated",
+        json!({
+            "source": source,
+            "count": capped.len(),
+            "items": capped,
+        }),
+    );
+    Ok(capped)
 }
 
 /// GET /v1/github/saved — 读取本地收藏的 GitHub 项目卡片
@@ -795,12 +916,11 @@ pub async fn github_saved_put(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let capped: Vec<Value> = items.into_iter().take(300).collect();
-    match state.save_app_state_value(SAVED_REPOS_KEY, &Value::Array(capped.clone())) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "items": capped }))),
+    match save_github_repos_internal(&state, items, "web") {
+        Ok(capped) => (StatusCode::OK, Json(json!({ "ok": true, "items": capped }))),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+            Json(json!({ "error": err })),
         ),
     }
 }
@@ -816,16 +936,13 @@ pub async fn github_auth_get(State(state): State<Arc<AppState>>) -> impl IntoRes
                 Json(json!({ "authorized": true, "tokenHint": hint, "user": u })),
             );
         }
-        // 若只有 token 缺缓存资料，顺手向 GitHub 拉取一次
+        // 若只有 token 缺缓存资料，顺手向 GitHub 拉取一次并加密持久化
         let req = apply_gh_headers(http_client().get("https://api.github.com/user"), Some(&tok));
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(raw) = resp.json::<Value>().await {
                     let profile = map_user_profile(&raw);
-                    let _ = state.save_app_state_value(
-                        GITHUB_AUTH_KEY,
-                        &json!({ "token": tok, "user": profile }),
-                    );
+                    let _ = save_encrypted_auth(&state, &tok, &profile);
                     return (
                         StatusCode::OK,
                         Json(json!({ "authorized": true, "tokenHint": hint, "user": profile })),
@@ -841,7 +958,7 @@ pub async fn github_auth_get(State(state): State<Arc<AppState>>) -> impl IntoRes
     (StatusCode::OK, Json(json!({ "authorized": false, "user": null })))
 }
 
-/// PUT /v1/github/auth — 验证并保存用户 GitHub Token
+/// PUT /v1/github/auth — 验证并以 AES-256-GCM 密文保存用户 GitHub Token
 pub async fn github_auth_put(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -889,13 +1006,10 @@ pub async fn github_auth_put(
         }
     };
     let profile = map_user_profile(&raw);
-    if let Err(err) = state.save_app_state_value(
-        GITHUB_AUTH_KEY,
-        &json!({ "token": token, "user": profile }),
-    ) {
+    if let Err(err) = save_encrypted_auth(&state, &token, &profile) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
+            Json(json!({ "error": err })),
         );
     }
     if let Ok(mut g) = feed_cache().lock() {
@@ -916,9 +1030,12 @@ pub async fn github_auth_put(
     )
 }
 
-/// DELETE /v1/github/auth — 退出 GitHub 授权
+/// DELETE /v1/github/auth — 退出 GitHub 授权并清空缓存
 pub async fn github_auth_delete(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let _ = state.save_app_state_value(GITHUB_AUTH_KEY, &json!({}));
+    if let Ok(mut g) = feed_cache().lock() {
+        g.clear();
+    }
     if let Ok(mut g) = user_cache().lock() {
         g.clear();
     }

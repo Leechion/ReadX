@@ -1476,16 +1476,25 @@ pub async fn run_autonomous_bot_turn_live(
                     "role": "user",
                     "content": format!("[FinishCheck] 仍缺少：{missing}。请立即补齐并给出最终结论；若无法完成请说明原因。"),
                 }));
+                let mut cont_thinking = String::new();
                 let mut cont_content = String::new();
                 let mut last_sse_emit: Option<Instant> = None;
                 let mut last_db_emit: Option<Instant> = None;
                 if let Ok(cont_turn) = state
                     .ai_client
-                    .chat_with_tools_stream(&cfg, &messages, &tools, |c_delta, _| {
-                        if cancel.load(Ordering::Relaxed) || c_delta.is_empty() {
+                    .chat_with_tools_stream(&cfg, &messages, &tools, |c_delta, r_delta| {
+                        if cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        cont_content.push_str(c_delta);
+                        if !r_delta.is_empty() {
+                            cont_thinking.push_str(r_delta);
+                        }
+                        if !c_delta.is_empty() {
+                            cont_content.push_str(c_delta);
+                        }
+                        if r_delta.is_empty() && c_delta.is_empty() {
+                            return;
+                        }
                         let now = Instant::now();
                         let should_sse = last_sse_emit
                             .map(|t| now.duration_since(t) >= Duration::from_millis(60))
@@ -1494,7 +1503,14 @@ pub async fn run_autonomous_bot_turn_live(
                             let should_db = last_db_emit
                                 .map(|t| now.duration_since(t) >= Duration::from_millis(800))
                                 .unwrap_or(false);
-                            emit_live(&final_reasoning, &cont_content, &traces, should_db);
+                            let combined_thinking = if final_reasoning.is_empty() {
+                                cont_thinking.clone()
+                            } else if cont_thinking.is_empty() {
+                                final_reasoning.clone()
+                            } else {
+                                format!("{final_reasoning}\n{cont_thinking}")
+                            };
+                            emit_live(&combined_thinking, &cont_content, &traces, should_db);
                             last_sse_emit = Some(now);
                             if should_db {
                                 last_db_emit = Some(now);
@@ -1505,9 +1521,118 @@ pub async fn run_autonomous_bot_turn_live(
                 {
                     total_in += cont_turn.prompt_tokens;
                     total_out += cont_turn.completion_tokens;
-                    if !cont_turn.content.trim().is_empty() {
-                        final_content = cont_turn.content;
-                        emit_live(&final_reasoning, &final_content, &traces, true);
+                    if !cont_turn.reasoning.is_empty() {
+                        if !final_reasoning.is_empty() {
+                            final_reasoning.push('\n');
+                        }
+                        final_reasoning.push_str(&cont_turn.reasoning);
+                    }
+                    if cont_turn.tool_calls.is_empty() {
+                        if !cont_turn.content.trim().is_empty() {
+                            final_content = cont_turn.content;
+                            emit_live(&final_reasoning, &final_content, &traces, true);
+                        }
+                    } else if !cancel.load(Ordering::Relaxed) {
+                        if cont_turn.reasoning.trim().is_empty() && !cont_turn.content.trim().is_empty() {
+                            if !final_reasoning.is_empty() {
+                                final_reasoning.push('\n');
+                            }
+                            final_reasoning.push_str(cont_turn.content.trim());
+                        }
+                        let assistant_tcs: Vec<Value> = cont_turn
+                            .tool_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": { "name": tc.name, "arguments": tc.arguments }
+                                })
+                            })
+                            .collect();
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": if cont_turn.content.is_empty() { Value::Null } else { Value::String(cont_turn.content.clone()) },
+                            "tool_calls": assistant_tcs,
+                        }));
+                        for tc in &cont_turn.tool_calls {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let t0 = Instant::now();
+                            let doing_label = format_live_doing_label(&tc.name, &tc.arguments, max_steps);
+                            publish_work_activity(&doing_label);
+                            let tool_label = clip_island_text(&doing_label, 42);
+                            let running_idx = traces.len();
+                            traces.push(json!({
+                                "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
+                                "status": "running", "summary": "执行中…", "detail": "", "elapsedMs": 0,
+                            }));
+                            emit_live(&final_reasoning, "", &traces, true);
+
+                            let st_c = state.clone();
+                            let bid_c = bot_id.clone();
+                            let ck_c = chat_kind.clone();
+                            let cid_c = chat_id.clone();
+                            let wid_c = work_id.clone();
+                            let wd_c = work_dir.clone();
+                            let fr_c = frozen_paths.clone();
+                            let cn_c = compute_node.clone();
+                            let tname = tc.name.clone();
+                            let targs = tc.arguments.clone();
+                            let (ok, output) = tokio::task::spawn_blocking(move || {
+                                execute_agent_tool(&st_c, &bid_c, &ck_c, &cid_c, wid_c.as_deref(), &wd_c, &fr_c, cn_c.as_ref(), &tname, &targs)
+                            })
+                            .await
+                            .unwrap_or((false, "工具执行线程异常".into()));
+
+                            let elapsed = t0.elapsed().as_millis() as i64;
+                            let trace = json!({
+                                "id": tc.id, "tool": tc.name, "label": tool_label, "args": tc.arguments,
+                                "status": if ok { "ok" } else { "error" },
+                                "summary": output.chars().take(160).collect::<String>(),
+                                "detail": output.chars().take(2400).collect::<String>(),
+                                "elapsedMs": elapsed,
+                            });
+                            traces[running_idx] = trace.clone();
+                            state.publish_sse("tool.call", json!({ "botId": bot_id, "trace": trace }));
+                            emit_live(&final_reasoning, "", &traces, true);
+                            messages.push(json!({
+                                "role": "tool", "tool_call_id": tc.id,
+                                "content": readx_ai::truncate_context_chars(&output, 6000),
+                            }));
+                        }
+                        if !cancel.load(Ordering::Relaxed) {
+                            publish_work_activity("汇总最终答复中");
+                            messages.push(json!({
+                                "role": "user",
+                                "content": "补充核查工具已执行完毕，请不要再调用工具，直接输出完整最终结论。",
+                            }));
+                            let mut fin_content = String::new();
+                            let mut fin_sse: Option<Instant> = None;
+                            if let Ok(fin_turn) = state
+                                .ai_client
+                                .chat_with_tools_stream(&cfg, &messages, &[], |c_delta, _| {
+                                    if cancel.load(Ordering::Relaxed) || c_delta.is_empty() {
+                                        return;
+                                    }
+                                    fin_content.push_str(c_delta);
+                                    let now = Instant::now();
+                                    if fin_sse.map(|t| now.duration_since(t) >= Duration::from_millis(60)).unwrap_or(true) {
+                                        emit_live(&final_reasoning, &fin_content, &traces, false);
+                                        fin_sse = Some(now);
+                                    }
+                                })
+                                .await
+                            {
+                                total_in += fin_turn.prompt_tokens;
+                                total_out += fin_turn.completion_tokens;
+                                if !fin_turn.content.trim().is_empty() {
+                                    final_content = fin_turn.content;
+                                    emit_live(&final_reasoning, &final_content, &traces, true);
+                                }
+                            }
+                        }
                     }
                 }
             }

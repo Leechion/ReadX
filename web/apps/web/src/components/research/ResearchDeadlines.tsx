@@ -18,7 +18,12 @@ import {
   type DeadlineTimezone,
   type DeadlineTrackFilter,
 } from '../../lib/conferenceDeadlines';
-import { newId, type Todo, type WorkbenchData } from '../../lib/researchWorkbench';
+import {
+  askLingshuFromWorkbench,
+  newId,
+  type Todo,
+  type WorkbenchData,
+} from '../../lib/researchWorkbench';
 import { AppDialog } from '../AppDialog';
 import { Icon } from '../ui/Icon';
 import { Button, EmptyState, IconButton, RxSelect, SearchInput } from '../ui/Primitives';
@@ -248,6 +253,12 @@ export function ResearchDeadlines({
           : [id, ...(current.pinnedConferences ?? [])],
       };
     });
+  };
+
+  const askLingshuPlanDeadline = (item: ConferenceDeadline) => {
+    askLingshuFromWorkbench(
+      `我计划冲刺投稿「${item.shortName}」（ID: ${item.id}，${item.primaryLabel}：${item.deadlineDate} ${item.timezone}${item.abstractDate ? `，摘要截止：${item.abstractDate}` : ''}）。请调用 workbench_manage(action="plan_for_deadline", deadlineId="${item.id}") 为我自动关注置顶并按剩余天数倒排 5 个里程碑研究待办，同时结合我当前的论文记录与课题给出投稿冲刺建议。`,
+    );
   };
 
   const addConferenceTodo = (item: ConferenceDeadline, urgent: boolean) => {
@@ -666,6 +677,17 @@ export function ResearchDeadlines({
                       <Icon name="rss" size={12} />
                       会议资讯
                     </Button>
+                    {!countdown.passed ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        title="让灵枢按剩余天数自动倒排 5 个投稿里程碑待办"
+                        onClick={() => askLingshuPlanDeadline(item)}
+                      >
+                        <Icon name="sparkles" size={12} />
+                        灵枢倒排
+                      </Button>
+                    ) : null}
                     {safeUrl ? (
                       <a href={safeUrl} target="_blank" rel="noreferrer" className="rx-btn ghost sm rx-dl-site">
                         官网 <Icon name="ext" size={12} />
@@ -790,6 +812,18 @@ export function ResearchDeadlines({
                     投稿系统 <Icon name="ext" size={12} />
                   </a>
                 ) : null}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    const target = infoTarget;
+                    setInfoTarget(null);
+                    askLingshuPlanDeadline(target);
+                  }}
+                >
+                  <Icon name="sparkles" size={12} />
+                  让灵枢倒排投稿计划
+                </Button>
               </div>
 
               {safeExternalUrl(infoTarget.templateUrl || '') ? (
@@ -880,9 +914,15 @@ export function ResearchDeadlines({
                 onChange={e => setForm(prev => ({ ...prev, timezone: e.target.value as DeadlineTimezone }))}
               >
                 <option value="AoE">AoE (UTC-12)</option>
-                <option value="PST">PST (UTC-8)</option>
+                <option value="PST">PST 北美太平洋冬令时 (UTC-8)</option>
+                <option value="PDT">PDT 北美太平洋夏令时 (UTC-7)</option>
+                <option value="EST">EST 北美东部冬令时 (UTC-5)</option>
+                <option value="EDT">EDT 北美东部夏令时 (UTC-4)</option>
+                <option value="UTC">UTC 标准时</option>
+                <option value="CET">CET 欧洲中部冬令时 (UTC+1)</option>
+                <option value="CEST">CEST 欧洲中部夏令时 (UTC+2)</option>
                 <option value="UTC+8">北京时间 (UTC+8)</option>
-                <option value="UTC">UTC</option>
+                <option value="JST">JST 日本/韩国时间 (UTC+9)</option>
               </RxSelect>
             </label>
             <label className="rx-dl-field">

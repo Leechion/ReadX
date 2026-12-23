@@ -173,3 +173,49 @@ export function studyProgress(enrollment: string, years: number, now = new Date(
     currentYear: now < start ? 0 : Math.min(Math.ceil(years), Math.floor(elapsedMonths / 12) + 1),
   };
 }
+
+/**
+ * 从研究工作台任意卡片/条目一键唤起个人助理「灵枢」并注入结构化上下文：
+ * - 桌面原生端优先通过 `__READX_DOCK__.openChat` 展开右侧贴边「灵枢」小窗（无需离开当前工作台页面）；
+ * - 浏览器或独立弹出窗口模式下回退到主窗口 ReadX Lab「灵枢」会话并自动预填草稿。
+ */
+export function askLingshuFromWorkbench(
+  prompt: string,
+  opts?: { autoSend?: boolean; onFallbackLab?: (prompt: string) => void },
+): void {
+  const clean = prompt.trim();
+  if (!clean) return;
+  const autoSend = Boolean(opts?.autoSend);
+
+  const dockBridge = (window as unknown as {
+    __READX_DOCK__?: {
+      openChat?: (payload: { botId?: string; draft?: string; autoSend?: boolean }) => Promise<unknown>;
+    };
+  }).__READX_DOCK__;
+
+  if (dockBridge?.openChat) {
+    void dockBridge.openChat({ botId: 'butler', draft: clean, autoSend });
+    return;
+  }
+
+  if (opts?.onFallbackLab) {
+    opts.onFallbackLab(clean);
+    return;
+  }
+
+  try {
+    if (window.opener && !window.opener.closed) {
+      window.opener.dispatchEvent(
+        new CustomEvent('readx:ask-lingshu', { detail: { prompt: clean, autoSend } }),
+      );
+      window.opener.focus();
+      return;
+    }
+  } catch {
+    /* ignore cross-window errors */
+  }
+
+  window.dispatchEvent(
+    new CustomEvent('readx:ask-lingshu', { detail: { prompt: clean, autoSend } }),
+  );
+}

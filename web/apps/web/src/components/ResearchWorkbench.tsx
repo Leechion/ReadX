@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DocumentSummary, LauncherOpenRequest } from '@cbct/shared';
 import {
+  askLingshuFromWorkbench,
   focusSeconds,
   formatFocusClock,
   isFocusRunning,
@@ -145,6 +146,18 @@ export function ResearchWorkbench({
               <span className="rw-icon-badge is-soft tabular-nums">{todayMinutes}m</span>
             ) : null}
           </button>
+
+          <IconButton
+            size="md"
+            icon="sparkles"
+            label="让灵枢汇总科研周报与统筹待办"
+            title="灵枢周报与待办统筹"
+            onClick={() =>
+              askLingshuFromWorkbench(
+                '请调用 workbench_manage(action="weekly_report") 汇总我近 7 天的科研进展周报，并梳理接下来最紧急的研究待办与截稿节点。',
+              )
+            }
+          />
 
           <IconButton
             size="md"

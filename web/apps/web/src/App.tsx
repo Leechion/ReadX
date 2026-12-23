@@ -64,6 +64,9 @@ import { finishFocusSession, focusSeconds, formatFocusClock, isFocusRunning, sta
 import { useLauncherCatalog } from './hooks/useLauncherCatalog';
 import { api } from './api/client';
 import type { GraphIdeaPrefill } from './components/research/ResearchIdeas';
+const ReadXSetupGate = lazy(() =>
+  import('./components/onboarding/ReadXSetupGate').then((m) => ({ default: m.ReadXSetupGate })),
+);
 
 type Screen = ScreenId;
 
@@ -109,6 +112,17 @@ export default function App() {
   const popupTarget = useMemo(readReaderPopupTarget, []);
   const workbenchPopup = useMemo(readWorkbenchPopupTarget, []);
   const anyPopup = Boolean(popupTarget) || workbenchPopup;
+  const [showSetupGate, setShowSetupGate] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('readxWindow')) return false;
+    if (params.get('setup') === '1') return true;
+    try {
+      return localStorage.getItem(STORAGE_KEYS.setupWizardDone) !== '1';
+    } catch {
+      return false;
+    }
+  });
   useEffect(() => {
     if (workbenchPopup) document.title = 'ReadX · 研究工作台';
   }, [workbenchPopup]);
@@ -662,6 +676,10 @@ export default function App() {
             const payload = ev.payload as Record<string, unknown> | undefined;
             if (ev.type === 'workbench.updated' && payload) {
               window.dispatchEvent(new CustomEvent('readx:workbench-updated', { detail: payload }));
+            } else if (ev.type === 'ideas.updated' && payload) {
+              window.dispatchEvent(new CustomEvent('readx:ideas-updated', { detail: payload }));
+            } else if (ev.type === 'github.saved.updated' && payload) {
+              window.dispatchEvent(new CustomEvent('readx:github-saved-updated', { detail: payload }));
             } else if (ev.type === 'library.updated') {
               reload();
             } else if (ev.type === 'mail.synced') {
@@ -684,23 +702,42 @@ export default function App() {
     };
   }, [popupTarget, reload]);
 
-  // 响应后台桌面唤醒与顶部灵动岛提醒点击跳转（直达灵枢、邮箱或研究工作台）
+  // 响应后台桌面唤醒、顶部灵动岛提醒点击跳转，以及研究工作台「交给灵枢 / 立项跳转」
   useEffect(() => {
     if (anyPopup) return;
-    const jumpToTarget = (nav?: { screen?: string; chatId?: string }) => {
+    const jumpToTarget = (nav?: { screen?: string; chatId?: string; chatKind?: 'bot' | 'group'; prefill?: string }) => {
       const targetScreen = (nav?.screen || 'lab') as ScreenId;
       setMode('research');
       if (targetScreen === 'lab') {
         setLabActivated(true);
         commitScreen('lab');
         const cid = nav?.chatId || 'butler';
+        const ckind = nav?.chatKind || 'bot';
+        const prefill = nav?.prefill;
         window.setTimeout(() => {
-          window.dispatchEvent(new CustomEvent('readx:open-lab-chat', { detail: { kind: 'bot', id: cid } }));
+          window.dispatchEvent(
+            new CustomEvent('readx:open-lab-chat', {
+              detail: { kind: ckind, id: cid, prefill },
+            }),
+          );
         }, 80);
       } else if (['mail', 'research', 'library', 'latex'].includes(targetScreen)) {
         commitScreen(targetScreen);
       }
     };
+
+    const onAskLingshu = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ prompt?: string }>).detail;
+      jumpToTarget({ screen: 'lab', chatKind: 'bot', chatId: 'butler', prefill: detail?.prompt });
+    };
+    const onOpenLabGroup = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ groupId?: string; prefill?: string }>).detail;
+      if (detail?.groupId) {
+        jumpToTarget({ screen: 'lab', chatKind: 'group', chatId: detail.groupId, prefill: detail.prefill });
+      }
+    };
+    window.addEventListener('readx:ask-lingshu', onAskLingshu);
+    window.addEventListener('readx:open-lab-group', onOpenLabGroup);
 
     const appBridge = (window as unknown as {
       __READX_APP__?: { onNavigate?: (cb: (nav: { screen?: string; chatId?: string }) => void) => () => void };
@@ -721,6 +758,8 @@ export default function App() {
       : undefined;
 
     return () => {
+      window.removeEventListener('readx:ask-lingshu', onAskLingshu);
+      window.removeEventListener('readx:open-lab-group', onOpenLabGroup);
       offAppNav?.();
       offIsland?.();
     };
@@ -1227,6 +1266,21 @@ export default function App() {
       <Suspense fallback={null}>
         <TranslatePackGate />
       </Suspense>
+      {!anyPopup && showSetupGate ? (
+        <Suspense fallback={null}>
+          <ReadXSetupGate
+            theme={theme.resolved === 'dark' ? 'dark' : 'light'}
+            onComplete={() => {
+              try {
+                localStorage.setItem(STORAGE_KEYS.setupWizardDone, '1');
+              } catch {
+                /* ignore */
+              }
+              setShowSetupGate(false);
+            }}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

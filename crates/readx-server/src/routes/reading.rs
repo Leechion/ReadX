@@ -591,9 +591,9 @@ pub async fn reproduction_repo_checks(Json(body): Json<Value>) -> impl IntoRespo
     Json(json!({ "ok": true, "checks": checks, "results": checks }))
 }
 
-const IDEA_STORAGE_KEY: &str = "ideas";
+pub(crate) const IDEA_STORAGE_KEY: &str = "ideas";
 const IDEA_LEGACY_STORAGE_KEY: &str = "research.ideas";
-const IDEA_CANVAS_STORAGE_KEY: &str = "idea_canvas";
+pub(crate) const IDEA_CANVAS_STORAGE_KEY: &str = "idea_canvas";
 const IDEA_CANVAS_LEGACY_STORAGE_KEY: &str = "research.idea_canvas";
 const MAX_CANVAS_BOARDS: usize = 48;
 const MAX_CANVAS_NODES_BOARD: usize = 500;
@@ -605,7 +605,7 @@ const VALID_CANVAS_NODE_KINDS: [&str; 5] = ["status_region", "custom_region", "i
 const VALID_IDEA_STATUSES: [&str; 5] = ["Idea", "Planned", "Running", "Rejected", "Adopted"];
 
 /// 与原版 Go 一致：想法存于 `app_state.ideas`（Rust 重构早期误写为 `research.ideas`，读取时兼容旧键）。
-fn load_idea_items(state: &AppState) -> Vec<Value> {
+pub(crate) fn load_idea_items(state: &AppState) -> Vec<Value> {
     for key in [IDEA_STORAGE_KEY, IDEA_LEGACY_STORAGE_KEY] {
         if let Ok(Some(v)) = state.load_app_state_value(key) {
             if let Some(arr) = v.as_array() {
@@ -616,11 +616,24 @@ fn load_idea_items(state: &AppState) -> Vec<Value> {
     Vec::new()
 }
 
-fn save_idea_items(state: &AppState, items: &[Value]) {
+pub(crate) fn save_idea_items_with_source(state: &AppState, items: &[Value], source: &str) {
     let _ = state.save_app_state_value(IDEA_STORAGE_KEY, &Value::Array(items.to_vec()));
+    state.publish_sse(
+        "ideas.updated",
+        json!({
+            "source": source,
+            "kind": "ideas",
+            "count": items.len(),
+            "updatedAt": now_iso(),
+        }),
+    );
 }
 
-fn default_idea_canvas_state() -> Value {
+fn save_idea_items(state: &AppState, items: &[Value]) {
+    save_idea_items_with_source(state, items, "web");
+}
+
+pub(crate) fn default_idea_canvas_state() -> Value {
     json!({ "version": 1, "activeBoardId": "", "boards": [] })
 }
 
@@ -644,7 +657,7 @@ fn is_safe_canvas_id(id: &str) -> bool {
 /// 校验并规范化 `IdeaCanvasState`（`{version, activeBoardId, boards[{..., nodes[], edges[]}]}`），
 /// 与原版 `normalizeIdeaCanvasState` 保持同一数据形状；缺失 `boards` 直接拒绝，避免前端拿到
 /// 旧版 `{nodes, edges, viewport}` 形状后读取 `boards.length` 崩溃。
-fn normalize_idea_canvas_state(body: Value) -> Result<Value, String> {
+pub(crate) fn normalize_idea_canvas_state(body: Value) -> Result<Value, String> {
     let mut obj = match body {
         Value::Object(map) => map,
         _ => return Err("画布数据必须是 JSON 对象".to_string()),
@@ -837,7 +850,7 @@ fn normalize_idea_canvas_state(body: Value) -> Result<Value, String> {
 
 /// 读取画布：优先原版键 `idea_canvas`；兼容 Rust 早期误写的 `research.idea_canvas`
 ///（仅当其中已是多画板结构时采用；旧单画布 `{nodes,edges,viewport}` 视为无数据）。
-fn load_idea_canvas_state(state: &AppState) -> Result<Option<Value>, String> {
+pub(crate) fn load_idea_canvas_state(state: &AppState) -> Result<Option<Value>, String> {
     if let Ok(Some(value)) = state.load_app_state_value(IDEA_CANVAS_STORAGE_KEY) {
         return normalize_idea_canvas_state(value).map(Some);
     }
@@ -849,6 +862,26 @@ fn load_idea_canvas_state(state: &AppState) -> Result<Option<Value>, String> {
         }
     }
     Ok(None)
+}
+
+pub(crate) fn save_idea_canvas_state_with_source(
+    state: &AppState,
+    body: Value,
+    source: &str,
+) -> Result<Value, String> {
+    let canvas = normalize_idea_canvas_state(body)?;
+    state
+        .save_app_state_value(IDEA_CANVAS_STORAGE_KEY, &canvas)
+        .map_err(|e| format!("保存画布失败: {e}"))?;
+    state.publish_sse(
+        "ideas.updated",
+        json!({
+            "source": source,
+            "kind": "canvas",
+            "updatedAt": now_iso(),
+        }),
+    );
+    Ok(canvas)
 }
 
 pub async fn ideas_list(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -919,14 +952,15 @@ pub async fn idea_canvas_put(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    match normalize_idea_canvas_state(body) {
-        Ok(canvas) => {
-            if let Err(e) = state.save_app_state_value(IDEA_CANVAS_STORAGE_KEY, &canvas) {
-                return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("保存画布失败: {e}")).into_response();
+    match save_idea_canvas_state_with_source(&state, body, "web") {
+        Ok(canvas) => Json(canvas).into_response(),
+        Err(e) => {
+            if e.starts_with("保存画布失败:") {
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
+            } else {
+                api_err(StatusCode::BAD_REQUEST, e).into_response()
             }
-            Json(canvas).into_response()
         }
-        Err(e) => api_err(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
 

@@ -863,10 +863,11 @@ pub async fn bot_stop(
     Json(json!({ "ok": true, "stopped": if cancelled { 1 } else { 0 }, "cancelled": cancelled, "id": id }))
 }
 
-pub async fn groups_post(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
+pub(crate) fn create_group_internal(
+    state: &AppState,
+    state_arc: Option<Arc<AppState>>,
+    body: Value,
+) -> Result<Value, (StatusCode, Json<Value>)> {
     let id = format!("grp_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = now_iso();
     let topic_goal = body.get("topicGoal").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
@@ -899,7 +900,7 @@ pub async fn groups_post(
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "butler").map(String::from))
                 .collect()
         })
         .unwrap_or_default();
@@ -910,7 +911,7 @@ pub async fn groups_post(
         } else {
             requested_members
         };
-        crate::routes::researchbot_skills::ensure_selected_research_bots(&state, &seed_req, true)
+        crate::routes::researchbot_skills::ensure_selected_research_bots(state, &seed_req, true)
     } else if requested_members.is_empty() {
         vec!["chief".to_string()]
     } else {
@@ -927,10 +928,13 @@ pub async fn groups_post(
 
     let repo_path = body.get("repoPath").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let explicit_work_dir = body.get("workDir").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let default_ws = group_work_dir(&state, &id);
+    let default_ws = group_work_dir(state, &id);
     let _ = std::fs::create_dir_all(&default_ws);
     for sub in ["plan", "survey", "results", "manuscript/sections", "manuscript/tables"] {
         let _ = std::fs::create_dir_all(default_ws.join(sub));
+    }
+    if let Some(seed_md) = body.get("seedIdeaMarkdown").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = std::fs::write(default_ws.join("plan/seed_idea.md"), seed_md);
     }
     let work_dir = if !explicit_work_dir.is_empty() {
         explicit_work_dir
@@ -1001,7 +1005,7 @@ pub async fn groups_post(
     {
         let conn = match state.db_lock() {
             Ok(c) => c,
-            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}")).into_response(),
+            Err(e) => return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("数据库锁定失败: {e}"))),
         };
         if let Err(e) = conn.execute(
             "INSERT INTO researchbot_groups(
@@ -1052,12 +1056,12 @@ pub async fn groups_post(
             ],
         ) {
             tracing::error!(target: "readx::db", "groups_post 失败: {e}");
-            return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("创建课题组失败: {e}")).into_response();
+            return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("创建课题组失败: {e}")));
         }
     }
 
     if is_research {
-        let bots = load_bots(&state);
+        let bots = load_bots(state);
         let member_names: Vec<String> = final_members
             .iter()
             .map(|mid| {
@@ -1080,7 +1084,7 @@ pub async fn groups_post(
             }
         );
         crate::routes::researchbot_lab::insert_system_group_message(
-            &state,
+            state,
             &id,
             "part_1",
             "课题立项",
@@ -1089,34 +1093,46 @@ pub async fn groups_post(
         );
 
         if auto_start && !topic_goal.is_empty() {
-            let mut kickoff = format!("课题研究目标：{topic_goal}");
-            if let Some(arr) = seed_papers.as_array().filter(|a| !a.is_empty()) {
-                let keys: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
-                kickoff.push_str(&format!("\n指定参考文献 key：{}", keys.join(", ")));
+            if let Some(arc_st) = state_arc {
+                let mut kickoff = format!("课题研究目标：{topic_goal}");
+                if let Some(arr) = seed_papers.as_array().filter(|a| !a.is_empty()) {
+                    let keys: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+                    kickoff.push_str(&format!("\n指定参考文献 key：{}", keys.join(", ")));
+                }
+                if !seed_idea_ctx.is_empty() {
+                    kickoff.push_str(&format!("\n种子灵感背景：\n{seed_idea_ctx}"));
+                }
+                let epoch = arc_st.bump_group_epoch(&id);
+                crate::routes::researchbot_lab::spawn_group_research_relay_with_epoch(
+                    arc_st,
+                    id.clone(),
+                    "part_1".to_string(),
+                    kickoff,
+                    Some("chief".into()),
+                    epoch,
+                );
             }
-            if !seed_idea_ctx.is_empty() {
-                kickoff.push_str(&format!("\n种子灵感背景：\n{seed_idea_ctx}"));
-            }
-            let epoch = state.bump_group_epoch(&id);
-            crate::routes::researchbot_lab::spawn_group_research_relay_with_epoch(
-                state.clone(),
-                id.clone(),
-                "part_1".to_string(),
-                kickoff,
-                Some("chief".into()),
-                epoch,
-            );
         }
     }
 
-    let snap = build_roster_snapshot(&state);
+    let snap = build_roster_snapshot(state);
     state.publish_sse("roster", snap.clone());
     let created_group = snap["groups"]
         .as_array()
         .and_then(|arr| arr.iter().find(|g| g["id"].as_str() == Some(id.as_str())))
         .cloned()
         .unwrap_or_else(|| json!({ "id": id, "name": name, "members": final_members }));
-    Json(json!({ "id": id, "ok": true, "group": created_group, "snapshot": snap })).into_response()
+    Ok(json!({ "id": id, "ok": true, "group": created_group, "snapshot": snap }))
+}
+
+pub async fn groups_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match create_group_internal(&state, Some(state.clone()), body) {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 pub async fn group_patch(

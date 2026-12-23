@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach Windows assets to (e.g. v2.5.1)"
+        description: "Release tag to attach Windows assets to (e.g. v2.5.2)"
         required: true
-        default: "v2.5.1"
+        default: "v2.5.2"
         type: string
   push:
     tags:
@@ -24,6 +24,27 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref_name }}
 
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+
+      - name: Build latest web frontend into web-dist
+        shell: pwsh
+        run: |
+          npm --prefix web ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix web run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "web\apps\web\dist\index.html") {
+            if (Test-Path "web-dist") {
+              Remove-Item "web-dist" -Recurse -Force
+            }
+            Copy-Item "web\apps\web\dist" "web-dist" -Recurse -Force
+          }
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
@@ -35,6 +56,34 @@ jobs:
         run: |
           cargo build --release -p readx-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Fail loudly if readx.exe does not contain embedded RT_GROUP_ICON resource ID 1
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PeIconCheck {
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint dwFlags);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool FreeLibrary(IntPtr hModule);
+            public static bool HasGroupIcon1(string path) {
+              IntPtr mod = LoadLibraryExW(path, IntPtr.Zero, 0x00000002); // LOAD_LIBRARY_AS_DATAFILE
+              if (mod == IntPtr.Zero) return false;
+              try {
+                return FindResourceW(mod, (IntPtr)1, (IntPtr)14) != IntPtr.Zero; // RT_GROUP_ICON = 14
+              } finally {
+                FreeLibrary(mod);
+              }
+            }
+          }
+          "@
+          $exePath = (Resolve-Path "target\release\readx.exe").Path
+          if (-not [PeIconCheck]::HasGroupIcon1($exePath)) {
+            throw "target\release\readx.exe is missing embedded RT_GROUP_ICON resource ID 1"
+          }
+          Write-Host "Verified embedded ReadX icon resource in $exePath"
 
       - name: Stage portable directory and ZIP
         shell: pwsh
@@ -76,51 +125,153 @@ jobs:
           $ver = $env:VERSION
           $stage = $env:STAGE_DIR
           $out = $env:OUT_DIR
-          $ico = (Resolve-Path "assets\readx-chief.ico").Path
+          $ico = (Resolve-Path "assets\readx.ico").Path
           $setupExe = "$out\ReadX-Setup-$ver.exe"
 
-          $nsi = @"
+          $nsiTemplate = @'
           Unicode true
           !include "MUI2.nsh"
-          Name "ReadX $ver"
-          OutFile "$setupExe"
-          InstallDir "`$LOCALAPPDATA\Programs\ReadX"
+          !include "FileFunc.nsh"
+          !include "LogicLib.nsh"
+          !include "Sections.nsh"
+          Name "ReadX __VER__"
+          OutFile "__SETUP_EXE__"
+          InstallDir "$LOCALAPPDATA\Programs\ReadX"
           InstallDirRegKey HKCU "Software\ReadX" "InstallDir"
           RequestExecutionLevel user
           SetCompressor /SOLID lzma
-          !define MUI_ICON "$ico"
-          !define MUI_UNICON "$ico"
-          !define MUI_FINISHPAGE_RUN "`$INSTDIR\ReadX.exe"
+          !define MUI_ICON "__ICO__"
+          !define MUI_UNICON "__ICO__"
+          !define MUI_COMPONENTSPAGE_SMALLDESC
+          !define MUI_FINISHPAGE_RUN "$INSTDIR\ReadX.exe"
           !insertmacro MUI_PAGE_WELCOME
           !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_COMPONENTS
           !insertmacro MUI_PAGE_INSTFILES
           !insertmacro MUI_PAGE_FINISH
           !insertmacro MUI_UNPAGE_CONFIRM
           !insertmacro MUI_UNPAGE_INSTFILES
           !insertmacro MUI_LANGUAGE "SimpChinese"
           !insertmacro MUI_LANGUAGE "English"
-          Section "ReadX" SecMain
+
+          LangString SecMainName ${LANG_SIMPCHINESE} "ReadX 主程序（必需）"
+          LangString SecMainName ${LANG_ENGLISH} "ReadX (required)"
+          LangString SecMainDesc ${LANG_SIMPCHINESE} "安装 ReadX 核心程序、界面资源与运行环境。"
+          LangString SecMainDesc ${LANG_ENGLISH} "Install the ReadX core application, UI assets, and runtime resources."
+          LangString SecDesktopName ${LANG_SIMPCHINESE} "创建桌面快捷方式"
+          LangString SecDesktopName ${LANG_ENGLISH} "Create Desktop Shortcut"
+          LangString SecDesktopDesc ${LANG_SIMPCHINESE} "在桌面创建 ReadX 启动快捷方式。"
+          LangString SecDesktopDesc ${LANG_ENGLISH} "Create a ReadX shortcut on the Desktop."
+
+          Section "$(SecMainName)" SecMain
             SectionIn RO
-            SetOutPath "`$INSTDIR"
-            File /r "$stage\*.*"
-            WriteRegStr HKCU "Software\ReadX" "InstallDir" "`$INSTDIR"
+            ; Wait up to ~6s for previous ReadX.exe instance to release file handle during silent auto-update
+            StrCpy $R0 0
+          wait_unlock:
+            IfFileExists "$INSTDIR\ReadX.exe" 0 ready_copy
+            ClearErrors
+            FileOpen $R1 "$INSTDIR\ReadX.exe" a
+            IfErrors still_locked
+            FileClose $R1
+            Goto ready_copy
+          still_locked:
+            IntOp $R0 $R0 + 1
+            IntCmp $R0 15 force_close 0 force_close
+            Sleep 400
+            Goto wait_unlock
+          force_close:
+            nsExec::ExecToLog 'taskkill /F /IM ReadX.exe'
+            Sleep 400
+          ready_copy:
+            SetOutPath "$INSTDIR"
+            File /r "__STAGE__\*.*"
+            WriteRegStr HKCU "Software\ReadX" "InstallDir" "$INSTDIR"
             WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayName" "ReadX"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayVersion" "$ver"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayIcon" "`$INSTDIR\ReadX.exe"
-            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "UninstallString" '"`$INSTDIR\Uninstall.exe"'
-            WriteUninstaller "`$INSTDIR\Uninstall.exe"
-            CreateDirectory "`$SMPROGRAMS\ReadX"
-            CreateShortCut "`$SMPROGRAMS\ReadX\ReadX.lnk" "`$INSTDIR\ReadX.exe"
-            CreateShortCut "`$DESKTOP\ReadX.lnk" "`$INSTDIR\ReadX.exe"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayVersion" "__VER__"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "DisplayIcon" "$INSTDIR\ReadX.exe,0"
+            WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+            WriteUninstaller "$INSTDIR\Uninstall.exe"
+            CreateDirectory "$SMPROGRAMS\ReadX"
+            CreateShortCut "$SMPROGRAMS\ReadX\ReadX.lnk" "$INSTDIR\ReadX.exe" "" "$INSTDIR\ReadX.exe" 0
           SectionEnd
+
+          Section "$(SecDesktopName)" SecDesktop
+            SetOutPath "$INSTDIR"
+            CreateShortCut "$DESKTOP\ReadX.lnk" "$INSTDIR\ReadX.exe" "" "$INSTDIR\ReadX.exe" 0
+          SectionEnd
+
+          Section -SavePrefs
+            ${If} ${SectionIsSelected} ${SecDesktop}
+              WriteRegStr HKCU "Software\ReadX" "CreateDesktopShortcut" "1"
+            ${Else}
+              WriteRegStr HKCU "Software\ReadX" "CreateDesktopShortcut" "0"
+            ${EndIf}
+            System::Call 'Shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+          SectionEnd
+
+          !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+            !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(SecMainDesc)
+            !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} $(SecDesktopDesc)
+          !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+          Function .onInit
+            ReadRegStr $0 HKCU "Software\ReadX" "CreateDesktopShortcut"
+            ${If} $0 == "0"
+              !insertmacro UnselectSection ${SecDesktop}
+            ${EndIf}
+          FunctionEnd
+
+          Function .onInstSuccess
+            ; Automatically relaunch ReadX after silent in-app update (/S --force-run)
+            IfSilent 0 done_relaunch
+            ${GetParameters} $R2
+            Push $R2
+            Push "--no-run"
+            Call StrContains
+            Pop $R3
+            StrCmp $R3 "" 0 done_relaunch
+            Exec '"$INSTDIR\ReadX.exe"'
+          done_relaunch:
+          FunctionEnd
+
+          ; Minimal substring helper used by .onInstSuccess
+          Function StrContains
+            Exch $R1 ; needle
+            Exch
+            Exch $R2 ; haystack
+            Push $R3
+            Push $R4
+            Push $R5
+            StrCpy $R3 ""
+            StrLen $R4 $R1
+            StrCpy $R5 0
+          loop_sc:
+            StrCpy $R3 $R2 $R4 $R5
+            StrCmp $R3 "" not_found_sc
+            StrCmp $R3 $R1 found_sc
+            IntOp $R5 $R5 + 1
+            Goto loop_sc
+          not_found_sc:
+            StrCpy $R3 ""
+          found_sc:
+            Pop $R5
+            Pop $R4
+            Pop $R2
+            Pop $R1
+            Exch $R3
+          FunctionEnd
+
           Section "Uninstall"
-            Delete "`$DESKTOP\ReadX.lnk"
-            RMDir /r "`$SMPROGRAMS\ReadX"
-            RMDir /r "`$INSTDIR"
+            nsExec::ExecToLog 'taskkill /F /IM ReadX.exe'
+            Delete "$DESKTOP\ReadX.lnk"
+            RMDir /r "$SMPROGRAMS\ReadX"
+            RMDir /r "$INSTDIR"
             DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ReadX"
             DeleteRegKey HKCU "Software\ReadX"
+            System::Call 'Shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
           SectionEnd
-          "@
+          '@
+          $nsi = $nsiTemplate.Replace("__VER__", $ver).Replace("__STAGE__", $stage).Replace("__SETUP_EXE__", $setupExe).Replace("__ICO__", $ico)
           $nsiPath = "$env:RUNNER_TEMP\readx-setup.nsi"
           [System.IO.File]::WriteAllText($nsiPath, $nsi, (New-Object System.Text.UTF8Encoding($true)))
           & $makensis $nsiPath
@@ -144,7 +295,7 @@ jobs:
           [System.IO.File]::WriteAllText("$out\latest.yml", $yml, (New-Object System.Text.UTF8Encoding($false)))
           Get-ChildItem $out | Format-Table Name, Length -AutoSize
 
-      - name: Upload assets to GitHub Release
+      - name: Ensure GitHub Release exists and upload assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -152,6 +303,11 @@ jobs:
           $tag = $env:TAG
           $ver = $env:VERSION
           $out = $env:OUT_DIR
+          gh release view $tag >$null 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "ReadX $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           gh release upload $tag `
             "$out\ReadX-$ver-windows-x64.zip" `
             "$out\ReadX-Setup-$ver.exe" `

@@ -46,6 +46,7 @@ export const STORAGE_KEYS = {
   slackGameFavorites: 'readx-slack-game-favorites',
   launcherWheelEnabled: 'readx-launcher-wheel-enabled',
   onboardingGuide: 'readx-onboarding-guide',
+  setupWizardDone: 'readx-setup-wizard-v1',
   /** 动态键也集中生成，杜绝散落的字符串拼接。 */
   novelBookmarks: (itemId: string) => `readx-slack-bookmarks:${itemId}`,
   chatSessions: (scope: string) => `cbct.chat.v2:${scope}`,

@@ -389,7 +389,30 @@ mod win_impl {
     pub fn enumerate_monitors() -> Vec<DisplayRect> { vec![DisplayRect { x: 0, y: 0, width: 1920, height: 1040 }] }
     pub fn set_click_through(_hwnd: isize, _enabled: bool) {}
     pub fn show_window_no_activate(_hwnd: isize) {}
-    pub fn read_clipboard_text() -> String { String::new() }
+    pub fn read_clipboard_text() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("pbpaste").output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).into_owned();
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(out) = std::process::Command::new("wl-paste").arg("--no-newline").output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).into_owned();
+                }
+            }
+            if let Ok(out) = std::process::Command::new("xclip").args(["-selection", "clipboard", "-o"]).output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout).into_owned();
+                }
+            }
+        }
+        String::new()
+    }
     pub fn start_global_hooks<F: Fn(GlobalHookEvent) + Send + Sync + 'static>(_emit: F) {}
 }
 

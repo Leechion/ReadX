@@ -14,21 +14,24 @@
 .zotero-import-filters input:hover:not(:focus) { background:var(--rx-input-bg-hover); border-color:var(--rx-input-border-hover); }
 .zotero-import-filters input:focus,.zotero-import-filters input:focus-visible { background:var(--rx-input-bg-focus); border-color:var(--rx-input-border-focus); outline:none; box-shadow:var(--rx-input-shadow-focus); }
 .zotero-import-list-heading { margin-bottom:8px; }
-.zotero-import-list-heading label,.zotero-import-attachment { display:flex; align-items:center; gap:8px; cursor:pointer; }
-.zotero-import input[type=checkbox] { flex-shrink:0; width:14px; height:14px; accent-color:var(--color-accent); }
+.app-dialog .zotero-import-list-heading label { display:flex; align-items:center; gap:8px; margin:0; cursor:pointer; }
+.app-dialog label.zotero-import-attachment { display:flex; align-items:flex-start; gap:8px; margin:0; cursor:pointer; }
+.zotero-import input[type=checkbox] { flex-shrink:0; width:15px; height:15px; margin:2px 0 0; accent-color:var(--color-accent); }
 .zotero-import-list { max-height:340px; overflow-y:auto; overscroll-behavior:contain; border-top:1px solid var(--color-line); border-bottom:1px solid var(--color-line); }
 .zotero-import-item { padding:12px 3px; }
 .zotero-import-item + .zotero-import-item { border-top:1px solid var(--color-line); }
 .zotero-import-item h3 { margin:0; color:var(--color-ink); font-size:12px; font-weight:550; line-height:1.6; overflow-wrap:anywhere; }
 .zotero-import-item > p { margin:3px 0 8px; color:var(--color-ink-faint); font-size:10px; line-height:1.6; overflow-wrap:anywhere; }
-.zotero-import-attachment { padding:4px 0; color:var(--color-ink-soft); font-size:11px; }
-.zotero-import-attachment > span { min-width:0; overflow-wrap:anywhere; }
-.zotero-import-attachment small { flex-shrink:0; margin-left:auto; color:var(--color-accent); font-size:10px; }
+.app-dialog label.zotero-import-attachment { padding:5px 6px; border-radius:6px; color:var(--color-ink-soft); font-size:11.5px; line-height:1.45; transition:background-color 120ms ease; }
+.app-dialog label.zotero-import-attachment:hover { background:var(--color-canvas); }
+.zotero-import-attachment > span { flex:1; min-width:0; overflow-wrap:anywhere; }
+.app-dialog .zotero-import-attachment small { flex-shrink:0; margin:0 0 0 auto; color:var(--color-accent); font-size:10px; }
 .zotero-import-no-pdf { color:var(--color-ink-faint); font-size:10px; }
 .zotero-import-empty { padding:22px 0; color:var(--color-ink-faint); text-align:center; font-size:12px; }
 .zotero-import-pagination { justify-content:flex-end; padding:9px 0; font-variant-numeric:tabular-nums; }
-.zotero-import-actions { margin-top:13px; }
-.zotero-import-actions .primary-button { padding:8px 12px; font-size:12px; }
+.zotero-import-actions { margin-top:13px; padding-top:10px; border-top:1px solid var(--color-line); }
+.zotero-import-actions .primary-button { padding:8px 16px; font-size:12.5px; border-radius:999px; }
+.zotero-import-success { margin:12px 0 0; padding:8px 12px; border:1px solid color-mix(in srgb,var(--color-accent) 30%,transparent); border-radius:8px; background:var(--color-accent-soft); color:var(--color-accent); font-size:12px; line-height:1.6; }
 .zotero-import-error { margin:12px 0 0; color:var(--color-bad); font-size:12px; line-height:1.7; }
 .zotero-import button:focus-visible,.zotero-import input[type=checkbox]:focus-visible,.zotero-import select:focus-visible,.zotero-import .rx-select-trigger:focus-visible { outline:2px solid var(--color-accent); outline-offset:2px; }
 @media (max-width:520px) { .zotero-import-filters { grid-template-columns:1fr; }.zotero-import-body { padding:12px; } }

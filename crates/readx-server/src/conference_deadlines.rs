@@ -352,13 +352,57 @@ pub const BUILTIN_CONFERENCE_DEADLINES: &[BuiltinDeadline] = &[
     },
 ];
 
-fn tz_offset_secs(tz: &str) -> i32 {
-    match tz.trim() {
-        "AoE" => -12 * 3600,
-        "PST" => -8 * 3600,
-        "UTC+8" => 8 * 3600,
-        "UTC" => 0,
-        _ => -12 * 3600,
+fn parse_numeric_utc_offset(raw: &str) -> Option<i32> {
+    let rest = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("GMT"))
+        .unwrap_or(raw)
+        .trim();
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let (sign, body) = if let Some(r) = rest.strip_prefix('+') {
+        (1i32, r.trim())
+    } else if let Some(r) = rest.strip_prefix('-') {
+        (-1i32, r.trim())
+    } else {
+        return None;
+    };
+    let (h_str, m_str) = body.split_once(':').unwrap_or((body, "0"));
+    let hours = h_str.parse::<i32>().ok()?;
+    let mins = m_str.parse::<i32>().ok()?;
+    if hours > 14 || mins >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+pub fn tz_offset_secs(tz: &str) -> i32 {
+    let up = tz.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "AOE" | "UTC-12" => -12 * 3600,
+        "HST" | "PACIFIC/HONOLULU" => -10 * 3600,
+        "AKST" => -9 * 3600,
+        "PST" | "AKDT" | "PT" | "AMERICA/LOS_ANGELES" | "AMERICA/VANCOUVER" => -8 * 3600,
+        "PDT" | "MST" | "AMERICA/DENVER" => -7 * 3600,
+        "MDT" | "CST-US" | "AMERICA/CHICAGO" => -6 * 3600,
+        "EST" | "CDT" | "ET" | "AMERICA/NEW_YORK" | "AMERICA/TORONTO" | "AMERICA/MONTREAL" => -5 * 3600,
+        "EDT" | "AST" => -4 * 3600,
+        "BRT" | "AMERICA/SAO_PAULO" => -3 * 3600,
+        "UTC" | "GMT" | "Z" | "WET" => 0,
+        "BST" | "CET" | "WEST" | "EUROPE/LONDON" | "EUROPE/PARIS" | "EUROPE/BERLIN" | "EUROPE/ZURICH" => 3600,
+        "CEST" | "EET" | "EUROPE/VIENNA" => 2 * 3600,
+        "EEST" | "MSK" => 3 * 3600,
+        "GST" => 4 * 3600,
+        "IST" | "ASIA/KOLKATA" => 5 * 3600 + 1800,
+        "ICT" | "ASIA/BANGKOK" => 7 * 3600,
+        "UTC+8" | "BJT" | "CST" | "HKT" | "SGT" | "AWST" | "ASIA/SHANGHAI" | "ASIA/BEIJING" | "ASIA/HONG_KONG" | "ASIA/SINGAPORE" | "ASIA/TAIPEI" => 8 * 3600,
+        "JST" | "KST" | "ASIA/TOKYO" | "ASIA/SEOUL" => 9 * 3600,
+        "AEST" | "AUSTRALIA/SYDNEY" => 10 * 3600,
+        "AEDT" => 11 * 3600,
+        "NZST" | "PACIFIC/AUCKLAND" => 12 * 3600,
+        "NZDT" => 13 * 3600,
+        _ => parse_numeric_utc_offset(&up).unwrap_or(-12 * 3600),
     }
 }
 

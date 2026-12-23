@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { DocumentSummary, LauncherOpenRequest } from '@cbct/shared';
 import {
+  askLingshuFromWorkbench,
   dayDistance,
   localDay,
   logFocusLabel,
@@ -357,17 +358,29 @@ export function ResearchDaily({
                   </div>
                 </div>
                 {!todo.done ? (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    className="rx-task-go"
-                    disabled={Boolean(session)}
-                    title={session ? '专注计时进行中' : '以此任务开始专注'}
-                    onClick={() => startFocusOnTodo(todo)}
-                  >
-                    <Icon name="timer" size={13} />
-                    <span>专注</span>
-                  </Button>
+                  <div className="flex items-center gap-1 rx-task-go">
+                    <IconButton
+                      size="sm"
+                      icon="sparkles"
+                      label={`让灵枢协助推进任务：${todo.title}`}
+                      title="交给灵枢拆解子步骤或开启番茄钟"
+                      onClick={() =>
+                        askLingshuFromWorkbench(
+                          `请帮我拆解并推进这项研究待办：「${todo.title}」（ID: ${todo.id}${todo.due ? `，截止 ${todo.due}` : ''}${todo.notes ? `，备注：${todo.notes}` : ''}），给出可落地的执行子步骤，或直接调用 workbench_manage(action="start_focus", todoId="${todo.id}", minutes=25) 为我开启专注计时。`,
+                        )
+                      }
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={Boolean(session)}
+                      title={session ? '专注计时进行中' : '以此任务开始专注'}
+                      onClick={() => startFocusOnTodo(todo)}
+                    >
+                      <Icon name="timer" size={13} />
+                      <span>专注</span>
+                    </Button>
+                  </div>
                 ) : <span />}
               </div>
             ))}
@@ -470,6 +483,19 @@ export function ResearchDaily({
                                 ? `${item.due.slice(0, 7).replace('-', '.')} 截止`
                                 : '待完成'}
                         </small>
+                        {!item.done ? (
+                          <IconButton
+                            size="sm"
+                            icon="sparkles"
+                            label={`让灵枢规划培养要求：${item.title}`}
+                            title="交给灵枢拆解考核准备任务"
+                            onClick={() =>
+                              askLingshuFromWorkbench(
+                                `请围绕我的毕业培养环节「${item.title}」（ID: ${item.id}${item.due ? `，截止日期 ${item.due}` : ''}）帮我规划阶段准备清单，并调用 workbench_manage(action="add_todo") 将关键准备步骤排入研究待办。`,
+                              )
+                            }
+                          />
+                        ) : null}
                       </div>
                     );
                   })}
@@ -526,7 +552,7 @@ export function ResearchDaily({
                       <th>论文 / 发表来源</th>
                       <th>角色</th>
                       <th className="r">年份</th>
-                      <th style={{ width: 32 }} />
+                      <th style={{ width: 64 }} />
                     </tr>
                   </thead>
                   <tbody>
@@ -547,7 +573,20 @@ export function ResearchDaily({
                         <td>{item.role || '—'}</td>
                         <td className="r">{item.year || '—'}</td>
                         <td>
-                          <IconButton size="sm" icon="pen" label={`编辑论文：${item.title}`} onClick={() => setPaper({ ...item })} />
+                          <div className="flex items-center justify-end gap-1">
+                            <IconButton
+                              size="sm"
+                              icon="sparkles"
+                              label={`让灵枢跟进论文：${item.title}`}
+                              title="交给灵枢检索审稿邮件或规划投稿进度"
+                              onClick={() =>
+                                askLingshuFromWorkbench(
+                                  `请帮我跟进论文《${item.title}》（ID: ${item.id}，目标会议/期刊：${item.venue || '待定'}，当前阶段：${paperStatuses[item.status]}），检查邮箱中是否有相关审稿意见或录用动态，并结合 LaTeX 项目与待办给出下一步推进建议。`,
+                                )
+                              }
+                            />
+                            <IconButton size="sm" icon="pen" label={`编辑论文：${item.title}`} onClick={() => setPaper({ ...item })} />
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -632,8 +671,21 @@ export function ResearchDaily({
         <div>
           <div className="rx-desk-hd" style={{ marginBottom: 6 }}>
             <h4 style={{ fontSize: 14 }}>今日研究记录</h4>
-            <span className="rx-spacer" />
             <small className="tabular-nums">{todayLogs.length} 条</small>
+            <span className="rx-spacer" />
+            <Button
+              variant="ghost"
+              size="sm"
+              title="让灵枢汇总近 7 天专注时长、已完成待办、阅读文献与课题进展生成组会周报"
+              onClick={() =>
+                askLingshuFromWorkbench(
+                  '请调用 workbench_manage(action="weekly_report") 为我生成近 7 天的组会汇报周报 Markdown。',
+                )
+              }
+            >
+              <Icon name="sparkles" size={13} />
+              <span>灵枢周报</span>
+            </Button>
           </div>
           {shownLogs.length > 0 ? (
             <div className="rx-log-list">

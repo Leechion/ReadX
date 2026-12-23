@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod acp_driver;
 pub mod agent_data;
 pub mod agent_tools;
@@ -807,6 +809,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/workbench/todos",
             post(crate::personal_agent::workbench_todos_post),
+        )
+        .route(
+            "/workbench/promote-idea",
+            post(crate::personal_agent::workbench_promote_idea_post),
         )
         .route(
             "/personal-agent/config",

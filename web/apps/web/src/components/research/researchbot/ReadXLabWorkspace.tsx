@@ -160,6 +160,23 @@ export function ReadXLabWorkspace({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  useEffect(() => {
+    const onOpenLabChat = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ kind?: 'bot' | 'group'; id?: string; prefill?: string }>).detail;
+      if (!detail) return;
+      const kind = detail.kind === 'group' ? 'group' : 'bot';
+      const targetId = (detail.id || 'butler').trim() || 'butler';
+      void store.loadSnapshot().then(() => {
+        store.selectChat(kind, targetId);
+        if (detail.prefill && detail.prefill.trim()) {
+          prefillChatDraft(detail.prefill.trim());
+        }
+      });
+    };
+    window.addEventListener('readx:open-lab-chat', onOpenLabChat);
+    return () => window.removeEventListener('readx:open-lab-chat', onOpenLabChat);
+  }, [store]);
+
   const theme = useMemo(() => {
     const prefs = store.snapshot?.prefs.appearance ?? {
       theme: 'readx',

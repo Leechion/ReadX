@@ -20,6 +20,9 @@ export function IdeaDetailDrawer({
   onCopy,
   onOpenAtPage,
   onOpenDocument,
+  onPromoteToGroup,
+  onAskLingshu,
+  promotingIdeaId,
 }: {
   idea: ResearchIdea | null;
   documents: readonly DocumentSummary[];
@@ -30,6 +33,9 @@ export function IdeaDetailDrawer({
   onCopy: (text: string, label: string) => Promise<void>;
   onOpenAtPage?: (key: string, page: number, query: string) => void;
   onOpenDocument: (id: string) => void;
+  onPromoteToGroup?: (idea: ResearchIdea) => Promise<void>;
+  onAskLingshu?: (idea: ResearchIdea) => void;
+  promotingIdeaId?: string | null;
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -52,6 +58,7 @@ export function IdeaDetailDrawer({
   if (!idea) return null;
 
   const docByKey = new Map(documents.map((doc) => [doc.key, doc]));
+  const isPromoting = promotingIdeaId === idea.id;
 
   return (
     <aside
@@ -165,7 +172,7 @@ export function IdeaDetailDrawer({
             </div>
           ) : (
             <p className="m-0 rounded-lg border border-dashed border-line p-4 text-center text-ink-faint">
-              暂未挂接证据，可在编辑中关联论文原文或个人笔记。
+              暂未挂接证据，可在编辑中关联论文原文或让灵枢自动检索挂接。
             </p>
           )}
         </section>
@@ -177,6 +184,29 @@ export function IdeaDetailDrawer({
             <Icon name="pen" size={13} />
             <span>编辑</span>
           </Button>
+          {onPromoteToGroup ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isPromoting}
+              title="按课题需求动态选配专家创建 ReadX Lab 课题群，并写入 seed_idea.md"
+              onClick={() => void onPromoteToGroup(idea)}
+            >
+              <Icon name="flask" size={13} />
+              <span>{isPromoting ? '立项中…' : '立项建群'}</span>
+            </Button>
+          ) : null}
+          {onAskLingshu ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              title="让灵枢检索本地文献库挂接原文页码证据并完善假设/实验设计"
+              onClick={() => onAskLingshu(idea)}
+            >
+              <Icon name="sparkles" size={13} />
+              <span>交给灵枢完善</span>
+            </Button>
+          ) : null}
           <Button
             variant="secondary"
             size="sm"

@@ -126,13 +126,18 @@ export function useResearchWorkbench(): ResearchWorkbenchController {
         return;
       }
       suppressNextPushRef.current = true;
-      setData((current) =>
-        normalizeWorkbench({
+      setData((current) => {
+        const hasRemoteFocusKey = Object.prototype.hasOwnProperty.call(detail.state, 'focusSession');
+        const nextFocus =
+          detail.source === 'butler' && hasRemoteFocusKey
+            ? (detail.state?.focusSession ?? null)
+            : (current.focusSession ?? detail.state?.focusSession ?? null);
+        return normalizeWorkbench({
           ...detail.state,
           activeTab: current.activeTab,
-          focusSession: current.focusSession ?? detail.state?.focusSession ?? null,
-        }),
-      );
+          focusSession: nextFocus,
+        });
+      });
     };
     window.addEventListener('readx:workbench-updated', onRemoteSync);
     return () => window.removeEventListener('readx:workbench-updated', onRemoteSync);

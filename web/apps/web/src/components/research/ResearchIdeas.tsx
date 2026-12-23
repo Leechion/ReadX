@@ -16,6 +16,7 @@ import {
   IDEA_STATUS_META,
   IDEA_STATUS_ORDER,
 } from '../../lib/researchIdeas';
+import { askLingshuFromWorkbench } from '../../lib/researchWorkbench';
 import { Icon } from '../ui/Icon';
 import { Button, RxSelect, SearchInput, Segmented } from '../ui/Primitives';
 import { IdeaCanvasBoardList } from './canvas/IdeaCanvasBoardList';
@@ -66,6 +67,7 @@ export function ResearchIdeas({
   const [viewMode, setViewMode] = useState<IdeasViewMode>('canvas');
   const [loading, setLoading] = useState(true);
   const [savingIdea, setSavingIdea] = useState(false);
+  const [promotingId, setPromotingId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -107,8 +109,8 @@ export function ResearchIdeas({
     }, 380);
   }, []);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const [ideasRes, serverCanvas] = await Promise.all([
@@ -140,12 +142,22 @@ export function ResearchIdeas({
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadAll();
+    void loadAll(false);
+  }, [loadAll]);
+
+  useEffect(() => {
+    const onIdeasUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source === 'web') return;
+      void loadAll(true);
+    };
+    window.addEventListener('readx:ideas-updated', onIdeasUpdated);
+    return () => window.removeEventListener('readx:ideas-updated', onIdeasUpdated);
   }, [loadAll]);
 
   useEffect(() => {
@@ -345,6 +357,54 @@ export function ResearchIdeas({
     }
   };
 
+  const handleAskLingshuIdea = useCallback((idea: ResearchIdea) => {
+    const title = idea.question || idea.hypothesis || '未命名研究想法';
+    askLingshuFromWorkbench(
+      `请围绕我的研究想法「${title}」（ID: ${idea.id}，当前状态：${idea.status}${idea.hypothesis ? `，假设：${idea.hypothesis}` : ''}${idea.method ? `，方法：${idea.method}` : ''}），调用 library_manage(action="search") 在本地文献库中检索最相关的论文页码证据，并通过 workbench_manage(action="update_idea", ideaId="${idea.id}", paperKeys=[...]) 自动挂接原文依据、完善实验设计方案。`,
+    );
+  }, []);
+
+  const handlePromoteToGroup = useCallback(
+    async (idea: ResearchIdea) => {
+      setError('');
+      setPromotingId(idea.id);
+      try {
+        const res = await api.promoteIdeaToGroup({ ideaId: idea.id, autoStart: false });
+        if (res?.idea) {
+          setIdeas((cur) => cur.map((item) => (item.id === res.idea.id ? res.idea : item)));
+        }
+        void loadAll(true);
+        showNotice(`已立项创建课题群「${res.group?.name || idea.question}」，正在打开 ReadX Lab…`);
+        if (res?.groupId) {
+          const prefill = `我们刚从研究工作台立项了想法「${idea.question || idea.hypothesis}」（已写入 plan/seed_idea.md），请先审阅立项种子方案并给出第一阶段推进计划。`;
+          try {
+            if (window.opener && !window.opener.closed) {
+              window.opener.dispatchEvent(
+                new CustomEvent('readx:open-lab-group', {
+                  detail: { groupId: res.groupId, prefill },
+                }),
+              );
+              window.opener.focus();
+              return;
+            }
+          } catch {
+            /* ignore cross-window error */
+          }
+          window.dispatchEvent(
+            new CustomEvent('readx:open-lab-group', {
+              detail: { groupId: res.groupId, prefill },
+            }),
+          );
+        }
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        setPromotingId(null);
+      }
+    },
+    [loadAll, showNotice],
+  );
+
   const copyText = useCallback(
     async (text: string, label: string) => {
       try {
@@ -393,7 +453,7 @@ export function ResearchIdeas({
               </span>
             </div>
             <p className="m-0 hidden text-[11px] text-ink-faint sm:block">
-              问题 → 观察 → 假设 → 方法 → 实验；支持分组分区、便利贴、文献锚点与原文页码核验回跳
+              问题 → 观察 → 假设 → 方法 → 实验；支持分组分区、便利贴、文献锚点、灵枢自动挂接证据与一键课题群立项
             </p>
           </div>
         </div>
@@ -434,6 +494,20 @@ export function ResearchIdeas({
               { value: 'list', label: '清单列表' },
             ]}
           />
+
+          <Button
+            variant="secondary"
+            size="sm"
+            title="让灵枢结合本地文献库头脑风暴研究想法并自动带页码证据排入空间画布"
+            onClick={() =>
+              askLingshuFromWorkbench(
+                '请先用 library_manage 查看我近期在读的论文，再结合我现有的研究想法（workbench_manage list_ideas），帮我头脑风暴 1-2 个具有创新点且可验证的研究想法，调用 workbench_manage(action="add_idea", paperKeys=[...]) 自动挂接原文页码证据并落入空间画布。',
+              )
+            }
+          >
+            <Icon name="sparkles" size={13} />
+            <span>灵枢孵化</span>
+          </Button>
 
           <Button variant="primary" size="sm" onClick={() => startNewIdea()}>
             <Icon name="plus" size={14} />
@@ -714,10 +788,27 @@ export function ResearchIdeas({
                       ) : null}
 
                       <footer className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line/70 text-xs">
-                        <div className="flex items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-3">
                           <button
                             type="button"
-                            className="border-0 bg-transparent p-0 text-accent hover:underline cursor-pointer"
+                            className="border-0 bg-transparent p-0 text-accent hover:underline cursor-pointer inline-flex items-center gap-1 font-medium"
+                            disabled={promotingId === idea.id}
+                            onClick={() => void handlePromoteToGroup(idea)}
+                          >
+                            <Icon name="flask" size={12} />
+                            <span>{promotingId === idea.id ? '立项中…' : '立项建群'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="border-0 bg-transparent p-0 text-accent hover:underline cursor-pointer inline-flex items-center gap-1"
+                            onClick={() => handleAskLingshuIdea(idea)}
+                          >
+                            <Icon name="sparkles" size={12} />
+                            <span>交给灵枢</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="border-0 bg-transparent p-0 text-ink-muted hover:text-ink cursor-pointer"
                             onClick={() => startEditIdea(idea)}
                           >
                             编辑 / 补充证据
@@ -797,6 +888,9 @@ export function ResearchIdeas({
         onCopy={copyText}
         onOpenAtPage={onOpenAtPage}
         onOpenDocument={onOpenDocument}
+        onPromoteToGroup={handlePromoteToGroup}
+        onAskLingshu={handleAskLingshuIdea}
+        promotingIdeaId={promotingId}
       />
     </div>
   );

@@ -982,20 +982,25 @@ export function ResearchBotSidebar({
                     <button type="button" onClick={() => { onTogglePinBot(b); setCtxMenu(null); }}>
                       {b.pinned ? '取消置顶' : '置顶'}
                     </button>
-                    {typeof window !== 'undefined' && (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible && (
+                    {typeof window !== 'undefined' && (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void; setSeats?: (s: string[]) => void } }).__READX_DOCK__?.setVisible && (
                       <button
                         type="button"
                         onClick={() => {
+                          const dockBridge = (window as unknown as {
+                            __READX_DOCK__?: { setVisible?: (v: boolean) => void; setSeats?: (s: string[]) => void };
+                          }).__READX_DOCK__;
+                          let list = ['butler'];
                           try {
                             const raw = localStorage.getItem('readx.dock.seats');
                             const arr = raw ? JSON.parse(raw) : ['butler'];
-                            const list = Array.isArray(arr) ? arr.filter((x: unknown): x is string => typeof x === 'string') : ['butler'];
+                            list = Array.isArray(arr) ? arr.filter((x: unknown): x is string => typeof x === 'string') : ['butler'];
                             if (!list.includes(b.id)) list.push(b.id);
                             localStorage.setItem('readx.dock.seats', JSON.stringify(list));
                           } catch {
-                            /* ignore */
+                            if (!list.includes(b.id)) list.push(b.id);
                           }
-                          (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible?.(true);
+                          dockBridge?.setSeats?.(list);
+                          dockBridge?.setVisible?.(true);
                           setCtxMenu(null);
                         }}
                       >

@@ -26,7 +26,7 @@ use win32_native::{
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
-const CHIEF_AVATAR_PNG: &[u8] = include_bytes!("../../../assets/readx-chief.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../web/apps/web/public/icon-256.png");
 const DEFAULT_STABLE_PORT: u16 = 18765;
 const PET_BASE_W: f64 = 192.0;
 const PET_BASE_H: f64 = 208.0;
@@ -200,7 +200,7 @@ fn parse_cli_args() -> CliArgs {
 }
 
 fn load_window_icon() -> Option<Icon> {
-    let img = image::load_from_memory(CHIEF_AVATAR_PNG).ok()?.into_rgba8();
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
@@ -542,6 +542,16 @@ struct DockOverlay {
     y_offset: i32,
 }
 
+fn dock_max_logical_offset(win: &tao::window::Window, logical_h: f64) -> i32 {
+    let scale = win.scale_factor().max(1.0);
+    let mon_logical_h = win
+        .current_monitor()
+        .or_else(|| win.primary_monitor())
+        .map(|m| m.size().height as f64 / scale)
+        .unwrap_or(1080.0);
+    ((mon_logical_h - logical_h) / 2.0 - 24.0).max(160.0).round() as i32
+}
+
 fn position_dock_right_edge(win: &tao::window::Window, logical_w: f64, logical_h: f64, y_offset: i32) {
     win.set_inner_size(LogicalSize::new(logical_w, logical_h));
     let scale = win.scale_factor().max(1.0);
@@ -561,11 +571,12 @@ fn position_dock_right_edge(win: &tao::window::Window, logical_w: f64, logical_h
     };
     let phys_w = (logical_w * scale).round() as i32;
     let phys_h = (logical_h * scale).round() as i32;
+    let phys_y_offset = (y_offset as f64 * scale).round() as i32;
     let x = mon_x + mon_w - phys_w;
     let center_y = mon_y + (mon_h - phys_h) / 2;
-    let min_y = mon_y + 12;
-    let max_y = (mon_y + mon_h - phys_h - 40).max(min_y);
-    let y = (center_y + y_offset).clamp(min_y, max_y);
+    let min_y = mon_y + (12.0 * scale).round() as i32;
+    let max_y = (mon_y + mon_h - phys_h - (40.0 * scale).round() as i32).max(min_y);
+    let y = (center_y + phys_y_offset).clamp(min_y, max_y);
     win.set_outer_position(PhysicalPosition::new(x, y));
 }
 
@@ -1070,7 +1081,8 @@ fn main() -> Result<()> {
         None
     };
     let mut dock_theme: String = "light".to_string();
-    let mut dock_drag_start: Option<(i32, i32)> = None;
+    let mut dock_drag_start: Option<(f64, i32)> = None;
+    let mut pending_dock_open: Option<Value> = None;
     let mut bg_close_hint_shown = false;
 
     // 启动全局底层 Win32 键盘/鼠标钩子（支持 Alt 长按呼出轮盘 + 桌宠键盘打字联动）
@@ -1796,14 +1808,27 @@ fn main() -> Result<()> {
                             .get("dockEnabled")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(true);
+                        let saved_seats = desktop_settings.get("dockSeats").cloned();
                         if let Some(ref mut d) = dock {
                             d.ready = true;
                             let _ = d.webview.evaluate_script(&emit_js("dock:theme", &json!(dock_theme)));
+                            if let Some(ref seats) = saved_seats {
+                                if seats.is_array() {
+                                    let _ = d.webview.evaluate_script(&emit_js("dock:seats", seats));
+                                }
+                            }
                             d.visible = show;
                             position_dock_right_edge(&d.window, d.logical_w, d.logical_h, d.y_offset);
                             d.window.set_visible(show);
                             if show {
                                 d.window.set_always_on_top(true);
+                            }
+                            if let Some(open_cmd) = pending_dock_open.take() {
+                                d.visible = true;
+                                d.window.set_visible(true);
+                                d.window.set_always_on_top(true);
+                                d.window.set_focus();
+                                let _ = d.webview.evaluate_script(&emit_js("dock:command", &open_cmd));
                             }
                         }
                     }
@@ -1833,6 +1858,31 @@ fn main() -> Result<()> {
                             d.pinned = payload.as_bool().unwrap_or(false);
                         }
                     }
+                    "dock:set-seats" => {
+                        let mut clean: Vec<String> = Vec::new();
+                        if let Some(arr) = payload.as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    if !clean.iter().any(|x| x == s) {
+                                        clean.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        if clean.is_empty() {
+                            clean.push("butler".to_string());
+                        }
+                        let seats_val = json!(clean);
+                        desktop_settings["dockSeats"] = seats_val.clone();
+                        save_json_file(&desktop_cfg_path, &desktop_settings);
+                        if let Some(ref d) = dock {
+                            if d.ready {
+                                let _ = d.webview.evaluate_script(&emit_js("dock:seats", &seats_val));
+                            }
+                        }
+                        let _ = main_webview.evaluate_script(&emit_js("dock:seats", &seats_val));
+                        reply_to(&role, &id, &json!({ "seats": seats_val }), &launcher, &pet, &dock);
+                    }
                     "dock:get-settings" => {
                         let enabled = desktop_settings
                             .get("dockEnabled")
@@ -1842,7 +1892,12 @@ fn main() -> Result<()> {
                             .get("dockYOffset")
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
-                        reply_to(&role, &id, &json!({ "enabled": enabled, "yOffset": y_off, "theme": dock_theme }), &launcher, &pet, &dock);
+                        let seats = desktop_settings
+                            .get("dockSeats")
+                            .filter(|v| v.is_array())
+                            .cloned()
+                            .unwrap_or_else(|| json!(["butler"]));
+                        reply_to(&role, &id, &json!({ "enabled": enabled, "yOffset": y_off, "theme": dock_theme, "seats": seats }), &launcher, &pet, &dock);
                     }
                     "dock:set-visible" => {
                         let show = payload.as_bool().unwrap_or(true);
@@ -1881,6 +1936,81 @@ fn main() -> Result<()> {
                         let _ = main_webview.evaluate_script(&emit_js("dock:settings-changed", &st));
                         reply_to(&role, &id, &st, &launcher, &pet, &dock);
                     }
+                    "dock:open-chat" => {
+                        let bot_id = payload
+                            .get("botId")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("butler")
+                            .to_string();
+                        let draft = payload
+                            .get("draft")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let auto_send = payload
+                            .get("autoSend")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+
+                        let mut seats_vec: Vec<String> = desktop_settings
+                            .get("dockSeats")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| vec!["butler".to_string()]);
+                        if !seats_vec.iter().any(|x| x == &bot_id) {
+                            seats_vec.insert(0, bot_id.clone());
+                        }
+                        let seats_val = json!(seats_vec);
+                        desktop_settings["dockEnabled"] = json!(true);
+                        desktop_settings["dockSeats"] = seats_val.clone();
+                        save_json_file(&desktop_cfg_path, &desktop_settings);
+
+                        if dock.is_none() {
+                            let y_off = desktop_settings
+                                .get("dockYOffset")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as i32;
+                            if let Ok(created) = spawn_dock_overlay(
+                                window_target,
+                                &mut web_context,
+                                &base_url,
+                                &token,
+                                proxy.clone(),
+                                y_off,
+                            ) {
+                                dock = Some(created);
+                            }
+                        }
+
+                        let cmd = json!({
+                            "type": "open-chat",
+                            "botId": bot_id,
+                            "draft": draft,
+                            "autoSend": auto_send,
+                        });
+                        if let Some(ref mut d) = dock {
+                            if d.ready {
+                                d.visible = true;
+                                position_dock_right_edge(&d.window, d.logical_w, d.logical_h, d.y_offset);
+                                d.window.set_visible(true);
+                                d.window.set_always_on_top(true);
+                                d.window.set_focus();
+                                let _ = d.webview.evaluate_script(&emit_js("dock:seats", &seats_val));
+                                let _ = d.webview.evaluate_script(&emit_js("dock:command", &cmd));
+                            } else {
+                                pending_dock_open = Some(cmd);
+                            }
+                        }
+                        let _ = main_webview.evaluate_script(&emit_js("dock:seats", &seats_val));
+                        let _ = main_webview.evaluate_script(&emit_js("dock:settings-changed", &json!({ "enabled": true })));
+                        reply_to(&role, &id, &json!({ "ok": true, "botId": bot_id }), &launcher, &pet, &dock);
+                    }
                     "dock:set-theme" => {
                         let t = payload.as_str().unwrap_or("light");
                         let norm = if t == "dark" { "dark" } else { "light" };
@@ -1898,15 +2028,30 @@ fn main() -> Result<()> {
                         let _ = main_webview.evaluate_script(&emit_js("app:navigate", &payload));
                     }
                     "dock:begin-drag-y" => {
-                        let (_, cy) = get_cursor_pos();
+                        let scale = dock.as_ref().map(|d| d.window.scale_factor().max(1.0)).unwrap_or(1.0);
+                        let cur_y = payload
+                            .get("screenY")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .unwrap_or_else(|| get_cursor_pos().1 as f64 / scale);
                         let cur_off = dock.as_ref().map(|d| d.y_offset).unwrap_or(0);
-                        dock_drag_start = Some((cy, cur_off));
+                        dock_drag_start = Some((cur_y, cur_off));
                         reply_to(&role, &id, &json!({ "yOffset": cur_off }), &launcher, &pet, &dock);
                     }
                     "dock:step-drag-y" => {
                         if let Some((start_cy, start_off)) = dock_drag_start {
-                            let (_, cy) = get_cursor_pos();
-                            let next_off = (start_off + (cy - start_cy)).clamp(-420, 420);
+                            let scale = dock.as_ref().map(|d| d.window.scale_factor().max(1.0)).unwrap_or(1.0);
+                            let cur_y = payload
+                                .get("screenY")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
+                                .unwrap_or_else(|| get_cursor_pos().1 as f64 / scale);
+                            let max_off = dock
+                                .as_ref()
+                                .map(|d| dock_max_logical_offset(&d.window, d.logical_h))
+                                .unwrap_or(460);
+                            let delta = (cur_y - start_cy).round() as i32;
+                            let next_off = (start_off + delta).clamp(-max_off, max_off);
                             if let Some(ref mut d) = dock {
                                 d.y_offset = next_off;
                                 position_dock_right_edge(&d.window, d.logical_w, d.logical_h, next_off);

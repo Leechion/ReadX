@@ -162,14 +162,17 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     setExpanded: function(expanded) {{ postHost('dock:set-expanded', Boolean(expanded)); }},
     setPinned: function(pinned) {{ postHost('dock:set-pinned', Boolean(pinned)); }},
     setVisible: function(visible) {{ return invokeHost('dock:set-visible', Boolean(visible)); }},
+    setSeats: function(seats) {{ return invokeHost('dock:set-seats', Array.isArray(seats) ? seats : []); }},
+    openChat: function(opts) {{ return invokeHost('dock:open-chat', opts || {{}}); }},
     getSettings: function() {{ return invokeHost('dock:get-settings', null); }},
     setTheme: function(theme) {{ postHost('dock:set-theme', String(theme || 'light')); }},
     focusMain: function(action) {{ postHost('dock:focus-main', action || {{}}); }},
-    beginDragY: function() {{ return invokeHost('dock:begin-drag-y', null); }},
-    stepDragY: function() {{ return invokeHost('dock:step-drag-y', null); }},
+    beginDragY: function(screenY) {{ return invokeHost('dock:begin-drag-y', typeof screenY === 'number' && isFinite(screenY) ? {{ screenY: screenY }} : null); }},
+    stepDragY: function(screenY) {{ return invokeHost('dock:step-drag-y', typeof screenY === 'number' && isFinite(screenY) ? {{ screenY: screenY }} : null); }},
     endDragY: function() {{ return invokeHost('dock:end-drag-y', null); }},
     onCommand: function(cb) {{ return onChannel('dock:command', cb); }},
     onTheme: function(cb) {{ return onChannel('dock:theme', cb); }},
+    onSeats: function(cb) {{ return onChannel('dock:seats', cb); }},
     onSettingsChanged: function(cb) {{ return onChannel('dock:settings-changed', cb); }}
   }};
 

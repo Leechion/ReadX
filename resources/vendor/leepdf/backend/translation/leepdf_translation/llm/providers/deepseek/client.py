@@ -250,9 +250,12 @@ def _extract_stream_delta_text(data: dict[str, Any]) -> str:
 def _read_streaming_chat_content(response: requests.Response) -> tuple[str, dict | None]:
     chunks: list[str] = []
     usage: dict | None = None
-    for raw_line in response.iter_lines(decode_unicode=True):
-        if raw_line is None:
+    # Force bytes-level line splitting so UTF-8 continuation bytes like 0x85 (e.g. '仅')
+    # are never decoded as ISO-8859-1 NEL and split mid-character by requests.
+    for raw_bytes in response.iter_lines(decode_unicode=False):
+        if not raw_bytes:
             continue
+        raw_line = raw_bytes.decode("utf-8", errors="replace")
         line = raw_line.strip()
         if not line or not line.startswith("data:"):
             continue
@@ -445,6 +448,8 @@ def request_chat_content(
                 body=body,
                 use_stream=use_stream,
             )
+            if not response.encoding or response.encoding.lower() in ("iso-8859-1", "latin-1", "latin1"):
+                response.encoding = "utf-8"
             # 先取用量、记账，再解析正文：返回了但正文为空 / 被拒答的那次，token 也已经花掉了。
             if use_stream:
                 content, usage = _read_streaming_chat_content(response)

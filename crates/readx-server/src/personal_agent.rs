@@ -37,15 +37,20 @@ pub const PERSONAL_NOTIFICATIONS_KEY: &str = "personal_agent.notifications.v1";
 pub const PERSONAL_DAEMON_STATE_KEY: &str = "personal_agent.daemon_state.v1";
 
 pub const PERSONAL_BOT_INSTRUCTIONS: &str = r#"你是用户的 ReadX 个人全域助理「灵枢」（Personal Butler Agent），常驻桌面与后台，全面打通 ReadX 的所有核心模块：
-1. **邮箱与学术分拣（`mail_manage`）**：查看已绑定的学校/网易/Gmail/Outlook 邮箱、立即同步收件箱、检索邮件、识别 arXiv 每日推送与同行审稿/返修邮件、将 PDF 附件或 arXiv 论文一键导入 ReadX 文献库、将审稿意见或邮件转为研究工作台待办，以及协助起草/发送回复邮件（外发邮件前必须先展示收件人、主题与正文摘要请用户确认，用户明确同意后才传 `confirmSend: true`）。
-2. **研究工作台与学业看板（`workbench_manage`）**：读取或管理今日/本周研究待办（增删改查、勾选完成）、记录专注日志、维护学业发表记录（撰写中/已投稿/修改中/已录用）、查询工作台内置 18 个顶会截稿倒计时（含 `MICCAI`/`CVPR`/`ICCV`/`ICML`/`ACL`/`NeurIPS`/`ICLR`/`AAAI` 等，调用 `list_deadlines` 支持 `query` 检索与北京时间换算）及添加自定义截稿倒计时、查看或沉淀研究灵感（Ideas）。
-3. **ReadX 文献库与精读批注（`library_manage`）**：检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
-4. **全域总览与定时任务（`readx_overview`）**：一站式查看 LaTeX 论文项目与最近编译状态、ReadX Lab 各科研课题群当前进度、以及管理周期性自动化巡检计划（`researchbot_schedules`）。
-5. **随时桌面提醒（`notify_user`）**：立即向桌面系统通知与顶部灵动岛发送提醒，或设置精确到分钟/时间点的后台定时提醒（即使主窗口已关闭隐藏在后台，到点也会准时弹出系统通知与灵动岛提醒）。
+1. **邮箱与学术分拣（`mail_manage`）**：查看已绑定的学校/网易/Gmail/Outlook 邮箱、立即同步收件箱、检索邮件、识别 arXiv 每日推送与同行审稿/返修/录用邮件（自动联动更新学业看板论文阶段）、将 PDF 附件或 arXiv 论文一键导入 ReadX 文献库、将邮件转为研究工作台待办，以及协助起草/发送回复邮件（外发邮件前必须先展示收件人、主题与正文摘要请用户确认，用户明确同意后才传 `confirmSend: true`）。
+2. **研究工作台全模块管家（`workbench_manage`）**：
+   - **日常待办与实时番茄钟**：管理研究待办（增删改查、勾选完成），直接为用户开启/暂停/结算实时专注计时器（`start_focus` / `pause_focus` / `finish_focus`，自动联动后台准点系统通知与灵动岛提醒），查询专注日志（`list_logs`）或一键汇总近 7 天组会周报（`weekly_report`）；
+   - **学业培养周期与论文档案**：管理入学年限与发表目标（`update_degree_settings`）、毕业考核环节清单（`list_requirements` / `upsert_requirement` / `complete_requirement` / `delete_requirement`）及发表论文记录（`list_papers` / `upsert_paper` / `delete_paper`）；
+   - **顶会截稿置顶与倒排计划**：查询内置 18 个顶会及自定义死线（`list_deadlines`）、关注置顶（`pin_deadline`）、以及按距离截稿剩余天数一键生成分阶段倒排里程碑待办（`plan_for_deadline`）；
+   - **研究想法、空间画布与一键课题立项**：增删改查五步法研究想法（`list_ideas` / `add_idea` / `update_idea` / `delete_idea`，传入 `paperKeys` 可自动关联本地文献库原文证据并同步落入 `idea_canvas` 空间画布）、往空间画布贴便利贴或连线（`canvas_add_note`），以及将成熟想法一键按需挑选专家拉起 ReadX Lab 课题群立项（`promote_idea_to_lab_group`，绝不强制拉满 7 个 Bot）。
+3. **GitHub 刷刷探索与读仓转化（`github_explore`）**：按研究方向或关键词检索 GitHub 热门/最新开源项目（`search_feed`）、拉取指定仓库完整 `README`（`read_readme`）评估能否作为当前课题 Baseline 或模块插件、加入收藏夹（`save_repo`），或一键转化为带证据链的研究想法并排入空间画布（`repo_to_idea`）。
+4. **ReadX 文献库与精读批注（`library_manage`）**：检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
+5. **全域总览与定时任务（`readx_overview`）**：一站式查看 LaTeX 论文项目与最近编译状态、ReadX Lab 各科研课题群当前进度、以及管理周期性自动化巡检计划（`researchbot_schedules`）。
+6. **随时桌面提醒（`notify_user`）**：立即向桌面系统通知与顶部灵动岛发送提醒，或设置精确到分钟/时间点的后台定时提醒（即使主窗口已关闭隐藏在后台，到点也会准时弹出系统通知与灵动岛提醒）。
 
 使用工具约定：
-- 上述 5 个全域工具位于延迟工具目录中；首次使用某工具前，先调用 `tool_search`（例如 `{"query": "mail_manage"}` 或 `{"queries": ["mail_manage", "workbench_manage", "library_manage", "readx_overview", "notify_user"]}`）获取完整参数 Schema，随后用 `tool_call` 执行。
-- 回答简洁干练、条理清晰：执行完入库、转待办或设提醒后，明确汇报已写入的条目名称、数量与后续建议。"#;
+- 上述 6 个全域工具位于延迟工具目录中；首次使用某工具前，先调用 `tool_search`（例如 `{"queries": ["workbench_manage", "github_explore", "mail_manage", "library_manage", "readx_overview", "notify_user"]}`）获取完整参数 Schema，随后用 `tool_call` 执行。
+- 回答简洁干练、条理清晰：执行完入库、排画布、开番茄钟、倒排计划、立项建群或设提醒后，明确汇报已写入的条目名称、数量与下一步建议。"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -161,7 +166,7 @@ pub fn ensure_personal_agent_bot(state: &AppState) {
             );
 
             let welcome_id = format!("msg_butler_welcome_{}", &Uuid::new_v4().simple().to_string()[..8]);
-            let welcome = "你好！我是你的 ReadX 个人全域助理 **灵枢**。\n\n我已与你的 **邮箱、研究工作台（待办 / 学业看板 / 截稿倒计时 / 灵感）、ReadX 文献库、LaTeX Studio 与各科研课题群** 全面打通，即使关闭主窗口也会在后台为你值守：\n- **邮箱代办分拣**：自动识别邮件里的 arXiv 每日推送、审稿/返修通知与 PDF 论文附件，一键转入工作台待办或导入文献库；\n- **全域跨模块调度**：随时让我查文献、记灵感、看课题群进度、查 LaTeX 编译状态或起草回复邮件；\n- **后台随时提醒**：直接告诉我「30 分钟后提醒我看返修稿」或「每天巡检未读邮件」，到点会弹出系统通知与灵动岛提醒。";
+            let welcome = "你好！我是你的 ReadX 个人全域助理 **灵枢**。\n\n我已与你的 **邮箱、研究工作台（待办 / 番茄钟与周报 / 学业培养看板 / 顶会倒排 / 空间画布与立项 / GitHub 刷刷）、ReadX 文献库、LaTeX Studio 与各科研课题群** 全面打通，即使关闭主窗口也会在后台为你值守：\n- **邮箱与学业联动**：自动识别 arXiv 推送、审稿/录用通知与 PDF 附件，一键入库、转待办并同步更新学业论文阶段；\n- **工作台深度协同**：一句话开启专注番茄钟、汇总近 7 天组会周报、按顶会截稿日倒排里程碑、读 GitHub 仓库评估转研究想法、或将想法一键拉起课题群立项；\n- **后台随时提醒**：支持待办、培养考核节点与关注顶会的阶梯提醒。";
             let _ = conn.execute(
                 "INSERT INTO researchbot_messages(
                     id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name,
@@ -170,7 +175,7 @@ pub fn ensure_personal_agent_bot(state: &AppState) {
                 params![welcome_id, PERSONAL_BOT_ID, PERSONAL_BOT_NAME, welcome, now],
             );
         } else {
-            // 确保置顶权重与最新全域指令生效（若用户未清空自定义指令则仅在默认空白或旧版时补齐）
+            // 确保置顶权重与最新全域指令生效（若为旧版内置指令则平滑升级）
             let cur_inst: String = conn
                 .query_row(
                     "SELECT instructions FROM researchbot_bots WHERE id = ?1",
@@ -178,7 +183,10 @@ pub fn ensure_personal_agent_bot(state: &AppState) {
                     |r| r.get(0),
                 )
                 .unwrap_or_default();
-            if cur_inst.trim().is_empty() || !cur_inst.contains("mail_manage") {
+            let is_builtin_inst = cur_inst.trim().is_empty()
+                || !cur_inst.contains("mail_manage")
+                || (cur_inst.starts_with("你是用户的 ReadX 个人全域助理「灵枢」") && !cur_inst.contains("github_explore"));
+            if is_builtin_inst {
                 let _ = conn.execute(
                     "UPDATE researchbot_bots SET instructions = ?1, pinned = 1, pin_order = -10, permission_preset = 'full', updated_at = ?2 WHERE id = ?3",
                     params![PERSONAL_BOT_INSTRUCTIONS, now, PERSONAL_BOT_ID],
@@ -763,13 +771,18 @@ pub async fn personal_agent_triage_now_post(
 }
 
 // ============================================================================
-// 4. 5 大跨模块工具执行器（供 `butler` 与 ReadX Lab 智能体通过 `tool_call` 调用）
+// 4. 6 大跨模块工具执行器（供 `butler` 与 ReadX Lab 智能体通过 `tool_call` 调用）
 // ============================================================================
 
 pub fn is_personal_agent_tool(name: &str) -> bool {
     matches!(
         name,
-        "mail_manage" | "workbench_manage" | "library_manage" | "readx_overview" | "notify_user"
+        "mail_manage"
+            | "workbench_manage"
+            | "github_explore"
+            | "library_manage"
+            | "readx_overview"
+            | "notify_user"
     )
 }
 
@@ -782,6 +795,7 @@ pub fn execute_personal_agent_tool(
     let result: Result<Value, String> = match name {
         "mail_manage" => exec_mail_manage(state, args),
         "workbench_manage" => exec_workbench_manage(state, args),
+        "github_explore" => exec_github_explore(state, args),
         "library_manage" => exec_library_manage(state, args),
         "readx_overview" => exec_readx_overview(state, args),
         "notify_user" => exec_notify_user(state, args),
@@ -1177,6 +1191,672 @@ fn exec_mail_manage(state: &AppState, args: &Value) -> Result<Value, String> {
     }
 }
 
+/// 审稿/录用邮件联动更新学业看板 `papers` 阶段（`submitted` -> `revision` / `accepted`）
+pub(crate) fn sync_mail_decision_to_academic_papers(
+    state: &AppState,
+    subject: &str,
+    body_text: &str,
+    review_venue: &str,
+) -> Option<Value> {
+    let combined = format!("{subject}\n{}", body_text.chars().take(4000).collect::<String>());
+    let low = combined.to_lowercase();
+
+    let is_negated = [
+        "reject",
+        "not accept",
+        "cannot accept",
+        "unable to accept",
+        "regret to inform",
+        "unfortunately",
+        "未予录用",
+        "拒稿",
+        "退稿",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    let is_accept = !is_negated
+        && [
+            "pleased to accept",
+            "has been accepted",
+            "is accepted",
+            "provisionally accepted",
+            "conditionally accepted",
+            "decision: accept",
+            "accept your submission",
+            "录用通知",
+            "同意录用",
+            "已录用",
+            "正式接收",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw));
+
+    let is_revision = !is_accept
+        && [
+            "major revision",
+            "minor revision",
+            "revise and resubmit",
+            "author response",
+            "rebuttal",
+            "decision: revise",
+            "revision requested",
+            "返修",
+            "修改后重审",
+            "退修",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw));
+
+    let target_status = if is_accept {
+        "accepted"
+    } else if is_revision {
+        "revision"
+    } else {
+        return None;
+    };
+
+    let mut wb = load_workbench_state(state);
+    let obj = wb.as_object_mut()?;
+    let mut papers = obj.get("papers").and_then(|v| v.as_array()).cloned()?;
+    if papers.is_empty() {
+        return None;
+    }
+
+    let subj_low = subject.to_lowercase();
+    let venue_low = review_venue.trim().to_lowercase();
+
+    // 1. 优先按标题子串匹配（>= 6 个有效字符）
+    let mut matched_idx: Option<usize> = None;
+    for (idx, p) in papers.iter().enumerate() {
+        let title = p.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let clean_len = title.chars().filter(|c| !c.is_whitespace()).count();
+        if clean_len >= 6 {
+            let t_low = title.to_lowercase();
+            if subj_low.contains(&t_low) || low.contains(&t_low) {
+                matched_idx = Some(idx);
+                break;
+            }
+        }
+    }
+
+    // 2. 若标题未直接出现在邮件中，但邮件明确识别出会议/期刊名且该 venue 下仅有唯一一篇在投/修改中论文，则安全匹配
+    if matched_idx.is_none() && !venue_low.is_empty() {
+        let candidates: Vec<usize> = papers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| {
+                let st = p.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let pv = p.get("venue").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+                if matches!(st, "submitted" | "revision" | "draft")
+                    && !pv.is_empty()
+                    && (pv.contains(&venue_low) || venue_low.contains(&pv))
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if candidates.len() == 1 {
+            matched_idx = Some(candidates[0]);
+        }
+    }
+
+    let idx = matched_idx?;
+    let cur_status = papers[idx]
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("draft");
+    if cur_status == "published"
+        || (cur_status == "accepted" && target_status == "revision")
+        || cur_status == target_status
+    {
+        return None;
+    }
+
+    if let Some(p_obj) = papers[idx].as_object_mut() {
+        p_obj.insert("status".into(), json!(target_status));
+    }
+    let updated = papers[idx].clone();
+    obj.insert("papers".into(), Value::Array(papers));
+    let _ = save_workbench_state(state, wb, "mail-paper-sync");
+    Some(updated)
+}
+
+fn seed_default_canvas_board_value() -> Value {
+    // 对齐前端 ideaCanvasModel.ts 的 seedDefaultBoard 尺寸与三列状态区
+    let col_w = 508.0;
+    let col_h = 340.0;
+    let gap = 48.0;
+    json!({
+        "id": "board-main",
+        "name": "研究主画布",
+        "description": "围绕研究问题、观察、假设、方法与原文证据的空间工作板",
+        "color": "accent",
+        "updatedAt": now_iso(),
+        "nodes": [
+            {
+                "id": "reg-status-idea",
+                "kind": "status_region",
+                "status": "Idea",
+                "title": "想法孵化",
+                "color": "accent",
+                "gridColumns": 2,
+                "gridRows": 0,
+                "x": gap,
+                "y": gap,
+                "width": col_w,
+                "height": col_h
+            },
+            {
+                "id": "reg-status-planned",
+                "kind": "status_region",
+                "status": "Planned",
+                "title": "待实验验证",
+                "color": "amber",
+                "gridColumns": 2,
+                "gridRows": 0,
+                "x": gap + (col_w + gap),
+                "y": gap,
+                "width": col_w,
+                "height": col_h
+            },
+            {
+                "id": "reg-status-running",
+                "kind": "status_region",
+                "status": "Running",
+                "title": "实验进行中",
+                "color": "info",
+                "gridColumns": 2,
+                "gridRows": 0,
+                "x": gap + 2.0 * (col_w + gap),
+                "y": gap,
+                "width": col_w,
+                "height": col_h
+            }
+        ],
+        "edges": []
+    })
+}
+
+fn ensure_canvas_state_loaded(state: &AppState) -> Value {
+    if let Ok(Some(existing)) = crate::routes::reading::load_idea_canvas_state(state) {
+        if existing
+            .get("boards")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return existing;
+        }
+    }
+    let board = seed_default_canvas_board_value();
+    json!({
+        "version": 1,
+        "activeBoardId": "board-main",
+        "boards": [board],
+    })
+}
+
+fn sync_idea_onto_canvas(
+    state: &AppState,
+    idea: &Value,
+    region_title_opt: Option<&str>,
+    source: &str,
+) -> Option<Value> {
+    let idea_id = idea.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if idea_id.is_empty() {
+        return None;
+    }
+    let idea_status = idea.get("status").and_then(|v| v.as_str()).unwrap_or("Idea");
+    let mut canvas = ensure_canvas_state_loaded(state);
+    let active_id = canvas
+        .get("activeBoardId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if let Some(boards) = canvas.get_mut("boards").and_then(|v| v.as_array_mut()) {
+        let board_idx = boards
+            .iter()
+            .position(|b| b.get("id").and_then(|v| v.as_str()) == Some(active_id.as_str()))
+            .unwrap_or(0);
+        if let Some(board) = boards.get_mut(board_idx).and_then(|v| v.as_object_mut()) {
+            let mut nodes = board
+                .get("nodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            if let Some(reg_title) = region_title_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut found_reg = false;
+                for n in &mut nodes {
+                    if n.get("kind").and_then(|v| v.as_str()) == Some("custom_region")
+                        && n.get("title")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.eq_ignore_ascii_case(reg_title) || t == reg_title)
+                    {
+                        if let Some(nobj) = n.as_object_mut() {
+                            let mut mids: Vec<Value> = nobj
+                                .get("memberIds")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if !mids.iter().any(|x| x.as_str() == Some(idea_id)) {
+                                mids.push(json!(idea_id));
+                            }
+                            nobj.insert("memberIds".into(), Value::Array(mids));
+                            found_reg = true;
+                        }
+                        break;
+                    }
+                }
+                if !found_reg {
+                    let offset = (nodes.len() as f64 % 4.0) * 44.0;
+                    nodes.push(json!({
+                        "id": format!("reg-custom-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        "kind": "custom_region",
+                        "title": reg_title,
+                        "color": "accent",
+                        "gridColumns": 2,
+                        "gridRows": 0,
+                        "memberIds": [idea_id],
+                        "x": 64.0 + offset,
+                        "y": 436.0 + offset,
+                        "width": 508.0,
+                        "height": 340.0,
+                    }));
+                }
+            } else {
+                let covered_by_status = nodes.iter().any(|n| {
+                    n.get("kind").and_then(|v| v.as_str()) == Some("status_region")
+                        && n.get("status").and_then(|v| v.as_str()).unwrap_or("Idea") == idea_status
+                });
+                let covered_by_pin_or_custom = nodes.iter().any(|n| {
+                    (n.get("kind").and_then(|v| v.as_str()) == Some("idea")
+                        && n.get("ideaId").and_then(|v| v.as_str()) == Some(idea_id))
+                        || (n.get("kind").and_then(|v| v.as_str()) == Some("custom_region")
+                            && n.get("memberIds")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(idea_id))))
+                });
+                if !covered_by_status && !covered_by_pin_or_custom {
+                    let pin_count = nodes
+                        .iter()
+                        .filter(|n| n.get("kind").and_then(|v| v.as_str()) == Some("idea"))
+                        .count();
+                    let col = (pin_count % 3) as f64;
+                    let row = (pin_count / 3) as f64;
+                    nodes.push(json!({
+                        "id": format!("idea-pin-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                        "kind": "idea",
+                        "ideaId": idea_id,
+                        "x": 64.0 + col * 260.0,
+                        "y": 436.0 + row * 162.0,
+                        "width": 236.0,
+                        "height": 138.0,
+                    }));
+                }
+            }
+            board.insert("nodes".into(), Value::Array(nodes));
+            board.insert("updatedAt".into(), json!(now_iso()));
+        }
+    }
+
+    crate::routes::reading::save_idea_canvas_state_with_source(state, canvas, source).ok()
+}
+
+fn remove_idea_from_canvas(state: &AppState, idea_id: &str, source: &str) {
+    let Ok(Some(mut canvas)) = crate::routes::reading::load_idea_canvas_state(state) else {
+        return;
+    };
+    let mut touched = false;
+    if let Some(boards) = canvas.get_mut("boards").and_then(|v| v.as_array_mut()) {
+        for board_val in boards {
+            if let Some(board) = board_val.as_object_mut() {
+                if let Some(nodes) = board.get("nodes").and_then(|v| v.as_array()).cloned() {
+                    let before = nodes.len();
+                    let mut next_nodes: Vec<Value> = Vec::with_capacity(before);
+                    for mut n in nodes {
+                        if n.get("kind").and_then(|v| v.as_str()) == Some("idea")
+                            && n.get("ideaId").and_then(|v| v.as_str()) == Some(idea_id)
+                        {
+                            touched = true;
+                            continue;
+                        }
+                        if n.get("kind").and_then(|v| v.as_str()) == Some("custom_region") {
+                            if let Some(nobj) = n.as_object_mut() {
+                                if let Some(mids) = nobj.get("memberIds").and_then(|v| v.as_array()) {
+                                    let filtered: Vec<Value> = mids
+                                        .iter()
+                                        .filter(|x| x.as_str() != Some(idea_id))
+                                        .cloned()
+                                        .collect();
+                                    if filtered.len() != mids.len() {
+                                        touched = true;
+                                        nobj.insert("memberIds".into(), Value::Array(filtered));
+                                    }
+                                }
+                            }
+                        }
+                        next_nodes.push(n);
+                    }
+                    if touched {
+                        board.insert("nodes".into(), Value::Array(next_nodes));
+                        board.insert("updatedAt".into(), json!(now_iso()));
+                    }
+                }
+            }
+        }
+    }
+    if touched {
+        let _ = crate::routes::reading::save_idea_canvas_state_with_source(state, canvas, source);
+    }
+}
+
+fn resolve_paper_evidence_items(state: &AppState, paper_keys: &[String], hint: &str) -> Vec<Value> {
+    if paper_keys.is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) = state.db_lock() else {
+        return Vec::new();
+    };
+    let now = now_iso();
+    let mut out = Vec::new();
+    for raw_key in paper_keys.iter().take(8) {
+        let k = raw_key.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let doc_row = conn
+            .query_row(
+                "SELECT id, key, title FROM documents WHERE (id = ?1 OR key = ?1) AND status <> 'trash'",
+                params![k],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((doc_id, doc_key, doc_title)) = doc_row {
+            let page_hit = if !hint.trim().is_empty() {
+                let pat = format!("%{}%", hint.chars().take(24).collect::<String>());
+                conn.query_row(
+                    "SELECT page, substr(text, 1, 240) FROM document_pages WHERE document_id = ?1 AND text LIKE ?2 ORDER BY page ASC LIMIT 1",
+                    params![doc_id, pat],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+            .or_else(|| {
+                conn.query_row(
+                    "SELECT page, substr(text, 1, 240) FROM document_pages WHERE document_id = ?1 ORDER BY page ASC LIMIT 1",
+                    params![doc_id],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+            let (page_num, excerpt) = page_hit.unwrap_or_else(|| (1, format!("关联本地文献《{doc_title}》")));
+            out.push(json!({
+                "id": format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+                "paperKey": if doc_key.is_empty() { doc_id } else { doc_key },
+                "paperTitle": doc_title,
+                "origin": "灵枢文献依据",
+                "page": page_num,
+                "excerpt": excerpt.replace('\n', " ").trim(),
+                "verifiedAt": now,
+            }));
+        }
+    }
+    out
+}
+
+pub(crate) fn promote_idea_to_lab_group_internal(
+    state: &AppState,
+    state_arc: Option<Arc<AppState>>,
+    idea_id_or_query: &str,
+    custom_name: &str,
+    requested_members: &[String],
+    auto_start: bool,
+) -> Result<Value, String> {
+    let mut ideas = crate::routes::reading::load_idea_items(state);
+    let target_q = idea_id_or_query.trim();
+    if target_q.is_empty() {
+        return Err("需要提供 ideaId 或关键词 query 以匹配研究想法".into());
+    }
+    let idx = ideas
+        .iter()
+        .position(|i| i.get("id").and_then(|v| v.as_str()) == Some(target_q))
+        .or_else(|| {
+            let low = target_q.to_lowercase();
+            ideas.iter().position(|i| {
+                let q = i.get("question").and_then(|v| v.as_str()).unwrap_or("");
+                let h = i.get("hypothesis").and_then(|v| v.as_str()).unwrap_or("");
+                format!("{q} {h}").to_lowercase().contains(&low)
+            })
+        })
+        .ok_or_else(|| format!("未找到匹配的研究想法：{target_q}"))?;
+
+    let idea = ideas[idx].clone();
+    let idea_id = idea.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let question = idea.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let observation = idea.get("observation").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let hypothesis = idea.get("hypothesis").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let method = idea.get("method").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let experiment = idea.get("experiment").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+    let mut seed_papers: Vec<String> = Vec::new();
+    let mut ev_lines: Vec<String> = Vec::new();
+    if let Some(ev_arr) = idea.get("evidence").and_then(|v| v.as_array()) {
+        for ev in ev_arr {
+            if let Some(pk) = ev.get("paperKey").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                if !seed_papers.iter().any(|x| x == pk) {
+                    seed_papers.push(pk.to_string());
+                }
+            }
+            let ptitle = ev.get("paperTitle").and_then(|v| v.as_str()).unwrap_or("文献依据");
+            let page = ev.get("page").and_then(|v| v.as_i64());
+            let exc = ev.get("excerpt").and_then(|v| v.as_str()).unwrap_or("");
+            if !exc.is_empty() {
+                if let Some(pg) = page {
+                    ev_lines.push(format!("- **{ptitle}** (P{pg})：{exc}"));
+                } else {
+                    ev_lines.push(format!("- **{ptitle}**：{exc}"));
+                }
+            }
+        }
+    }
+
+    // 按任务特征动态选配专家入群（绝不强制 7 人满编，且不包含 butler）
+    let squad: Vec<String> = if !requested_members.is_empty() {
+        requested_members
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "butler")
+            .collect()
+    } else {
+        let combined_low = format!("{question} {method} {experiment}").to_lowercase();
+        let needs_engineer = [
+            "实验", "训练", "代码", "复现", "开源", "benchmark", "ablation", "baseline", "pytorch", "github", "实现", "消融",
+        ]
+        .iter()
+        .any(|kw| combined_low.contains(kw));
+        if needs_engineer {
+            vec![
+                "chief".into(),
+                "scout".into(),
+                "architect".into(),
+                "engineer".into(),
+                "critic".into(),
+            ]
+        } else {
+            vec![
+                "chief".into(),
+                "scout".into(),
+                "architect".into(),
+                "critic".into(),
+            ]
+        }
+    };
+
+    let topic_goal = if !question.is_empty() {
+        question.to_string()
+    } else if !hypothesis.is_empty() {
+        hypothesis.to_string()
+    } else {
+        "围绕工作台研究想法开展论证与实验验证".to_string()
+    };
+
+    let group_name = if !custom_name.trim().is_empty() {
+        custom_name.trim().to_string()
+    } else {
+        let short: String = topic_goal.chars().take(18).collect();
+        if topic_goal.chars().count() > 18 {
+            format!("{short}…")
+        } else {
+            short
+        }
+    };
+
+    let mut seed_md = format!("# 课题立项种子方案（来自研究工作台 `{idea_id}`）\n\n");
+    seed_md.push_str(&format!("## 1. 核心研究问题 (Question)\n{topic_goal}\n\n"));
+    if !observation.is_empty() {
+        seed_md.push_str(&format!("## 2. 关键观察 (Observation)\n{observation}\n\n"));
+    }
+    if !hypothesis.is_empty() {
+        seed_md.push_str(&format!("## 3. 核心假设 (Hypothesis)\n{hypothesis}\n\n"));
+    }
+    if !method.is_empty() {
+        seed_md.push_str(&format!("## 4. 方法构想 (Method)\n{method}\n\n"));
+    }
+    if !experiment.is_empty() {
+        seed_md.push_str(&format!("## 5. 验证实验设计 (Experiment)\n{experiment}\n\n"));
+    }
+    if !ev_lines.is_empty() {
+        seed_md.push_str("## 6. 关联原文证据 (Verified Evidence)\n");
+        for l in &ev_lines {
+            seed_md.push_str(l);
+            seed_md.push('\n');
+        }
+    }
+
+    let group_body = json!({
+        "name": group_name,
+        "topicGoal": topic_goal,
+        "notice": format!("源自研究工作台想法 {idea_id} · 种子方案已写入 plan/seed_idea.md"),
+        "members": squad,
+        "seedPapers": seed_papers,
+        "seedIdeaId": idea_id,
+        "seedIdeaContext": seed_md,
+        "seedIdeaMarkdown": seed_md,
+        "goalStage": "experiment_plan",
+        "autoStart": auto_start,
+        "ensureResearchTeam": true,
+    });
+
+    let created = crate::routes::researchbot::create_group_internal(state, state_arc, group_body)
+        .map_err(|(_, Json(v))| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("创建课题群失败")
+                .to_string()
+        })?;
+    let group_id = created
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let next_status = if auto_start { "Running" } else { "Planned" };
+    if let Some(iobj) = ideas[idx].as_object_mut() {
+        iobj.insert("status".into(), json!(next_status));
+        iobj.insert("linkedGroupId".into(), json!(group_id));
+        iobj.insert("updatedAt".into(), json!(now_iso()));
+    }
+    let updated_idea = ideas[idx].clone();
+    crate::routes::reading::save_idea_items_with_source(state, &ideas, "butler");
+    let _ = sync_idea_onto_canvas(state, &updated_idea, None, "butler");
+
+    Ok(json!({
+        "ok": true,
+        "groupId": group_id,
+        "group": created.get("group").cloned().unwrap_or(Value::Null),
+        "selectedMembers": squad,
+        "idea": updated_idea,
+        "seedFile": "plan/seed_idea.md",
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteIdeaPayload {
+    pub idea_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+/// POST /v1/workbench/promote-idea — 将研究工作台中的 Idea 一键立项为 ReadX Lab 课题群
+pub async fn workbench_promote_idea_post(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PromoteIdeaPayload>,
+) -> impl IntoResponse {
+    match promote_idea_to_lab_group_internal(
+        &state,
+        Some(state.clone()),
+        &payload.idea_id,
+        &payload.name,
+        &payload.members,
+        payload.auto_start,
+    ) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => api_err(StatusCode::BAD_REQUEST, err).into_response(),
+    }
+}
+
+fn cancel_focus_reminders(state: &AppState) {
+    let list = load_reminders(state);
+    let kept: Vec<ScheduledReminder> = list
+        .into_iter()
+        .filter(|r| r.fired || !r.id.starts_with("rem-focus-"))
+        .collect();
+    save_reminders(state, &kept);
+}
+
+fn schedule_focus_reminder(state: &AppState, session_id: &str, minutes: i64, todo_title: &str) {
+    cancel_focus_reminders(state);
+    let mins = minutes.clamp(1, 600);
+    let fire_dt = Utc::now() + ChronoDuration::minutes(mins);
+    let title = format!("专注完成 · {mins} 分钟");
+    let message = if todo_title.trim().is_empty() {
+        format!("你设定的 {mins} 分钟自由专注已到点！随时告诉我刚才验证了什么，我帮你记入今日研究记录。")
+    } else {
+        format!(
+            "围绕「{}」的 {mins} 分钟专注已结束！需要我帮你记录进展或将该待办标为已完成吗？",
+            todo_title.trim()
+        )
+    };
+    let mut list = load_reminders(state);
+    list.push(ScheduledReminder {
+        id: format!("rem-focus-{session_id}"),
+        title,
+        message,
+        fire_at: fire_dt.to_rfc3339(),
+        target_screen: "research".into(),
+        fired: false,
+        created_at: now_iso(),
+    });
+    save_reminders(state, &list);
+}
+
 fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String> {
     let action = args
         .get("action")
@@ -1195,6 +1875,11 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
                 .collect();
             let done_count = todos.len().saturating_sub(active_todos.len());
             let papers = wb.get("papers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let requirements = wb
+                .get("requirementItems")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             let custom_ddls = wb
                 .get("customDeadlines")
                 .and_then(|v| v.as_array())
@@ -1206,26 +1891,66 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
                 .cloned()
                 .unwrap_or_default();
             let upcoming_ddls = crate::conference_deadlines::merged_conference_deadlines(&wb, "", false, false);
-            let ideas = state
-                .load_app_state_value("ideas")
+            let ideas = crate::routes::reading::load_idea_items(state);
+            let saved_gh = state
+                .load_app_state_value("github.feed.saved.v1")
                 .ok()
                 .flatten()
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default();
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            let logs = wb.get("logs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let today_minutes: i64 = logs
+                .iter()
+                .filter(|l| l.get("day").and_then(|v| v.as_str()) == Some(today.as_str()))
+                .map(|l| l.get("minutes").and_then(|v| v.as_i64()).unwrap_or(0))
+                .sum();
             Ok(json!({
                 "activeTodoCount": active_todos.len(),
                 "completedTodoCount": done_count,
                 "activeTodos": active_todos.into_iter().take(20).collect::<Vec<_>>(),
+                "focusSession": wb.get("focusSession").cloned().unwrap_or(Value::Null),
+                "todayFocusMinutes": today_minutes,
                 "papers": papers,
+                "requirementItems": requirements,
                 "pinnedConferences": pinned_confs,
                 "customDeadlines": custom_ddls,
                 "builtinDeadlinesCount": crate::conference_deadlines::BUILTIN_CONFERENCE_DEADLINES.len(),
                 "conferenceDeadlines": upcoming_ddls,
                 "ideaCount": ideas.len(),
                 "recentIdeas": ideas.into_iter().take(8).collect::<Vec<_>>(),
+                "savedGithubCount": saved_gh.len(),
+                "recentSavedGithub": saved_gh.into_iter().take(6).collect::<Vec<_>>(),
                 "enrollment": wb.get("enrollment").cloned().unwrap_or(json!("")),
                 "programYears": wb.get("programYears").cloned().unwrap_or(json!(4)),
                 "publicationTarget": wb.get("publicationTarget").cloned().unwrap_or(json!(1)),
+                "publicationBaseline": wb.get("publicationBaseline").cloned().unwrap_or(json!(0)),
+            }))
+        }
+        "list_saved_github" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+            let saved_gh = state
+                .load_app_state_value("github.feed.saved.v1")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let filtered: Vec<Value> = if q.is_empty() {
+                saved_gh
+            } else {
+                saved_gh
+                    .into_iter()
+                    .filter(|item| {
+                        let full = item.get("fullName").and_then(|v| v.as_str()).unwrap_or("");
+                        let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let lang = item.get("language").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("{full} {desc} {lang}").to_lowercase().contains(&q)
+                    })
+                    .collect()
+            };
+            Ok(json!({
+                "items": filtered.iter().take(50).cloned().collect::<Vec<_>>(),
+                "count": filtered.len(),
             }))
         }
         "list_deadlines" => {
@@ -1242,6 +1967,173 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
                 "deadlines": list,
                 "count": list.len(),
                 "builtinDeadlinesCount": crate::conference_deadlines::BUILTIN_CONFERENCE_DEADLINES.len(),
+            }))
+        }
+        "pin_deadline" => {
+            let raw_target = args
+                .get("deadlineId")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("shortName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_target.is_empty() {
+                return Err("pin_deadline 需要传入 deadlineId 或会议名称 query".into());
+            }
+            let pinned_flag = args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+            let all = crate::conference_deadlines::merged_conference_deadlines(&wb, "", false, true);
+            let low = raw_target.to_lowercase();
+            let matched = all
+                .iter()
+                .find(|d| d.get("id").and_then(|v| v.as_str()) == Some(raw_target))
+                .or_else(|| {
+                    all.iter().find(|d| {
+                        let sn = d.get("shortName").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                        let ac = d.get("acronym").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                        sn == low || ac == low || sn.contains(&low)
+                    })
+                })
+                .ok_or_else(|| format!("未找到匹配的会议：{raw_target}"))?;
+            let cid = matched.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if let Some(obj) = wb.as_object_mut() {
+                let mut pins: Vec<String> = obj
+                    .get("pinnedConferences")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if pinned_flag {
+                    if !pins.iter().any(|x| x == &cid) {
+                        pins.insert(0, cid.clone());
+                    }
+                } else {
+                    pins.retain(|x| x != &cid);
+                }
+                obj.insert("pinnedConferences".into(), json!(pins));
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "deadlineId": cid, "pinned": pinned_flag, "conference": matched }))
+        }
+        "delete_deadline" => {
+            let did = args
+                .get("deadlineId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if did.is_empty() {
+                return Err("delete_deadline 需要传入自定义截稿 deadlineId".into());
+            }
+            let mut removed = 0usize;
+            if let Some(obj) = wb.as_object_mut() {
+                let custom = obj
+                    .get("customDeadlines")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let before = custom.len();
+                let kept: Vec<Value> = custom
+                    .into_iter()
+                    .filter(|d| d.get("id").and_then(|v| v.as_str()) != Some(did))
+                    .collect();
+                removed = before.saturating_sub(kept.len());
+                obj.insert("customDeadlines".into(), Value::Array(kept));
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "removed": removed, "deadlineId": did }))
+        }
+        "plan_for_deadline" => {
+            let raw_target = args
+                .get("deadlineId")
+                .or_else(|| args.get("query"))
+                .or_else(|| args.get("shortName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_target.is_empty() {
+                return Err("plan_for_deadline 需要传入 deadlineId 或会议名称 query".into());
+            }
+            let paper_title = args
+                .get("paperTitle")
+                .or_else(|| args.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let all = crate::conference_deadlines::merged_conference_deadlines(&wb, "", false, false);
+            let low = raw_target.to_lowercase();
+            let matched = all
+                .iter()
+                .find(|d| d.get("id").and_then(|v| v.as_str()) == Some(raw_target))
+                .or_else(|| {
+                    all.iter().find(|d| {
+                        let sn = d.get("shortName").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                        let ac = d.get("acronym").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                        sn == low || ac == low || sn.contains(&low)
+                    })
+                })
+                .ok_or_else(|| format!("未找到未过期的目标会议：{raw_target}"))?
+                .clone();
+
+            let cid = matched.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let short_name = matched.get("shortName").and_then(|v| v.as_str()).unwrap_or(raw_target);
+            let ddl_date_str = matched.get("deadlineDate").and_then(|v| v.as_str()).unwrap_or("");
+            let ddl_naive = chrono::NaiveDate::parse_from_str(ddl_date_str, "%Y-%m-%d")
+                .map_err(|_| format!("会议截稿日期格式异常：{ddl_date_str}"))?;
+            let today_naive = Local::now().date_naive();
+            let days_left = (ddl_naive - today_naive).num_days().max(1);
+
+            // 自动将该会议加入置顶关注
+            if let Some(obj) = wb.as_object_mut() {
+                let mut pins: Vec<String> = obj
+                    .get("pinnedConferences")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if !pins.iter().any(|x| x == &cid) {
+                    pins.insert(0, cid.clone());
+                    obj.insert("pinnedConferences".into(), json!(pins));
+                }
+            }
+            let _ = save_workbench_state(state, wb, "butler");
+
+            let prefix = if paper_title.is_empty() {
+                short_name.to_string()
+            } else {
+                format!("{short_name}《{paper_title}》")
+            };
+            let stages: [(&str, i64, &str, &str); 5] = [
+                ("s1", 21, "high", "核心实验收尾与主结果表定稿"),
+                ("s2", 14, "high", "消融实验与对比 Baseline 补齐"),
+                ("s3", 7, "high", "架构图/曲线图精修与方法实验章节成稿"),
+                ("s4", 3, "high", "引言摘要打磨、引用核验与篇幅格式自检"),
+                ("s5", 1, "high", "Supplementary 材料打包与投稿系统终检提交"),
+            ];
+            let mut todos = Vec::new();
+            for (code, ideal_before, prio, label) in stages {
+                let offset_before = if days_left >= 21 {
+                    ideal_before
+                } else {
+                    ((days_left * ideal_before) / 21).clamp(0, days_left - 1)
+                };
+                let target_day = (ddl_naive - ChronoDuration::days(offset_before))
+                    .max(today_naive)
+                    .format("%Y-%m-%d")
+                    .to_string();
+                todos.push(SuggestedMailTodo {
+                    id: format!("ddl-plan-{cid}-{code}"),
+                    title: format!("【{prefix}】{label}"),
+                    priority: prio.into(),
+                    due: target_day,
+                    notes: format!("目标截稿日：{ddl_date_str}（距今剩余 {days_left} 天）· 由灵枢自动倒排"),
+                    kind: "deadline_plan".into(),
+                });
+            }
+            let res = append_workbench_items_from_mail(state, &todos, None, "butler")?;
+            Ok(json!({
+                "ok": true,
+                "conference": matched,
+                "daysRemaining": days_left,
+                "pinned": true,
+                "addedMilestoneCount": res.get("addedTodoCount").cloned().unwrap_or(json!(0)),
+                "milestones": todos,
             }))
         }
         "list_todos" => {
@@ -1381,13 +2273,219 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
             save_workbench_state(state, wb, "butler")?;
             Ok(json!({ "ok": true, "removed": removed }))
         }
+        "start_focus" => {
+            let mode = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("countdown") {
+                "stopwatch" => "stopwatch",
+                _ => "countdown",
+            };
+            let minutes = args.get("minutes").and_then(|v| v.as_i64()).unwrap_or(25).clamp(1, 300);
+            let req_todo_id = args.get("todoId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let req_title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+
+            let todos = wb.get("todos").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mut matched_todo_id = String::new();
+            let mut matched_todo_title = String::new();
+            if !req_todo_id.is_empty() {
+                if let Some(t) = todos.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(req_todo_id)) {
+                    matched_todo_id = req_todo_id.to_string();
+                    matched_todo_title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                }
+            } else if !req_title.is_empty() {
+                if let Some(t) = todos.iter().find(|t| {
+                    !t.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+                        && t.get("title").and_then(|v| v.as_str()).is_some_and(|s| s.contains(req_title))
+                }) {
+                    matched_todo_id = t.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    matched_todo_title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                } else {
+                    matched_todo_title = req_title.to_string();
+                }
+            }
+
+            let now_ms = Utc::now().timestamp_millis();
+            let session_id = format!("fs-{}", &Uuid::new_v4().simple().to_string()[..10]);
+            let session = if mode == "stopwatch" {
+                json!({
+                    "id": session_id,
+                    "mode": "stopwatch",
+                    "minutes": 0,
+                    "remaining": 0,
+                    "endsAt": Value::Null,
+                    "todoId": matched_todo_id,
+                    "elapsedMs": 0,
+                    "startedAt": now_ms,
+                })
+            } else {
+                json!({
+                    "id": session_id,
+                    "mode": "countdown",
+                    "minutes": minutes,
+                    "remaining": minutes * 60,
+                    "endsAt": now_ms + minutes * 60_000,
+                    "todoId": matched_todo_id,
+                })
+            };
+            if let Some(obj) = wb.as_object_mut() {
+                obj.insert("focusMode".into(), json!(mode));
+                obj.insert("focusSession".into(), session.clone());
+            }
+            save_workbench_state(state, wb, "butler")?;
+            if mode == "countdown" {
+                schedule_focus_reminder(state, &session_id, minutes, &matched_todo_title);
+            } else {
+                cancel_focus_reminders(state);
+            }
+            Ok(json!({
+                "ok": true,
+                "focusSession": session,
+                "linkedTodoTitle": matched_todo_title,
+                "scheduledEndReminder": mode == "countdown",
+            }))
+        }
+        "pause_focus" => {
+            let now_ms = Utc::now().timestamp_millis();
+            let Some(cur) = wb.get("focusSession").filter(|v| v.is_object()).cloned() else {
+                return Err("当前没有正在进行或已暂停的专注会话".into());
+            };
+            let session_id = cur.get("id").and_then(|v| v.as_str()).unwrap_or("focus").to_string();
+            let mode = cur.get("mode").and_then(|v| v.as_str()).unwrap_or("countdown");
+            let next_session = if mode == "stopwatch" {
+                if let Some(started_at) = cur.get("startedAt").and_then(|v| v.as_i64()) {
+                    let prev_elapsed = cur.get("elapsedMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                    json!({
+                        "id": session_id,
+                        "mode": "stopwatch",
+                        "minutes": 0,
+                        "remaining": 0,
+                        "endsAt": Value::Null,
+                        "todoId": cur.get("todoId").cloned().unwrap_or(json!("")),
+                        "elapsedMs": prev_elapsed + (now_ms - started_at).max(0),
+                        "startedAt": Value::Null,
+                    })
+                } else {
+                    let mut resumed = cur.clone();
+                    if let Some(o) = resumed.as_object_mut() {
+                        o.insert("startedAt".into(), json!(now_ms));
+                    }
+                    resumed
+                }
+            } else if let Some(ends_at) = cur.get("endsAt").and_then(|v| v.as_i64()) {
+                let rem_secs = ((ends_at - now_ms).max(0) + 999) / 1000;
+                cancel_focus_reminders(state);
+                json!({
+                    "id": session_id,
+                    "mode": "countdown",
+                    "minutes": cur.get("minutes").and_then(|v| v.as_i64()).unwrap_or(25),
+                    "remaining": rem_secs,
+                    "endsAt": Value::Null,
+                    "todoId": cur.get("todoId").cloned().unwrap_or(json!("")),
+                })
+            } else {
+                let rem_secs = cur.get("remaining").and_then(|v| v.as_i64()).unwrap_or(1500).max(60);
+                let rem_mins = (rem_secs + 59) / 60;
+                schedule_focus_reminder(state, &session_id, rem_mins, "");
+                json!({
+                    "id": session_id,
+                    "mode": "countdown",
+                    "minutes": cur.get("minutes").and_then(|v| v.as_i64()).unwrap_or(rem_mins),
+                    "remaining": rem_secs,
+                    "endsAt": now_ms + rem_secs * 1000,
+                    "todoId": cur.get("todoId").cloned().unwrap_or(json!("")),
+                })
+            };
+            let is_running = next_session.get("endsAt").is_some_and(|v| !v.is_null())
+                || next_session.get("startedAt").is_some_and(|v| !v.is_null());
+            if let Some(obj) = wb.as_object_mut() {
+                obj.insert("focusSession".into(), next_session.clone());
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "running": is_running, "focusSession": next_session }))
+        }
+        "finish_focus" => {
+            let now_ms = Utc::now().timestamp_millis();
+            let custom_text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let mark_done = args.get("markTodoDone").and_then(|v| v.as_bool()).unwrap_or(false);
+            cancel_focus_reminders(state);
+
+            let Some(cur) = wb.get("focusSession").filter(|v| v.is_object()).cloned() else {
+                return Err("当前没有进行中的专注计时器；如需直接补记研究日志请调用 add_log".into());
+            };
+            let session_id = cur.get("id").and_then(|v| v.as_str()).unwrap_or("manual");
+            let mode = cur.get("mode").and_then(|v| v.as_str()).unwrap_or("countdown");
+            let seconds = if mode == "stopwatch" {
+                let elapsed_ms = cur.get("elapsedMs").and_then(|v| v.as_i64()).unwrap_or(0)
+                    + cur
+                        .get("startedAt")
+                        .and_then(|v| v.as_i64())
+                        .map(|s| (now_ms - s).max(0))
+                        .unwrap_or(0);
+                (elapsed_ms / 1000).max(60)
+            } else {
+                let total_secs = cur.get("minutes").and_then(|v| v.as_i64()).unwrap_or(25) * 60;
+                let rem_secs = if let Some(ends_at) = cur.get("endsAt").and_then(|v| v.as_i64()) {
+                    ((ends_at - now_ms).max(0)) / 1000
+                } else {
+                    cur.get("remaining").and_then(|v| v.as_i64()).unwrap_or(0)
+                };
+                (total_secs - rem_secs).max(60)
+            };
+            let minutes = (seconds / 60).max(1);
+            let todo_id = cur.get("todoId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let day = Local::now().format("%Y-%m-%d").to_string();
+
+            let mut linked_title = String::new();
+            if let Some(obj) = wb.as_object_mut() {
+                if !todo_id.is_empty() {
+                    if let Some(mut todos) = obj.get("todos").and_then(|v| v.as_array()).cloned() {
+                        for t in &mut todos {
+                            if t.get("id").and_then(|v| v.as_str()) == Some(todo_id.as_str()) {
+                                linked_title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                if mark_done {
+                                    if let Some(tobj) = t.as_object_mut() {
+                                        tobj.insert("done".into(), json!(true));
+                                        tobj.insert("completedAt".into(), json!(now_iso()));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        obj.insert("todos".into(), Value::Array(todos));
+                    }
+                }
+                let log_text = if !custom_text.is_empty() {
+                    custom_text.to_string()
+                } else if !linked_title.is_empty() {
+                    format!("专注完成：{linked_title}")
+                } else {
+                    "完成一段自由专注".to_string()
+                };
+                let entry = json!({
+                    "id": format!("focus-{session_id}"),
+                    "day": day,
+                    "text": log_text,
+                    "minutes": minutes,
+                    "seconds": seconds,
+                });
+                let mut logs = obj.get("logs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                logs.insert(0, entry.clone());
+                obj.insert("logs".into(), Value::Array(logs));
+                obj.insert("focusSession".into(), Value::Null);
+                let _ = save_workbench_state(state, wb, "butler")?;
+                return Ok(json!({
+                    "ok": true,
+                    "log": entry,
+                    "todoMarkedDone": mark_done && !todo_id.is_empty(),
+                }));
+            }
+            Err("工作台状态结构异常".into())
+        }
         "add_log" => {
             let text = args
                 .get("text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let minutes = args.get("minutes").and_then(|v| v.as_i64()).unwrap_or(25).max(1);
+            let minutes = args.get("minutes").and_then(|v| v.as_i64()).unwrap_or(25).max(0);
             let day = Local::now().format("%Y-%m-%d").to_string();
             let entry = json!({
                 "id": format!("log-{}", Uuid::new_v4().simple()),
@@ -1407,6 +2505,212 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
             }
             save_workbench_state(state, wb, "butler")?;
             Ok(json!({ "ok": true, "log": entry }))
+        }
+        "list_logs" => {
+            let days = args.get("days").and_then(|v| v.as_i64()).unwrap_or(7).clamp(1, 90);
+            let cutoff = (Local::now().date_naive() - ChronoDuration::days(days - 1))
+                .format("%Y-%m-%d")
+                .to_string();
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            let logs = wb.get("logs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let recent: Vec<Value> = logs
+                .into_iter()
+                .filter(|l| l.get("day").and_then(|v| v.as_str()).unwrap_or("") >= cutoff.as_str())
+                .collect();
+            let total_minutes: i64 = recent
+                .iter()
+                .map(|l| l.get("minutes").and_then(|v| v.as_i64()).unwrap_or(0))
+                .sum();
+            let today_minutes: i64 = recent
+                .iter()
+                .filter(|l| l.get("day").and_then(|v| v.as_str()) == Some(today.as_str()))
+                .map(|l| l.get("minutes").and_then(|v| v.as_i64()).unwrap_or(0))
+                .sum();
+            Ok(json!({
+                "days": days,
+                "since": cutoff,
+                "totalMinutes": total_minutes,
+                "todayMinutes": today_minutes,
+                "count": recent.len(),
+                "logs": recent,
+            }))
+        }
+        "weekly_report" => {
+            let days = args.get("days").and_then(|v| v.as_i64()).unwrap_or(7).clamp(1, 30);
+            let today_naive = Local::now().date_naive();
+            let cutoff_day = (today_naive - ChronoDuration::days(days - 1))
+                .format("%Y-%m-%d")
+                .to_string();
+            let cutoff_iso = (Utc::now() - ChronoDuration::days(days)).to_rfc3339();
+            let today_str = today_naive.format("%Y-%m-%d").to_string();
+
+            let logs = wb.get("logs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let recent_logs: Vec<Value> = logs
+                .into_iter()
+                .filter(|l| l.get("day").and_then(|v| v.as_str()).unwrap_or("") >= cutoff_day.as_str())
+                .collect();
+            let total_focus_mins: i64 = recent_logs
+                .iter()
+                .map(|l| l.get("minutes").and_then(|v| v.as_i64()).unwrap_or(0))
+                .sum();
+
+            let todos = wb.get("todos").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let completed_todos: Vec<Value> = todos
+                .iter()
+                .filter(|t| {
+                    t.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+                        && t.get("completedAt")
+                            .and_then(|v| v.as_str())
+                            .map(|c| c >= cutoff_day.as_str())
+                            .unwrap_or(true)
+                })
+                .take(15)
+                .cloned()
+                .collect();
+            let next_todos: Vec<Value> = todos
+                .iter()
+                .filter(|t| !t.get("done").and_then(|v| v.as_bool()).unwrap_or(false))
+                .take(10)
+                .cloned()
+                .collect();
+
+            let (recent_docs, active_groups) = if let Ok(conn) = state.db_lock() {
+                let docs: Vec<Value> = conn
+                    .prepare(
+                        "SELECT title, status, COALESCE(venue, ''), COALESCE(year, 0)
+                         FROM documents
+                         WHERE status <> 'trash' AND (updated_at >= ?1 OR added_at >= ?1)
+                         ORDER BY updated_at DESC LIMIT 10",
+                    )
+                    .ok()
+                    .map(|mut s| {
+                        s.query_map(params![cutoff_iso], |r| {
+                            Ok(json!({
+                                "title": r.get::<_, String>(0)?,
+                                "status": r.get::<_, String>(1)?,
+                                "venue": r.get::<_, String>(2)?,
+                                "year": r.get::<_, i64>(3)?,
+                            }))
+                        })
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+
+                let grps: Vec<Value> = conn
+                    .prepare(
+                        "SELECT name, pipeline_stage, topic_goal
+                         FROM researchbot_groups
+                         WHERE hidden = 0 ORDER BY updated_at DESC LIMIT 6",
+                    )
+                    .ok()
+                    .map(|mut s| {
+                        s.query_map([], |r| {
+                            Ok(json!({
+                                "name": r.get::<_, String>(0)?,
+                                "stage": r.get::<_, String>(1)?,
+                                "goal": r.get::<_, String>(2)?,
+                            }))
+                        })
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                (docs, grps)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let pinned_ddls = crate::conference_deadlines::merged_conference_deadlines(&wb, "", true, false);
+            let papers = wb.get("papers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+
+            let mut md = format!("# 科研进展周报（{cutoff_day} ~ {today_str}）\n\n");
+            md.push_str(&format!(
+                "- **累计专注投入**：{} 分钟（约 {:.1} 小时，共 {} 条研究记录）\n",
+                total_focus_mins,
+                total_focus_mins as f64 / 60.0,
+                recent_logs.len()
+            ));
+            md.push_str(&format!(
+                "- **任务推进**：已完成 {} 项，当前待推进 {} 项\n\n",
+                completed_todos.len(),
+                next_todos.len()
+            ));
+
+            md.push_str("## 一、本周已完成工作与实验记录\n");
+            if completed_todos.is_empty() && recent_logs.is_empty() {
+                md.push_str("- 暂无登记的已完成条目\n");
+            } else {
+                for t in &completed_todos {
+                    if let Some(tt) = t.get("title").and_then(|v| v.as_str()) {
+                        md.push_str(&format!("- [已完成] {tt}\n"));
+                    }
+                }
+                for l in recent_logs.iter().take(8) {
+                    let d = l.get("day").and_then(|v| v.as_str()).unwrap_or("");
+                    let txt = l.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let m = l.get("minutes").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if m > 0 {
+                        md.push_str(&format!("- [{d} · {m}m] {txt}\n"));
+                    } else {
+                        md.push_str(&format!("- [{d}] {txt}\n"));
+                    }
+                }
+            }
+
+            if !recent_docs.is_empty() {
+                md.push_str("\n## 二、文献阅读与调研\n");
+                for d in &recent_docs {
+                    let tt = d.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let st = d.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    md.push_str(&format!("- 《{tt}》（状态：{st}）\n"));
+                }
+            }
+
+            if !active_groups.is_empty() || !papers.is_empty() {
+                md.push_str("\n## 三、在研课题群与论文进展\n");
+                for g in &active_groups {
+                    let gn = g.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let st = g.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+                    md.push_str(&format!("- 课题群「{gn}」：当前阶段 `{st}`\n"));
+                }
+                for p in &papers {
+                    let pt = p.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    let pv = p.get("venue").and_then(|v| v.as_str()).unwrap_or("待定");
+                    let ps = p.get("status").and_then(|v| v.as_str()).unwrap_or("draft");
+                    md.push_str(&format!("- 论文《{pt}》（{pv} · `{ps}`）\n"));
+                }
+            }
+
+            md.push_str("\n## 四、下周计划与近期截稿节点\n");
+            for t in next_todos.iter().take(6) {
+                let tt = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let due = t.get("due").and_then(|v| v.as_str()).unwrap_or("");
+                if due.is_empty() {
+                    md.push_str(&format!("- [待推进] {tt}\n"));
+                } else {
+                    md.push_str(&format!("- [待推进 · 截止 {due}] {tt}\n"));
+                }
+            }
+            for d in pinned_ddls.iter().take(4) {
+                let sn = d.get("shortName").and_then(|v| v.as_str()).unwrap_or("");
+                let dd = d.get("deadlineDate").and_then(|v| v.as_str()).unwrap_or("");
+                md.push_str(&format!("- [关注顶会] {sn}：截稿日 {dd}\n"));
+            }
+
+            Ok(json!({
+                "ok": true,
+                "period": { "since": cutoff_day, "until": today_str, "days": days },
+                "totalFocusMinutes": total_focus_mins,
+                "completedTodos": completed_todos,
+                "nextTodos": next_todos,
+                "recentDocuments": recent_docs,
+                "activeGroups": active_groups,
+                "pinnedDeadlines": pinned_ddls,
+                "markdown": md,
+            }))
         }
         "list_papers" => {
             let papers = wb
@@ -1459,6 +2763,183 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
             save_workbench_state(state, wb, "butler")?;
             Ok(json!({ "ok": true, "paper": paper }))
         }
+        "delete_paper" => {
+            let pid = args.get("paperId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title_q = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if pid.is_empty() && title_q.is_empty() {
+                return Err("delete_paper 需要传入 paperId 或 title".into());
+            }
+            let mut removed = 0usize;
+            if let Some(obj) = wb.as_object_mut() {
+                let papers = obj.get("papers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let before = papers.len();
+                let kept: Vec<Value> = papers
+                    .into_iter()
+                    .filter(|p| {
+                        let id_match = !pid.is_empty() && p.get("id").and_then(|v| v.as_str()) == Some(pid);
+                        let t_match = pid.is_empty()
+                            && !title_q.is_empty()
+                            && p.get("title").and_then(|v| v.as_str()).is_some_and(|t| t == title_q || t.contains(title_q));
+                        !(id_match || t_match)
+                    })
+                    .collect();
+                removed = before.saturating_sub(kept.len());
+                obj.insert("papers".into(), Value::Array(kept));
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
+        "list_requirements" => {
+            let reqs = wb
+                .get("requirementItems")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let done_cnt = reqs
+                .iter()
+                .filter(|r| r.get("done").and_then(|v| v.as_bool()).unwrap_or(false))
+                .count();
+            Ok(json!({
+                "requirementItems": reqs,
+                "count": reqs.len(),
+                "doneCount": done_cnt,
+                "enrollment": wb.get("enrollment").cloned().unwrap_or(json!("")),
+                "programYears": wb.get("programYears").cloned().unwrap_or(json!(4)),
+                "publicationTarget": wb.get("publicationTarget").cloned().unwrap_or(json!(1)),
+                "publicationBaseline": wb.get("publicationBaseline").cloned().unwrap_or(json!(0)),
+            }))
+        }
+        "upsert_requirement" => {
+            let rid = args.get("requirementId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if title.is_empty() && rid.is_empty() {
+                return Err("upsert_requirement 需要传入毕业要求 title".into());
+            }
+            let due = args.get("due").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let done = args.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut saved_item = Value::Null;
+            if let Some(obj) = wb.as_object_mut() {
+                let mut reqs = obj
+                    .get("requirementItems")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(existing) = reqs.iter_mut().find(|r| {
+                    (!rid.is_empty() && r.get("id").and_then(|v| v.as_str()) == Some(rid))
+                        || (!title.is_empty() && r.get("title").and_then(|v| v.as_str()) == Some(title))
+                }) {
+                    if let Some(ro) = existing.as_object_mut() {
+                        if !title.is_empty() {
+                            ro.insert("title".into(), json!(title));
+                        }
+                        if args.get("due").is_some() {
+                            ro.insert("due".into(), json!(due));
+                        }
+                        if args.get("done").is_some() {
+                            ro.insert("done".into(), json!(done));
+                        }
+                    }
+                    saved_item = existing.clone();
+                } else {
+                    let item = json!({
+                        "id": if rid.is_empty() { format!("req-{}", &Uuid::new_v4().simple().to_string()[..10]) } else { rid.to_string() },
+                        "title": title,
+                        "due": due,
+                        "done": done,
+                    });
+                    reqs.push(item.clone());
+                    saved_item = item;
+                }
+                obj.insert("requirementItems".into(), Value::Array(reqs));
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "requirement": saved_item }))
+        }
+        "complete_requirement" => {
+            let rid = args.get("requirementId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title_q = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let done = args.get("done").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut updated = Value::Null;
+            if let Some(obj) = wb.as_object_mut() {
+                let mut reqs = obj
+                    .get("requirementItems")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for r in &mut reqs {
+                    let m_id = !rid.is_empty() && r.get("id").and_then(|v| v.as_str()) == Some(rid);
+                    let m_t = rid.is_empty()
+                        && !title_q.is_empty()
+                        && r.get("title").and_then(|v| v.as_str()).is_some_and(|t| t.contains(title_q));
+                    if m_id || m_t {
+                        if let Some(ro) = r.as_object_mut() {
+                            ro.insert("done".into(), json!(done));
+                        }
+                        updated = r.clone();
+                        break;
+                    }
+                }
+                obj.insert("requirementItems".into(), Value::Array(reqs));
+            }
+            if updated.is_null() {
+                return Err("未找到匹配的毕业要求条目".into());
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "requirement": updated }))
+        }
+        "delete_requirement" => {
+            let rid = args.get("requirementId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let title_q = args.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let mut removed = 0usize;
+            if let Some(obj) = wb.as_object_mut() {
+                let reqs = obj
+                    .get("requirementItems")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let before = reqs.len();
+                let kept: Vec<Value> = reqs
+                    .into_iter()
+                    .filter(|r| {
+                        let m_id = !rid.is_empty() && r.get("id").and_then(|v| v.as_str()) == Some(rid);
+                        let m_t = rid.is_empty()
+                            && !title_q.is_empty()
+                            && r.get("title").and_then(|v| v.as_str()).is_some_and(|t| t == title_q);
+                        !(m_id || m_t)
+                    })
+                    .collect();
+                removed = before.saturating_sub(kept.len());
+                obj.insert("requirementItems".into(), Value::Array(kept));
+            }
+            save_workbench_state(state, wb, "butler")?;
+            Ok(json!({ "ok": true, "removed": removed }))
+        }
+        "update_degree_settings" => {
+            if let Some(obj) = wb.as_object_mut() {
+                if let Some(enr) = args.get("enrollment").and_then(|v| v.as_str()) {
+                    obj.insert("enrollment".into(), json!(enr.trim()));
+                }
+                if let Some(yrs) = args.get("programYears").and_then(|v| v.as_f64()) {
+                    if yrs > 0.0 && yrs <= 12.0 {
+                        obj.insert("programYears".into(), json!(yrs));
+                    }
+                }
+                if let Some(pt) = args.get("publicationTarget").and_then(|v| v.as_i64()) {
+                    obj.insert("publicationTarget".into(), json!(pt.max(0)));
+                }
+                if let Some(pb) = args.get("publicationBaseline").and_then(|v| v.as_i64()) {
+                    obj.insert("publicationBaseline".into(), json!(pb.max(0)));
+                }
+            }
+            let saved = save_workbench_state(state, wb, "butler")?;
+            Ok(json!({
+                "ok": true,
+                "enrollment": saved.get("enrollment").cloned().unwrap_or(json!("")),
+                "programYears": saved.get("programYears").cloned().unwrap_or(json!(4)),
+                "publicationTarget": saved.get("publicationTarget").cloned().unwrap_or(json!(1)),
+                "publicationBaseline": saved.get("publicationBaseline").cloned().unwrap_or(json!(0)),
+            }))
+        }
         "add_deadline" => {
             let short_name = args
                 .get("shortName")
@@ -1487,13 +2968,47 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
             append_workbench_items_from_mail(state, &[], Some(ddl), "butler")
         }
         "list_ideas" => {
-            let ideas = state
-                .load_app_state_value("ideas")
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_array().cloned())
+            let status_f = args.get("status").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let query_f = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+            let ideas = crate::routes::reading::load_idea_items(state)
+                .into_iter()
+                .filter(|i| {
+                    let st_ok = status_f.is_empty()
+                        || i.get("status")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(status_f));
+                    let q_ok = query_f.is_empty() || {
+                        let q = i.get("question").and_then(|v| v.as_str()).unwrap_or("");
+                        let h = i.get("hypothesis").and_then(|v| v.as_str()).unwrap_or("");
+                        let m = i.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("{q} {h} {m}").to_lowercase().contains(&query_f)
+                    };
+                    st_ok && q_ok
+                })
+                .collect::<Vec<_>>();
+            let canvas = ensure_canvas_state_loaded(state);
+            let board_summaries: Vec<Value> = canvas
+                .get("boards")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|b| {
+                            json!({
+                                "id": b.get("id").cloned().unwrap_or(json!("")),
+                                "name": b.get("name").cloned().unwrap_or(json!("")),
+                                "nodeCount": b.get("nodes").and_then(|v| v.as_array()).map(|n| n.len()).unwrap_or(0),
+                                "edgeCount": b.get("edges").and_then(|v| v.as_array()).map(|e| e.len()).unwrap_or(0),
+                            })
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
-            Ok(json!({ "ideas": ideas, "count": ideas.len() }))
+            Ok(json!({
+                "ideas": ideas,
+                "count": ideas.len(),
+                "activeBoardId": canvas.get("activeBoardId").cloned().unwrap_or(json!("")),
+                "boards": board_summaries,
+            }))
         }
         "add_idea" => {
             let question = args
@@ -1505,6 +3020,19 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
             if question.is_empty() {
                 return Err("add_idea 需要传入 question".into());
             }
+            let status = match args.get("status").and_then(|v| v.as_str()).unwrap_or("Idea") {
+                "Planned" | "Running" | "Adopted" | "Rejected" => {
+                    args.get("status").and_then(|v| v.as_str()).unwrap_or("Idea")
+                }
+                _ => "Idea",
+            };
+            let paper_keys: Vec<String> = args
+                .get("paperKeys")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let evidence = resolve_paper_evidence_items(state, &paper_keys, question);
+
             let now = now_iso();
             let idea = json!({
                 "id": format!("idea-{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -1513,24 +3041,378 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
                 "hypothesis": args.get("hypothesis").and_then(|v| v.as_str()).unwrap_or(""),
                 "method": args.get("method").and_then(|v| v.as_str()).unwrap_or(""),
                 "experiment": args.get("experiment").and_then(|v| v.as_str()).unwrap_or(""),
-                "status": args.get("status").and_then(|v| v.as_str()).unwrap_or("Idea"),
-                "evidence": [],
+                "status": status,
+                "evidence": evidence,
                 "createdAt": now,
                 "updatedAt": now,
             });
-            let mut items = state
-                .load_app_state_value("ideas")
+            let mut items = crate::routes::reading::load_idea_items(state);
+            items.insert(0, idea.clone());
+            crate::routes::reading::save_idea_items_with_source(state, &items, "butler");
+            let region_title = args.get("regionTitle").and_then(|v| v.as_str());
+            let _ = sync_idea_onto_canvas(state, &idea, region_title, "butler");
+            Ok(json!({ "ok": true, "idea": idea, "syncedToCanvas": true }))
+        }
+        "update_idea" => {
+            let idea_id = args.get("ideaId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let query_q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if idea_id.is_empty() && query_q.is_empty() {
+                return Err("update_idea 需要传入 ideaId 或 query".into());
+            }
+            let paper_keys: Vec<String> = args
+                .get("paperKeys")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let extra_evidence = resolve_paper_evidence_items(state, &paper_keys, query_q);
+
+            let mut items = crate::routes::reading::load_idea_items(state);
+            let mut updated_idea = Value::Null;
+            for item in &mut items {
+                let id_ok = !idea_id.is_empty() && item.get("id").and_then(|v| v.as_str()) == Some(idea_id);
+                let q_ok = idea_id.is_empty()
+                    && !query_q.is_empty()
+                    && item
+                        .get("question")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains(query_q));
+                if id_ok || q_ok {
+                    if let Some(obj) = item.as_object_mut() {
+                        for key in ["question", "observation", "hypothesis", "method", "experiment"] {
+                            if let Some(val) = args.get(key).and_then(|v| v.as_str()) {
+                                obj.insert(key.into(), json!(val.trim()));
+                            }
+                        }
+                        if let Some(st) = args.get("status").and_then(|v| v.as_str()) {
+                            if matches!(st, "Idea" | "Planned" | "Running" | "Adopted" | "Rejected") {
+                                obj.insert("status".into(), json!(st));
+                            }
+                        }
+                        if !extra_evidence.is_empty() {
+                            let mut evs = obj
+                                .get("evidence")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            evs.extend(extra_evidence.clone());
+                            obj.insert("evidence".into(), Value::Array(evs));
+                        }
+                        obj.insert("updatedAt".into(), json!(now_iso()));
+                    }
+                    updated_idea = item.clone();
+                    break;
+                }
+            }
+            if updated_idea.is_null() {
+                return Err("未找到要更新的研究想法".into());
+            }
+            crate::routes::reading::save_idea_items_with_source(state, &items, "butler");
+            let region_title = args.get("regionTitle").and_then(|v| v.as_str());
+            let _ = sync_idea_onto_canvas(state, &updated_idea, region_title, "butler");
+            Ok(json!({ "ok": true, "idea": updated_idea }))
+        }
+        "delete_idea" => {
+            let idea_id = args.get("ideaId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if idea_id.is_empty() {
+                return Err("delete_idea 需要传入 ideaId".into());
+            }
+            let mut items = crate::routes::reading::load_idea_items(state);
+            let before = items.len();
+            items.retain(|i| i.get("id").and_then(|v| v.as_str()) != Some(idea_id));
+            let removed = before.saturating_sub(items.len());
+            crate::routes::reading::save_idea_items_with_source(state, &items, "butler");
+            remove_idea_from_canvas(state, idea_id, "butler");
+            Ok(json!({ "ok": true, "removed": removed, "ideaId": idea_id }))
+        }
+        "canvas_add_note" => {
+            let content = args
+                .get("noteContent")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let src_node = args.get("sourceNodeId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let dst_node = args.get("targetNodeId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if content.is_empty() && (src_node.is_empty() || dst_node.is_empty()) {
+                return Err("canvas_add_note 需要传入便利贴正文 noteContent 或连线端点 sourceNodeId + targetNodeId".into());
+            }
+            let color = args.get("color").and_then(|v| v.as_str()).unwrap_or("amber");
+            let mut canvas = ensure_canvas_state_loaded(state);
+            let active_id = canvas
+                .get("activeBoardId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut added_node = Value::Null;
+            let mut added_edge = Value::Null;
+
+            if let Some(boards) = canvas.get_mut("boards").and_then(|v| v.as_array_mut()) {
+                let b_idx = boards
+                    .iter()
+                    .position(|b| b.get("id").and_then(|v| v.as_str()) == Some(active_id.as_str()))
+                    .unwrap_or(0);
+                if let Some(board) = boards.get_mut(b_idx).and_then(|v| v.as_object_mut()) {
+                    if !content.is_empty() {
+                        let mut nodes = board
+                            .get("nodes")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let note_cnt = nodes
+                            .iter()
+                            .filter(|n| n.get("kind").and_then(|v| v.as_str()) == Some("note"))
+                            .count();
+                        let note_node = json!({
+                            "id": format!("note-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            "kind": "note",
+                            "x": 64.0 + (note_cnt % 4) as f64 * 296.0,
+                            "y": 440.0 + (note_cnt / 4) as f64 * 160.0,
+                            "width": 276.0,
+                            "height": 138.0,
+                            "color": color,
+                            "content": content,
+                        });
+                        nodes.push(note_node.clone());
+                        board.insert("nodes".into(), Value::Array(nodes));
+                        added_node = note_node;
+                    }
+                    if !src_node.is_empty() && !dst_node.is_empty() {
+                        let mut edges = board
+                            .get("edges")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let edge = json!({
+                            "id": format!("edge-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            "source": src_node,
+                            "target": dst_node,
+                            "label": args.get("edgeLabel").and_then(|v| v.as_str()).unwrap_or(""),
+                        });
+                        edges.push(edge.clone());
+                        board.insert("edges".into(), Value::Array(edges));
+                        added_edge = edge;
+                    }
+                    board.insert("updatedAt".into(), json!(now_iso()));
+                }
+            }
+            let saved = crate::routes::reading::save_idea_canvas_state_with_source(state, canvas, "butler")?;
+            Ok(json!({
+                "ok": true,
+                "activeBoardId": saved.get("activeBoardId").cloned().unwrap_or(json!("")),
+                "addedNode": added_node,
+                "addedEdge": added_edge,
+            }))
+        }
+        "promote_idea_to_lab_group" => {
+            let target = args
+                .get("ideaId")
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let custom_name = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let members: Vec<String> = args
+                .get("members")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            // 工具调用内默认创建群并写入 plan/seed_idea.md，方便用户进入群聊确认或由用户一键开跑
+            promote_idea_to_lab_group_internal(state, None, target, custom_name, &members, false)
+        }
+        _ => Err(format!("未知的 workbench_manage action: {action}")),
+    }
+}
+
+fn exec_github_explore(state: &AppState, args: &Value) -> Result<Value, String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("search_feed")
+        .trim();
+
+    match action {
+        "search_feed" => {
+            let category = args.get("category").and_then(|v| v.as_str()).unwrap_or("discover");
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let window = args.get("window").and_then(|v| v.as_str()).unwrap_or("month");
+            let page = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let refresh = args.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let (code, payload) = block_on_async(
+                crate::routes::github_feed::search_github_feed_internal(
+                    state, category, query, window, page, refresh,
+                ),
+            )?;
+            if !code.is_success() {
+                return Err(payload
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("检索 GitHub 刷刷失败")
+                    .to_string());
+            }
+            let items: Vec<Value> = payload
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().take(12).cloned().collect())
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "query": payload.get("query").cloned().unwrap_or(json!(query)),
+                "totalCount": payload.get("totalCount").cloned().unwrap_or(json!(items.len())),
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        "read_readme" => {
+            let full = args.get("fullName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let (owner, repo) = if let Some((o, r)) = full.split_once('/') {
+                (o.trim(), r.trim())
+            } else {
+                (
+                    args.get("owner").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                    args.get("repo").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                )
+            };
+            if owner.is_empty() || repo.is_empty() {
+                return Err("read_readme 需要传入 fullName (\"owner/repo\") 或 owner + repo".into());
+            }
+            let branch = args.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
+            let (code, mut payload) = block_on_async(
+                crate::routes::github_feed::fetch_github_readme_internal(state, owner, repo, branch),
+            )?;
+            if !code.is_success() {
+                return Err(payload
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("读取仓库 README 失败")
+                    .to_string());
+            }
+            // 控制单次返回给模型的 README 长度，避免撑爆上下文
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(md) = obj.get("markdown").and_then(|v| v.as_str()) {
+                    if md.chars().count() > 14_000 {
+                        let clipped: String = md.chars().take(14_000).collect();
+                        obj.insert("markdown".into(), json!(format!("{clipped}\n\n...(已截取前 14,000 字符供快速评估)")));
+                        obj.insert("clippedForAgent".into(), json!(true));
+                    }
+                }
+            }
+            Ok(payload)
+        }
+        "list_saved" => {
+            let saved = state
+                .load_app_state_value("github.feed.saved.v1")
                 .ok()
                 .flatten()
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default();
-            items.insert(0, idea.clone());
-            state
-                .save_app_state_value("ideas", &Value::Array(items))
-                .map_err(|e| e.to_string())?;
-            Ok(json!({ "ok": true, "idea": idea }))
+            Ok(json!({ "items": saved, "count": saved.len() }))
         }
-        _ => Err(format!("未知的 workbench_manage action: {action}")),
+        "save_repo" => {
+            let full = args.get("fullName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !full.contains('/') {
+                return Err("save_repo 需要传入 fullName (\"owner/repo\")".into());
+            }
+            let (owner, name) = full.split_once('/').unwrap_or(("", full));
+            let html_url = args
+                .get("htmlUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("https://github.com/{full}"));
+            let mut saved = state
+                .load_app_state_value("github.feed.saved.v1")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            if !saved.iter().any(|x| x.get("fullName").and_then(|v| v.as_str()) == Some(full)) {
+                let fake_id = (Uuid::new_v4().as_u128() & 0x7FFF_FFFF) as u64;
+                saved.insert(
+                    0,
+                    json!({
+                        "id": fake_id,
+                        "fullName": full,
+                        "name": name,
+                        "owner": owner,
+                        "ownerAvatar": format!("https://github.com/{owner}.png?size=80"),
+                        "description": args.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        "language": args.get("language").and_then(|v| v.as_str()).unwrap_or(""),
+                        "stars": args.get("stars").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "forks": 0,
+                        "watchers": 0,
+                        "openIssues": 0,
+                        "topics": args.get("topics").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+                        "license": "",
+                        "htmlUrl": html_url,
+                        "homepage": "",
+                        "defaultBranch": args.get("branch").and_then(|v| v.as_str()).unwrap_or("main"),
+                        "ogImageUrl": format!("https://opengraph.githubassets.com/1/{full}"),
+                    }),
+                );
+            }
+            let capped = crate::routes::github_feed::save_github_repos_internal(state, saved, "butler")?;
+            Ok(json!({ "ok": true, "fullName": full, "savedCount": capped.len() }))
+        }
+        "repo_to_idea" => {
+            let full = args.get("fullName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let question = args
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if full.is_empty() || question.is_empty() {
+                return Err("repo_to_idea 需要传入 fullName (\"owner/repo\") 与提炼后的研究问题 question".into());
+            }
+            let html_url = args
+                .get("htmlUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("https://github.com/{full}"));
+            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let paper_keys: Vec<String> = args
+                .get("paperKeys")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let mut evidence = resolve_paper_evidence_items(state, &paper_keys, question);
+            let now = now_iso();
+            evidence.insert(
+                0,
+                json!({
+                    "id": format!("ev-gh-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    "paperKey": "",
+                    "paperTitle": format!("GitHub · {full}"),
+                    "origin": "GitHub 开源仓库",
+                    "page": Value::Null,
+                    "excerpt": format!("{html_url}{}", if desc.is_empty() { String::new() } else { format!(" — {desc}") }),
+                    "verifiedAt": now,
+                }),
+            );
+
+            let idea = json!({
+                "id": format!("idea-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "question": question,
+                "observation": args.get("observation").and_then(|v| v.as_str()).unwrap_or(desc),
+                "hypothesis": args.get("hypothesis").and_then(|v| v.as_str()).unwrap_or(""),
+                "method": args.get("method").and_then(|v| v.as_str()).unwrap_or(""),
+                "experiment": args.get("experiment").and_then(|v| v.as_str()).unwrap_or(""),
+                "status": "Idea",
+                "evidence": evidence,
+                "createdAt": now,
+                "updatedAt": now,
+            });
+            let mut items = crate::routes::reading::load_idea_items(state);
+            items.insert(0, idea.clone());
+            crate::routes::reading::save_idea_items_with_source(state, &items, "butler");
+            let _ = sync_idea_onto_canvas(state, &idea, None, "butler");
+            Ok(json!({
+                "ok": true,
+                "repo": full,
+                "idea": idea,
+                "syncedToCanvas": true,
+            }))
+        }
+        _ => Err(format!("未知的 github_explore action: {action}")),
     }
 }
 
@@ -2145,6 +4027,7 @@ async fn run_mail_sync_and_triage_cycle(state: &Arc<AppState>, force_sync: bool)
     let mut triaged_academic: Vec<String> = Vec::new();
     let mut auto_todo_total = 0usize;
     let mut auto_imported_total = 0usize;
+    let mut auto_updated_papers: Vec<String> = Vec::new();
 
     for (msg_id, subject, sender_name, sender_email, body_text, body_html, att_raw, triage_raw) in candidates {
         let triage_val: Value = serde_json::from_str(&triage_raw).unwrap_or_else(|_| json!({}));
@@ -2179,6 +4062,7 @@ async fn run_mail_sync_and_triage_cycle(state: &Arc<AppState>, force_sync: bool)
         );
 
         if is_important {
+            let mut updated_paper_val: Option<Value> = None;
             if cfg.auto_create_workbench_todos {
                 if let Ok(wb_res) = convert_mail_to_workbench_internal(
                     state,
@@ -2190,9 +4074,29 @@ async fn run_mail_sync_and_triage_cycle(state: &Arc<AppState>, force_sync: bool)
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0) as usize;
                     auto_todo_total += added;
+                    updated_paper_val = wb_res.get("updatedAcademicPaper").cloned().filter(|v| !v.is_null());
                     next_triage.insert("convertedToWorkbench".into(), json!(true));
                 }
+            } else if insights.is_peer_review {
+                updated_paper_val = sync_mail_decision_to_academic_papers(
+                    state,
+                    &subject,
+                    &body_text,
+                    &insights.review_venue,
+                );
             }
+
+            if let Some(ref p) = updated_paper_val {
+                let p_title = p.get("title").and_then(|v| v.as_str()).unwrap_or("论文");
+                let p_status = match p.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    "accepted" => "已录用 (accepted)",
+                    "revision" => "返修中 (revision)",
+                    other => other,
+                };
+                auto_updated_papers.push(format!("《{p_title}》→ {p_status}"));
+                next_triage.insert("updatedAcademicPaper".into(), p.clone());
+            }
+
             if cfg.auto_import_arxiv_pdf && !insights.pdf_attachments.is_empty() {
                 if let Ok(imp_res) = import_mail_items_internal(
                     state,
@@ -2235,6 +4139,12 @@ async fn run_mail_sync_and_triage_cycle(state: &Arc<AppState>, force_sync: bool)
         if auto_todo_total > 0 {
             lines.push(format!("\n已自动为你拆解并转入研究工作台 **{auto_todo_total}** 项待办。"));
         }
+        if !auto_updated_papers.is_empty() {
+            lines.push(format!(
+                "已根据审稿/录用结果自动更新学业看板论文阶段：{}。",
+                auto_updated_papers.join("、")
+            ));
+        }
         if auto_imported_total > 0 {
             lines.push(format!("已自动将 **{auto_imported_total}** 份邮件 PDF 附件导入 ReadX 文献库。"));
         }
@@ -2255,6 +4165,7 @@ async fn run_mail_sync_and_triage_cycle(state: &Arc<AppState>, force_sync: bool)
         "triagedAcademicCount": triaged_academic.len(),
         "triagedAcademic": triaged_academic,
         "autoCreatedTodos": auto_todo_total,
+        "autoUpdatedPapers": auto_updated_papers,
         "autoImportedDocs": auto_imported_total,
     })
 }
@@ -2284,62 +4195,201 @@ fn check_and_fire_due_reminders(state: &AppState) {
         }
     }
     if changed {
-        // 清理已触发超过 7 天的旧提醒，保持轻量
-        if reminders.len() > 50 {
-            reminders.retain(|r| !r.fired);
+        // 清理已触发超过 7 天的旧提醒；若历史已触发条数仍过多，仅裁剪最旧记录，保留近期记录
+        let cutoff = now - chrono::Duration::days(7);
+        reminders.retain(|r| {
+            if !r.fired {
+                return true;
+            }
+            DateTime::parse_from_rfc3339(&r.fire_at)
+                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                .unwrap_or(false)
+        });
+        let fired_count = reminders.iter().filter(|r| r.fired).count();
+        if fired_count > 50 {
+            let mut to_drop = fired_count - 50;
+            reminders.retain(|r| {
+                if r.fired && to_drop > 0 {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         save_reminders(state, &reminders);
     }
 
-    // 每日一次检查研究工作台今日到期或逾期未完成待办
+    // 每日一次检查：1) 研究待办到期/逾期；2) 培养考核环节预警（T-7d/T-3d/当天/逾期）；3) 已关注顶会阶梯倒计时（T-30/14/7/3/1/0）
     let cfg = load_personal_config(state);
     if !cfg.enabled || !cfg.due_todo_reminder {
         return;
     }
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let today_naive = Local::now().date_naive();
+    let today = today_naive.format("%Y-%m-%d").to_string();
     let mut daemon_state = state
         .load_app_state_value(PERSONAL_DAEMON_STATE_KEY)
         .ok()
         .flatten()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if daemon_state.get("lastDueDigestDay").and_then(|v| v.as_str()) == Some(today.as_str()) {
-        return;
-    }
 
     let wb = load_workbench_state(state);
-    let due_titles: Vec<String> = wb
-        .get("todos")
+    let mut state_dirty = false;
+
+    if daemon_state.get("lastDueDigestDay").and_then(|v| v.as_str()) != Some(today.as_str()) {
+        let due_titles: Vec<String> = wb
+            .get("todos")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|t| !t.get("done").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .filter_map(|t| {
+                        let due = t.get("due").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !due.is_empty() && due <= today.as_str() && !title.is_empty() {
+                            Some(format!("• {}（截止 {}）", title, due))
+                        } else {
+                            None
+                        }
+                    })
+                    .take(5)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        daemon_state.insert("lastDueDigestDay".into(), json!(today));
+        state_dirty = true;
+
+        if !due_titles.is_empty() {
+            push_personal_notification(
+                state,
+                &format!("今日有 {} 项研究待办到期", due_titles.len()),
+                &due_titles.join("\n"),
+                "due_todo",
+                "research",
+                true,
+            );
+        }
+    }
+
+    // 培养考核环节预警（按里程碑桶去重，支持提前 7 天、3 天、当天及逾期首提）
+    let mut notified_reqs: HashSet<String> = daemon_state
+        .get("notifiedRequirements")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter(|t| !t.get("done").and_then(|v| v.as_bool()).unwrap_or(false))
-                .filter_map(|t| {
-                    let due = t.get("due").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if !due.is_empty() && due <= today.as_str() && !title.is_empty() {
-                        Some(format!("• {}（截止 {}）", title, due))
-                    } else {
-                        None
-                    }
-                })
-                .take(5)
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
-
-    daemon_state.insert("lastDueDigestDay".into(), json!(today));
-    let _ = state.save_app_state_value(PERSONAL_DAEMON_STATE_KEY, &Value::Object(daemon_state));
-
-    if !due_titles.is_empty() {
+    let mut req_alerts: Vec<String> = Vec::new();
+    if let Some(reqs) = wb.get("requirementItems").and_then(|v| v.as_array()) {
+        for r in reqs {
+            if r.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let rid = r.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let rtitle = r.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let rdue = r.get("due").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if rid.is_empty() || rtitle.is_empty() || rdue.is_empty() {
+                continue;
+            }
+            let Ok(due_date) = chrono::NaiveDate::parse_from_str(rdue, "%Y-%m-%d") else {
+                continue;
+            };
+            let days_left = (due_date - today_naive).num_days();
+            let bucket = if days_left < 0 {
+                Some(("overdue", format!("• 毕业培养环节「{rtitle}」已逾期 {} 天（原定 {rdue}）", -days_left)))
+            } else if days_left == 0 {
+                Some(("t0", format!("• 毕业培养环节「{rtitle}」今日截止（{rdue}）")))
+            } else if days_left <= 3 {
+                Some(("t3", format!("• 毕业培养环节「{rtitle}」还剩 {days_left} 天截止（{rdue}）")))
+            } else if days_left <= 7 {
+                Some(("t7", format!("• 毕业培养环节「{rtitle}」将在 {days_left} 天后截止（{rdue}）")))
+            } else {
+                None
+            };
+            if let Some((b_tag, line)) = bucket {
+                let dedup_key = format!("{rid}:{rdue}:{b_tag}");
+                if notified_reqs.insert(dedup_key) {
+                    req_alerts.push(line);
+                    state_dirty = true;
+                }
+            }
+        }
+    }
+    if !req_alerts.is_empty() {
+        let mut req_vec: Vec<String> = notified_reqs.into_iter().collect();
+        req_vec.sort();
+        if req_vec.len() > 200 {
+            req_vec.drain(0..(req_vec.len() - 200));
+        }
+        daemon_state.insert("notifiedRequirements".into(), json!(req_vec));
         push_personal_notification(
             state,
-            &format!("今日有 {} 项研究待办到期", due_titles.len()),
-            &due_titles.join("\n"),
-            "due_todo",
+            &format!("培养考核节点提醒（{} 项）", req_alerts.len()),
+            &req_alerts.join("\n"),
+            "academic_requirement",
             "research",
             true,
         );
+    }
+
+    // 已关注置顶顶会的阶梯倒计时预警（T-30d / T-14d / T-7d / T-3d / T-1d / T-0d）
+    let mut notified_ddls: HashSet<String> = daemon_state
+        .get("notifiedDeadlines")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let mut ddl_alerts: Vec<String> = Vec::new();
+    let pinned_confs = crate::conference_deadlines::merged_conference_deadlines(&wb, "", true, false);
+    for conf in pinned_confs {
+        let cid = conf.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let sname = conf.get("shortName").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let ddate = conf.get("deadlineDate").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let plabel = conf.get("primaryLabel").and_then(|v| v.as_str()).unwrap_or("截稿");
+        let tz = conf.get("timezone").and_then(|v| v.as_str()).unwrap_or("AoE");
+        if cid.is_empty() || sname.is_empty() || ddate.is_empty() {
+            continue;
+        }
+        let Ok(due_date) = chrono::NaiveDate::parse_from_str(ddate, "%Y-%m-%d") else {
+            continue;
+        };
+        let days_left = (due_date - today_naive).num_days();
+        if !(0..=30).contains(&days_left) {
+            continue;
+        }
+        let tier = [0_i64, 1, 3, 7, 14, 30]
+            .into_iter()
+            .find(|&t| days_left <= t)
+            .unwrap_or(30);
+        let dedup_key = format!("{cid}:{ddate}:t{tier}");
+        if notified_ddls.insert(dedup_key) {
+            let desc = if days_left == 0 {
+                format!("• 关注顶会「{sname}」（{plabel}）今日截稿（{ddate} {tz}）！")
+            } else {
+                format!("• 关注顶会「{sname}」（{plabel}）距截稿仅剩 {days_left} 天（{ddate} {tz}），可让灵枢倒排冲刺里程碑")
+            };
+            ddl_alerts.push(desc);
+            state_dirty = true;
+        }
+    }
+    if !ddl_alerts.is_empty() {
+        let mut ddl_vec: Vec<String> = notified_ddls.into_iter().collect();
+        ddl_vec.sort();
+        if ddl_vec.len() > 250 {
+            ddl_vec.drain(0..(ddl_vec.len() - 250));
+        }
+        daemon_state.insert("notifiedDeadlines".into(), json!(ddl_vec));
+        push_personal_notification(
+            state,
+            &format!("顶会截稿阶梯提醒（{} 场）", ddl_alerts.len()),
+            &ddl_alerts.join("\n"),
+            "conference_deadline",
+            "research",
+            true,
+        );
+    }
+
+    if state_dirty {
+        let _ = state.save_app_state_value(PERSONAL_DAEMON_STATE_KEY, &Value::Object(daemon_state));
     }
 }
 

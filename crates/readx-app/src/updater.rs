@@ -1,8 +1,7 @@
-//! 真实 GitHub Releases 桌面端自动更新器（取代旧版 `2.1.3-rust` 空桩）。
-//! - `check`: 查询 `https://api.github.com/repos/Leechion/ReadX/releases/latest`，解析语义化版本号与资产。
-//! - `download`: 流式下载 Windows NSIS 安装包（`ReadX-Setup-<ver>.exe`），实时推送 `percent` 进度，
-//!   校验文件大小，若 Release 含 `latest.yml` 则同时校验 Base64 SHA-512。
-//! - `install`: 拉起安装包（`--updated /S --force-run`）并通知主事件循环优雅退出以完成覆盖升级。
+//! 真实 GitHub Releases 跨平台桌面端自动更新器（Windows / macOS / Linux 按平台与芯片架构精准匹配）。
+//! - `check`: 优先直连当前操作系统对应的 GitHub Releases CDN 清单（Windows `latest.yml` / macOS `latest-mac.yml` / Linux `latest-linux.yml`，无 API 速率限制），不可达时回退 REST API 并严格按当前平台与架构筛选安装包。
+//! - `download`: 流式下载安装包，实时推送 `percent` 进度，校验字节大小与 Base64 SHA-512。
+//! - `install`: Windows 拉起 NSIS 静默覆盖安装并自动重启；macOS 自动挂载 `.dmg` / 打开 `.pkg` 并引导替换。
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -12,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest.yml";
+const WIN_LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest.yml";
+const MAC_LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest-mac.yml";
+const LINUX_LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest-linux.yml";
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Leechion/ReadX/releases/latest";
 const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/Leechion/ReadX/releases/download";
 
@@ -95,7 +96,21 @@ struct LatestYmlManifest {
     sha512: Option<String>,
 }
 
-fn parse_latest_yml_manifest(yml: &str) -> Option<LatestYmlManifest> {
+fn default_manifest_filename(ver: &str, target_os: &str, target_arch: &str) -> String {
+    match target_os {
+        "macos" => {
+            if target_arch == "aarch64" {
+                format!("ReadX-{ver}-macos-arm64.dmg")
+            } else {
+                format!("ReadX-{ver}-macos-x64.dmg")
+            }
+        }
+        "linux" => format!("ReadX-{ver}-linux-x64.AppImage"),
+        _ => format!("ReadX-Setup-{ver}.exe"),
+    }
+}
+
+fn parse_latest_yml_manifest_for(yml: &str, target_os: &str, target_arch: &str) -> Option<LatestYmlManifest> {
     let mut version: Option<String> = None;
     let mut file: Option<String> = None;
     let mut size: u64 = 0;
@@ -104,7 +119,12 @@ fn parse_latest_yml_manifest(yml: &str) -> Option<LatestYmlManifest> {
     for raw in yml.lines() {
         let trimmed = raw.trim().trim_start_matches("- ").trim();
         if let Some(rest) = trimmed.strip_prefix("version:") {
-            let v = rest.trim().trim_matches('\'').trim_matches('"').trim_start_matches('v').trim_start_matches('V');
+            let v = rest
+                .trim()
+                .trim_matches('\'')
+                .trim_matches('"')
+                .trim_start_matches('v')
+                .trim_start_matches('V');
             if !v.is_empty() {
                 version = Some(v.to_string());
             }
@@ -133,7 +153,10 @@ fn parse_latest_yml_manifest(yml: &str) -> Option<LatestYmlManifest> {
     }
 
     let ver = version?;
-    let name = file.unwrap_or_else(|| format!("ReadX-Setup-{ver}.exe"));
+    let name = file.unwrap_or_else(|| default_manifest_filename(&ver, target_os, target_arch));
+    if !is_asset_compatible_with_os(&name, target_os) {
+        return None;
+    }
     Some(LatestYmlManifest {
         version: ver,
         file: name,
@@ -142,8 +165,172 @@ fn parse_latest_yml_manifest(yml: &str) -> Option<LatestYmlManifest> {
     })
 }
 
-fn parse_latest_yml_sha512(yml: &str) -> Option<String> {
-    parse_latest_yml_manifest(yml).and_then(|m| m.sha512)
+#[cfg(test)]
+fn parse_latest_yml_manifest(yml: &str) -> Option<LatestYmlManifest> {
+    parse_latest_yml_manifest_for(yml, "windows", "x86_64")
+}
+
+fn parse_latest_yml_sha512_for_file(yml: &str, expected_file: &str, target_os: &str, target_arch: &str) -> Option<String> {
+    let m = parse_latest_yml_manifest_for(yml, target_os, target_arch)?;
+    let f_base = m.file.rsplit('/').next().unwrap_or(&m.file);
+    let exp_base = expected_file.rsplit('/').next().unwrap_or(expected_file);
+    if f_base.eq_ignore_ascii_case(exp_base) {
+        m.sha512
+    } else {
+        None
+    }
+}
+
+fn platform_manifest_url(target_os: &str) -> Option<&'static str> {
+    match target_os {
+        "windows" => Some(WIN_LATEST_YML_URL),
+        "macos" => Some(MAC_LATEST_YML_URL),
+        "linux" => Some(LINUX_LATEST_YML_URL),
+        _ => None,
+    }
+}
+
+fn platform_manifest_asset_name(target_os: &str) -> &'static str {
+    match target_os {
+        "macos" => "latest-mac.yml",
+        "linux" => "latest-linux.yml",
+        _ => "latest.yml",
+    }
+}
+
+fn is_asset_compatible_with_os(name: &str, target_os: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    match target_os {
+        "windows" => {
+            !low.ends_with(".dmg")
+                && !low.ends_with(".pkg")
+                && !low.ends_with(".appimage")
+                && !low.ends_with(".deb")
+                && !low.contains("macos")
+                && !low.contains("darwin")
+                && !low.contains("linux")
+                && (low.ends_with(".exe") || low.ends_with(".msi") || low.ends_with(".zip"))
+        }
+        "macos" => {
+            !low.ends_with(".exe")
+                && !low.ends_with(".msi")
+                && !low.ends_with(".appimage")
+                && !low.ends_with(".deb")
+                && !low.contains("windows")
+                && !low.contains("win32")
+                && !low.contains("win64")
+                && !low.contains("linux")
+                && (low.ends_with(".dmg")
+                    || low.ends_with(".pkg")
+                    || ((low.contains("mac") || low.contains("darwin") || low.contains("osx"))
+                        && (low.ends_with(".zip") || low.ends_with(".tar.gz"))))
+        }
+        "linux" => {
+            !low.ends_with(".exe")
+                && !low.ends_with(".dmg")
+                && !low.contains("windows")
+                && !low.contains("macos")
+                && !low.contains("darwin")
+                && (low.ends_with(".appimage")
+                    || low.ends_with(".deb")
+                    || (low.contains("linux") && (low.ends_with(".tar.gz") || low.ends_with(".zip"))))
+        }
+        _ => false,
+    }
+}
+
+fn arch_matches(name_low: &str, target_arch: &str) -> i32 {
+    let mentions_arm = name_low.contains("arm64") || name_low.contains("aarch64") || name_low.contains("apple-silicon");
+    let mentions_x64 = name_low.contains("x64") || name_low.contains("x86_64") || name_low.contains("amd64") || name_low.contains("intel");
+    let mentions_universal = name_low.contains("universal");
+
+    if target_arch == "aarch64" {
+        if mentions_arm {
+            3
+        } else if mentions_universal {
+            2
+        } else if mentions_x64 {
+            // macOS Rosetta 2 fallback only if no arm64/universal exists; reject on Windows/Linux
+            0
+        } else {
+            1
+        }
+    } else if mentions_x64 {
+        3
+    } else if mentions_universal {
+        2
+    } else if mentions_arm {
+        -1
+    } else {
+        1
+    }
+}
+
+fn select_release_asset_for_platform(
+    assets: &[Value],
+    target_os: &str,
+    target_arch: &str,
+) -> (Option<(String, String, u64)>, Option<String>) {
+    let manifest_name = platform_manifest_asset_name(target_os);
+    let mut latest_yml_url: Option<String> = None;
+    let mut best: Option<(i32, String, String, u64)> = None;
+
+    for a in assets {
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+        let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        if name.is_empty() || url.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(manifest_name) {
+            latest_yml_url = Some(url.to_string());
+            continue;
+        }
+        if !is_asset_compatible_with_os(name, target_os) {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        let arch_score = arch_matches(&low, target_arch);
+        if arch_score < 0 || (arch_score == 0 && target_os != "macos") {
+            continue;
+        }
+        let format_score = match target_os {
+            "windows" => {
+                if low.starts_with("readx-setup-") && low.ends_with(".exe") {
+                    20
+                } else if low.ends_with(".exe") || low.ends_with(".msi") {
+                    15
+                } else {
+                    5
+                }
+            }
+            "macos" => {
+                if low.ends_with(".dmg") {
+                    20
+                } else if low.ends_with(".pkg") {
+                    15
+                } else {
+                    8
+                }
+            }
+            "linux" => {
+                if low.ends_with(".appimage") {
+                    20
+                } else if low.ends_with(".deb") {
+                    12
+                } else {
+                    6
+                }
+            }
+            _ => 0,
+        };
+        let total_score = arch_score * 10 + format_score;
+        if best.as_ref().is_none_or(|b| total_score > b.0) {
+            best = Some((total_score, name.to_string(), url.to_string(), size));
+        }
+    }
+
+    (best.map(|(_, n, u, s)| (n, u, s)), latest_yml_url)
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -156,6 +343,9 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 
 pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
     let cur = current_version().to_string();
+    let target_os = std::env::consts::OS;
+    let target_arch = std::env::consts::ARCH;
+
     let checking = json!({
         "state": "checking",
         "currentVersion": cur,
@@ -176,76 +366,78 @@ pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
         }
     };
 
-    // 1. 优先直连 GitHub Releases CDN 的 latest.yml（无 API 速率限制，不会因共享出口触发 403）
-    if let Ok(yml_resp) = client.get(LATEST_YML_URL).send().await {
-        if yml_resp.status().is_success() {
-            if let Ok(yml_text) = yml_resp.text().await {
-                if let Some(manifest) = parse_latest_yml_manifest(&yml_text) {
-                    if !is_newer_version(&cur, &manifest.version) {
-                        if let Ok(mut p) = state.pending.lock() {
-                            *p = None;
+    // 1. 优先直连当前操作系统对应的 GitHub Releases CDN 清单（无 API 速率限制）
+    if let Some(manifest_url) = platform_manifest_url(target_os) {
+        if let Ok(yml_resp) = client.get(manifest_url).send().await {
+            if yml_resp.status().is_success() {
+                if let Ok(yml_text) = yml_resp.text().await {
+                    if let Some(manifest) = parse_latest_yml_manifest_for(&yml_text, target_os, target_arch) {
+                        if !is_newer_version(&cur, &manifest.version) {
+                            if let Ok(mut p) = state.pending.lock() {
+                                *p = None;
+                            }
+                            let st = json!({
+                                "state": "current",
+                                "currentVersion": cur,
+                                "version": manifest.version,
+                                "message": "当前已是最新版本",
+                            });
+                            state.set_status(st.clone());
+                            return st;
                         }
+
+                        // 有新版本：尽力拉取 Release notes（API 被限流也不影响正常更新）
+                        let release_notes = match client
+                            .get(LATEST_RELEASE_URL)
+                            .header("Accept", "application/vnd.github+json")
+                            .send()
+                            .await
+                        {
+                            Ok(r) if r.status().is_success() => r
+                                .json::<Value>()
+                                .await
+                                .ok()
+                                .and_then(|v| v.get("body").and_then(|b| b.as_str()).map(str::to_string))
+                                .unwrap_or_default()
+                                .trim()
+                                .to_string(),
+                            _ => String::new(),
+                        };
+
+                        let dl_url = if manifest.file.starts_with("http://") || manifest.file.starts_with("https://") {
+                            manifest.file.clone()
+                        } else {
+                            format!("{RELEASE_DOWNLOAD_BASE}/v{}/{}", manifest.version, manifest.file)
+                        };
+
+                        if let Ok(mut p) = state.pending.lock() {
+                            *p = Some(PendingAsset {
+                                version: manifest.version.clone(),
+                                name: manifest.file,
+                                url: dl_url,
+                                size: manifest.size,
+                                expected_sha512: manifest.sha512,
+                                latest_yml_url: Some(manifest_url.to_string()),
+                                downloaded_path: None,
+                                release_notes: release_notes.clone(),
+                            });
+                        }
+
                         let st = json!({
-                            "state": "current",
+                            "state": "available",
                             "currentVersion": cur,
                             "version": manifest.version,
-                            "message": "当前已是最新版本",
+                            "releaseNotes": release_notes,
                         });
                         state.set_status(st.clone());
                         return st;
                     }
-
-                    // 有新版本：尽力拉取 Release notes（API 被限流也不影响正常更新）
-                    let release_notes = match client
-                        .get(LATEST_RELEASE_URL)
-                        .header("Accept", "application/vnd.github+json")
-                        .send()
-                        .await
-                    {
-                        Ok(r) if r.status().is_success() => r
-                            .json::<Value>()
-                            .await
-                            .ok()
-                            .and_then(|v| v.get("body").and_then(|b| b.as_str()).map(str::to_string))
-                            .unwrap_or_default()
-                            .trim()
-                            .to_string(),
-                        _ => String::new(),
-                    };
-
-                    let dl_url = if manifest.file.starts_with("http://") || manifest.file.starts_with("https://") {
-                        manifest.file.clone()
-                    } else {
-                        format!("{RELEASE_DOWNLOAD_BASE}/v{}/{}", manifest.version, manifest.file)
-                    };
-
-                    if let Ok(mut p) = state.pending.lock() {
-                        *p = Some(PendingAsset {
-                            version: manifest.version.clone(),
-                            name: manifest.file,
-                            url: dl_url,
-                            size: manifest.size,
-                            expected_sha512: manifest.sha512,
-                            latest_yml_url: Some(LATEST_YML_URL.to_string()),
-                            downloaded_path: None,
-                            release_notes: release_notes.clone(),
-                        });
-                    }
-
-                    let st = json!({
-                        "state": "available",
-                        "currentVersion": cur,
-                        "version": manifest.version,
-                        "releaseNotes": release_notes,
-                    });
-                    state.set_status(st.clone());
-                    return st;
                 }
             }
         }
     }
 
-    // 2. 回退到 GitHub REST API（仅当 latest.yml 不可达或缺失时）
+    // 2. 回退到 GitHub REST API（当平台专属 latest-*.yml 尚未上传或不可达时）
     let resp = match client
         .get(LATEST_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
@@ -308,34 +500,25 @@ pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
         return st;
     }
 
-    let assets = body.get("assets").and_then(|v| v.as_array());
-    let mut setup_asset: Option<(String, String, u64)> = None;
-    let mut zip_asset: Option<(String, String, u64)> = None;
-    let mut latest_yml_url: Option<String> = None;
+    let empty_vec = Vec::new();
+    let assets = body.get("assets").and_then(|v| v.as_array()).unwrap_or(&empty_vec);
+    let (chosen, latest_yml_url) = select_release_asset_for_platform(assets, target_os, target_arch);
 
-    if let Some(list) = assets {
-        for a in list {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
-            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            if name.eq_ignore_ascii_case("latest.yml") {
-                latest_yml_url = Some(url.to_string());
-            } else if name.to_ascii_lowercase().starts_with("readx-setup-") && name.to_ascii_lowercase().ends_with(".exe") {
-                setup_asset = Some((name.to_string(), url.to_string(), size));
-            } else if name.to_ascii_lowercase().contains("windows-x64") && name.to_ascii_lowercase().ends_with(".zip") {
-                zip_asset = Some((name.to_string(), url.to_string(), size));
-            }
-        }
-    }
-
-    let chosen = setup_asset.or(zip_asset);
     let Some((name, url, size)) = chosen else {
+        if let Ok(mut p) = state.pending.lock() {
+            *p = None;
+        }
+        let os_label = match target_os {
+            "macos" => "macOS",
+            "linux" => "Linux",
+            _ => "Windows",
+        };
         let st = json!({
             "state": "unavailable",
             "currentVersion": cur,
             "version": remote_ver,
             "releaseNotes": release_notes,
-            "message": "已发现新版本，但当前 Release 尚未上传 Windows 安装包。",
+            "message": format!("已发现新版本 v{remote_ver}，但当前 Release 尚未上传 {os_label} 安装包（可前往 GitHub Releases 查看）。"),
         });
         state.set_status(st.clone());
         return st;
@@ -369,6 +552,9 @@ where
     F: FnMut(Value),
 {
     let cur = current_version().to_string();
+    let target_os = std::env::consts::OS;
+    let target_arch = std::env::consts::ARCH;
+
     let pending = state.pending.lock().ok().and_then(|g| g.clone());
     let Some(asset) = pending else {
         let st = json!({
@@ -529,32 +715,30 @@ where
         return st;
     }
 
-    // 若具备预期 SHA-512（来自 latest.yml），或 Release 附带 latest.yml，则严格校验
-    if dest.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-        let mut expected_sha = asset.expected_sha512.clone();
-        if expected_sha.is_none() {
-            if let Some(ref yml_url) = asset.latest_yml_url {
-                if let Ok(r) = client.get(yml_url).send().await {
-                    if let Ok(yml_text) = r.text().await {
-                        expected_sha = parse_latest_yml_sha512(&yml_text);
-                    }
+    // 若具备预期 SHA-512（来自平台清单文件），或 Release 附带对应清单且文件名吻合，则严格校验
+    let mut expected_sha = asset.expected_sha512.clone();
+    if expected_sha.is_none() {
+        if let Some(ref yml_url) = asset.latest_yml_url {
+            if let Ok(r) = client.get(yml_url).send().await {
+                if let Ok(yml_text) = r.text().await {
+                    expected_sha = parse_latest_yml_sha512_for_file(&yml_text, &asset.name, target_os, target_arch);
                 }
             }
         }
-        if let Some(expected_b64) = expected_sha {
-            let actual_b64 = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
-            if actual_b64 != expected_b64 {
-                let _ = std::fs::remove_file(&dest);
-                let st = json!({
-                    "state": "error",
-                    "currentVersion": cur,
-                    "version": asset.version,
-                    "operation": "download",
-                    "message": "安装包 SHA-512 校验失败，已自动清除。",
-                });
-                state.set_status(st.clone());
-                return st;
-            }
+    }
+    if let Some(expected_b64) = expected_sha {
+        let actual_b64 = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+        if actual_b64 != expected_b64 {
+            let _ = std::fs::remove_file(&dest);
+            let st = json!({
+                "state": "error",
+                "currentVersion": cur,
+                "version": asset.version,
+                "operation": "download",
+                "message": "安装包 SHA-512 校验失败，已自动清除。",
+            });
+            state.set_status(st.clone());
+            return st;
         }
     }
 
@@ -574,6 +758,28 @@ where
     done
 }
 
+fn reveal_downloaded_file(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
 pub fn launch_installer(state: &Arc<UpdaterState>) -> Result<Value, String> {
     let cur = current_version().to_string();
     let pending = state.pending.lock().ok().and_then(|g| g.clone());
@@ -587,12 +793,14 @@ pub fn launch_installer(state: &Arc<UpdaterState>) -> Result<Value, String> {
         return Err("更新包文件不存在，请重新下载".into());
     }
 
-    let is_exe = path
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
-    if is_exe {
+    #[cfg(target_os = "windows")]
+    if ext == "exe" {
         std::process::Command::new(&path)
             .args(["--updated", "/S", "--force-run"])
             .spawn()
@@ -601,15 +809,40 @@ pub fn launch_installer(state: &Arc<UpdaterState>) -> Result<Value, String> {
             "state": "downloaded",
             "currentVersion": cur,
             "version": asset.version,
-            "message": "正在启动安装程序并重启 ReadX…",
+            "message": "正在启动安装程序并自动重启 ReadX…",
         });
         state.set_status(st.clone());
-        Ok(st)
-    } else {
-        if let Some(parent) = path.parent() {
-            let _ = std::process::Command::new("explorer.exe").arg(parent).spawn();
-        }
-        Err("当前更新包为绿色 ZIP，已为你打开所在目录，请退出后解压覆盖。".into())
+        return Ok(st);
+    }
+
+    #[cfg(target_os = "macos")]
+    if ext == "dmg" || ext == "pkg" {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开 macOS 安装镜像失败：{e}"))?;
+        let st = json!({
+            "state": "downloaded",
+            "currentVersion": cur,
+            "version": asset.version,
+            "message": "已打开新版 macOS 安装镜像并退出当前 ReadX，请将新版拖入 Applications 完成升级。",
+        });
+        state.set_status(st.clone());
+        return Ok(st);
+    }
+
+    reveal_downloaded_file(&path);
+    #[cfg(target_os = "macos")]
+    {
+        Err("已在 Finder 中定位下载好的更新压缩包，请退出 ReadX 后解压替换应用。".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Err("当前更新包为绿色 ZIP，已在资源管理器中定位该文件，请退出后解压覆盖。".into())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Err("已打开更新包所在目录，请退出 ReadX 后手动替换可执行文件。".into())
     }
 }
 
@@ -620,19 +853,42 @@ mod tests {
     #[test]
     fn semver_comparison_handles_v_prefix_and_suffix() {
         assert!(is_newer_version("2.1.3-rust", "2.5.0"));
-        assert!(is_newer_version("2.5.0", "v2.5.1"));
-        assert!(!is_newer_version("2.5.1", "v2.5.1"));
-        assert!(!is_newer_version("2.5.1", "v2.5.0"));
+        assert!(is_newer_version("2.5.0", "v2.5.2"));
+        assert!(!is_newer_version("2.5.2", "v2.5.2"));
+        assert!(!is_newer_version("2.5.2", "v2.5.0"));
     }
 
     #[test]
-    fn extracts_sha512_from_latest_yml() {
-        let sample = "version: 2.5.1\nfiles:\n  - url: ReadX-Setup-2.5.1.exe\n    sha512: abc123==\n    size: 44808969\npath: ReadX-Setup-2.5.1.exe\nsha512: abc123==\n";
-        let m = parse_latest_yml_manifest(sample).expect("manifest");
-        assert_eq!(m.version, "2.5.1");
-        assert_eq!(m.file, "ReadX-Setup-2.5.1.exe");
+    fn extracts_sha512_from_latest_yml_and_rejects_wrong_os() {
+        let sample = "version: 2.5.2\nfiles:\n  - url: ReadX-Setup-2.5.2.exe\n    sha512: abc123==\n    size: 44808969\npath: ReadX-Setup-2.5.2.exe\nsha512: abc123==\n";
+        let m = parse_latest_yml_manifest(sample).expect("windows manifest");
+        assert_eq!(m.version, "2.5.2");
+        assert_eq!(m.file, "ReadX-Setup-2.5.2.exe");
         assert_eq!(m.size, 44808969);
         assert_eq!(m.sha512.as_deref(), Some("abc123=="));
-        assert_eq!(parse_latest_yml_sha512(sample).as_deref(), Some("abc123=="));
+        assert!(parse_latest_yml_manifest_for(sample, "macos", "aarch64").is_none());
+    }
+
+    #[test]
+    fn selects_platform_specific_release_assets() {
+        let assets = vec![
+            json!({ "name": "latest.yml", "browser_download_url": "https://example.com/latest.yml", "size": 200 }),
+            json!({ "name": "ReadX-Setup-2.5.2.exe", "browser_download_url": "https://example.com/win.exe", "size": 1000 }),
+            json!({ "name": "ReadX-2.5.2-windows-x64.zip", "browser_download_url": "https://example.com/win.zip", "size": 900 }),
+        ];
+        let (win_pick, win_yml) = select_release_asset_for_platform(&assets, "windows", "x86_64");
+        assert_eq!(win_pick.unwrap().0, "ReadX-Setup-2.5.2.exe");
+        assert_eq!(win_yml.as_deref(), Some("https://example.com/latest.yml"));
+
+        let (mac_pick, _) = select_release_asset_for_platform(&assets, "macos", "aarch64");
+        assert!(mac_pick.is_none());
+
+        let mac_assets = vec![
+            json!({ "name": "ReadX-Setup-2.5.2.exe", "browser_download_url": "https://example.com/win.exe", "size": 1000 }),
+            json!({ "name": "ReadX-2.5.2-macos-x64.dmg", "browser_download_url": "https://example.com/x64.dmg", "size": 1100 }),
+            json!({ "name": "ReadX-2.5.2-macos-arm64.dmg", "browser_download_url": "https://example.com/arm64.dmg", "size": 1200 }),
+        ];
+        let (arm_pick, _) = select_release_asset_for_platform(&mac_assets, "macos", "aarch64");
+        assert_eq!(arm_pick.unwrap().0, "ReadX-2.5.2-macos-arm64.dmg");
     }
 }

@@ -2,7 +2,17 @@ export type ConferenceTrack = 'llm' | 'ml' | 'ai' | 'cv' | 'ir';
 export type DeadlineTrackFilter = 'all' | 'pinned' | ConferenceTrack;
 export type CcfRank = 'A' | 'B' | 'C' | 'Top';
 export type DeadlineConfidence = 'official' | 'projected';
-export type DeadlineTimezone = 'AoE' | 'PST' | 'UTC+8' | 'UTC';
+export type DeadlineTimezone =
+  | 'AoE'
+  | 'PST'
+  | 'PDT'
+  | 'EST'
+  | 'EDT'
+  | 'CET'
+  | 'CEST'
+  | 'UTC+8'
+  | 'JST'
+  | 'UTC';
 
 export type DeadlineMilestone = {
   label: string;
@@ -95,16 +105,75 @@ export const CONFIDENCE_LABELS: Record<DeadlineConfidence, string> = {
 export const TIMEZONE_OFFSETS: Record<DeadlineTimezone, string> = {
   AoE: '-12:00',
   PST: '-08:00',
+  PDT: '-07:00',
+  EST: '-05:00',
+  EDT: '-04:00',
+  CET: '+01:00',
+  CEST: '+02:00',
   'UTC+8': '+08:00',
+  JST: '+09:00',
   UTC: 'Z',
 };
+
+const EXTRA_TZ_OFFSETS: Record<string, string> = {
+  AOE: '-12:00',
+  HST: '-10:00',
+  AKST: '-09:00',
+  PST: '-08:00',
+  PT: '-08:00',
+  PDT: '-07:00',
+  MST: '-07:00',
+  MDT: '-06:00',
+  EST: '-05:00',
+  ET: '-05:00',
+  CDT: '-05:00',
+  EDT: '-04:00',
+  AST: '-04:00',
+  BRT: '-03:00',
+  UTC: 'Z',
+  GMT: 'Z',
+  Z: 'Z',
+  BST: '+01:00',
+  CET: '+01:00',
+  CEST: '+02:00',
+  EET: '+02:00',
+  MSK: '+03:00',
+  IST: '+05:30',
+  ICT: '+07:00',
+  'UTC+8': '+08:00',
+  BJT: '+08:00',
+  CST: '+08:00',
+  HKT: '+08:00',
+  SGT: '+08:00',
+  JST: '+09:00',
+  KST: '+09:00',
+  AEST: '+10:00',
+  AEDT: '+11:00',
+  NZST: '+12:00',
+  NZDT: '+13:00',
+};
+
+function resolveTimezoneIsoOffset(timezone: string = 'AoE'): string {
+  const trimmed = (timezone || 'AoE').trim();
+  const up = trimmed.toUpperCase();
+  if (EXTRA_TZ_OFFSETS[up]) return EXTRA_TZ_OFFSETS[up]!;
+  const m = /^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(trimmed);
+  if (m) {
+    const hh = Number(m[2]);
+    const mm = Number(m[3] || '0');
+    if (hh <= 14 && mm < 60) {
+      return `${m[1]}${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    }
+  }
+  return '-12:00';
+}
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** 将截稿日期 + 时区解析为当天 23:59:59 的毫秒时间戳。 */
-export function parseDeadlineMs(date: string, timezone: DeadlineTimezone = 'AoE'): number {
+export function parseDeadlineMs(date: string, timezone: string = 'AoE'): number {
   if (!DATE_RE.test(date)) return Number.NaN;
-  const offset = TIMEZONE_OFFSETS[timezone] ?? '-12:00';
+  const offset = resolveTimezoneIsoOffset(timezone);
   return Date.parse(`${date}T23:59:59${offset}`);
 }
 

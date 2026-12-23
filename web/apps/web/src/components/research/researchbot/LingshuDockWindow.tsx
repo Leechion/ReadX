@@ -33,14 +33,16 @@ interface DockBridge {
   setExpanded: (expanded: boolean) => void;
   setPinned: (pinned: boolean) => void;
   setVisible: (visible: boolean) => Promise<{ enabled: boolean } | null>;
-  getSettings: () => Promise<{ enabled: boolean; yOffset: number; theme?: string } | null>;
+  setSeats?: (seats: string[]) => Promise<{ seats?: string[] } | null>;
+  getSettings: () => Promise<{ enabled: boolean; yOffset: number; theme?: string; seats?: string[] } | null>;
   setTheme: (theme: string) => void;
   focusMain: (action: Record<string, unknown>) => void;
-  beginDragY: () => Promise<{ yOffset: number } | null>;
-  stepDragY: () => Promise<{ yOffset: number } | null>;
+  beginDragY: (screenY?: number) => Promise<{ yOffset: number } | null>;
+  stepDragY: (screenY?: number) => Promise<{ yOffset: number } | null>;
   endDragY: () => Promise<{ yOffset: number } | null>;
   onCommand: (cb: (cmd: { type?: string }) => void) => () => void;
   onTheme: (cb: (theme: string) => void) => () => void;
+  onSeats?: (cb: (seats: string[]) => void) => () => void;
   onSettingsChanged?: (cb: (s: { enabled?: boolean }) => void) => () => void;
 }
 
@@ -397,8 +399,18 @@ export function LingshuDockWindow() {
     bridge.resize(stageW, stageH, expanded);
   }, [bridge, stageW, stageH, expanded]);
 
-  // Tell native host our ready state & initial pinned / theme
+  // Tell native host our ready state & initial pinned / theme / seats
   useEffect(() => {
+    const applyIncomingSeats = (incoming: unknown) => {
+      if (!Array.isArray(incoming)) return;
+      const clean = Array.from(
+        new Set(incoming.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)),
+      );
+      if (clean.length > 0) {
+        saveSeatIds(clean);
+        setSeatIds(clean);
+      }
+    };
     const onStorage = (ev: StorageEvent) => {
       if (ev.key === SEATS_STORAGE_KEY) {
         setSeatIds(loadSeatIds());
@@ -407,21 +419,71 @@ export function LingshuDockWindow() {
     window.addEventListener('storage', onStorage);
     if (!bridge) return () => window.removeEventListener('storage', onStorage);
     bridge.setPinned(pinned);
-    bridge.ready();
     const offTheme = bridge.onTheme((t) => {
       setTheme(t === 'dark' ? 'dark' : 'light');
     });
-    const offCmd = bridge.onCommand((cmd) => {
+    const offSeats = bridge.onSeats ? bridge.onSeats(applyIncomingSeats) : undefined;
+    const offCmd = bridge.onCommand((rawCmd) => {
+      const cmd = rawCmd as { type?: string; botId?: string; draft?: string; autoSend?: boolean };
       if (cmd?.type === 'collapse') {
         setActiveBotId(null);
         setThreadMenuOpen(false);
         setMoreMenuOpen(false);
         setPickerOpen(false);
+      } else if (cmd?.type === 'open-chat') {
+        const targetBot = (cmd.botId || DEFAULT_BOT_ID).trim() || DEFAULT_BOT_ID;
+        setSeatIds((prev) => {
+          if (prev.includes(targetBot)) return prev;
+          const next = [targetBot, ...prev];
+          saveSeatIds(next);
+          return next;
+        });
+        setPickerOpen(false);
+        setThreadMenuOpen(false);
+        setMoreMenuOpen(false);
+        setActiveBotId(targetBot);
+        const incomingDraft = (cmd.draft || '').trim();
+        if (incomingDraft) {
+          if (cmd.autoSend) {
+            const botObj = snapshotRef.current?.bots?.find((b) => b.id === targetBot);
+            const pid = resolveBotPartId(botObj, selectedPartRef.current[targetBot] || '');
+            const sk = buildSessionKey('bot', targetBot, pid);
+            void api
+              .researchbotSendMessage({
+                chatKind: 'bot',
+                chatId: targetBot,
+                partId: pid,
+                text: incomingDraft,
+              })
+              .then((res) => {
+                if (res?.message) {
+                  setMessagesBySession((prev) => ({
+                    ...prev,
+                    [sk]: mergeMessages(prev[sk] ?? [], [res.message]),
+                  }));
+                }
+              })
+              .catch(() => {
+                setDraft(incomingDraft);
+              });
+          } else {
+            setDraft(incomingDraft);
+            window.setTimeout(() => {
+              inputRef.current?.focus();
+            }, 140);
+          }
+        }
       }
+    });
+    bridge.ready();
+    void bridge.getSettings().then((st) => {
+      if (st?.seats) applyIncomingSeats(st.seats);
+      if (st?.theme === 'dark' || st?.theme === 'light') setTheme(st.theme);
     });
     return () => {
       window.removeEventListener('storage', onStorage);
       offTheme();
+      offSeats?.();
       offCmd();
     };
   }, [bridge]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -708,6 +770,8 @@ export function LingshuDockWindow() {
     bridge?.focusMain({ action: 'navigate', screen: 'lab', chatId: botId });
   };
 
+  const lastDragScreenYRef = useRef<number>(0);
+
   const handleToggleSeatInDock = (botId: string) => {
     setSeatIds((prev) => {
       const exists = prev.includes(botId);
@@ -718,24 +782,28 @@ export function LingshuDockWindow() {
         next = [...prev, botId];
       }
       saveSeatIds(next);
+      void bridge?.setSeats?.(next);
       return next;
     });
   };
 
-  // Vertical edge dragging via curved bottom handle arc
+  // Vertical edge dragging via curved bottom handle arc (uses PointerEvent.screenY for macOS/Windows/Linux parity)
   const handleDragPointerDown = (e: React.PointerEvent<SVGPathElement>) => {
     if (e.button !== 0 || !bridge) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
+    lastDragScreenYRef.current = e.screenY;
     setDragging(true);
-    void bridge.beginDragY();
+    void bridge.beginDragY(e.screenY);
   };
 
-  const handleDragPointerMove = () => {
-    if (!dragging || !bridge || dragRafRef.current !== null) return;
+  const handleDragPointerMove = (e: React.PointerEvent<SVGPathElement>) => {
+    if (!dragging || !bridge) return;
+    lastDragScreenYRef.current = e.screenY;
+    if (dragRafRef.current !== null) return;
     dragRafRef.current = window.requestAnimationFrame(() => {
       dragRafRef.current = null;
-      void bridge.stepDragY();
+      void bridge.stepDragY(lastDragScreenYRef.current);
     });
   };
 

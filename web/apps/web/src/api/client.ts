@@ -2482,6 +2482,18 @@ export const api = {
     request<IdeaCanvasState>('/v1/idea-canvas', { signal }),
   saveIdeaCanvas: (state: IdeaCanvasState) =>
     request<IdeaCanvasState>('/v1/idea-canvas', { method: 'PUT', body: state }),
+  promoteIdeaToGroup: (body: {
+    ideaId: string;
+    autoStart?: boolean;
+    members?: string[];
+    name?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      groupId: string;
+      group: { id: string; name: string; members?: string[] };
+      idea: ResearchIdea;
+    }>('/v1/workbench/promote-idea', { method: 'POST', body }),
 
   /** AI Harness 交互式审批（含 Always Allow）、30 步撤销与会话持久化管理。 */
   harnessApprove: (body: { approvalId: string; approved: boolean; scope?: 'once' | 'session'; reason?: string }) =>

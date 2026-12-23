@@ -10,7 +10,11 @@ import {
   type SetStateAction,
 } from 'react';
 import { request } from '../../api/client';
-import { localDay, type WorkbenchData } from '../../lib/researchWorkbench';
+import {
+  askLingshuFromWorkbench,
+  localDay,
+  type WorkbenchData,
+} from '../../lib/researchWorkbench';
 import { Icon } from '../ui/Icon';
 import './github-feed.css';
 
@@ -404,12 +408,14 @@ const RepoWaterfallCard = memo(function RepoWaterfallCard({
   onOpen,
   onOpenAuthor,
   onToggleSave,
+  onAskLingshu,
 }: {
   repo: GitHubRepoCard;
   saved: boolean;
   onOpen: (repo: GitHubRepoCard) => void;
   onOpenAuthor: (login: string, avatar?: string) => void;
   onToggleSave: (repo: GitHubRepoCard) => void;
+  onAskLingshu?: (repo: GitHubRepoCard) => void;
 }) {
   const ratio = pickAspectRatio(repo.id);
   return (
@@ -438,18 +444,34 @@ const RepoWaterfallCard = memo(function RepoWaterfallCard({
             <RepoAvatar src={repo.ownerAvatar} name={repo.owner} size={20} />
             <span className="ghf-author-name">{repo.owner}</span>
           </button>
-          <button
-            type="button"
-            className={`ghf-like-btn ${saved ? 'is-saved' : ''}`}
-            title={saved ? '取消收藏' : '收藏到小红书清单'}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSave(repo);
-            }}
-          >
-            <HeartIcon filled={saved} />
-            <span>{formatCount(repo.stars)}</span>
-          </button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            {onAskLingshu ? (
+              <button
+                type="button"
+                className="ghf-like-btn"
+                title="让灵枢阅读仓库 README、评估并转入研究想法画布"
+                aria-label={`让灵枢评估仓库 ${repo.fullName}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onAskLingshu(repo);
+                }}
+              >
+                <Icon name="sparkles" size={13} />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={`ghf-like-btn ${saved ? 'is-saved' : ''}`}
+              title={saved ? '取消收藏' : '收藏到小红书清单'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSave(repo);
+              }}
+            >
+              <HeartIcon filled={saved} />
+              <span>{formatCount(repo.stars)}</span>
+            </button>
+          </div>
         </div>
       </div>
     </article>
@@ -525,6 +547,15 @@ export function GitHubFeedView({
       .catch(() => {
         /* ignore */
       });
+    const onRemoteSaved = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ source?: string; items?: GitHubRepoCard[] }>).detail;
+      if (detail?.source === 'web') return;
+      if (Array.isArray(detail?.items)) {
+        setSavedItems(detail.items);
+      }
+    };
+    window.addEventListener('readx:github-saved-updated', onRemoteSaved);
+    return () => window.removeEventListener('readx:github-saved-updated', onRemoteSaved);
   }, []);
 
   useEffect(() => {
@@ -782,23 +813,55 @@ export function GitHubFeedView({
 
   const handleAddTodo = (repo: GitHubRepoCard) => {
     const today = localDay(new Date());
-    setData((cur) => ({
-      ...cur,
-      todos: [
-        {
-          id: `gh-${repo.id}-${Date.now()}`,
-          title: `调研 GitHub 项目：${repo.fullName}`,
-          done: false,
-          priority: 'medium',
-          due: today,
-          notes: `${repo.description ? `${repo.description}\n` : ''}${repo.htmlUrl}`,
-          createdAt: new Date().toISOString(),
-        },
-        ...cur.todos,
-      ],
-    }));
+    const todoId = `gh-${repo.id}`;
+    const todoTitle = `调研 GitHub 项目：${repo.fullName}`;
+    const todoNotes = `${repo.description ? `${repo.description}\n` : ''}${repo.htmlUrl}`;
+    setData((cur) => {
+      if (cur.todos.some((t) => t.id === todoId || t.title === todoTitle)) {
+        return cur;
+      }
+      return {
+        ...cur,
+        todos: [
+          {
+            id: todoId,
+            title: todoTitle,
+            done: false,
+            priority: 'medium',
+            due: today,
+            notes: todoNotes,
+            createdAt: new Date().toISOString(),
+          },
+          ...cur.todos,
+        ],
+      };
+    });
+    void request('/v1/workbench/todos', {
+      method: 'POST',
+      body: {
+        source: 'github-feed',
+        todos: [
+          {
+            id: todoId,
+            title: todoTitle,
+            priority: 'medium',
+            due: today,
+            notes: todoNotes,
+            kind: 'github',
+          },
+        ],
+      },
+    }).catch(() => {
+      /* local optimistic update already applied */
+    });
     setTodoAdded(true);
   };
+
+  const handleAskLingshuRepo = useCallback((repo: GitHubRepoCard) => {
+    askLingshuFromWorkbench(
+      `请调用 github_explore(action="read_readme", fullName="${repo.fullName}", branch="${repo.defaultBranch || 'main'}") 深度阅读开源项目「${repo.fullName}」（${repo.htmlUrl}${repo.description ? `，简介：${repo.description}` : ''}），结合我本地文献库中的论文评估它是否适合作为当前课题的 Baseline 或方法组件；若适合，请调用 github_explore(action="repo_to_idea", fullName="${repo.fullName}", htmlUrl="${repo.htmlUrl}") 将提炼出的研究问题带证据同步到空间画布。`,
+    );
+  }, []);
 
   return (
     <div className="ghf-root">
@@ -1087,6 +1150,7 @@ export function GitHubFeedView({
                     onOpen={setSelected}
                     onOpenAuthor={openAuthorProfile}
                     onToggleSave={toggleSave}
+                    onAskLingshu={handleAskLingshuRepo}
                   />
                 ))}
               </div>
@@ -1156,6 +1220,7 @@ export function GitHubFeedView({
               onOpen={setSelected}
               onOpenAuthor={openAuthorProfile}
               onToggleSave={toggleSave}
+              onAskLingshu={handleAskLingshuRepo}
             />
           ))}
         </div>
@@ -1296,6 +1361,14 @@ export function GitHubFeedView({
               )}
 
               <div className="ghf-modal-actions">
+                <button
+                  type="button"
+                  className="ghf-action-btn is-primary"
+                  onClick={() => handleAskLingshuRepo(selected)}
+                >
+                  <Icon name="sparkles" size={14} />
+                  <span>灵枢读仓评估 / 转想法</span>
+                </button>
                 <button
                   type="button"
                   className={`ghf-action-btn ${savedIdSet.has(selected.id) ? 'is-primary' : ''}`}

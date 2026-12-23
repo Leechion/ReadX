@@ -1892,13 +1892,26 @@ pub(crate) fn convert_mail_to_workbench_internal(
         None
     };
 
-    let result = crate::personal_agent::append_workbench_items_from_mail(
+    let mut result = crate::personal_agent::append_workbench_items_from_mail(
         state,
         &todos_to_add,
         deadline_opt,
         &format!("mail:{id}"),
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if insights.is_peer_review {
+        if let Some(updated_paper) = crate::personal_agent::sync_mail_decision_to_academic_papers(
+            state,
+            &subject,
+            &body_text,
+            &insights.review_venue,
+        ) {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("updatedAcademicPaper".into(), updated_paper);
+            }
+        }
+    }
 
     update_message_triage_patch(
         state,

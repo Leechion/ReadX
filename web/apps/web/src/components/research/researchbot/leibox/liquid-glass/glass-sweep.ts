@@ -640,7 +640,7 @@ function paletteOf(colors: readonly string[] | null, pal: (typeof SWEEP)['palett
   return { colors: [0, 1, 2, 3, 4, 5, 6].map((i) => at(i / 7)), ahead: blend(at(0.2), [255, 255, 255], 0.45), behind: blend(at(0.7), [0, 0, 0], 0.3) }
 }
 
-type WaveTurn = Pick<SweepOptions, 'keep' | 'under' | 'span' | 'above' | 'work' | 'change'> & {
+type WaveTurn = Pick<SweepOptions, 'keep' | 'under' | 'span' | 'above' | 'work' | 'change' | 'lean' | 'unname' | 'dpr'> & {
   point: { x: number; y: number }
   S: typeof SWEEP
   from: SweepFrom
@@ -651,7 +651,7 @@ type WaveTurn = Pick<SweepOptions, 'keep' | 'under' | 'span' | 'above' | 'work' 
 }
 
 /** The page turns behind the wave: the lean and the blow are the band's own, to the number; what crosses the screen after them is the wave. */
-function turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors, taken, engine, w }: WaveTurn) {
+function turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors, taken, engine, w, lean: useLeanOpt, unname: useUnnameOpt, dpr: ownDpr }: WaveTurn) {
   playing = true
   // What was pressed takes no second press until the page has turned. (It gets the focus back if it had it.)
   const pressed = keep instanceof HTMLElement ? keep : null
@@ -667,9 +667,11 @@ function turnBehindWave({ point, keep, under, span, above, work, change, S, from
   const W = innerWidth
   const H = innerHeight
 
+  const useLean = useLeanOpt !== false
+  const useUnname = useUnnameOpt !== false
   // (A lean that a scroll ended on the way has left the page: the sweep starts one of its own, flat.)
   const held = taken?.lean.canvas.isConnected ? taken : null
-  let lean: PageLean | null = held ? held.lean : leanAround(point, span, keep, above)
+  let lean: PageLean | null = held ? held.lean : useLean ? leanAround(point, span, keep, above) : null
   const leanFrom = held?.gather ?? 0
   const hazeFrom = held?.haze ?? 0
   const sunk = sinking(keep, point, S.sink, leanFrom)
@@ -716,7 +718,7 @@ function turnBehindWave({ point, keep, under, span, above, work, change, S, from
   const src: Rect = { x: css.x / k, y: css.y / k, w: css.w / k, h: css.h / k }
 
   // The pictures the lens reads: the viewport, as the page is in it now.
-  const bs = Math.min(2, devicePixelRatio || 1, Math.sqrt(MOST / (W * H)))
+  const bs = ownDpr ? clamp(ownDpr, 0.5, 2) : Math.min(2, devicePixelRatio || 1, Math.sqrt(MOST / (W * H)))
   const PW = Math.max(1, Math.round(W * bs))
   const PH = Math.max(1, Math.round(H * bs))
   const skip = (el: Element) => el.hasAttribute('data-glass-skip') || el === keep
@@ -833,7 +835,7 @@ function turnBehindWave({ point, keep, under, span, above, work, change, S, from
     lean?.still()
     take(0, 'content')
     document.body.appendChild(canvas)
-    unname(unnamed)
+    if (useUnname) unname(unnamed)
     root.setAttribute('data-sweep', '')
     // What a ring comes out from under is a layer of its own, over the wave.
     if (over) keep?.setAttribute('data-sweep-kept', '')
@@ -845,7 +847,7 @@ function turnBehindWave({ point, keep, under, span, above, work, change, S, from
       // The new page is there, under the browser's picture of the old one: its own picture is taken now.
       if (!late) {
         two = take(1, 'revealed')
-        unname(unnamed)
+        if (useUnname) unname(unnamed)
       }
     })
     transition = vt
@@ -1140,7 +1142,7 @@ export function sweepPage({ at: point, keep, under = keep, span, above, tune, wo
   const engine = canSweep() && !playing ? getGlassEngine() : null
   // The wave, where it can be drawn (WebGL2); the band where it cannot (or for diagonal sweeps).
   const w = engine && S.look === 'wave' && from !== 'bottom-left' ? waveOf() : null
-  if (engine && w) return turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors: given?.length ? given : null, taken, engine, w })
+  if (engine && w) return turnBehindWave({ point, keep, under, span, above, work, change, S, from, colors: given?.length ? given : null, taken, engine, w, lean: own.lean, unname: own.unname, dpr: own.dpr })
   const b = engine && bandOf()
   if (!engine || !b) {
     taken?.lean.end()

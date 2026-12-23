@@ -324,27 +324,149 @@ pub async fn voice_studio_recording(
 // 若 Zotero 未启动则安全拷贝 ~/Zotero/zotero.sqlite 做只读直连回退！
 // =========================================================================
 
-fn find_local_zotero_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)?;
-    let dir = home.join("Zotero");
-    if dir.join("zotero.sqlite").is_file() {
-        Some(dir)
-    } else {
-        None
+fn is_valid_zotero_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 32 && key.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_pdf_attachment(content_type: &str, name: &str) -> bool {
+    content_type.eq_ignore_ascii_case("application/pdf")
+        || name.trim().to_ascii_lowercase().ends_with(".pdf")
+}
+
+fn extract_year(date_str: &str) -> Option<u32> {
+    let bytes = date_str.as_bytes();
+    if bytes.len() < 4 {
+        return None;
     }
+    for i in 0..=bytes.len() - 4 {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if prev_ok && next_ok {
+                if let Ok(s) = std::str::from_utf8(&bytes[i..i + 4]) {
+                    if let Ok(y) = s.parse::<u32>() {
+                        if (1900..=2100).contains(&y) {
+                            return Some(y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_custom_zotero_dir_from_profiles() -> Option<PathBuf> {
+    let mut profile_roots = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        profile_roots.push(home.join("Library/Application Support/Zotero"));
+        profile_roots.push(home.join(".zotero/zotero"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        profile_roots.push(appdata.join("Zotero/Zotero"));
+    }
+    for root in profile_roots {
+        let profiles_dir = root.join("Profiles");
+        let Ok(rd) = std::fs::read_dir(&profiles_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let prefs = entry.path().join("prefs.js");
+            let Ok(text) = std::fs::read_to_string(&prefs) else {
+                continue;
+            };
+            for line in text.lines() {
+                if !line.contains("extensions.zotero.dataDir") {
+                    continue;
+                }
+                if let Some(pos) = line.find("\", \"") {
+                    let rest = &line[pos + 4..];
+                    if let Some(end) = rest.find("\");") {
+                        let raw = rest[..end].replace("\\\\", "\\").replace("\\\"", "\"");
+                        let candidate = PathBuf::from(raw);
+                        if candidate.join("zotero.sqlite").is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_local_zotero_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        let dir = home.join("Zotero");
+        if dir.join("zotero.sqlite").is_file() {
+            return Some(dir);
+        }
+    }
+    find_custom_zotero_dir_from_profiles()
 }
 
 fn open_zotero_readonly_copy(zdir: &std::path::Path, tmp_dir: &std::path::Path) -> Option<(Connection, PathBuf)> {
     let _ = std::fs::create_dir_all(tmp_dir);
     let snap = tmp_dir.join(format!("zotero-ro-{}.sqlite", Uuid::new_v4().simple()));
     std::fs::copy(zdir.join("zotero.sqlite"), &snap).ok()?;
+    for suffix in ["-wal", "-shm"] {
+        let src = zdir.join(format!("zotero.sqlite{suffix}"));
+        if src.is_file() {
+            let dst = PathBuf::from(format!("{}{}", snap.display(), suffix));
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
     let conn = Connection::open_with_flags(&snap, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     Some((conn, snap))
 }
 
-async fn zotero_api_get_json(path: &str, query: &[(&str, String)]) -> Result<Value, String> {
+fn cleanup_zotero_snapshot(conn: Connection, snap: &std::path::Path) {
+    drop(conn);
+    let _ = std::fs::remove_file(snap);
+    for suffix in ["-wal", "-shm"] {
+        let aux = PathBuf::from(format!("{}{}", snap.display(), suffix));
+        let _ = std::fs::remove_file(&aux);
+    }
+}
+
+fn resolve_local_attachment_pdf(zdir: &std::path::Path, key: &str, raw_path: &str) -> Option<PathBuf> {
+    if !is_valid_zotero_key(key) {
+        return None;
+    }
+    let storage_dir = zdir.join("storage").join(key);
+    if let Some(expected_name) = raw_path.strip_prefix("storage:") {
+        let exact = storage_dir.join(expected_name);
+        if exact.is_file() && is_pdf_attachment("", expected_name) {
+            return Some(exact);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&storage_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        }
+    }
+    let trimmed = raw_path.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with("storage:") && !trimmed.starts_with("attachments:") {
+        let linked = PathBuf::from(trimmed);
+        if linked.is_absolute() && linked.is_file() && is_pdf_attachment("", trimmed) {
+            return Some(linked);
+        }
+    }
+    None
+}
+
+async fn zotero_api_get_with_total(path: &str, query: &[(&str, String)]) -> Result<(Value, Option<usize>), String> {
     let client = local_http_client(12);
     let resp = client
         .get(format!("http://127.0.0.1:23119/api/users/0/{path}"))
@@ -357,7 +479,54 @@ async fn zotero_api_get_json(path: &str, query: &[(&str, String)]) -> Result<Val
     if !resp.status().is_success() {
         return Err(format!("Zotero 返回 HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+    let total = resp
+        .headers()
+        .get("total-results")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let json = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+    Ok((json, total))
+}
+
+async fn zotero_api_get_json(path: &str, query: &[(&str, String)]) -> Result<Value, String> {
+    zotero_api_get_with_total(path, query).await.map(|(v, _)| v)
+}
+
+fn extract_pdf_attachment_json(obj: &Value) -> Option<Value> {
+    let data = obj.get("data")?;
+    let item_type = data.get("itemType").and_then(|v| v.as_str()).unwrap_or("");
+    if item_type != "attachment" {
+        return None;
+    }
+    let key = obj
+        .get("key")
+        .or_else(|| data.get("key"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if key.is_empty() {
+        return None;
+    }
+    let content_type = data.get("contentType").and_then(|v| v.as_str()).unwrap_or("");
+    let filename = data.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+    let title = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let display = if !filename.is_empty() {
+        filename
+    } else if !title.is_empty() {
+        title
+    } else {
+        ""
+    };
+    if !is_pdf_attachment(content_type, display) {
+        return None;
+    }
+    let final_name = if display.is_empty() {
+        format!("{key}.pdf")
+    } else if display.to_ascii_lowercase().ends_with(".pdf") {
+        display.to_string()
+    } else {
+        format!("{display}.pdf")
+    };
+    Some(json!({ "key": key, "name": final_name }))
 }
 
 /// GET /v1/import/zotero/collections
@@ -373,7 +542,7 @@ pub async fn zotero_collections(State(state): State<Arc<AppState>>) -> impl Into
                 })
             })
             .collect();
-        return Json(json!({ "collections": collections })).into_response();
+        return Json(json!({ "collections": collections, "source": "api" })).into_response();
     }
 
     // 本地 ~/Zotero/zotero.sqlite 只读回退
@@ -395,17 +564,21 @@ pub async fn zotero_collections(State(state): State<Arc<AppState>>) -> impl Into
                         out.extend(rows.flatten());
                     }
                 }
-                drop(conn);
-                let _ = std::fs::remove_file(&snap);
+                cleanup_zotero_snapshot(conn, &snap);
             }
             out
         })
         .await
         .unwrap_or_default();
-        return Json(json!({ "collections": res })).into_response();
+        return Json(json!({ "collections": res, "source": "sqlite" })).into_response();
     }
 
-    Json(json!({ "collections": [], "notice": "未检测到运行中的 Zotero 7 或本地 ~/Zotero 资料库" })).into_response()
+    Json(json!({
+        "collections": [],
+        "source": "none",
+        "notice": "未检测到运行中的 Zotero 7 或本地 ~/Zotero 资料库"
+    }))
+    .into_response()
 }
 
 /// GET /v1/import/zotero/items
@@ -413,121 +586,301 @@ pub async fn zotero_items(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    const PAGE_SIZE: usize = 40;
     let search = q.get("q").cloned().unwrap_or_default();
     let collection = q.get("collection").cloned().unwrap_or_default();
     let start: usize = q.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    if !collection.is_empty() && !is_valid_zotero_key(&collection) {
+        return api_err(StatusCode::BAD_REQUEST, "无效的 Zotero 分类标识").into_response();
+    }
 
     let api_path = if collection.is_empty() {
         "items/top".to_string()
     } else {
         format!("collections/{collection}/items/top")
     };
-    let mut qp = vec![("start", start.to_string()), ("limit", "25".into())];
+    let mut qp = vec![("start", start.to_string()), ("limit", PAGE_SIZE.to_string())];
     if !search.trim().is_empty() {
         qp.push(("q", search.clone()));
     }
-    if let Ok(Value::Array(arr)) = zotero_api_get_json(&api_path, &qp).await {
-        let items: Vec<Value> = arr
-            .into_iter()
-            .map(|it| {
-                let key = it.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let title = it.pointer("/data/title").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
-                let doi = it.pointer("/data/DOI").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let venue = it
-                    .pointer("/data/publicationTitle")
-                    .or_else(|| it.pointer("/data/proceedingsTitle"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let authors: Vec<String> = it
-                    .pointer("/data/creators")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| {
-                                let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                                if !name.is_empty() {
-                                    Some(name.to_string())
-                                } else {
-                                    let f = c.get("firstName").and_then(|x| x.as_str()).unwrap_or("");
-                                    let l = c.get("lastName").and_then(|x| x.as_str()).unwrap_or("");
-                                    let joined = format!("{f} {l}").trim().to_string();
-                                    if joined.is_empty() { None } else { Some(joined) }
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                json!({
-                    "key": key,
-                    "title": title,
-                    "authors": authors,
-                    "doi": doi,
-                    "venue": venue,
-                    "attachments": [],
+    if let Ok((Value::Array(arr), total_hdr)) = zotero_api_get_with_total(&api_path, &qp).await {
+        use futures_util::stream::{self, StreamExt};
+        let raw_count = arr.len();
+        let fetched: Vec<Option<Value>> = stream::iter(arr.into_iter().map(|it| async move {
+            let item_type = it.pointer("/data/itemType").and_then(|v| v.as_str()).unwrap_or("");
+            if item_type == "note" || item_type == "annotation" {
+                return None;
+            }
+            let key = it.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if key.is_empty() {
+                return None;
+            }
+            let title = it
+                .pointer("/data/title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| it.pointer("/data/filename").and_then(|v| v.as_str()))
+                .unwrap_or(&key)
+                .to_string();
+            let doi = it.pointer("/data/DOI").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let venue = it
+                .pointer("/data/publicationTitle")
+                .or_else(|| it.pointer("/data/proceedingsTitle"))
+                .or_else(|| it.pointer("/data/conferenceName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let year = it
+                .pointer("/data/date")
+                .and_then(|v| v.as_str())
+                .and_then(extract_year);
+            let authors: Vec<String> = it
+                .pointer("/data/creators")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| {
+                            let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                            if !name.is_empty() {
+                                Some(name.to_string())
+                            } else {
+                                let f = c.get("firstName").and_then(|x| x.as_str()).unwrap_or("");
+                                let l = c.get("lastName").and_then(|x| x.as_str()).unwrap_or("");
+                                let joined = format!("{f} {l}").trim().to_string();
+                                if joined.is_empty() { None } else { Some(joined) }
+                            }
+                        })
+                        .collect()
                 })
-            })
-            .collect();
-        let total = items.len();
-        return Json(json!({ "items": items, "total": total, "start": start, "hasMore": total >= 25 })).into_response();
+                .unwrap_or_default();
+
+            let mut attachments = Vec::new();
+            let mut item_error: Option<String> = None;
+            if item_type == "attachment" {
+                if let Some(att) = extract_pdf_attachment_json(&it) {
+                    attachments.push(att);
+                } else {
+                    return None;
+                }
+            } else {
+                match zotero_api_get_json(&format!("items/{key}/children"), &[]).await {
+                    Ok(Value::Array(children)) => {
+                        for child in &children {
+                            if let Some(att) = extract_pdf_attachment_json(child) {
+                                attachments.push(att);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        item_error = Some(e);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut obj = json!({
+                "key": key,
+                "title": title,
+                "authors": authors,
+                "doi": doi,
+                "venue": venue,
+                "attachments": attachments,
+            });
+            if let Some(y) = year {
+                obj["year"] = json!(y);
+            }
+            if let Some(err) = item_error {
+                obj["error"] = json!(err);
+            }
+            Some(obj)
+        }))
+        .buffered(8)
+        .collect()
+        .await;
+
+        let items: Vec<Value> = fetched.into_iter().flatten().collect();
+        let total = total_hdr.unwrap_or(start + items.len());
+        let has_more = total_hdr
+            .map(|t| start + raw_count < t)
+            .unwrap_or(raw_count >= PAGE_SIZE);
+        return Json(json!({ "items": items, "total": total, "start": start, "hasMore": has_more })).into_response();
     }
 
-    // 本地 ~/Zotero/zotero.sqlite 只读回退
+    // 本地 ~/Zotero/zotero.sqlite 只读回退（支持分类筛选、关键词搜索、分页、作者/年份/DOI、排除已删除条目）
     if let Some(zdir) = find_local_zotero_dir() {
         let tmp = state.cfg.data_root.join("app").join("data").join("v2").join("tmp");
-        let needle = search.to_lowercase();
+        let needle = search.trim().to_lowercase();
+        let coll_key = collection.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut items = Vec::new();
+            let mut page_items = Vec::new();
+            let mut total = 0usize;
             if let Some((conn, snap)) = open_zotero_readonly_copy(&zdir, &tmp) {
-                let sql = "SELECT i.itemID, i.key, COALESCE(v.value, i.key) FROM items i
-                           LEFT JOIN itemData id ON id.itemID = i.itemID AND id.fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'title' LIMIT 1)
-                           LEFT JOIN itemDataValues v ON v.valueID = id.valueID
+                let mut candidates: Vec<(i64, String, String, String, String, Option<u32>, Vec<String>)> = Vec::new();
+                let sql_all = "SELECT i.itemID, i.key,
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'title' LIMIT 1), i.key),
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'DOI' LIMIT 1), ''),
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName IN ('publicationTitle', 'proceedingsTitle', 'conferenceName') LIMIT 1), ''),
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'date' LIMIT 1), '')
+                           FROM items i
                            WHERE i.itemTypeID NOT IN (SELECT itemTypeID FROM itemTypes WHERE typeName IN ('attachment', 'note', 'annotation'))
-                           ORDER BY i.dateModified DESC LIMIT 50";
+                             AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                           ORDER BY i.dateModified DESC";
+                let sql_coll = "SELECT i.itemID, i.key,
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'title' LIMIT 1), i.key),
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'DOI' LIMIT 1), ''),
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName IN ('publicationTitle', 'proceedingsTitle', 'conferenceName') LIMIT 1), ''),
+                           COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'date' LIMIT 1), '')
+                           FROM items i
+                           JOIN collectionItems ci ON ci.itemID = i.itemID
+                           JOIN collections c ON c.collectionID = ci.collectionID
+                           WHERE c.key = ?1
+                             AND i.itemTypeID NOT IN (SELECT itemTypeID FROM itemTypes WHERE typeName IN ('attachment', 'note', 'annotation'))
+                             AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+                           ORDER BY i.dateModified DESC";
+
+                let sql = if coll_key.is_empty() { sql_all } else { sql_coll };
                 if let Ok(mut stmt) = conn.prepare(sql) {
-                    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
-                        for (iid, key, title) in rows.flatten() {
-                            if !needle.is_empty() && !title.to_lowercase().contains(&needle) {
-                                continue;
-                            }
-                            let mut atts = Vec::new();
-                            if let Ok(mut asmt) = conn.prepare(
-                                "SELECT ia.itemID, i2.key, COALESCE(ia.path, '') FROM itemAttachments ia JOIN items i2 ON i2.itemID = ia.itemID WHERE ia.parentItemID = ?1 AND ia.contentType = 'application/pdf'",
+                    let row_mapper = |r: &rusqlite::Row<'_>| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    };
+                    let mapped = if coll_key.is_empty() {
+                        stmt.query_map([], row_mapper)
+                    } else {
+                        stmt.query_map([coll_key.as_str()], row_mapper)
+                    };
+                    if let Ok(rows) = mapped {
+                        for (iid, key, title, doi, venue, date_str) in rows.flatten() {
+                            let mut authors = Vec::new();
+                            if let Ok(mut cstmt) = conn.prepare(
+                                "SELECT c.firstName, c.lastName, c.fieldMode
+                                 FROM itemCreators ic JOIN creators c ON c.creatorID = ic.creatorID
+                                 WHERE ic.itemID = ?1 ORDER BY ic.orderIndex ASC",
                             ) {
-                                if let Ok(arows) = asmt.query_map([iid], |ar| Ok((ar.get::<_, String>(1)?, ar.get::<_, String>(2)?))) {
-                                    for (akey, apath) in arows.flatten() {
-                                        let name = apath.strip_prefix("storage:").unwrap_or(&apath).to_string();
-                                        atts.push(json!({ "key": akey, "name": if name.is_empty() { format!("{akey}.pdf") } else { name } }));
+                                if let Ok(crows) = cstmt.query_map([iid], |cr| {
+                                    Ok((
+                                        cr.get::<_, String>(0).unwrap_or_default(),
+                                        cr.get::<_, String>(1).unwrap_or_default(),
+                                        cr.get::<_, i64>(2).unwrap_or(0),
+                                    ))
+                                }) {
+                                    for (first, last, field_mode) in crows.flatten() {
+                                        let name = if field_mode == 1 || first.trim().is_empty() {
+                                            last.trim().to_string()
+                                        } else {
+                                            format!("{} {}", first.trim(), last.trim()).trim().to_string()
+                                        };
+                                        if !name.is_empty() {
+                                            authors.push(name);
+                                        }
                                     }
                                 }
                             }
-                            items.push(json!({
-                                "key": key,
-                                "title": title,
-                                "authors": [],
-                                "doi": "",
-                                "venue": "",
-                                "attachments": atts,
-                            }));
+                            if !needle.is_empty() {
+                                let matched = title.to_lowercase().contains(&needle)
+                                    || doi.to_lowercase().contains(&needle)
+                                    || authors.iter().any(|a| a.to_lowercase().contains(&needle));
+                                if !matched {
+                                    continue;
+                                }
+                            }
+                            candidates.push((iid, key, title, doi, venue, extract_year(&date_str), authors));
                         }
                     }
                 }
-                drop(conn);
-                let _ = std::fs::remove_file(&snap);
+
+                total = candidates.len();
+                for (iid, key, title, doi, venue, year, authors) in
+                    candidates.into_iter().skip(start).take(PAGE_SIZE)
+                {
+                    let mut atts = Vec::new();
+                    let mut missing_local_pdf = 0usize;
+                    if let Ok(mut asmt) = conn.prepare(
+                        "SELECT i2.key, COALESCE(ia.path, ''), COALESCE(ia.contentType, '')
+                         FROM itemAttachments ia
+                         JOIN items i2 ON i2.itemID = ia.itemID
+                         WHERE ia.parentItemID = ?1
+                           AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)",
+                    ) {
+                        if let Ok(arows) = asmt.query_map([iid], |ar| {
+                            Ok((
+                                ar.get::<_, String>(0)?,
+                                ar.get::<_, String>(1)?,
+                                ar.get::<_, String>(2)?,
+                            ))
+                        }) {
+                            for (akey, apath, ct) in arows.flatten() {
+                                let name = apath
+                                    .strip_prefix("storage:")
+                                    .or_else(|| apath.rsplit(['/', '\\']).next())
+                                    .unwrap_or(&apath)
+                                    .to_string();
+                                if !is_pdf_attachment(&ct, &name) {
+                                    continue;
+                                }
+                                if let Some(resolved) = resolve_local_attachment_pdf(&zdir, &akey, &apath) {
+                                    let display_name = if !name.is_empty() && name.to_ascii_lowercase().ends_with(".pdf") {
+                                        name
+                                    } else {
+                                        resolved
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&akey)
+                                            .to_string()
+                                    };
+                                    atts.push(json!({ "key": akey, "name": display_name }));
+                                } else {
+                                    missing_local_pdf += 1;
+                                }
+                            }
+                        }
+                    }
+                    let mut obj = json!({
+                        "key": key,
+                        "title": title,
+                        "authors": authors,
+                        "doi": doi,
+                        "venue": venue,
+                        "attachments": atts,
+                    });
+                    if let Some(y) = year {
+                        obj["year"] = json!(y);
+                    }
+                    if obj["attachments"].as_array().map(|a| a.is_empty()).unwrap_or(true) && missing_local_pdf > 0 {
+                        obj["error"] = json!("本地未找到 PDF 文件（可能尚未从 Zotero 同步）");
+                    }
+                    page_items.push(obj);
+                }
+
+                cleanup_zotero_snapshot(conn, &snap);
             }
-            items
+            (page_items, total)
         })
         .await
         .unwrap_or_default();
-        let total = res.len();
-        return Json(json!({ "items": res, "total": total, "start": start, "hasMore": false })).into_response();
+        let (items, total) = res;
+        let has_more = start + items.len() < total;
+        return Json(json!({ "items": items, "total": total, "start": start, "hasMore": has_more })).into_response();
     }
 
     Json(json!({ "items": [], "total": 0, "start": start, "hasMore": false })).into_response()
 }
 
 /// GET /v1/import/zotero/attachments/{key}/file
-pub async fn zotero_attachment_file(Path(key): Path<String>) -> Response {
+pub async fn zotero_attachment_file(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> Response {
+    if !is_valid_zotero_key(&key) {
+        return api_err(StatusCode::BAD_REQUEST, "无效的 Zotero 附件标识").into_response();
+    }
     let client = local_http_client(30);
     if let Ok(resp) = client
         .get(format!("http://127.0.0.1:23119/api/users/0/items/{key}/file"))
@@ -544,21 +897,45 @@ pub async fn zotero_attachment_file(Path(key): Path<String>) -> Response {
         }
     }
     if let Some(zdir) = find_local_zotero_dir() {
-        let storage_dir = zdir.join("storage").join(&key);
-        if let Ok(rd) = std::fs::read_dir(&storage_dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_file() && p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        let mut out = Response::new(Body::from(bytes));
-                        out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
-                        return out;
-                    }
+        if let Some(p) = resolve_local_attachment_pdf(&zdir, &key, "") {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let mut out = Response::new(Body::from(bytes));
+                out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+                return out;
+            }
+        }
+        // 兜底查询 zotero.sqlite 中的链接附件路径（linkMode = 2）
+        let tmp = state.cfg.data_root.join("app").join("data").join("v2").join("tmp");
+        let k = key.clone();
+        let linked_path = tokio::task::spawn_blocking(move || {
+            let mut found = None;
+            if let Some((conn, snap)) = open_zotero_readonly_copy(&zdir, &tmp) {
+                let raw: Option<String> = conn
+                    .query_row(
+                        "SELECT COALESCE(ia.path, '') FROM itemAttachments ia JOIN items i ON i.itemID = ia.itemID WHERE i.key = ?1 LIMIT 1",
+                        [k.as_str()],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(raw_p) = raw {
+                    found = resolve_local_attachment_pdf(&zdir, &k, &raw_p);
                 }
+                cleanup_zotero_snapshot(conn, &snap);
+            }
+            found
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(p) = linked_path {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let mut out = Response::new(Body::from(bytes));
+                out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+                return out;
             }
         }
     }
-    api_err(StatusCode::NOT_FOUND, "Zotero 本地 PDF 附件未找到").into_response()
+    api_err(StatusCode::NOT_FOUND, "Zotero 本地 PDF 附件未找到（可能尚未从 Zotero 同步）").into_response()
 }
 
 /// Zotero 迁移/快照/笔记/对账工作台持久化接口

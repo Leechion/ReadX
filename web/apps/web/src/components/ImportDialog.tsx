@@ -58,6 +58,7 @@ export function ImportDialog({
   // 来源跟随具体文件对象，避免同名文件互相覆盖题录来源。
   const sources = useRef(new WeakMap<File, string>());
   const metadataHints = useRef(new WeakMap<File, ImportCandidate>());
+  const stageRef = useRef<HTMLDivElement>(null);
   const activity = useImportProgress();
   // ref 同步加锁，阻止 React 更新 busy 前的重复提交。
   const startRequest = () => {
@@ -75,7 +76,7 @@ export function ImportDialog({
 
   const addZotero = async (selection: ZoteroSelection[]) => {
     const request = startRequest();
-    if (!request) return;
+    if (!request) return { added: 0, failures: [] as string[] };
     setJobFile(null);
     setActive(null);
     setError('');
@@ -102,11 +103,26 @@ export function ImportDialog({
         }
       }
       if (failures.length) setError(failures.join('\n'));
-      activity.update({ stage: 'complete', message: `已将 ${completed} 个 Zotero PDF 加入导入队列${failures.length ? `，${failures.length} 个读取失败` : ''}`, completed, total: selection.length });
+      activity.update({
+        stage: completed === 0 && failures.length > 0 ? 'failed' : 'complete',
+        message: `已将 ${completed} 个 Zotero PDF 加入导入队列${failures.length ? `，${failures.length} 个读取失败` : ''}`,
+        completed,
+        total: selection.length,
+      });
+      if (completed > 0) {
+        window.setTimeout(() => {
+          const dialog = stageRef.current?.closest('dialog');
+          if (dialog) dialog.scrollTo({ top: 0, behavior: 'smooth' });
+          else stageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+      }
+      return { added: completed, failures };
     } catch (cause) {
       const cancelled = request.signal.aborted;
-      setError(cancelled ? '已取消；已加入队列的 PDF 会保留' : String(cause));
+      const msg = cancelled ? '已取消；已加入队列的 PDF 会保留' : String(cause);
+      setError(msg);
       activity.update({ stage: cancelled ? 'cancelled' : 'failed', message: cancelled ? '已停止读取 Zotero PDF' : '读取 Zotero PDF 失败', completed, total: selection.length });
+      return { added: completed, failures: [...failures, msg] };
     } finally { finishRequest(request); }
   };
 
@@ -348,7 +364,7 @@ export function ImportDialog({
         </li>
       </ol>
       <div className="grid gap-5 md:grid-cols-[1.15fr_1fr] items-start">
-        <div className="min-w-0">
+        <div className="min-w-0" ref={stageRef}>
           <UploadShotStage
             queue={queue}
             active={active}

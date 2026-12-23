@@ -314,3 +314,5 @@ jobs:
             "$out\latest.yml" `
             --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

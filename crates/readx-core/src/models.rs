@@ -151,41 +151,6 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-/// 知识图谱节点（概念 / 方法 / 结论）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GraphNode {
-    pub id: String,
-    pub label: String,
-    pub kind: String, // "concept" | "method" | "conclusion"
-    pub docs: Vec<String>,
-    pub evidence: Vec<String>,
-}
-
-/// 知识图谱关系边
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GraphEdge {
-    pub id: String,
-    pub from: String,
-    pub to: String,
-    pub label: String,
-    pub docs: Vec<String>,
-}
-
-/// 知识图谱论文壳节点
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GraphPaper {
-    pub key: String,
-    pub title: String,
-}
-
-/// 知识图谱完整数据
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct KnowledgeGraphData {
-    pub nodes: Vec<GraphNode>,
-    pub edges: Vec<GraphEdge>,
-    pub papers: Vec<GraphPaper>,
-}
-
 /// AI 模型服务商配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiProviderConfig {
@@ -216,13 +181,12 @@ impl Default for AiProviderConfig {
     }
 }
 
-/// 9 大主工作区枚举（对齐 ActivityRail.tsx）
+/// 8 大主工作区枚举（对齐 ActivityRail.tsx）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenId {
     Library,
     Reader,
     Compare,
-    Graph,
     Reproduction,
     Presentation,
     Latex,
@@ -231,11 +195,10 @@ pub enum ScreenId {
 }
 
 impl ScreenId {
-    pub const ALL: [ScreenId; 9] = [
+    pub const ALL: [ScreenId; 8] = [
         ScreenId::Library,
         ScreenId::Reader,
         ScreenId::Compare,
-        ScreenId::Graph,
         ScreenId::Reproduction,
         ScreenId::Presentation,
         ScreenId::Latex,
@@ -248,7 +211,6 @@ impl ScreenId {
             Self::Library => "书库",
             Self::Reader => "阅读器",
             Self::Compare => "对照",
-            Self::Graph => "知识图谱",
             Self::Reproduction => "代码复现",
             Self::Presentation => "演示稿",
             Self::Latex => "LaTeX Studio",
@@ -262,7 +224,6 @@ impl ScreenId {
             Self::Library => "书",
             Self::Reader => "读",
             Self::Compare => "比",
-            Self::Graph => "图",
             Self::Reproduction => "复",
             Self::Presentation => "稿",
             Self::Latex => "TeX",
@@ -276,12 +237,11 @@ impl ScreenId {
             Self::Library => "Ctrl+1",
             Self::Reader => "Ctrl+2",
             Self::Compare => "Ctrl+3",
-            Self::Graph => "Ctrl+4",
-            Self::Reproduction => "Ctrl+5",
-            Self::Presentation => "Ctrl+6",
-            Self::Latex => "Ctrl+7",
-            Self::Calendar => "Ctrl+8",
-            Self::Research => "Ctrl+9",
+            Self::Reproduction => "Ctrl+4",
+            Self::Presentation => "Ctrl+5",
+            Self::Latex => "Ctrl+6",
+            Self::Calendar => "Ctrl+7",
+            Self::Research => "Ctrl+8",
         }
     }
 }

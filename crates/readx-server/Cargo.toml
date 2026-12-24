@@ -13,6 +13,7 @@ encoding_rs = "0.8"
 flate2.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+image.workspace = true
 lopdf.workspace = true
 mime_guess.workspace = true
 readx-ai = { path = "../readx-ai" }

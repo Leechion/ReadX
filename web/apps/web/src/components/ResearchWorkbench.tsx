@@ -11,7 +11,7 @@ import {
 } from '../lib/researchWorkbench';
 import { useFocusClock, type ResearchWorkbenchController } from '../hooks/useResearchWorkbench';
 import { ResearchDaily } from './research/ResearchDaily';
-import { ResearchIdeas, type GraphIdeaPrefill } from './research/ResearchIdeas';
+import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { GitHubFeedView } from './research/GitHubFeedView';
 import { AutomationHubPanel } from './research/AutomationHubPanel';
@@ -43,8 +43,6 @@ export function ResearchWorkbench({
   standalone = false,
   controller,
   launchRequest,
-  ideaPrefill,
-  onConsumeIdeaPrefill,
 }: {
   documents: DocumentSummary[];
   onOpenDocument: (id: string) => void;
@@ -57,8 +55,6 @@ export function ResearchWorkbench({
   standalone?: boolean;
   controller: ResearchWorkbenchController;
   launchRequest?: LauncherOpenRequest | null;
-  ideaPrefill?: GraphIdeaPrefill | null;
-  onConsumeIdeaPrefill?: () => void;
 }) {
   const { data, setData } = controller;
   const now = useFocusClock(data.focusSession);
@@ -212,8 +208,6 @@ export function ResearchWorkbench({
             documents={documents}
             onOpenAtPage={onOpenAtPage}
             onOpenDocument={onOpenDocument}
-            prefill={ideaPrefill}
-            onConsumePrefill={onConsumeIdeaPrefill}
           />
         ) : tab === 'deadlines' ? (
           <ResearchDeadlines

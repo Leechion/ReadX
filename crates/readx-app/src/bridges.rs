@@ -180,6 +180,16 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     onSettingsChanged: function(cb) {{ return onChannel('dock:settings-changed', cb); }}
   }};
 
+  // 2.6 Skydive 桌面悬浮控制条桥（主窗口 & 浮窗通用）
+  window.__READX_SKYDIVE__ = {{
+    ready: function() {{ postHost('skydive:ready', null); }},
+    openHud: function(opts) {{ postHost('skydive:open-hud', opts || {{}}); }},
+    closeHud: function() {{ postHost('skydive:close-hud', null); }},
+    resizeHud: function(width, height) {{ postHost('skydive:resize-hud', {{ width: width, height: height }}); }},
+    minimizeMain: function() {{ postHost('skydive:minimize-main', null); }},
+    focusMain: function() {{ postHost('skydive:focus-main', null); }}
+  }};
+
   if ({is_main}) {{
     // 3. 同步文件夹选择与坚果云密码桥
     window.__READX_SYNC__ = {{

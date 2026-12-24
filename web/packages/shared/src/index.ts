@@ -356,7 +356,7 @@ export type PetHostEvent =
 
 export type PetNavigateTarget =
   | { kind: 'document'; key?: string; id?: string }
-  | { kind: 'screen'; screen: 'library' | 'research' | 'presentation' | 'latex' | 'compare' | 'graph' | 'calendar' | 'reproduction' }
+  | { kind: 'screen'; screen: 'library' | 'research' | 'presentation' | 'latex' | 'compare' | 'calendar' | 'reproduction' }
   | { kind: 'mode'; mode: 'research' | 'slack' }
   | { kind: 'focus'; action: 'start25' | 'start45' | 'toggle' | 'stop' }
   | { kind: 'import' }

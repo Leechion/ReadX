@@ -1348,12 +1348,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glam"
-version = "0.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8babf46d4c1c9d92deac9f7be466f76dfc4482b6452fc5024b5e8daf6ffeb3ee"
-
-[[package]]
 name = "glib"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3145,15 +3139,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "readx-graph"
-version = "2.5.3"
-dependencies = [
- "glam",
- "readx-core",
- "serde",
-]
-
-[[package]]
 name = "readx-lab"
 version = "2.5.3"
 dependencies = [
@@ -3192,6 +3177,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "image",
  "lopdf",
  "mime_guess",
  "readx-ai",

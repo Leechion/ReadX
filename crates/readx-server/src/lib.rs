@@ -30,7 +30,7 @@ use crate::auth::{require_bearer, security_headers_and_cors};
 use crate::routes::{
     ai, automation_ecosystem, documents, external, latex, latex_ext, mail as mail_routes, meta,
     ocr as ocr_routes, reader_intelligence, reading, research_workflows, researchbot,
-    researchbot_ext, researchbot_lab, researchbot_skills, translate, voice_zotero,
+    researchbot_ext, researchbot_lab, researchbot_skills, skydive, translate, voice_zotero,
 };
 use crate::state::{AppState, ServerConfig};
 use axum::body::Body;
@@ -316,18 +316,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/idea-canvas",
             get(reading::idea_canvas_get).put(reading::idea_canvas_put),
         )
-        .route("/graph", get(reading::graph_list))
-        .route(
-            "/graph/overrides",
-            get(reading::graph_overrides_get).put(reading::graph_overrides_put),
-        )
-        .route("/graph/extract", post(reading::graph_extract))
-        .route("/graph/jobs", post(reading::graph_jobs_start))
-        .route(
-            "/graph/jobs/{id}",
-            get(reading::graph_jobs_get).delete(reading::graph_jobs_cancel),
-        )
-        .route("/graph/{key}", delete(reading::graph_delete_doc))
         // ---- AI / Chat / Workflows / Vision OCR / Voice Studio ----
         .route("/ai/status", get(ai::ai_status))
         .route(
@@ -386,6 +374,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/voice-studio/recordings",
             post(voice_zotero::voice_studio_recording),
         )
+        // ---- Skydive (Freefall-inspired Voice & Screen Computer-Use Agent) ----
+        .route("/skydive/status", get(skydive::skydive_status))
+        .route("/skydive/sessions/start", post(skydive::skydive_session_start))
+        .route("/skydive/sessions/active", get(skydive::skydive_session_active))
+        .route("/skydive/sessions/{id}/confirm", post(skydive::skydive_session_confirm))
+        .route("/skydive/sessions/{id}/stop", post(skydive::skydive_session_stop))
+        .route("/skydive/capture", post(skydive::skydive_capture))
+        .route("/skydive/plan", post(skydive::skydive_plan))
+        .route("/skydive/execute", post(skydive::skydive_execute))
+        .route(
+            "/skydive/history",
+            get(skydive::skydive_history_get).delete(skydive::skydive_history_clear),
+        )
+        .route("/skydive/open-settings", post(skydive::skydive_open_settings))
         // ---- LaTeX Studio (Full Pure Rust SyncTeX, Realtime SSE, Snapshots, Git, Import/Cite) ----
         .route(
             "/latex/projects",

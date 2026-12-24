@@ -10,14 +10,14 @@ export type ScreenId =
   | 'library'
   | 'reader'
   | 'compare'
-  | 'graph'
   | 'reproduction'
   | 'presentation'
   | 'latex'
   | 'calendar'
   | 'lab'
   | 'research'
-  | 'mail';
+  | 'mail'
+  | 'skydive';
 
 export const RAIL_ITEMS: ReadonlyArray<{
   id: ScreenId;
@@ -28,14 +28,14 @@ export const RAIL_ITEMS: ReadonlyArray<{
   { id: 'library', label: '书库', icon: 'library', shortcut: 'Ctrl+1' },
   { id: 'reader', label: '阅读器', icon: 'book', shortcut: 'Ctrl+2' },
   { id: 'compare', label: '对照', icon: 'compare', shortcut: 'Ctrl+3' },
-  { id: 'graph', label: '知识图谱', icon: 'graph', shortcut: 'Ctrl+4' },
-  { id: 'reproduction', label: '代码复现', icon: 'flask', shortcut: 'Ctrl+5' },
-  { id: 'presentation', label: '演示稿', icon: 'slides', shortcut: 'Ctrl+6' },
-  { id: 'latex', label: 'LaTeX Studio', icon: 'code', shortcut: 'Ctrl+7' },
-  { id: 'calendar', label: '阅读日历', icon: 'cal', shortcut: 'Ctrl+8' },
-  { id: 'lab', label: 'ReadX Lab', icon: 'bot', shortcut: 'Ctrl+9' },
-  { id: 'research', label: '研究工作台', icon: 'desk', shortcut: 'Ctrl+0' },
+  { id: 'reproduction', label: '代码复现', icon: 'flask', shortcut: 'Ctrl+4' },
+  { id: 'presentation', label: '演示稿', icon: 'slides', shortcut: 'Ctrl+5' },
+  { id: 'latex', label: 'LaTeX Studio', icon: 'code', shortcut: 'Ctrl+6' },
+  { id: 'calendar', label: '阅读日历', icon: 'cal', shortcut: 'Ctrl+7' },
+  { id: 'lab', label: 'ReadX Lab', icon: 'bot', shortcut: 'Ctrl+8' },
+  { id: 'research', label: '研究工作台', icon: 'desk', shortcut: 'Ctrl+9' },
   { id: 'mail', label: '邮箱', icon: 'mail', shortcut: 'Ctrl+E' },
+  { id: 'skydive', label: 'Skydive', icon: 'target', shortcut: 'Ctrl+J' },
 ];
 
 const THEME_LABELS: Record<ThemeChoice, string> = {

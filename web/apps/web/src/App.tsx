@@ -12,7 +12,6 @@ const ReaderScreen = lazy(loadReaderScreen);
 const ReproductionSection = lazy(() => import('./components/ReproductionSection').then((module) => ({ default: module.ReproductionSection })));
 import { LibraryScreen } from './components/LibraryScreen';
 import type { DocumentSummary, LauncherOpenRequest, LauncherTarget, LauncherWorkspace, PetSettings } from '@cbct/shared';
-const KnowledgeGraphSection = lazy(() => import('./components/KnowledgeGraphSection').then((module) => ({ default: module.KnowledgeGraphSection })));
 const ReadingCalendarSection = lazy(() => import('./components/ReadingCalendarSection').then((module) => ({ default: module.ReadingCalendarSection })));
 import { useAnnotations } from './hooks/useAnnotations';
 import { useDocument } from './hooks/useDocument';
@@ -52,6 +51,11 @@ const MailWorkspace = lazy(() =>
     default: module.MailWorkspace,
   })),
 );
+const SkydiveWorkspace = lazy(() =>
+  import('./components/skydive/SkydiveWorkspace').then((module) => ({
+    default: module.SkydiveWorkspace,
+  })),
+);
 const EvidenceMatrixModal = lazy(() =>
   import('./components/research/EvidenceMatrixModal').then((module) => ({
     default: module.EvidenceMatrixModal,
@@ -73,7 +77,6 @@ import { useResearchWorkbench } from './hooks/useResearchWorkbench';
 import { finishFocusSession, focusSeconds, formatFocusClock, isFocusRunning, startFocusSession, toggleFocusSession } from './lib/researchWorkbench';
 import { useLauncherCatalog } from './hooks/useLauncherCatalog';
 import { api } from './api/client';
-import type { GraphIdeaPrefill } from './components/research/ResearchIdeas';
 const ReadXSetupGate = lazy(() =>
   import('./components/onboarding/ReadXSetupGate').then((m) => ({ default: m.ReadXSetupGate })),
 );
@@ -151,6 +154,7 @@ export default function App() {
   const [latexActivated, setLatexActivated] = useState(false);
   const [labActivated, setLabActivated] = useState(false);
   const [mailActivated, setMailActivated] = useState(false);
+  const [skydiveActivated, setSkydiveActivated] = useState(false);
   const currentScreen = useRef(screen);
   currentScreen.current = screen;
   useEffect(() => {
@@ -158,6 +162,7 @@ export default function App() {
     else if (screen === 'latex') setLatexActivated(true);
     else if (screen === 'lab') setLabActivated(true);
     else if (screen === 'mail') setMailActivated(true);
+    else if (screen === 'skydive') setSkydiveActivated(true);
   }, [screen]);
   const latexBeforeLeave = useRef<(() => Promise<boolean>) | null>(null);
   const registerLatexBeforeLeave = useCallback((guard: (() => Promise<boolean>) | null) => {
@@ -200,7 +205,6 @@ export default function App() {
   const [launcherEnabled, setLauncherEnabled] = useState<boolean>(() => readString(STORAGE_KEYS.launcherWheelEnabled, '1') !== '0');
   const [petSettings, setPetSettings] = useState<PetSettings | null>(null);
   const [libraryView, setLibraryView] = useState<'all' | 'favorite' | 'trash' | 'shelves'>('all');
-  const [graphIdeaPrefill, setGraphIdeaPrefill] = useState<GraphIdeaPrefill | null>(null);
   const [mode, setMode] = useState<WorkspaceMode>(() => (workbenchPopup ? 'research' : readWorkspaceMode()));
   const [slackActivated, setSlackActivated] = useState(() => !workbenchPopup && readWorkspaceMode() === 'slack');
   const [burnTransition, setBurnTransition] = useState<{
@@ -288,6 +292,11 @@ export default function App() {
         if (lower === 'e') {
           event.preventDefault();
           setScreen('mail');
+          return;
+        }
+        if (lower === 'j') {
+          event.preventDefault();
+          setScreen('skydive');
           return;
         }
         if (event.key === '\\') {
@@ -992,13 +1001,11 @@ export default function App() {
                     if (view === 'all' || view === 'favorite' || view === 'trash' || view === 'shelves')
                       setLibraryView(view);
                     setScreen(
-                      view === 'graph'
-                        ? 'graph'
-                        : view === 'calendar'
-                          ? 'calendar'
-                          : view === 'compare'
-                            ? 'compare'
-                            : 'library',
+                      view === 'calendar'
+                        ? 'calendar'
+                        : view === 'compare'
+                          ? 'compare'
+                          : 'library',
                     );
                   }}
                   onOpenReproduction={openReproduction}
@@ -1088,6 +1095,17 @@ export default function App() {
               </Activity>
             ) : null}
 
+            {(skydiveActivated || screen === 'skydive') ? (
+              <Activity mode={screen === 'skydive' ? 'visible' : 'hidden'}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">正在加载 Skydive 工作区…</p>}>
+                  <SkydiveWorkspace
+                    active={screen === 'skydive'}
+                    onOpenAISettings={() => setSettingsTarget({ tab: 'ai' })}
+                  />
+                </Suspense>
+              </Activity>
+            ) : null}
+
             <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
               {screen === 'presentation' ? (
                 <PresentationWorkspace documents={launcherDocuments} onBack={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null} />
@@ -1099,24 +1117,6 @@ export default function App() {
                   onBack={() => setScreen('library')}
                   onOpenAtPage={openSearchHit}
                   onOpenDocument={openDocument}
-                />
-              ) : screen === 'graph' ? (
-                <KnowledgeGraphSection
-                  phase={phase}
-                  documents={navigationDocuments}
-                  categories={libraryMeta.categories}
-                  metaItems={libraryMeta.items}
-                  onBack={() => setScreen('library')}
-                  onCite={citeInDocument}
-                  onOpenCompare={(keys) => {
-                    try { localStorage.setItem(STORAGE_KEYS.compareSelection, JSON.stringify(keys.slice(0, 4))); } catch { /* The compare view remains available for manual selection. */ }
-                    setScreen('compare');
-                  }}
-                  onCreateIdea={(draft) => {
-                    setGraphIdeaPrefill(draft);
-                    researchWorkbench.setData((current) => ({ ...current, activeTab: 'ideas' }));
-                    setScreen('research');
-                  }}
                 />
               ) : screen === 'calendar' ? (
                 <ReadingCalendarSection
@@ -1157,8 +1157,6 @@ export default function App() {
                     );
                   }}
                   launchRequest={launcherRequest?.workspace === 'research' ? launcherRequest : null}
-                  ideaPrefill={graphIdeaPrefill}
-                  onConsumeIdeaPrefill={() => setGraphIdeaPrefill(null)}
                 />
               ) : screen === 'reproduction' ? (
                 <ReproductionSection
@@ -1349,6 +1347,7 @@ export default function App() {
               || screen === 'lab'
               || screen === 'presentation'
               || screen === 'mail'
+              || screen === 'skydive'
               || Boolean(settingsTarget || commandOpen || importFiles !== null || retranslateDocument || processingDocument || dragHover)
             }
             reopenNonce={onboardingReopenNonce}

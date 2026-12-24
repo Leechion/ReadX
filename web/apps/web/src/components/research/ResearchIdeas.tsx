@@ -4,7 +4,6 @@ import {
   api,
   type IdeaCanvasBoard,
   type IdeaCanvasState,
-  type IdeaEvidence,
   type IdeaStatus,
   type ResearchIdea,
 } from '../../api/client';
@@ -43,24 +42,16 @@ import {
 } from './canvas/IdeaComposerModal';
 import { IdeaDetailDrawer } from './canvas/IdeaDetailDrawer';
 
-export interface GraphIdeaPrefill extends Omit<IdeaFormState, 'status' | 'evidence'> {
-  evidence: Omit<IdeaEvidence, 'id'>[];
-}
-
 type IdeasViewMode = 'canvas' | 'boards' | 'list';
 
 export function ResearchIdeas({
   documents,
   onOpenAtPage,
   onOpenDocument,
-  prefill,
-  onConsumePrefill,
 }: {
   documents: DocumentSummary[];
   onOpenAtPage?: (key: string, page: number, query: string) => void;
   onOpenDocument: (id: string) => void;
-  prefill?: GraphIdeaPrefill | null;
-  onConsumePrefill?: () => void;
 }) {
   const [ideas, setIdeas] = useState<ResearchIdea[]>([]);
   const [canvasState, setCanvasState] = useState<IdeaCanvasState | null>(null);
@@ -159,27 +150,6 @@ export function ResearchIdeas({
     window.addEventListener('readx:ideas-updated', onIdeasUpdated);
     return () => window.removeEventListener('readx:ideas-updated', onIdeasUpdated);
   }, [loadAll]);
-
-  useEffect(() => {
-    if (!prefill) return;
-    setEditingIdea(null);
-    setPendingDropPoint(null);
-    setDefaultPaperKey(prefill.evidence[0]?.paperKey || documents[0]?.key || '');
-    setComposerInitial({
-      ...EMPTY_IDEA_FORM,
-      question: prefill.question,
-      observation: prefill.observation,
-      hypothesis: prefill.hypothesis,
-      method: prefill.method,
-      experiment: prefill.experiment,
-      evidence: prefill.evidence
-        .map((item) => ({ ...item, id: createEvidenceID() }))
-        .slice(0, 8),
-    });
-    setComposerOpen(true);
-    showNotice('已从知识图谱带入问题线索与原文依据，保存前请补充和核对。');
-    onConsumePrefill?.();
-  }, [prefill, onConsumePrefill, documents, showNotice]);
 
   const docByKey = useMemo(
     () => new Map(documents.map((doc) => [doc.key, doc])),

@@ -1677,6 +1677,232 @@ impl AiClient {
         }
         Err(anyhow!("Agent 模型请求多次重试失败"))
     }
+
+    /// 原生 Computer Use 单轮工具调用：
+    /// - Anthropic 走官方 `computer-use-2025-01-24` Beta 协议（`computer_20250124` + `bash_20250124` + `desktop_helper`）
+    /// - OpenAI / Gemini / Qwen / Magpie / WorkBuddy 等走标准多模态 Function Calling（`computer` + `bash` + `clipboard`）
+    pub async fn computer_use_turn(
+        &self,
+        cfg: &AiProviderConfig,
+        system: &str,
+        user_text: &str,
+        png_bytes: Option<&[u8]>,
+        display_w: u32,
+        display_h: u32,
+        enable_bash: bool,
+    ) -> Result<ToolChatTurn> {
+        use base64::Engine as _;
+        if cfg.model.trim().is_empty() {
+            return Err(anyhow!("未配置模型名称，请先在 AI 设置中选择模型。"));
+        }
+        let started = Instant::now();
+        let b64 = png_bytes.map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+
+        if Self::is_anthropic(cfg) {
+            let endpoint = Self::anthropic_endpoint(cfg)?;
+            let mut tools = vec![serde_json::json!({
+                "type": "computer_20250124",
+                "name": "computer",
+                "display_width_px": display_w,
+                "display_height_px": display_h,
+                "display_number": 1,
+            })];
+            if enable_bash {
+                tools.push(serde_json::json!({
+                    "type": "bash_20250124",
+                    "name": "bash",
+                }));
+            }
+            tools.push(serde_json::json!({
+                "name": "desktop_helper",
+                "description": "快捷桌面辅助工具：打开应用、打开网址、按无障碍控件编号点击、读写系统剪贴板、或宣布任务完成。",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["open_app", "open_url", "click_element", "clipboard_read", "clipboard_write", "done"]
+                        },
+                        "app": { "type": "string" },
+                        "url": { "type": "string" },
+                        "element_id": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "message": { "type": "string" },
+                        "reason": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }
+            }));
+
+            let mut content_blocks = Vec::new();
+            if let Some(ref img_b64) = b64 {
+                content_blocks.push(serde_json::json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": img_b64,
+                    }
+                }));
+            }
+            content_blocks.push(serde_json::json!({
+                "type": "text",
+                "text": user_text,
+            }));
+
+            let body = serde_json::json!({
+                "model": cfg.model.trim(),
+                "max_tokens": 2048,
+                "system": system,
+                "tools": tools,
+                "messages": [{
+                    "role": "user",
+                    "content": content_blocks,
+                }]
+            });
+            let resp = self
+                .http
+                .post(&endpoint)
+                .header("x-api-key", cfg.api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "computer-use-2025-01-24")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| anyhow!("请求 Anthropic Computer Use 失败: {}", redact_secret(&e.to_string(), &cfg.api_key)))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "Anthropic Computer Use 返回 HTTP {}: {}",
+                    status.as_u16(),
+                    redact_secret(&text, &cfg.api_key).chars().take(360).collect::<String>()
+                ));
+            }
+            let val: serde_json::Value = serde_json::from_str(&text).context("解析 Anthropic Computer Use 响应失败")?;
+            let mut out_text = String::new();
+            let mut calls = Vec::new();
+            if let Some(blocks) = val.get("content").and_then(|v| v.as_array()) {
+                for blk in blocks {
+                    match blk.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text" => {
+                            if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
+                                if !out_text.is_empty() {
+                                    out_text.push('\n');
+                                }
+                                out_text.push_str(t);
+                            }
+                        }
+                        "tool_use" => {
+                            let id = blk.get("id").and_then(|v| v.as_str()).unwrap_or("cu-call").to_string();
+                            let name = blk.get("name").and_then(|v| v.as_str()).unwrap_or("computer").to_string();
+                            let input = blk.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                            calls.push(ToolCallRequest {
+                                id,
+                                name,
+                                arguments: serde_json::to_string(&input).unwrap_or_else(|_| "{}".into()),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(ToolChatTurn {
+                content: out_text.trim().to_string(),
+                reasoning: String::new(),
+                tool_calls: calls,
+                elapsed_ms: started.elapsed().as_millis(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            });
+        }
+
+        // OpenAI / Gemini / DeepSeek / Qwen / Magpie / WorkBuddy 通用 Computer Use Tool Calling
+        let mut tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "computer",
+                "description": format!(
+                    "直接控制用户电脑的鼠标、键盘、屏幕、应用与剪贴板。图像像素坐标系为 {}x{}（左上角 [0,0]，右下角 [{},{}]）。",
+                    display_w, display_h, display_w, display_h
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "screenshot", "cursor_position",
+                                "left_click", "double_click", "triple_click", "right_click", "middle_click",
+                                "mouse_move", "left_click_drag", "scroll",
+                                "type", "key", "open_app", "open_url", "click_element",
+                                "clipboard_read", "clipboard_write", "wait", "done"
+                            ]
+                        },
+                        "coordinate": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "目标像素坐标 [x, y]（对应图像像素坐标系）"
+                        },
+                        "start_coordinate": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "description": "拖拽起点 [x, y]（仅 left_click_drag）"
+                        },
+                        "element_id": {
+                            "type": "integer",
+                            "description": "无障碍控件树中的控件编号 #id（优先用于精准点击原生按钮/输入框）"
+                        },
+                        "text": { "type": "string", "description": "要输入的文本、快捷键组合（如 cmd+l / Return）或剪贴板内容" },
+                        "submit": { "type": "boolean", "description": "输入文本后是否立即按回车" },
+                        "scroll_direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                        "scroll_amount": { "type": "integer", "description": "滚动格数（默认 5）" },
+                        "app": { "type": "string", "description": "应用名称，如 Safari / Finder / Calculator" },
+                        "url": { "type": "string", "description": "要打开的 https:// 网址" },
+                        "duration": { "type": "number", "description": "等待秒数（仅 wait）" },
+                        "reason": { "type": "string", "description": "给用户看的简洁中文操作说明" },
+                        "risk": { "type": "string", "enum": ["low", "medium", "high"] }
+                    },
+                    "required": ["action"]
+                }
+            }
+        })];
+
+        if enable_bash {
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "在用户电脑上执行终端命令（macOS zsh / Windows PowerShell），可用于查看文件、统计信息、整理目录、打开特定文件等。危险命令会被安全门禁拦截并请求用户确认。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string", "description": "要执行的单条命令" },
+                            "reason": { "type": "string", "description": "执行该命令的目的（中文）" },
+                            "risk": { "type": "string", "enum": ["low", "medium", "high"] }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }));
+        }
+
+        let user_content = if let Some(ref img_b64) = b64 {
+            serde_json::json!([
+                { "type": "text", "text": user_text },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{img_b64}") } }
+            ])
+        } else {
+            serde_json::json!(user_text)
+        };
+
+        let messages = vec![
+            serde_json::json!({ "role": "system", "content": system }),
+            serde_json::json!({ "role": "user", "content": user_content }),
+        ];
+
+        self.chat_with_tools(cfg, &messages, &tools).await
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

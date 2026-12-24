@@ -155,6 +155,41 @@ mod imp {
         }
         true
     }
+
+    /// 将 Skydive 桌面悬浮控制条固定在屏幕正下方中央，跨桌面空间置顶且透明圆角。
+    pub fn position_skydive_hud_window(win: &tao::window::Window, logical_w: f64, logical_h: f64) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let ptr = win.ns_window() as *mut NSWindow;
+        if ptr.is_null() {
+            return false;
+        }
+        let Some(screen) = NSScreen::mainScreen(mtm) else {
+            return false;
+        };
+        let visible = screen.visibleFrame();
+        let x = visible.origin.x + (visible.size.width - logical_w) / 2.0;
+        let y = visible.origin.y + 24.0;
+
+        unsafe {
+            let ns_win = &*ptr;
+            ns_win.setLevel(NSStatusWindowLevel + 1);
+            ns_win.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+            ns_win.setOpaque(false);
+            ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
+            ns_win.setHasShadow(false);
+            ns_win.setFrame_display(
+                NSRect::new(NSPoint::new(x, y), NSSize::new(logical_w, logical_h)),
+                true,
+            );
+        }
+        true
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -167,6 +202,9 @@ mod imp {
     pub fn position_notch_island_window(_win: &tao::window::Window, _logical_w: f64, _logical_h: f64) -> bool {
         false
     }
+    pub fn position_skydive_hud_window(_win: &tao::window::Window, _logical_w: f64, _logical_h: f64) -> bool {
+        false
+    }
 }
 
-pub use imp::{detect_notch, install_macos_menu_bar, position_notch_island_window};
+pub use imp::{detect_notch, install_macos_menu_bar, position_notch_island_window, position_skydive_hud_window};

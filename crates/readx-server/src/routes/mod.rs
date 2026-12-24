@@ -16,5 +16,6 @@ pub mod researchbot;
 pub mod researchbot_ext;
 pub mod researchbot_lab;
 pub mod researchbot_skills;
+pub mod skydive;
 pub mod translate;
 pub mod voice_zotero;

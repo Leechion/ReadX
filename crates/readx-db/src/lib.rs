@@ -2,8 +2,8 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use readx_core::models::{
     sha256_hex, AiProviderConfig, Annotation, CalendarDayStat, DocumentFormat, DocumentPage,
-    DocumentStatus, DocumentSummary, GraphEdge, GraphNode, GraphPaper, KnowledgeGraphData,
-    PresentationSlide, QuintetReading, ReproductionTask, SearchHit,
+    DocumentStatus, DocumentSummary, PresentationSlide, QuintetReading, ReproductionTask,
+    SearchHit,
 };
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -843,16 +843,6 @@ impl Database {
         self.save_app_state_json("readx_rust_lab_groups_v1", &groups)
     }
 
-    pub fn load_graph(&self) -> Result<KnowledgeGraphData> {
-        Ok(self
-            .load_app_state_json::<KnowledgeGraphData>("readx_rust_graph_v1")?
-            .unwrap_or_else(default_demo_graph))
-    }
-
-    pub fn save_graph(&self, graph: &KnowledgeGraphData) -> Result<()> {
-        self.save_app_state_json("readx_rust_graph_v1", graph)
-    }
-
     /// 持久化 ReadX Lab 会话消息（完全对齐原版 `researchbot_messages` 表结构）
     pub fn load_lab_messages(&self, chat_kind: &str, chat_id: &str) -> Result<Vec<StoredLabMessage>> {
         let conn = self.lock_conn()?;
@@ -1216,154 +1206,6 @@ fn extract_pdf_pages(path: &Path) -> Result<Vec<String>> {
         out.push("（未检测到页面内容）".to_string());
     }
     Ok(out)
-}
-
-pub fn default_demo_graph() -> KnowledgeGraphData {
-    KnowledgeGraphData {
-        papers: vec![
-            GraphPaper {
-                key: "cbct-nerf-2024".into(),
-                title: "NAF: Neural Attenuation Fields for Sparse-View CBCT".into(),
-            },
-            GraphPaper {
-                key: "r2-gaussian-2024".into(),
-                title: "R2-Gaussian: Radiative Gaussian Splatting for CBCT".into(),
-            },
-            GraphPaper {
-                key: "medsam-2024".into(),
-                title: "MedSAM: Segment Anything in Medical Images".into(),
-            },
-        ],
-        nodes: vec![
-            GraphNode {
-                id: "ent-cbct".into(),
-                label: "Sparse-View CBCT".into(),
-                kind: "concept".into(),
-                docs: vec![
-                    "cbct-nerf-2024".into(),
-                    "r2-gaussian-2024".into(),
-                    "medsam-2024".into(),
-                ],
-                evidence: vec![
-                    "Sparse-view CBCT reconstruction reduces radiation dose significantly.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-beer".into(),
-                label: "Beer-Lambert Law".into(),
-                kind: "concept".into(),
-                docs: vec!["cbct-nerf-2024".into(), "r2-gaussian-2024".into()],
-                evidence: vec![
-                    "X-ray attenuation along a ray follows the Beer-Lambert integral.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-hash".into(),
-                label: "Hash Grid Encoding".into(),
-                kind: "method".into(),
-                docs: vec!["cbct-nerf-2024".into()],
-                evidence: vec![
-                    "Multi-resolution hash grids achieve 10x faster convergence.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-3dgs".into(),
-                label: "Radiative 3DGS".into(),
-                kind: "method".into(),
-                docs: vec!["r2-gaussian-2024".into()],
-                evidence: vec![
-                    "Analytical Radon transform for anisotropic 3D Gaussians.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-vit".into(),
-                label: "ViT-Base Prompt Encoder".into(),
-                kind: "method".into(),
-                docs: vec!["medsam-2024".into()],
-                evidence: vec![
-                    "Bounding-box prompt encoder adapted for 10 medical modalities.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-psnr".into(),
-                label: "+2.4 dB PSNR Gain".into(),
-                kind: "conclusion".into(),
-                docs: vec!["cbct-nerf-2024".into(), "r2-gaussian-2024".into()],
-                evidence: vec![
-                    "Significant PSNR and SSIM gain over classical FDK and ASD-POCS.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-dsc".into(),
-                label: "0.896 Median DSC".into(),
-                kind: "conclusion".into(),
-                docs: vec!["medsam-2024".into()],
-                evidence: vec![
-                    "Outperforms specialist nnU-Net on zero-shot cross-modality transfer.".into()
-                ],
-            },
-            GraphNode {
-                id: "ent-fdk".into(),
-                label: "FDK Streak Artifacts".into(),
-                kind: "concept".into(),
-                docs: vec!["cbct-nerf-2024".into(), "r2-gaussian-2024".into()],
-                evidence: vec![
-                    "Analytical FDK suffers from severe streak artifacts under 50 views.".into()
-                ],
-            },
-        ],
-        edges: vec![
-            GraphEdge {
-                id: "e1".into(),
-                from: "ent-hash".into(),
-                to: "ent-cbct".into(),
-                label: "reconstructs".into(),
-                docs: vec!["cbct-nerf-2024".into()],
-            },
-            GraphEdge {
-                id: "e2".into(),
-                from: "ent-3dgs".into(),
-                to: "ent-cbct".into(),
-                label: "accelerates".into(),
-                docs: vec!["r2-gaussian-2024".into()],
-            },
-            GraphEdge {
-                id: "e3".into(),
-                from: "ent-beer".into(),
-                to: "ent-3dgs".into(),
-                label: "governs".into(),
-                docs: vec!["r2-gaussian-2024".into()],
-            },
-            GraphEdge {
-                id: "e4".into(),
-                from: "ent-hash".into(),
-                to: "ent-psnr".into(),
-                label: "achieves".into(),
-                docs: vec!["cbct-nerf-2024".into()],
-            },
-            GraphEdge {
-                id: "e5".into(),
-                from: "ent-3dgs".into(),
-                to: "ent-psnr".into(),
-                label: "surpasses".into(),
-                docs: vec!["r2-gaussian-2024".into()],
-            },
-            GraphEdge {
-                id: "e6".into(),
-                from: "ent-vit".into(),
-                to: "ent-dsc".into(),
-                label: "delivers".into(),
-                docs: vec!["medsam-2024".into()],
-            },
-            GraphEdge {
-                id: "e7".into(),
-                from: "ent-fdk".into(),
-                to: "ent-cbct".into(),
-                label: "degrades".into(),
-                docs: vec!["cbct-nerf-2024".into(), "r2-gaussian-2024".into()],
-            },
-        ],
-    }
 }
 
 #[cfg(test)]

@@ -489,19 +489,25 @@ fn sanitize_attachment_filename(name: &str) -> String {
     }
 }
 
-fn message_attachment_dir(state: &AppState, msg_id: &str) -> PathBuf {
-    state
-        .cfg
-        .data_root
+fn message_attachment_dir_in_root(data_root: &FsPath, msg_id: &str) -> PathBuf {
+    data_root
         .join("app/data/v2/mail-attachments")
         .join(msg_id)
 }
 
-fn save_attachment_blobs_to_cache(state: &AppState, msg_id: &str, blobs: &[FetchedMailAttachment]) {
+fn message_attachment_dir(state: &AppState, msg_id: &str) -> PathBuf {
+    message_attachment_dir_in_root(&state.cfg.data_root, msg_id)
+}
+
+fn save_attachment_blobs_to_cache_in_root(
+    data_root: &FsPath,
+    msg_id: &str,
+    blobs: &[FetchedMailAttachment],
+) {
     if blobs.is_empty() {
         return;
     }
-    let dir = message_attachment_dir(state, msg_id);
+    let dir = message_attachment_dir_in_root(data_root, msg_id);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -513,6 +519,10 @@ fn save_attachment_blobs_to_cache(state: &AppState, msg_id: &str, blobs: &[Fetch
         let path = dir.join(format!("{idx}_{safe_name}"));
         let _ = std::fs::write(path, &att.data);
     }
+}
+
+fn save_attachment_blobs_to_cache(state: &AppState, msg_id: &str, blobs: &[FetchedMailAttachment]) {
+    save_attachment_blobs_to_cache_in_root(&state.cfg.data_root, msg_id, blobs);
 }
 
 fn find_cached_attachment_path(state: &AppState, msg_id: &str, idx: usize, meta: &MailAttachmentMeta) -> Option<PathBuf> {
@@ -630,10 +640,17 @@ pub async fn accounts_list(State(state): State<Arc<AppState>>) -> impl IntoRespo
                 a.smtp_host, a.smtp_port, a.smtp_security,
                 a.signature, a.color, a.folders_json, a.last_synced_at, a.last_error,
                 a.created_at, a.updated_at,
-                (SELECT COUNT(*) FROM mail_messages m WHERE m.account_id = a.id AND m.folder_role = 'inbox' AND m.is_read = 0) AS unread_count,
-                (SELECT COUNT(*) FROM mail_messages m WHERE m.account_id = a.id) AS total_count,
+                COALESCE(mc.unread_count, 0) AS unread_count,
+                COALESCE(mc.total_count, 0) AS total_count,
                 COALESCE(a.oauth_json, '{}')
          FROM mail_accounts a
+         LEFT JOIN (
+             SELECT account_id,
+                    SUM(CASE WHEN folder_role = 'inbox' AND is_read = 0 THEN 1 ELSE 0 END) AS unread_count,
+                    COUNT(*) AS total_count
+             FROM mail_messages
+             GROUP BY account_id
+         ) mc ON mc.account_id = a.id
          ORDER BY a.created_at ASC",
     ) {
         Ok(s) => s,
@@ -1065,22 +1082,24 @@ pub(crate) async fn sync_account_internal(
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     let (cfg, _) = load_ready_account_config(state, id).await?;
 
-    let existing_uids: HashMap<String, HashSet<i64>> = {
-        let mut map: HashMap<String, HashSet<i64>> = HashMap::new();
+    let (existing_uids, mut existing_uid_to_id): (HashMap<String, HashSet<i64>>, HashMap<(String, i64), String>) = {
+        let mut uid_map: HashMap<String, HashSet<i64>> = HashMap::new();
+        let mut id_map: HashMap<(String, i64), String> = HashMap::new();
         if let Ok(conn) = state.db_lock() {
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT folder, uid FROM mail_messages WHERE account_id = ?1 AND uid > 0",
+                "SELECT folder, uid, id FROM mail_messages WHERE account_id = ?1 AND uid > 0",
             ) {
                 if let Ok(rows) = stmt.query_map(params![id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
                 }) {
-                    for (folder, uid) in rows.flatten() {
-                        map.entry(folder).or_default().insert(uid);
+                    for (folder, uid, msg_id) in rows.flatten() {
+                        uid_map.entry(folder.clone()).or_default().insert(uid);
+                        id_map.insert((folder, uid), msg_id);
                     }
                 }
             }
         }
-        map
+        (uid_map, id_map)
     };
 
     let report = match sync_account_messages(&cfg, folder_filter, limit, &existing_uids).await {
@@ -1120,14 +1139,9 @@ pub(crate) async fn sync_account_internal(
             let att_json = serde_json::to_string(&msg.attachments).unwrap_or_else(|_| "[]".into());
             let has_att = if msg.attachments.is_empty() { 0 } else { 1 };
             let existed_id: Option<String> = if msg.uid > 0 {
-                tx.query_row(
-                    "SELECT id FROM mail_messages WHERE account_id = ?1 AND folder = ?2 AND uid = ?3",
-                    params![id, msg.folder, msg.uid],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
+                existing_uid_to_id
+                    .get(&(msg.folder.clone(), msg.uid))
+                    .cloned()
             } else {
                 None
             };
@@ -1172,6 +1186,10 @@ pub(crate) async fn sync_account_internal(
                 if existed_id.is_none() {
                     inserted += 1;
                     new_message_ids.push(effective_id.clone());
+                    if msg.uid > 0 {
+                        existing_uid_to_id
+                            .insert((msg.folder.clone(), msg.uid), effective_id.clone());
+                    }
                 }
                 if !msg.attachment_blobs.is_empty() {
                     pending_blobs.push((effective_id, msg.attachment_blobs.clone()));
@@ -1208,8 +1226,14 @@ pub(crate) async fn sync_account_internal(
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("提交同步事务失败: {e}")))?;
     }
 
-    for (msg_id, blobs) in &pending_blobs {
-        save_attachment_blobs_to_cache(state, msg_id, blobs);
+    if !pending_blobs.is_empty() {
+        let data_root = state.cfg.data_root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (msg_id, blobs) in &pending_blobs {
+                save_attachment_blobs_to_cache_in_root(&data_root, msg_id, blobs);
+            }
+        })
+        .await;
     }
 
     let account = serialize_account_row(state, id).ok().flatten();
@@ -1373,13 +1397,13 @@ pub async fn messages_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let conn = match state.db_lock() {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let raw_row = {
+        let conn = match state.db_lock() {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
 
-    let row = conn
-        .query_row(
+        conn.query_row(
             "SELECT m.id, m.account_id, a.email, a.display_name, a.color, a.provider,
                     m.folder, m.folder_role, m.uid, m.message_id, m.subject,
                     m.sender_name, m.sender_email, m.to_addrs, m.cc_addrs,
@@ -1391,63 +1415,113 @@ pub async fn messages_get(
              WHERE m.id = ?1",
             params![id],
             |r| {
-                let msg_id: String = r.get(0)?;
-                let subject: String = r.get(10)?;
-                let sender_name: String = r.get(11)?;
-                let sender_email: String = r.get(12)?;
-                let body_text: String = r.get(18)?;
-                let body_html: String = r.get(19)?;
-                let att_raw: String = r.get(23)?;
-                let att_metas: Vec<MailAttachmentMeta> =
-                    serde_json::from_str(&att_raw).unwrap_or_default();
-                let attachments: Value =
-                    serde_json::to_value(&att_metas).unwrap_or_else(|_| json!([]));
-                let triage_raw: String = r.get(24)?;
-                let triage_state: Value =
-                    serde_json::from_str(&triage_raw).unwrap_or_else(|_| json!({}));
-                let insights = analyze_academic_mail(
-                    &msg_id,
-                    &subject,
-                    &sender_name,
-                    &sender_email,
-                    &body_text,
-                    &body_html,
-                    &att_metas,
-                );
-                Ok(json!({
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "#2563eb".into()),
+                    r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "custom".into()),
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, String>(16)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, String>(18)?,
+                    r.get::<_, String>(19)?,
+                    r.get::<_, i64>(20)? != 0,
+                    r.get::<_, i64>(21)? != 0,
+                    r.get::<_, i64>(22)? != 0,
+                    r.get::<_, String>(23)?,
+                    r.get::<_, String>(24)?,
+                ))
+            },
+        )
+        .optional()
+    };
+
+    match raw_row {
+        Ok(Some((
+            msg_id,
+            account_id,
+            account_email,
+            account_name,
+            account_color,
+            account_provider,
+            folder,
+            folder_role,
+            uid,
+            message_id,
+            subject,
+            sender_name,
+            sender_email,
+            to_addrs,
+            cc_addrs,
+            date_header,
+            sent_at,
+            snippet,
+            body_text,
+            body_html,
+            is_read,
+            is_starred,
+            has_attachments,
+            att_raw,
+            triage_raw,
+        ))) => {
+            let att_metas: Vec<MailAttachmentMeta> =
+                serde_json::from_str(&att_raw).unwrap_or_default();
+            let attachments: Value =
+                serde_json::to_value(&att_metas).unwrap_or_else(|_| json!([]));
+            let triage_state: Value =
+                serde_json::from_str(&triage_raw).unwrap_or_else(|_| json!({}));
+            let insights = analyze_academic_mail(
+                &msg_id,
+                &subject,
+                &sender_name,
+                &sender_email,
+                &body_text,
+                &body_html,
+                &att_metas,
+            );
+            Json(json!({
+                "message": {
                     "id": msg_id,
-                    "accountId": r.get::<_, String>(1)?,
-                    "accountEmail": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    "accountName": r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    "accountColor": r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "#2563eb".into()),
-                    "accountProvider": r.get::<_, Option<String>>(5)?.unwrap_or_else(|| "custom".into()),
-                    "folder": r.get::<_, String>(6)?,
-                    "folderRole": r.get::<_, String>(7)?,
-                    "uid": r.get::<_, i64>(8)?,
-                    "messageId": r.get::<_, String>(9)?,
+                    "accountId": account_id,
+                    "accountEmail": account_email,
+                    "accountName": account_name,
+                    "accountColor": account_color,
+                    "accountProvider": account_provider,
+                    "folder": folder,
+                    "folderRole": folder_role,
+                    "uid": uid,
+                    "messageId": message_id,
                     "subject": subject,
                     "senderName": sender_name,
                     "senderEmail": sender_email,
-                    "toAddrs": r.get::<_, String>(13)?,
-                    "ccAddrs": r.get::<_, String>(14)?,
-                    "dateHeader": r.get::<_, String>(15)?,
-                    "sentAt": r.get::<_, String>(16)?,
-                    "snippet": r.get::<_, String>(17)?,
+                    "toAddrs": to_addrs,
+                    "ccAddrs": cc_addrs,
+                    "dateHeader": date_header,
+                    "sentAt": sent_at,
+                    "snippet": snippet,
                     "bodyText": body_text,
                     "bodyHtml": body_html,
-                    "isRead": r.get::<_, i64>(20)? != 0,
-                    "isStarred": r.get::<_, i64>(21)? != 0,
-                    "hasAttachments": r.get::<_, i64>(22)? != 0,
+                    "isRead": is_read,
+                    "isStarred": is_starred,
+                    "hasAttachments": has_attachments,
                     "attachments": attachments,
                     "triageState": triage_state,
                     "insights": insights,
-                }))
-            },
-        )
-        .optional();
-
-    match row {
-        Ok(Some(msg)) => Json(json!({ "message": msg })).into_response(),
+                }
+            }))
+            .into_response()
+        }
         Ok(None) => api_err(StatusCode::NOT_FOUND, "未找到该邮件").into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("查询邮件详情失败: {e}")).into_response(),
     }
@@ -1458,12 +1532,12 @@ pub async fn message_insights_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let conn = match state.db_lock() {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let row = conn
-        .query_row(
+    let row = {
+        let conn = match state.db_lock() {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        conn.query_row(
             "SELECT subject, sender_name, sender_email, body_text, body_html, attachments_json, COALESCE(triage_state_json, '{}')
              FROM mail_messages WHERE id = ?1",
             params![id],
@@ -1479,7 +1553,8 @@ pub async fn message_insights_get(
                 ))
             },
         )
-        .optional();
+        .optional()
+    };
 
     let (subject, sender_name, sender_email, body_text, body_html, att_raw, triage_raw) = match row {
         Ok(Some(v)) => v,
@@ -1993,16 +2068,16 @@ pub async fn messages_patch(
         }
     }
 
-    let mut remote_synced = false;
-    if payload.sync_remote.unwrap_or(true) && uid > 0 {
-        if let Ok((cfg, _)) = load_ready_account_config(&state, &account_id).await {
-            if sync_message_flag_remote(&cfg, &folder, uid, payload.is_read, payload.is_starred)
-                .await
-                .is_ok()
-            {
-                remote_synced = true;
+    let should_sync_remote = payload.sync_remote.unwrap_or(true) && uid > 0;
+    if should_sync_remote {
+        let st = state.clone();
+        let is_read_opt = payload.is_read;
+        let is_starred_opt = payload.is_starred;
+        tokio::spawn(async move {
+            if let Ok((cfg, _)) = load_ready_account_config(&st, &account_id).await {
+                let _ = sync_message_flag_remote(&cfg, &folder, uid, is_read_opt, is_starred_opt).await;
             }
-        }
+        });
     }
 
     Json(json!({
@@ -2010,7 +2085,7 @@ pub async fn messages_patch(
         "id": id,
         "isRead": next_read,
         "isStarred": next_starred,
-        "remoteSynced": remote_synced,
+        "remoteSynced": should_sync_remote,
     }))
     .into_response()
 }

@@ -1,0 +1,67 @@
+What: the driver uses Pillow 13. The package allowed Pillow 12.3 only, and the Linux desktop driver pinned its own
+  copy at 11.3.0. On 2026-12-22 OSV listed 44 known vulnerabilities for 12.3.0 and 61 for 11.3.0, 5 of them critical
+  in each. Pillow 13.0.0 fixes all but one of the 44: GHSA-rr9w-vmjp-9cg9 (moderate, ImageMath) names no fixed version.
+Default behaviour changed: no. The driver uses none of what Pillow 12 and 13 removed. Pillow 13 needs Python 3.11, as
+  the driver already does.
+Systems: pyproject.toml on all three; os_adapter/linux on Linux only.
+Linux driver commit: 8f79c0b750aa7549c15d9632d83467f9c7c5ea9a
+Driver commit: a42ba925ad758566959737faf4af3d5f4f3e957c
+Upstream: TODO
+Remove when: the pinned commits allow Pillow 13 upstream, on Linux too.
+
+diff --git a/os_adapter/linux/pyproject.toml b/os_adapter/linux/pyproject.toml
+index 02cca38..9733718 100644
+--- a/os_adapter/linux/pyproject.toml
++++ b/os_adapter/linux/pyproject.toml
+@@ -7,7 +7,7 @@ name = "openjiuwen-computeruse-linux"
+ version = "0.0.1"
+ description = "Protocol 6 Linux driver for native desktop observations and input"
+ requires-python = ">=3.11"
+-dependencies = ["python-xlib==0.33", "Pillow==11.3.0"]
++dependencies = ["python-xlib==0.33", "Pillow==13.0.0"]
+ 
+ [tool.setuptools.packages.find]
+ where = ["src"]
+diff --git a/os_adapter/linux/requirements.lock b/os_adapter/linux/requirements.lock
+index b8d96db..242216d 100644
+--- a/os_adapter/linux/requirements.lock
++++ b/os_adapter/linux/requirements.lock
+@@ -1,4 +1,4 @@
+ # PyGObject and AT-SPI are supplied by the operating system's packages.
+ python-xlib==0.33
+ six==1.17.0
+-Pillow==11.3.0
++Pillow==13.0.0
+diff --git a/pyproject.toml b/pyproject.toml
+index 28fc11c..ed33da0 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -2,7 +2,7 @@
+ requires = [
+     "setuptools>=68",
+     "wheel>=0.41.2",
+-    "pillow>=12.3,<13",
++    "pillow>=13,<14",
+     "regex>=2024.11.6",
+     "pip>=23.1; sys_platform == 'linux'",
+ ]
+@@ -15,7 +15,7 @@ description = "Programmatic desktop interaction for agents"
+ requires-python = ">=3.11"
+ dependencies = [
+     "regex>=2024.11.6",
+-    "pillow>=12.3,<13",
++    "pillow>=13,<14",
+ ]
+ 
+ [project.optional-dependencies]
+diff --git a/scripts/package-wheel.sh b/scripts/package-wheel.sh
+index e605f2b..a9ec1ce 100755
+--- a/scripts/package-wheel.sh
++++ b/scripts/package-wheel.sh
+@@ -4,5 +4,5 @@ cd "$(dirname "$0")/.."
+ 
+ exec uv run --no-project --no-build --python 3.12 \
+     --with build --with 'setuptools>=68' --with 'wheel>=0.41.2' \
+-    --with 'pillow>=12.3,<13' --with 'regex>=2024.11.6' --with 'pip>=23.1' \
++    --with 'pillow>=13,<14' --with 'regex>=2024.11.6' --with 'pip>=23.1' \
+     -- python -m build --wheel --no-isolation

@@ -253,6 +253,36 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             schema: json!({ "type": "function", "function": { "name": "mail_manage", "description": "管理已接入邮箱与学术邮件：同步邮件、筛选检索、读取正文与arXiv/审稿洞察、PDF附件或arXiv一键导入文献库、一键转研究工作台待办、以及确认后发信", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list_accounts", "sync", "list_messages", "read_message", "import_to_library", "to_workbench", "mark_read", "send_mail"] }, "accountId": { "type": "string" }, "messageId": { "type": "string" }, "unreadOnly": { "type": "boolean" }, "query": { "type": "string" }, "limit": { "type": "integer" }, "attachmentIndex": { "type": "integer" }, "allPdf": { "type": "boolean" }, "arxivIds": { "type": "array", "items": { "type": "string" } }, "urls": { "type": "array", "items": { "type": "string" } }, "customTitle": { "type": "string" }, "priority": { "type": "string" }, "due": { "type": "string" }, "includeDeadline": { "type": "boolean" }, "to": { "type": "array", "items": { "type": "string" } }, "subject": { "type": "string" }, "bodyText": { "type": "string" }, "confirmSend": { "type": "boolean" } } } } }),
         },
         ToolSpec {
+            name: "skydive",
+            category: "system",
+            direct: false,
+            summary: "通过 openSkydive (openJiuwen CUA) 桌面智能体引擎枚举桌面应用、发起受控桌面操作任务、环境自检、管理单应用笔记或紧急停止",
+            guidance: "action 支持 status / apps / start / stop / doctor / notes。建议先调用 apps 查看可见应用或 status/doctor 检查运行环境，再通过 start(goal, mode='act'|'background'|'dry'|'guide', privateApp?) 发起桌面任务，全程支持安全闸门确认与双击 Esc 紧急停止。",
+            schema: json!({
+                "type": "function",
+                "function": {
+                    "name": "skydive",
+                    "description": "调用 ReadX 内置 openSkydive v0.3.1 (ThinkFlowLab/openSkydive + openJiuwen CUA) 桌面引擎：查看状态、列出可见桌面应用、启动 Act/Background/Dry/Guide 桌面任务、停止任务、执行 doctor 自检或读取应用笔记。",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["status", "apps", "start", "stop", "doctor", "notes"]
+                            },
+                            "goal": { "type": "string", "description": "桌面操作任务目标描述（action=start 时必填）" },
+                            "mode": { "type": "string", "enum": ["act", "background", "dry", "guide"] },
+                            "privateApp": { "type": "string", "description": "Private 单应用绑定的进程名（如 notepad / chrome）" },
+                            "useDemo": { "type": "boolean", "description": "是否使用内置 Demo 脚本演示" },
+                            "confirmationsEnabled": { "type": "boolean", "description": "是否开启高危操作二次确认（默认 true）" },
+                            "ping": { "type": "boolean", "description": "action=doctor 时是否测试连通当前 AI 模型" }
+                        }
+                    }
+                }
+            }),
+        },
+        ToolSpec {
             name: "workbench_manage",
             category: "personal",
             direct: false,

@@ -2,291 +2,524 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../ui/Icon';
 import {
   getSkydiveBridge,
+  isPreviewDataUrl,
   skydiveApi,
+  type SkydiveCompanionState,
   type SkydiveMode,
   type SkydiveSessionSnapshot,
+  type SteerState,
 } from '../../api/skydive';
+import { stepMeta } from './openskydive-core/format';
 import { useSkydiveVoice } from './useSkydiveVoice';
 import './skydive.css';
 
-const PHASE_LABELS: Record<string, string> = {
-  starting: '正在接管',
-  observing: '截屏观察',
-  thinking: '视觉规划',
-  acting: '实操执行',
-  awaiting_confirm: '等待确认',
-  completed: '已完成',
-  stopped: '已急停',
-  failed: '执行失败',
+const STATE_LABELS: Record<SkydiveCompanionState, string> = {
+  idle: '待命',
+  listening: '聆听中',
+  thinking: '思考中',
+  working: '执行中',
+  paused: '已暂停',
+  error: '失败',
+  done: '已完成',
 };
 
+const MODE_LABELS: Record<SkydiveMode, string> = {
+  act: 'Act',
+  background: 'Bg',
+  dry: 'Dry',
+  guide: 'Guide',
+};
+
+const STEER_LABELS: Record<SteerState, string> = {
+  taken: '已改向',
+  read: '已读入',
+  not_taken: '未接管',
+};
+
+function safeParseMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function SkydiveHudWindow() {
-  const [goal, setGoal] = useState('');
-  const [mode, setMode] = useState<SkydiveMode>('drive');
-  const [handsFree, setHandsFree] = useState(true);
+  const [heardText, setHeardText] = useState('');
+  const [mode, setMode] = useState<SkydiveMode>('act');
   const [session, setSession] = useState<SkydiveSessionSnapshot | null>(null);
   const [starting, setStarting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
   const lastEscRef = useRef(0);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const revRef = useRef<number | undefined>(undefined);
+  const sessionActiveRef = useRef(false);
+  const sessionRef = useRef<SkydiveSessionSnapshot | null>(null);
+  sessionRef.current = session;
+  const pollEpochRef = useRef(0);
+  const pollWakeRef = useRef<((delayMs?: number) => void) | null>(null);
 
   useEffect(() => {
     getSkydiveBridge()?.ready();
   }, []);
 
-  // 实时同步后端活跃会话状态（350ms 轮询）
   useEffect(() => {
     let alive = true;
+    let timerId: number | null = null;
+    let inFlight = false;
+
+    const scheduleNext = (overrideMs?: number) => {
+      if (!alive) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      const delay = overrideMs ?? (sessionActiveRef.current ? 300 : 2500);
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void poll();
+      }, delay);
+    };
+
     const poll = async () => {
+      if (!alive || inFlight) return;
+      inFlight = true;
+      const myEpoch = pollEpochRef.current;
       try {
-        const res = await skydiveApi.activeSession();
-        if (!alive) return;
-        setSession(res.session);
+        const res = await skydiveApi.activeSession({
+          sinceRev: revRef.current,
+          lite: true,
+        });
+        if (!alive || myEpoch !== pollEpochRef.current) return;
+        if (typeof res.rev === 'number') revRef.current = res.rev;
+        if (!res.unchanged) {
+          const next = res.session ?? null;
+          sessionActiveRef.current = Boolean(next?.active);
+          setSession(next);
+          if (next?.mode) setMode(next.mode);
+        }
       } catch {
-        /* ignore transient */
+        /* ignore */
+      } finally {
+        inFlight = false;
+        if (alive) scheduleNext();
       }
     };
+
+    pollWakeRef.current = (delayMs = 250) => {
+      if (!alive) return;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (!inFlight) {
+        scheduleNext(delayMs);
+      }
+    };
+
     void poll();
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 350);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      pollWakeRef.current = null;
+      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, []);
 
-  // 根据是否需要确认条动态调整浮窗高度
+  // Dynamically resize OS HUD window to fit content (including confirm preview) without clipping
   useEffect(() => {
     const bridge = getSkydiveBridge();
-    if (!bridge) return;
-    if (session?.pendingConfirm) {
-      bridge.resizeHud(640, 214);
-    } else if (session?.active || session?.message || err) {
-      bridge.resizeHud(620, 152);
-    } else {
-      bridge.resizeHud(600, 118);
-    }
-  }, [session?.pendingConfirm, session?.active, session?.message, err]);
+    const el = cardRef.current;
+    if (!bridge || !el) return;
+    const syncSize = () => {
+      const hasConfirm = Boolean(session?.pendingConfirm);
+      const targetW = hasConfirm ? 620 : 590;
+      const measured = Math.ceil(el.scrollHeight + 18);
+      const maxH = hasConfirm ? 460 : 268;
+      const targetH = Math.max(96, Math.min(maxH, measured));
+      bridge.resizeHud(targetW, targetH);
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [session?.pendingConfirm, session?.active, session?.message, session?.steps.length, err, heardText]);
 
   const handleStop = useCallback(async () => {
     try {
-      await skydiveApi.stopSession(session?.id || 'active');
+      await skydiveApi.stopSession(sessionRef.current?.id || 'active');
+      pollWakeRef.current?.(200);
     } catch {
       /* ignore */
     }
-  }, [session?.id]);
+  }, []);
 
-  // 双击 Esc 急停
+  const handlePause = useCallback(async () => {
+    try {
+      await skydiveApi.pauseSession(sessionRef.current?.id || 'active');
+      pollWakeRef.current?.(200);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const handleResume = useCallback(async () => {
+    try {
+      await skydiveApi.resumeSession(sessionRef.current?.id || 'active');
+      pollWakeRef.current?.(200);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
+    const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
       const now = Date.now();
-      if (now - lastEscRef.current < 600) {
+      if (now - lastEscRef.current < 1000) {
         lastEscRef.current = 0;
         void handleStop();
       } else {
         lastEscRef.current = now;
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, [handleStop]);
 
-  const handleStart = useCallback(async (overrideText?: string) => {
-    const text = (overrideText ?? goal).trim();
-    if (!text) return;
+  const handleStart = useCallback(
+    async (spokenPrompt: string) => {
+      const text = spokenPrompt.trim();
+      if (!text) return;
+      setErr(null);
+      setStarting(true);
+      try {
+        const snap = await skydiveApi.startSession({
+          goal: text,
+          mode,
+          useDemo: false,
+          confirmationsEnabled: true,
+          language: 'zh-CN',
+        });
+        pollEpochRef.current += 1;
+        revRef.current = undefined;
+        sessionActiveRef.current = Boolean(snap.active);
+        setSession(snap);
+        pollWakeRef.current?.(250);
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : '启动失败');
+      } finally {
+        setStarting(false);
+      }
+    },
+    [mode],
+  );
+
+  const handleSteer = useCallback(async (spokenSteer: string) => {
+    const cur = sessionRef.current;
+    const text = spokenSteer.trim();
+    if (!cur?.active || !text) return;
     setErr(null);
-    setStarting(true);
     try {
-      const snap = await skydiveApi.startSession({
-        goal: text,
-        mode,
-        maxSteps: 15,
-        useDemo: false,
-        stepAside: false,
-        enableBash: true,
-        useGrid: true,
-      });
-      setSession(snap);
-      setGoal('');
+      const res = await skydiveApi.followUp(cur.id, { text, steer: true });
+      if (res.session) {
+        setSession(res.session);
+      }
+      pollWakeRef.current?.(200);
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '启动失败');
-    } finally {
-      setStarting(false);
+      setErr(e instanceof Error ? e.message : '改向指令发送失败');
     }
-  }, [goal, mode]);
+  }, []);
 
   const handleConfirm = useCallback(async (approve: boolean) => {
-    if (!session) return;
+    const cur = sessionRef.current;
+    const confirm = cur?.pendingConfirm;
+    if (!cur || !confirm) return;
+    setErr(null);
     try {
-      await skydiveApi.confirmSession(session.id, approve);
+      await skydiveApi.confirmSession(cur.id, approve, confirm.id);
+      pollWakeRef.current?.(200);
     } catch (e) {
       setErr(e instanceof Error ? e.message : '确认操作失败');
     }
-  }, [session]);
+  }, []);
 
   const isRunning = Boolean(session?.active);
+  const isPaused = isRunning && session?.phase === 'paused';
 
   const voice = useSkydiveVoice({
     lang: 'zh-CN',
-    handsFree,
+    windowId: 'hud',
     busy: isRunning || starting,
-    onInterim: (text) => setGoal(text),
+    onInterim: (t) => setHeardText(t),
     onCommand: (spoken) => {
-      setGoal(spoken);
+      setHeardText(spoken);
       void handleStart(spoken);
     },
-    onStopCommand: () => {
-      void handleStop();
+    onSteerCommand: (spoken) => {
+      setHeardText(spoken);
+      void handleSteer(spoken);
     },
+    onPauseCommand: () => void handlePause(),
+    onResumeCommand: () => void handleResume(),
+    onStopCommand: () => void handleStop(),
     onError: (msg) => setErr(msg),
   });
 
-  const phaseLabel = session ? (PHASE_LABELS[session.phase] ?? session.phase) : voice.listening ? '语音聆听中' : '待命';
+  const voiceRef = useRef(voice);
+  voiceRef.current = voice;
+
+  useEffect(() => {
+    const onVisibility = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ visible?: boolean; handoffVoice?: boolean }>).detail;
+      if (!detail) return;
+      if (detail.visible === false) {
+        voiceRef.current.stop();
+      } else if (detail.visible === true) {
+        if (detail.handoffVoice === true) {
+          voiceRef.current.start();
+        }
+        pollWakeRef.current?.(360);
+      }
+    };
+    window.addEventListener('readx:skydive-hud-visibility', onVisibility);
+    return () => window.removeEventListener('readx:skydive-hud-visibility', onVisibility);
+  }, []);
+
+  const voiceStatusText = voice.recognizing
+    ? `${voice.modelLabel} 识别中…`
+    : voice.speaking
+      ? '正在收音…'
+      : voice.armed && isPaused
+        ? '已暂停 · 说“继续”或直接改向'
+        : voice.armed && isRunning
+          ? '执行中 · 语音保持开启（可说话改向 / 急停）'
+          : voice.armed
+            ? '语音已开启 · 请直接说出指令'
+            : '点击「开启语音」开始';
+
+  const cState: SkydiveCompanionState = session?.active
+    ? session.companionState
+    : voice.listening || voice.recognizing
+      ? 'listening'
+      : session?.companionState ?? 'idle';
+
+  const pendingConfirm = session?.pendingConfirm ?? null;
+  const confirmPreviewBroken = pendingConfirm !== null && pendingConfirm.preview === '';
+  const confirmPreviewUrl =
+    pendingConfirm && isPreviewDataUrl(pendingConfirm.preview) ? pendingConfirm.preview : null;
+
+  const latestStep =
+    session && session.steps.length > 0 ? session.steps[session.steps.length - 1] : undefined;
+  const latestStepText = (() => {
+    if (!latestStep || !session) return '';
+    const startMs = safeParseMs(session.startedAt);
+    const atMs = safeParseMs(latestStep.at);
+    const deltaMs = startMs > 0 && atMs >= startMs ? atMs - startMs : 0;
+    return `${latestStep.title} (${stepMeta(latestStep.n, deltaMs)})`;
+  })();
 
   return (
-    <div className="rx-sky-hud-shell">
-      <div className="rx-sky-hud-card">
-        {/* Status Row */}
-        <div className="rx-sky-hud-head">
-          <div className="rx-sky-hud-status">
-            <span className={`rx-sky-hud-dot${isRunning || voice.listening ? ' is-live' : session?.phase === 'failed' ? ' is-err' : ''}`} />
-            <strong>ReadX Skydive</strong>
-            <span className="rx-sky-hud-badge">
-              {phaseLabel}
-              {session && session.turn > 0 ? ` · 第 ${session.turn}/${session.maxSteps} 轮` : ''}
+    <div className="rx-sd-hud-shell">
+      <div ref={cardRef} className={`rx-sd-hud-card${voice.armed ? ' is-voice-armed' : ''}`}>
+        <div className="rx-sd-hud-head">
+          <div className="rx-sd-hud-status">
+            <span
+              className="rx-sd-companion-orb"
+              style={{ width: 20, height: 20 }}
+              data-state={cState}
+            />
+            <strong>openSkydive</strong>
+            <span className="rx-sd-badge">
+              {voice.recognizing ? '识别中' : STATE_LABELS[cState]}
+              {session && session.stepCount > 0 ? ` · #${session.stepCount}` : ''}
             </span>
-            {session?.frontApp ? (
-              <span className="rx-sky-hud-front" title={session.frontApp}>
-                {session.frontApp}
+            {session?.steerState ? (
+              <span
+                className={`rx-sd-badge ${
+                  session.steerState === 'not_taken' ? 'is-warn' : 'is-ok'
+                }`}
+              >
+                {STEER_LABELS[session.steerState]}
               </span>
+            ) : null}
+            {voice.engine === 'local-whisper' ? (
+              <span className="rx-sd-badge">{voice.modelLabel}</span>
             ) : null}
           </div>
 
-          <div className="rx-sky-hud-controls">
-            <button
-              type="button"
-              className={`rx-sky-hud-handsfree${handsFree ? ' is-on' : ''}`}
-              onClick={() => {
-                const next = !handsFree;
-                setHandsFree(next);
-                if (!next) voice.stop(true);
-              }}
-              title="开启后直接说话即可自动执行，无需点击按钮；说「停止」可随时中断"
-            >
-              <Icon name={voice.listening ? 'waveform' : 'microphone'} size={11} />
-              {handsFree ? '说完即执行' : '手动语音'}
-            </button>
-
-            <select
-              className="rx-sky-hud-mode"
-              value={mode}
-              onChange={(e) => setMode(e.target.value as SkydiveMode)}
-              disabled={isRunning}
-              aria-label="控制模式"
-            >
-              <option value="drive">Drive 实操</option>
-              <option value="confirm">Confirm 确认</option>
-              <option value="guide">Guide 指引</option>
-              <option value="dry-run">Dry-run 模拟</option>
-            </select>
-
+          <div className="rx-sd-hud-actions">
             {isRunning ? (
-              <button type="button" className="rx-sky-hud-stop" onClick={() => void handleStop()}>
-                <Icon name="stop" size={11} />
-                停止
-              </button>
-            ) : null}
-
+              <span className="rx-sd-badge is-ok">{MODE_LABELS[session?.mode ?? mode]}</span>
+            ) : (
+              <select
+                className="rx-sd-select"
+                style={{ height: 24, fontSize: 11, padding: '0 6px' }}
+                aria-label="运行模式"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as SkydiveMode)}
+              >
+                <option value="act">Act</option>
+                <option value="background">Bg</option>
+                <option value="dry">Dry</option>
+                <option value="guide">Guide</option>
+              </select>
+            )}
             <button
               type="button"
-              className="rx-sky-hud-icon"
-              title="返回 ReadX 主窗口"
-              onClick={() => getSkydiveBridge()?.focusMain()}
+              className="rx-sd-chip-btn"
+              onClick={() => getSkydiveBridge()?.focusMain({ closeHud: false })}
+              title="回到 ReadX openSkydive 工作台"
             >
-              <Icon name="expand" size={13} />
+              主窗
             </button>
             <button
               type="button"
-              className="rx-sky-hud-icon"
-              title="关闭悬浮条"
+              className="rx-sd-chip-btn"
               onClick={() => {
-                setHandsFree(false);
-                voice.stop(true);
+                voice.stop();
                 getSkydiveBridge()?.closeHud();
               }}
+              title="关闭悬浮 HUD"
             >
-              <Icon name="x" size={13} />
+              <Icon name="x" size={12} />
             </button>
           </div>
         </div>
 
-        {/* Live Caption / Error */}
-        {(err || session?.message || session?.warning) ? (
-          <div className={`rx-sky-hud-caption${err || session?.phase === 'failed' ? ' is-err' : ''}`}>
-            {err || session?.error || session?.message || session?.warning}
+        {/* Native openSkydive Confirmation Block */}
+        {pendingConfirm ? (
+          <div className="rx-sd-confirm-card is-hud" role="alertdialog" aria-label="操作确认">
+            <div className="rx-sd-confirm-top">
+              <div className="rx-sd-confirm-text">
+                <strong>{pendingConfirm.question}</strong>
+                {pendingConfirm.target ? (
+                  <span className="rx-sd-confirm-target">目标：{pendingConfirm.target}</span>
+                ) : null}
+              </div>
+              <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="rx-sd-btn"
+                  onClick={() => void handleConfirm(false)}
+                >
+                  Skip
+                </button>
+                <button
+                  type="button"
+                  className="rx-sd-btn is-primary"
+                  disabled={confirmPreviewBroken}
+                  onClick={() => void handleConfirm(true)}
+                >
+                  {pendingConfirm.allow || 'Allow'}
+                </button>
+              </div>
+            </div>
+
+            {confirmPreviewUrl ? (
+              <div className="rx-sd-confirm-img-wrap">
+                <img
+                  className="rx-sd-confirm-img"
+                  src={confirmPreviewUrl}
+                  alt="操作目标预览"
+                />
+              </div>
+            ) : confirmPreviewBroken ? (
+              <div className="rx-sd-hud-msg" style={{ color: '#dc2626' }}>
+                预览图未通过安全校验，已禁止放行。
+              </div>
+            ) : null}
+
+            {pendingConfirm.screenText && pendingConfirm.screenText.length > 0 ? (
+              <pre className="rx-sd-confirm-screen-text">
+                {pendingConfirm.screenText.join('\n')}
+              </pre>
+            ) : null}
           </div>
         ) : null}
 
-        {/* Interactive Safety Gate Confirmation Bar */}
-        {session?.pendingConfirm ? (
-          <div className="rx-sky-hud-confirm">
-            <div className="rx-sky-hud-confirm-text">
-              <Icon name="warning" size={14} />
-              <span>
-                {session.pendingConfirm.risk === 'high' ? '高风险拦截：' : '等待确认：'}
-                {session.pendingConfirm.reason}
-              </span>
-            </div>
-            <div className="rx-sky-hud-confirm-btns">
-              <button type="button" className="rx-sky-hud-approve" onClick={() => void handleConfirm(true)}>
-                确认执行
+        {/* Voice-Only Control Bar */}
+        <div className="rx-sd-voice-bar is-hud">
+          {voice.armed ? (
+            <button
+              type="button"
+              className="rx-sd-btn is-voice-stop"
+              onClick={voice.stopAll}
+              title="关闭麦克风并退出语音监听"
+            >
+              <Icon name="stop" size={11} />
+              关闭语音
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="rx-sd-btn is-primary is-voice-start"
+              disabled={!voice.supported}
+              onClick={voice.start}
+              title={`开启语音输入 (${voice.modelLabel})`}
+            >
+              <Icon name="microphone" size={13} />
+              开启语音
+            </button>
+          )}
+
+          <div
+            className={`rx-sd-voice-status-box is-hud${voice.armed ? ' is-armed' : ''}${
+              voice.speaking ? ' is-speaking' : ''
+            }${voice.recognizing ? ' is-recognizing' : ''}`}
+            aria-live="polite"
+          >
+            <span
+              className={`rx-sd-voice-dot${voice.armed ? ' is-armed' : ''}${
+                voice.speaking ? ' is-speaking' : ''
+              }${voice.recognizing ? ' is-recognizing' : ''}`}
+            />
+            <span className="rx-sd-voice-status-text">{voiceStatusText}</span>
+          </div>
+
+          {isRunning ? (
+            <>
+              {isPaused ? (
+                <button
+                  type="button"
+                  className="rx-sd-btn is-primary"
+                  disabled={session?.resumable === false}
+                  onClick={() => void handleResume()}
+                  title="继续当前任务"
+                >
+                  继续
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="rx-sd-btn is-warn"
+                  onClick={() => void handlePause()}
+                  title="暂停当前任务"
+                >
+                  暂停
+                </button>
+              )}
+              <button
+                type="button"
+                className="rx-sd-btn is-danger"
+                onClick={() => void handleStop()}
+                title="立即停止当前任务（语音保持开启）"
+              >
+                急停
               </button>
-              <button type="button" className="rx-sky-hud-skip" onClick={() => void handleConfirm(false)}>
-                跳过
-              </button>
-            </div>
+            </>
+          ) : null}
+        </div>
+
+        {heardText ? (
+          <div className="rx-sd-voice-transcript is-hud" title={heardText}>
+            「{heardText}」
           </div>
         ) : null}
 
-        {/* Command Input Row */}
-        <form
-          className="rx-sky-hud-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleStart();
-          }}
-        >
-          <button
-            type="button"
-            className={`rx-sky-hud-mic${voice.listening ? ' is-listening' : ''}`}
-            onClick={voice.toggle}
-            title={voice.listening ? '点击取消当前语音输入' : '点击说话，说完自动执行'}
+        {err || session?.error || latestStepText || session?.message ? (
+          <div
+            className="rx-sd-hud-msg"
+            style={err || session?.error ? { color: '#dc2626' } : undefined}
           >
-            <Icon name={voice.listening ? 'waveform' : 'microphone'} size={15} />
-          </button>
-          <input
-            type="text"
-            className="rx-sky-hud-input"
-            value={goal}
-            onChange={(e) => setGoal(e.target.value)}
-            placeholder={
-              voice.listening
-                ? '正在聆听… 直接说话，说完自动执行（说「停止」可急停）'
-                : isRunning
-                  ? '执行中… 移动鼠标或说「停止」可随时接管'
-                  : '点左侧麦克风说话即可自动执行，也可直接打字按回车'
-            }
-          />
-          <button
-            type="submit"
-            className="rx-sky-hud-send"
-            disabled={starting || !goal.trim()}
-          >
-            <Icon name="lightning" size={13} />
-            {starting ? '启动中' : '执行'}
-          </button>
-        </form>
+            {err || session?.error || latestStepText || session?.message}
+          </div>
+        ) : null}
       </div>
     </div>
   );

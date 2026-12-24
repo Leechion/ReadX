@@ -2,868 +2,1085 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '../ui/Icon';
 import {
   getSkydiveBridge,
+  isPreviewDataUrl,
   skydiveApi,
-  type SkydiveHistoryRun,
+  type SkydiveAppEntry,
+  type SkydiveCheckItem,
+  type SkydiveCompanionState,
+  type SkydiveDoctorResponse,
+  type SkydiveHistoryItem,
   type SkydiveMode,
+  type SkydiveNoteEntry,
   type SkydiveSessionSnapshot,
-  type SkydiveStatus,
+  type SkydiveStatusResponse,
+  type SteerState,
 } from '../../api/skydive';
-import { useSkydiveVoice } from './useSkydiveVoice';
+import {
+  elapsed,
+  historyMeta,
+  historyWhen,
+  inSentenceCase,
+  stepMeta,
+} from './openskydive-core/format';
+import { notifySkydiveTts, useSkydiveVoice } from './useSkydiveVoice';
 import './skydive.css';
 
-const MODE_OPTIONS: ReadonlyArray<{ id: SkydiveMode; label: string; desc: string }> = [
-  { id: 'drive', label: 'Drive 实操', desc: '自主多轮观察并真实控制鼠标键盘（高危操作仍强拦截）' },
-  { id: 'confirm', label: 'Confirm 确认', desc: '每一步真实操作前先由你确认，再控制电脑执行' },
-  { id: 'guide', label: 'Guide 指引', desc: '只截屏规划并用准星标出目标，不接管键鼠' },
-  { id: 'dry-run', label: 'Dry-run 模拟', desc: '仅模拟预演流程，不触发真实键鼠' },
-];
-
-const ACTION_LABELS: Record<string, string> = {
-  click: '左键点击',
-  double_click: '双击',
-  triple_click: '三击选中',
-  right_click: '右键点击',
-  middle_click: '中键点击',
-  drag: '拖拽',
-  move: '移动鼠标',
-  type: '输入文本',
-  press: '按下快捷键',
-  scroll: '滚动屏幕',
-  open_app: '打开应用',
-  open_url: '打开网址',
-  click_element: '点击无障碍控件',
-  bash: 'Bash 终端',
-  clipboard_read: '读取剪贴板',
-  clipboard_write: '写入剪贴板',
-  cursor_position: '查询光标坐标',
-  screenshot: '截屏观察',
-  wait: '等待稳定',
-  say: '说明',
+const COMPANION_LABELS: Record<SkydiveCompanionState, string> = {
+  idle: '待命',
+  listening: '聆听中',
+  thinking: '思考中',
+  working: '执行中',
+  paused: '已暂停',
+  error: '失败',
+  done: '已完成',
 };
 
-const PHASE_LABELS: Record<string, string> = {
-  starting: '准备接管桌面',
-  observing: '截屏观察中',
-  thinking: '视觉模型规划中',
-  acting: '正在控制鼠标/键盘',
-  awaiting_confirm: '等待人工确认',
-  completed: '任务已完成',
-  stopped: '已急停',
-  failed: '执行出错',
-};
-
-const QUICK_CHIPS = [
-  '打开 Safari 访问 github.com',
-  'bash ls -la ~/Desktop',
-  '打开 Calculator',
-  '向下滚动',
+const MODE_OPTIONS: ReadonlyArray<{ id: SkydiveMode; label: string; short: string }> = [
+  { id: 'act', label: 'Act · 真实执行', short: 'Act' },
+  { id: 'background', label: 'Background · 后台执行', short: 'Background' },
+  { id: 'dry', label: 'Dry · 演练', short: 'Dry' },
+  { id: 'guide', label: 'Guide · 引导', short: 'Guide' },
 ];
 
-function formatTime(iso: string): string {
-  try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  } catch {
-    return iso;
-  }
+const STEER_LABELS: Record<SteerState, string> = {
+  taken: '已接收语音改向',
+  read: '已读入改向指令',
+  not_taken: '当前步骤未接管改向',
+};
+
+type InspectorTab = 'doctor' | 'history' | 'notes';
+
+function safeParseMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 export function SkydiveWorkspace({
-  active = true,
+  active,
   onOpenAISettings,
 }: {
-  active?: boolean;
+  active: boolean;
   onOpenAISettings?: () => void;
 }) {
-  const [mode, setMode] = useState<SkydiveMode>('drive');
+  const [status, setStatus] = useState<SkydiveStatusResponse | null>(null);
+  const [doctor, setDoctor] = useState<SkydiveDoctorResponse | null>(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
+  const [apps, setApps] = useState<SkydiveAppEntry[]>([]);
+  const [mode, setMode] = useState<SkydiveMode>('act');
+  const [privateApp, setPrivateApp] = useState<string>('');
+  const [heardText, setHeardText] = useState('');
   const [stepAside, setStepAside] = useState(true);
-  const [enableBash, setEnableBash] = useState(true);
-  const [useGrid, setUseGrid] = useState(true);
-  const [useDemo, setUseDemo] = useState(false);
-  const [handsFree, setHandsFree] = useState(false);
+  const [speakReplies, setSpeakReplies] = useState(false);
+  const [confirmationsEnabled, setConfirmationsEnabled] = useState(true);
 
-  const [status, setStatus] = useState<SkydiveStatus | null>(null);
-  const [statusLoading, setStatusLoading] = useState(false);
   const [session, setSession] = useState<SkydiveSessionSnapshot | null>(null);
-  const [manualShot, setManualShot] = useState<{ dataUrl: string; width: number; height: number } | null>(null);
-  const [capturing, setCapturing] = useState(false);
-
-  const [goal, setGoal] = useState('');
   const [starting, setStarting] = useState(false);
-  const [selectedLogIdx, setSelectedLogIdx] = useState<number>(-1);
-  const [tab, setTab] = useState<'steps' | 'doctor'>('steps');
-  const [history, setHistory] = useState<SkydiveHistoryRun[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const [voiceLang, setVoiceLang] = useState<'zh-CN' | 'en-US'>('zh-CN');
+  const [tab, setTab] = useState<InspectorTab>('doctor');
+  const [notes, setNotes] = useState<SkydiveNoteEntry[]>([]);
+  const [noteApp, setNoteApp] = useState('');
+  const [noteText, setNoteText] = useState('');
+  const [history, setHistory] = useState<SkydiveHistoryItem[]>([]);
+
   const lastEscRef = useRef(0);
-  const prevActiveRef = useRef(false);
+  const lastSpokenRef = useRef('');
+  const voiceArmedRef = useRef(false);
+  const revRef = useRef<number | undefined>(undefined);
+  const sessionActiveRef = useRef(false);
+  const sessionRef = useRef<SkydiveSessionSnapshot | null>(null);
+  sessionRef.current = session;
+  const pollEpochRef = useRef(0);
+  const pollWakeRef = useRef<(() => void) | null>(null);
 
-  const loadStatusAndHistory = useCallback(async () => {
-    setStatusLoading(true);
+  const runDoctor = useCallback(async (ping = false) => {
+    setDoctorLoading(true);
     try {
-      const [s, h, act] = await Promise.all([
-        skydiveApi.status(),
-        skydiveApi.history().catch(() => ({ runs: [] })),
-        skydiveApi.activeSession().catch(() => ({ session: null })),
-      ]);
-      setStatus(s);
-      setHistory(h.runs ?? []);
-      if (act.session) setSession(act.session);
-      if (!s.modelReady) setUseDemo(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '读取 Skydive 状态失败');
+      const res = await skydiveApi.doctor(ping);
+      setDoctor(res);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Doctor 诊断失败');
     } finally {
-      setStatusLoading(false);
+      setDoctorLoading(false);
+    }
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [st, ns, hs] = await Promise.all([
+        skydiveApi.status(),
+        skydiveApi.notes(),
+        skydiveApi.history(),
+      ]);
+      setStatus(st);
+      setApps(st.runningApps ?? []);
+      setNotes(ns.notes ?? []);
+      setHistory(hs.history ?? []);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '读取 openSkydive 状态失败');
     }
   }, []);
 
   useEffect(() => {
     if (!active) return;
-    void loadStatusAndHistory();
-  }, [active, loadStatusAndHistory]);
+    void refreshAll();
+    void runDoctor(false);
+  }, [active, refreshAll, runDoctor]);
 
-  // 实时轮询后端自主控制会话状态
+  useEffect(() => {
+    if (!active || tab !== 'doctor') return;
+    void runDoctor(false);
+  }, [active, tab, runDoctor]);
+
+  // Optional TTS readout on done/summary/error with echo cooldown
+  useEffect(() => {
+    if (!speakReplies || !active) return;
+    const txt = session?.summary || (session?.phase === 'failed' ? session.error : '') || '';
+    const key = `${session?.id || ''}:${session?.phase || ''}:${txt}`;
+    if (!txt || key === lastSpokenRef.current || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return;
+    }
+    lastSpokenRef.current = key;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(txt.slice(0, 160));
+      u.lang = 'zh-CN';
+      u.rate = 1.08;
+      u.onstart = () => notifySkydiveTts(true);
+      u.onend = () => notifySkydiveTts(false, 1400);
+      u.onerror = () => notifySkydiveTts(false, 1400);
+      notifySkydiveTts(true);
+      window.speechSynthesis.speak(u);
+    } catch {
+      notifySkydiveTts(false, 600);
+    }
+  }, [speakReplies, active, session?.id, session?.phase, session?.summary, session?.error]);
+
+  // Elapsed clock ticker while a session is active
+  useEffect(() => {
+    if (!active || !session?.active) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(t);
+  }, [active, session?.active]);
+
+  // Non-overlapping delta polling of active openSkydive session while visible
   useEffect(() => {
     if (!active) return;
     let alive = true;
-    const interval = session?.active ? 350 : 2000;
-    const timer = window.setInterval(async () => {
+    let timerId: number | null = null;
+    let inFlight = false;
+
+    const scheduleNext = () => {
+      if (!alive) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      const delay = sessionActiveRef.current ? 300 : 2500;
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        void poll();
+      }, delay);
+    };
+
+    const poll = async () => {
+      if (!alive || inFlight) return;
+      inFlight = true;
+      const myEpoch = pollEpochRef.current;
       try {
-        const res = await skydiveApi.activeSession();
-        if (!alive) return;
-        if (res.session) {
-          setSession(res.session);
-          if (prevActiveRef.current && !res.session.active) {
-            void skydiveApi.history().then((h) => alive && setHistory(h.runs ?? [])).catch(() => {});
+        const res = await skydiveApi.activeSession({ sinceRev: revRef.current });
+        if (!alive || myEpoch !== pollEpochRef.current) return;
+        if (typeof res.rev === 'number') revRef.current = res.rev;
+        if (!res.unchanged) {
+          const next = res.session ?? null;
+          const wasActive = sessionActiveRef.current;
+          const nowActive = Boolean(next?.active);
+          sessionActiveRef.current = nowActive;
+          setSession(next);
+          if (wasActive && !nowActive) {
+            void skydiveApi.history().then((hs) => {
+              if (alive) setHistory(hs.history ?? []);
+            }).catch(() => undefined);
           }
-          prevActiveRef.current = res.session.active;
         }
       } catch {
-        /* ignore */
+        /* ignore transient */
+      } finally {
+        inFlight = false;
+        if (alive) scheduleNext();
       }
-    }, interval);
+    };
+
+    pollWakeRef.current = () => {
+      if (!alive) return;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (!inFlight) {
+        timerId = window.setTimeout(() => {
+          timerId = null;
+          void poll();
+        }, 250);
+      }
+    };
+
+    void poll();
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      pollWakeRef.current = null;
+      if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [active, session?.active]);
+  }, [active]);
 
-  const emergencyStop = useCallback(async () => {
+  const handleStop = useCallback(async () => {
     try {
-      await skydiveApi.stopSession(session?.id || 'active');
-      const res = await skydiveApi.activeSession();
-      if (res.session) setSession(res.session);
-    } catch {
-      /* ignore */
+      await skydiveApi.stopSession(sessionRef.current?.id || 'active');
+      pollWakeRef.current?.();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '急停失败');
     }
-  }, [session?.id]);
+  }, []);
 
-  // 双击 Esc 急停
+  const handlePause = useCallback(async () => {
+    try {
+      await skydiveApi.pauseSession(sessionRef.current?.id || 'active');
+      pollWakeRef.current?.();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '暂停失败');
+    }
+  }, []);
+
+  const handleResume = useCallback(async () => {
+    try {
+      await skydiveApi.resumeSession(sessionRef.current?.id || 'active');
+      pollWakeRef.current?.();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '继续失败');
+    }
+  }, []);
+
+  // Double-Esc kill-switch inside workspace
   useEffect(() => {
     if (!active) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
       const now = Date.now();
-      if (now - lastEscRef.current < 600) {
+      if (now - lastEscRef.current < 1000) {
         lastEscRef.current = 0;
-        event.preventDefault();
-        void emergencyStop();
+        void handleStop();
       } else {
         lastEscRef.current = now;
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [active, emergencyStop]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [active, handleStop]);
 
-  const handleCapture = useCallback(async () => {
-    setError(null);
-    setCapturing(true);
-    try {
-      const res = await skydiveApi.capture();
-      setManualShot({
-        dataUrl: `data:image/png;base64,${res.imageBase64}`,
-        width: res.screenWidth,
-        height: res.screenHeight,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '屏幕截图失败');
-    } finally {
-      setCapturing(false);
-    }
-  }, []);
-
-  const handleOpenFloatingHud = useCallback((minimizeMain: boolean) => {
-    const bridge = getSkydiveBridge();
-    if (!bridge) {
-      setError('当前不在桌面客户端内，无法弹出系统级悬浮控制条。');
-      return;
-    }
-    setHandsFree(false);
-    bridge.openHud({ minimizeMain, focusHud: true });
-  }, []);
-
-  const handleStart = useCallback(async (overrideGoal?: string, opts?: { forceDemo?: boolean }) => {
-    const prompt = (overrideGoal ?? goal).trim();
-    if (!prompt) {
-      setError('请输入指令或使用语音说话');
-      return;
-    }
-    if (overrideGoal !== undefined) setGoal(overrideGoal);
-    const demo = opts?.forceDemo ?? useDemo;
-    const willStepAside = stepAside && !demo && (mode === 'drive' || mode === 'confirm');
-    setError(null);
-    setStarting(true);
-    setTab('steps');
-    setSelectedLogIdx(-1);
-
-    try {
-      if (willStepAside) {
-        getSkydiveBridge()?.openHud({ minimizeMain: true, focusHud: false });
+  const handleStart = useCallback(
+    async (spokenPrompt: string) => {
+      const text = spokenPrompt.trim();
+      if (!text) return;
+      setErr(null);
+      setStarting(true);
+      try {
+        const bridge = getSkydiveBridge();
+        if (bridge && stepAside && mode !== 'background' && privateApp.toLowerCase() !== 'readx') {
+          bridge.openHud({
+            minimizeMain: true,
+            focusHud: false,
+            handoffVoice: voiceArmedRef.current,
+          });
+          await new Promise((r) => window.setTimeout(r, 320));
+        }
+        const snap = await skydiveApi.startSession({
+          goal: text,
+          mode,
+          privateApp: privateApp || null,
+          useDemo: false,
+          confirmationsEnabled,
+          language: 'zh-CN',
+        });
+        pollEpochRef.current += 1;
+        revRef.current = undefined;
+        sessionActiveRef.current = Boolean(snap.active);
+        setSession(snap);
+        pollWakeRef.current?.();
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : '启动 openSkydive 会话失败');
+      } finally {
+        setStarting(false);
       }
-      const snap = await skydiveApi.startSession({
-        goal: prompt,
-        mode,
-        maxSteps: 15,
-        useDemo: demo,
-        stepAside: willStepAside,
-        enableBash,
-        useGrid,
-      });
-      setSession(snap);
-      prevActiveRef.current = snap.active;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '启动桌面控制失败');
-    } finally {
-      setStarting(false);
+    },
+    [mode, privateApp, stepAside, confirmationsEnabled],
+  );
+
+  const handleSteer = useCallback(async (spokenSteer: string) => {
+    const cur = sessionRef.current;
+    const text = spokenSteer.trim();
+    if (!cur?.active || !text) return;
+    setErr(null);
+    try {
+      const res = await skydiveApi.followUp(cur.id, { text, steer: true });
+      if (res.session) {
+        setSession(res.session);
+      }
+      pollWakeRef.current?.();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '发送中途改向指令失败');
     }
-  }, [enableBash, goal, mode, stepAside, useDemo, useGrid]);
+  }, []);
 
   const handleConfirm = useCallback(async (approve: boolean) => {
-    if (!session) return;
+    const cur = sessionRef.current;
+    const confirm = cur?.pendingConfirm;
+    if (!cur || !confirm) return;
+    setErr(null);
     try {
-      await skydiveApi.confirmSession(session.id, approve);
-      const res = await skydiveApi.activeSession();
-      if (res.session) setSession(res.session);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '提交确认失败');
-    }
-  }, [session]);
-
-  const voice = useSkydiveVoice({
-    lang: voiceLang,
-    handsFree: active && handsFree,
-    busy: Boolean(session?.active) || starting,
-    onInterim: (text) => setGoal(text),
-    onCommand: (spoken) => {
-      setGoal(spoken);
-      void handleStart(spoken);
-    },
-    onStopCommand: () => {
-      void emergencyStop();
-    },
-    onError: (msg) => setError(msg),
-  });
-
-  const handleClearHistory = useCallback(async () => {
-    try {
-      await skydiveApi.clearHistory();
-      setHistory([]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '清空失败');
+      await skydiveApi.confirmSession(cur.id, approve, confirm.id);
+      pollWakeRef.current?.();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '提交确认决定失败');
     }
   }, []);
 
-  const stageImageUrl = useMemo(() => {
-    if (session?.lastScreenshotBase64) {
-      return `data:image/png;base64,${session.lastScreenshotBase64}`;
+  const handleAddNote = useCallback(async () => {
+    const app = (noteApp || privateApp).trim();
+    const txt = noteText.trim();
+    if (!app || !txt) return;
+    try {
+      const res = await skydiveApi.addNote(app, txt);
+      setNotes(res.notes);
+      setNoteText('');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '保存应用笔记失败');
     }
-    return manualShot?.dataUrl ?? null;
-  }, [manualShot?.dataUrl, session?.lastScreenshotBase64]);
+  }, [noteApp, privateApp, noteText]);
 
-  const logs = session?.logs ?? [];
-  const positionedLogs = useMemo(
-    () =>
-      logs
-        .map((entry, idx) => ({ entry, idx }))
-        .filter(({ entry }) => typeof entry.step.x === 'number' && typeof entry.step.y === 'number'),
-    [logs],
-  );
-
-  const activeCrosshair = useMemo(() => {
-    if (session?.currentStep && typeof session.currentStep.x === 'number' && typeof session.currentStep.y === 'number') {
-      return {
-        x: session.currentStep.x,
-        y: session.currentStep.y,
-        step: session.currentStep,
-        label: `执行中 · ${ACTION_LABELS[session.currentStep.action] ?? session.currentStep.action}`,
-      };
+  const handleDeleteNote = useCallback(async (app: string, idx?: number) => {
+    try {
+      const res = await skydiveApi.deleteNote(app, idx);
+      setNotes(res.notes);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '删除应用笔记失败');
     }
-    if (selectedLogIdx >= 0 && logs[selectedLogIdx]) {
-      const s = logs[selectedLogIdx]!.step;
-      if (typeof s.x === 'number' && typeof s.y === 'number') {
-        return {
-          x: s.x,
-          y: s.y,
-          step: s,
-          label: `#${selectedLogIdx + 1} ${ACTION_LABELS[s.action] ?? s.action}`,
-        };
-      }
-    }
-    const last = positionedLogs[positionedLogs.length - 1];
-    if (last) {
-      return {
-        x: last.entry.step.x!,
-        y: last.entry.step.y!,
-        step: last.entry.step,
-        label: `#${last.idx + 1} ${ACTION_LABELS[last.entry.step.action] ?? last.entry.step.action}`,
-      };
-    }
-    return null;
-  }, [logs, positionedLogs, selectedLogIdx, session?.currentStep]);
-
-  const polylinePoints = useMemo(
-    () =>
-      positionedLogs
-        .map(({ entry }) => `${((entry.step.x ?? 0.5) * 100).toFixed(2)},${((entry.step.y ?? 0.5) * 100).toFixed(2)}`)
-        .join(' '),
-    [positionedLogs],
-  );
+  }, []);
 
   const isRunning = Boolean(session?.active);
+  const isPaused = isRunning && session?.phase === 'paused';
+
+  const voice = useSkydiveVoice({
+    lang: 'zh-CN',
+    windowId: 'workspace',
+    busy: isRunning || starting,
+    onInterim: (t) => setHeardText(t),
+    onCommand: (spoken) => {
+      setHeardText(spoken);
+      void handleStart(spoken);
+    },
+    onSteerCommand: (spoken) => {
+      setHeardText(spoken);
+      void handleSteer(spoken);
+    },
+    onPauseCommand: () => {
+      void handlePause();
+    },
+    onResumeCommand: () => {
+      void handleResume();
+    },
+    onStopCommand: () => {
+      void handleStop();
+    },
+    onError: (msg) => setErr(msg),
+  });
+  voiceArmedRef.current = voice.armed;
+
+  const voiceStatusText = voice.recognizing
+    ? `${voice.modelLabel} 识别中…`
+    : voice.speaking
+      ? '正在收音…'
+      : voice.armed && isPaused
+        ? '已暂停 · 说“继续”恢复，或直接说出修改指令'
+        : voice.armed && isRunning
+          ? '执行中 · 语音保持开启（可随时说话改向 / 说“暂停”或“停止”）'
+          : voice.armed
+            ? '语音已开启 · 请直接说出任务指令'
+            : '点击左侧「开启语音」开始';
+
+  const companionState: SkydiveCompanionState = useMemo(() => {
+    if (session?.active) return session.companionState;
+    if (voice.listening || voice.recognizing) return 'listening';
+    if (session) return session.companionState;
+    return 'idle';
+  }, [voice.listening, voice.recognizing, session]);
+
+  const sessionStartMs = useMemo(() => safeParseMs(session?.startedAt), [session?.startedAt]);
+  const sessionElapsedMs = useMemo(() => {
+    if (!sessionStartMs) return 0;
+    const endMs = session?.active ? nowMs : safeParseMs(session?.updatedAt) || nowMs;
+    return Math.max(0, endMs - sessionStartMs);
+  }, [sessionStartMs, session?.active, session?.updatedAt, nowMs]);
+
+  const doctorChecks: SkydiveCheckItem[] = doctor?.checks ?? status?.checks ?? [];
+  const pendingConfirm = session?.pendingConfirm ?? null;
+  const confirmPreviewBroken = pendingConfirm !== null && pendingConfirm.preview === '';
+  const confirmPreviewUrl =
+    pendingConfirm && isPreviewDataUrl(pendingConfirm.preview) ? pendingConfirm.preview : null;
 
   return (
-    <div className="rx-sky" role="region" aria-label="ReadX Skydive 工作区">
+    <div className="rx-sd">
       {/* Top Bar */}
-      <header className="rx-sky-topbar">
-        <div className="rx-sky-brand">
-          <span className="rx-sky-brand-icon" aria-hidden="true">
-            <Icon name="target" size={17} />
-          </span>
-          <div className="rx-sky-brand-text">
-            <strong>ReadX Skydive · Computer Use</strong>
+      <header className="rx-sd-topbar">
+        <div className="rx-sd-brand">
+          <span
+            className="rx-sd-companion-orb"
+            data-state={companionState}
+            title={COMPANION_LABELS[companionState]}
+          />
+          <div className="rx-sd-brand-text">
+            <strong>openSkydive</strong>
             <span>
-              {status?.computerUseProtocol === 'anthropic-computer-use-2025-01-24'
-                ? 'Anthropic Computer Use 协议'
-                : '多模态 Tool-Calling Computer Use'}
-              {' · SoM 网格 + AX 控件树 + Bash · '}
-              {status?.nativeEngine ?? '原生引擎'}
+              {status
+                ? `${status.engine} ${status.version} · ${COMPANION_LABELS[companionState]}`
+                : '正在连接 openSkydive 桥接…'}
+              {status?.activeModel ? ` · ${status.activeModel}` : ''}
+              {voice.engine === 'local-whisper' ? ` · ${voice.modelLabel}` : ''}
             </span>
           </div>
         </div>
 
-        <div className="rx-sky-modes" role="radiogroup" aria-label="桌面控制模式">
+        {/* 4-Mode Switcher */}
+        <div className="rx-sd-modes" role="radiogroup" aria-label="运行模式">
           {MODE_OPTIONS.map((opt) => (
             <button
               key={opt.id}
               type="button"
               role="radio"
               aria-checked={mode === opt.id}
-              title={opt.desc}
               disabled={isRunning}
-              className={`rx-sky-mode-btn${mode === opt.id ? ' is-active' : ''}${opt.id === 'drive' ? ' is-drive' : ''}`}
+              className={`rx-sd-mode-btn${mode === opt.id ? ' is-active' : ''}`}
               onClick={() => setMode(opt.id)}
             >
-              {opt.id === 'drive' && <Icon name="lightning" size={13} />}
-              {opt.id === 'confirm' && <Icon name="hand" size={13} />}
-              {opt.id === 'guide' && <Icon name="compass" size={13} />}
-              {opt.id === 'dry-run' && <Icon name="shield" size={13} />}
               {opt.label}
             </button>
           ))}
         </div>
 
-        <div className="rx-sky-top-actions">
-          <button
-            type="button"
-            className="rx-sky-btn is-primary"
-            onClick={() => handleOpenFloatingHud(true)}
-            title="最小化 ReadX 并弹出置顶悬浮控制条，像 OpenAI Skydive 一样在任意应用上方直接操控电脑"
+        {/* Target App + HUD + Running Controls */}
+        <div className="rx-sd-top-actions">
+          <select
+            className="rx-sd-select"
+            aria-label="目标窗口范围"
+            value={privateApp}
+            disabled={isRunning}
+            onChange={(e) => setPrivateApp(e.target.value)}
           >
-            <Icon name="externalLink" size={13} />
-            弹出桌面悬浮条
-          </button>
+            <option value="">全屏</option>
+            {apps.map((a) => (
+              <option key={`${a.name}-${a.pid}`} value={a.name}>
+                {a.name}
+                {a.title ? ` · ${a.title.slice(0, 22)}` : ''}
+              </option>
+            ))}
+          </select>
 
           <button
             type="button"
-            className={`rx-sky-pill is-toggle ${status?.accessibilityOk ? 'is-good' : 'is-warn'}`}
-            onClick={() => setTab('doctor')}
-            title={status?.accessibilityMessage ?? '点击查看权限自检'}
+            className="rx-sd-btn"
+            onClick={() => {
+              void refreshAll();
+              void runDoctor(false);
+            }}
+            title="刷新应用列表与状态"
           >
-            <Icon name={status?.accessibilityOk ? 'checkCircle' : 'warning'} size={12} />
-            {status?.accessibilityOk ? '键鼠控制就绪' : '需开辅助功能'}
+            <Icon name="sync" size={14} />
           </button>
 
-          <button
-            type="button"
-            className="rx-sky-stop-btn"
-            onClick={() => void emergencyStop()}
-            title="立即终止当前桌面操控（也可随时双击 Esc 或手动拉动鼠标接管）"
-          >
-            <Icon name="stop" size={12} />
-            急停 (Esc×2)
-          </button>
+          {getSkydiveBridge() ? (
+            <button
+              type="button"
+              className="rx-sd-btn"
+              onClick={() =>
+                getSkydiveBridge()?.openHud({
+                  minimizeMain: false,
+                  focusHud: true,
+                  handoffVoice: voice.armed,
+                })
+              }
+              title="打开置顶悬浮 HUD"
+            >
+              <Icon name="sparkles" size={14} />
+              悬浮 HUD
+            </button>
+          ) : null}
+
+          {status && !status.aiReady && onOpenAISettings ? (
+            <button type="button" className="rx-sd-btn" onClick={onOpenAISettings}>
+              配置 AI 密钥
+            </button>
+          ) : null}
+
+          {isRunning ? (
+            <>
+              {isPaused ? (
+                <button
+                  type="button"
+                  className="rx-sd-btn is-primary"
+                  disabled={session?.resumable === false}
+                  onClick={() => void handleResume()}
+                >
+                  <Icon name="play" size={13} />
+                  继续
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="rx-sd-btn is-warn"
+                  onClick={() => void handlePause()}
+                >
+                  <Icon name="pause" size={13} />
+                  暂停
+                </button>
+              )}
+              <button
+                type="button"
+                className="rx-sd-btn is-danger"
+                onClick={() => void handleStop()}
+              >
+                <Icon name="x" size={14} />
+                急停
+              </button>
+            </>
+          ) : null}
         </div>
       </header>
 
-      {/* Main Split */}
-      <div className="rx-sky-body">
-        {/* Left Live Desktop Stage */}
-        <section className="rx-sky-stage-wrap">
-          <div className="rx-sky-stage-toolbar">
-            <div className="rx-sky-toolbar-group">
-              <button type="button" className="rx-sky-btn" onClick={handleCapture} disabled={capturing || isRunning}>
-                <Icon name="eye" size={14} />
-                {capturing ? '截屏中…' : '刷新桌面预览'}
-              </button>
-              <label className="rx-sky-pill is-toggle" title="开始实操时自动最小化 ReadX 并弹出桌面底部悬浮条，防止 ReadX 挡住你要操作的应用">
-                <input
-                  type="checkbox"
-                  checked={stepAside}
-                  onChange={(e) => setStepAside(e.target.checked)}
-                  style={{ margin: 0, accentColor: 'var(--color-accent)' }}
-                />
-                实操时自动让出桌面并弹悬浮条
-              </label>
-              <label className="rx-sky-pill is-toggle" title="在送给视觉模型的截图中叠加 10% 像素坐标网格与 AX 控件标记，显著提高点击准确率">
-                <input
-                  type="checkbox"
-                  checked={useGrid}
-                  onChange={(e) => setUseGrid(e.target.checked)}
-                  style={{ margin: 0, accentColor: 'var(--color-accent)' }}
-                />
-                SoM 坐标网格
-              </label>
-              <label className="rx-sky-pill is-toggle" title="允许 Computer Use 调用 Bash 终端工具（危险命令强制高危门禁拦截确认）">
-                <input
-                  type="checkbox"
-                  checked={enableBash}
-                  onChange={(e) => setEnableBash(e.target.checked)}
-                  style={{ margin: 0, accentColor: 'var(--color-accent)' }}
-                />
-                Bash 终端
-              </label>
-              <label className="rx-sky-pill is-toggle" title="开启后免点按钮，直接开口说话即自动执行">
-                <input
-                  type="checkbox"
-                  checked={handsFree}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setHandsFree(next);
-                    if (!next) voice.stop(true);
-                  }}
-                  style={{ margin: 0, accentColor: 'var(--color-accent)' }}
-                />
-                连续语音待命
-              </label>
-              <label className="rx-sky-pill is-toggle" title="仅测试界面流程，不调用模型、不操作真实电脑">
-                <input
-                  type="checkbox"
-                  checked={useDemo}
-                  onChange={(e) => setUseDemo(e.target.checked)}
-                  style={{ margin: 0, accentColor: 'var(--color-accent)' }}
-                />
-                离线演示
-              </label>
-            </div>
+      {/* Main Split Body */}
+      <div className="rx-sd-body">
+        {/* Left: Confirm Dialog + Live Step Timeline + Voice-Only Control Bar */}
+        <section className="rx-sd-left">
+          <div className="rx-sd-stage-wrap">
+            {err ? <div className="rx-sd-alert is-err">{err}</div> : null}
+            {session?.error ? (
+              <div className="rx-sd-alert is-err">
+                {session.error}
+                {session.detail ? ` — ${session.detail}` : ''}
+              </div>
+            ) : null}
+            {session?.warning ? <div className="rx-sd-alert">{session.warning}</div> : null}
 
-            <div className="rx-sky-toolbar-group">
-              {session ? (
-                <span className={`rx-sky-pill ${isRunning ? 'is-warn' : session.phase === 'completed' ? 'is-good' : ''}`}>
-                  <Icon name={isRunning ? 'lightning' : 'checkCircle'} size={12} />
-                  {PHASE_LABELS[session.phase] ?? session.phase}
-                  {session.turn > 0 ? ` · 第 ${session.turn}/${session.maxSteps} 轮` : ''}
-                </span>
-              ) : (
-                <span className="rx-sky-pill">
-                  <Icon name="shield" size={12} />
-                  {MODE_OPTIONS.find((m) => m.id === mode)?.desc}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <div className="rx-sky-stage">
-            <div className="rx-sky-viewport">
-              {stageImageUrl ? (
-                <div className="rx-sky-frame-box">
-                  <img src={stageImageUrl} alt="实时桌面观察画面" draggable={false} />
-
-                  {positionedLogs.length > 1 ? (
-                    <svg className="rx-sky-svg-overlay" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-                      <polyline
-                        points={polylinePoints}
-                        fill="none"
-                        stroke="var(--color-accent)"
-                        strokeWidth="0.45"
-                        strokeDasharray="1.8 1.4"
-                        opacity="0.82"
-                      />
-                    </svg>
-                  ) : null}
-
-                  {positionedLogs.map(({ entry, idx }) => (
-                    <button
-                      key={`${entry.id}-${idx}`}
-                      type="button"
-                      className={`rx-sky-marker${idx === selectedLogIdx ? ' is-active' : ''}${entry.step.risk === 'high' ? ' is-high' : ''}${entry.status === 'done' ? ' is-done' : ''}`}
-                      style={{ left: `${(entry.step.x ?? 0.5) * 100}%`, top: `${(entry.step.y ?? 0.5) * 100}%` }}
-                      onClick={() => setSelectedLogIdx(idx)}
-                      title={`第 ${idx + 1} 步: ${entry.step.reason}`}
-                    >
-                      {idx + 1}
-                    </button>
-                  ))}
-
-                  {activeCrosshair ? (
-                    <div
-                      className={`rx-sky-crosshair${activeCrosshair.step.risk === 'high' ? ' is-high' : ''}`}
-                      style={{ left: `${activeCrosshair.x * 100}%`, top: `${activeCrosshair.y * 100}%` }}
-                      aria-hidden="true"
-                    >
-                      <div className="rx-sky-crosshair-pulse" />
-                      <div className="rx-sky-crosshair-ring" />
-                      <div className="rx-sky-crosshair-label">
-                        {activeCrosshair.label} ({Math.round(activeCrosshair.x * 100)}%, {Math.round(activeCrosshair.y * 100)}%)
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              ) : (
-                <div className="rx-sky-demo-frame">
-                  <div className="rx-sky-demo-empty">
-                    <Icon name="lightning" size={30} className="text-accent" />
-                    <h3>真正能控制电脑的自主视觉 Agent</h3>
-                    <p>
-                      下达目标后，ReadX 会自动让出桌面并弹出底部悬浮控制条，通过原生 {status?.nativeEngine ?? 'CoreGraphics'} 实时观察屏幕、平滑移动真实鼠标点击、输入文本、按快捷键、循环验证，直到完成。移动鼠标或双击 Esc 随时接管。
-                    </p>
-                    <div className="rx-sky-demo-actions">
-                      <button
-                        type="button"
-                        className="rx-sky-btn is-primary"
-                        onClick={() => handleOpenFloatingHud(true)}
-                      >
-                        <Icon name="externalLink" size={14} />
-                        进入桌面悬浮操控
-                      </button>
-                      <button type="button" className="rx-sky-btn" onClick={handleCapture} disabled={capturing}>
-                        <Icon name="eye" size={14} />
-                        {capturing ? '截屏中…' : '预览当前桌面'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Command Composer */}
-          <div className="rx-sky-composer">
-            <div className="rx-sky-chips">
-              {QUICK_CHIPS.map((chip) => (
-                <button
-                  key={chip}
-                  type="button"
-                  className="rx-sky-chip"
-                  onClick={() => void handleStart(chip)}
-                  disabled={starting || isRunning}
-                >
-                  {chip}
-                </button>
-              ))}
-            </div>
-            <form
-              className="rx-sky-input-row"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleStart();
-              }}
-            >
-              <button
-                type="button"
-                className={`rx-sky-mic-btn${voice.listening ? ' is-listening' : ''}`}
-                onClick={voice.toggle}
-                title={voice.supported ? (voice.listening ? '正在聆听（说完自动执行），点击取消' : '点击说话，说完自动执行，无需再点按钮') : '当前内核不支持 Web Speech'}
-              >
-                <Icon name={voice.listening ? 'waveform' : 'microphone'} size={16} />
-              </button>
-              <button
-                type="button"
-                className="rx-sky-lang-btn"
-                onClick={() => setVoiceLang((l) => (l === 'zh-CN' ? 'en-US' : 'zh-CN'))}
-              >
-                {voiceLang === 'zh-CN' ? '中' : 'EN'}
-              </button>
-              <input
-                type="text"
-                className="rx-sky-input"
-                value={goal}
-                onChange={(e) => setGoal(e.target.value)}
-                placeholder={voice.listening ? '正在聆听… 说完自动执行，无需点击按钮（说「停止」可急停）' : '点麦克风直接说话即可自动执行，或输入指令按回车'}
-                aria-label="Skydive 桌面控制指令"
-              />
-              {isRunning ? (
-                <button type="button" className="rx-sky-stop-btn" style={{ height: 34 }} onClick={() => void emergencyStop()}>
-                  <Icon name="stop" size={13} />
-                  立即停止
-                </button>
-              ) : (
-                <button type="submit" className="rx-sky-send-btn" disabled={starting || !goal.trim()}>
-                  <Icon name="lightning" size={14} />
-                  {starting ? '启动中…' : mode === 'drive' ? '接管执行' : mode === 'confirm' ? '确认式执行' : '开始预演'}
-                </button>
-              )}
-            </form>
-          </div>
-        </section>
-
-        {/* Right Live Timeline & Doctor */}
-        <aside className="rx-sky-inspector">
-          <div className="rx-sky-tabs" role="tablist" aria-label="Skydive 检查面板">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'steps'}
-              className={`rx-sky-tab${tab === 'steps' ? ' is-active' : ''}`}
-              onClick={() => setTab('steps')}
-            >
-              <Icon name="lightning" size={14} />
-              实操轨迹 ({logs.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'doctor'}
-              className={`rx-sky-tab${tab === 'doctor' ? ' is-active' : ''}`}
-              onClick={() => setTab('doctor')}
-            >
-              <Icon name="shield" size={14} />
-              权限与记录
-            </button>
-          </div>
-
-          {tab === 'steps' ? (
-            <div className="rx-sky-pane">
-              {error ? (
-                <div className="rx-sky-banner is-error" role="alert">
-                  <Icon name="xCircle" size={15} />
-                  <span>{error}</span>
-                </div>
-              ) : null}
-              {session?.error ? (
-                <div className="rx-sky-banner is-error" role="alert">
-                  <Icon name="xCircle" size={15} />
-                  <span>{session.error}</span>
-                </div>
-              ) : null}
-              {session?.warning ? (
-                <div className="rx-sky-banner is-warn" role="status">
-                  <Icon name="warning" size={15} />
-                  <span>{session.warning}</span>
-                </div>
-              ) : null}
-
-              {/* High-Risk / Confirm Gate */}
-              {session?.pendingConfirm ? (
-                <div className="rx-sky-card" style={{ borderColor: 'var(--color-bad)' }}>
-                  <div className="rx-sky-card-head" style={{ color: 'var(--color-bad)' }}>
-                    <span>
-                      <Icon name="warning" size={13} />{' '}
-                      {session.pendingConfirm.risk === 'high' ? '高风险动作安全拦截' : '等待你确认执行'}
-                    </span>
-                  </div>
-                  <p>{session.pendingConfirm.reason}</p>
-                  <div className="rx-sky-step-actions">
-                    <button type="button" className="rx-sky-btn is-danger" onClick={() => void handleConfirm(true)}>
-                      确认允许执行
-                    </button>
-                    <button type="button" className="rx-sky-btn" onClick={() => void handleConfirm(false)}>
-                      跳过此步
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-              {session ? (
-                <>
-                  <div className="rx-sky-card">
-                    <div className="rx-sky-card-head">
-                      <span>{PHASE_LABELS[session.phase] ?? session.phase}</span>
-                      <span>{session.frontApp || session.mode}</span>
-                    </div>
-                    {session.thought ? <p>{session.thought}</p> : null}
-                    {session.message ? (
-                      <p style={{ color: 'var(--color-ink-soft)' }}>{session.message}</p>
+            {/* Native openSkydive Confirmation Dialog */}
+            {pendingConfirm ? (
+              <div className="rx-sd-confirm-card" role="alertdialog" aria-label="操作确认">
+                <div className="rx-sd-confirm-top">
+                  <div className="rx-sd-confirm-text">
+                    <strong>{pendingConfirm.question}</strong>
+                    {pendingConfirm.target ? (
+                      <span className="rx-sd-confirm-target">目标：{pendingConfirm.target}</span>
                     ) : null}
-                    <div className="rx-sky-timings">
-                      <span><Icon name="clock" size={11} /> 截屏 {session.captureMs}ms</span>
-                      <span>规划 {session.inferMs}ms</span>
-                      <span>注入 {session.dispatchMs}ms</span>
-                    </div>
                   </div>
+                  <span className="rx-sd-badge is-warn">需确认</span>
+                </div>
 
-                  <div className="rx-sky-steps">
-                    {logs.map((entry, idx) => {
-                      const s = entry.step;
-                      const isHigh = s.risk === 'high';
-                      const isDone = entry.status === 'done';
+                {confirmPreviewUrl ? (
+                  <div className="rx-sd-confirm-img-wrap">
+                    <img
+                      className="rx-sd-confirm-img"
+                      src={confirmPreviewUrl}
+                      alt="操作目标预览"
+                    />
+                  </div>
+                ) : confirmPreviewBroken ? (
+                  <div className="rx-sd-alert is-err">
+                    预览截图未通过安全校验，已禁止放行该操作。
+                  </div>
+                ) : null}
+
+                {pendingConfirm.screenText && pendingConfirm.screenText.length > 0 ? (
+                  <pre className="rx-sd-confirm-screen-text">
+                    {pendingConfirm.screenText.join('\n')}
+                  </pre>
+                ) : null}
+
+                <div className="rx-sd-confirm-actions">
+                  <button
+                    type="button"
+                    className="rx-sd-btn"
+                    onClick={() => void handleConfirm(false)}
+                  >
+                    Skip
+                  </button>
+                  <button
+                    type="button"
+                    className="rx-sd-btn is-primary"
+                    disabled={confirmPreviewBroken}
+                    onClick={() => void handleConfirm(true)}
+                  >
+                    {pendingConfirm.allow || 'Allow'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Live Step Timeline / Active Session */}
+            {session ? (
+              <div className="rx-sd-session-card">
+                <div className="rx-sd-session-head">
+                  <div className="rx-sd-session-goal">{inSentenceCase(session.goal)}</div>
+                  <div className="rx-sd-session-meta">
+                    <span className="rx-sd-badge is-accent">{session.mode}</span>
+                    {session.privateApp ? (
+                      <span className="rx-sd-badge">{session.privateApp}</span>
+                    ) : null}
+                    {session.taskModel ? (
+                      <span className="rx-sd-badge">
+                        {session.isLiveBrain ? 'Live · ' : ''}
+                        {session.taskModel}
+                      </span>
+                    ) : null}
+                    <span className="rx-sd-badge">
+                      {session.stepCount} 步 · {elapsed(sessionElapsedMs)}
+                    </span>
+                    {session.steerState ? (
+                      <span
+                        className={`rx-sd-badge ${
+                          session.steerState === 'not_taken' ? 'is-warn' : 'is-ok'
+                        }`}
+                      >
+                        {STEER_LABELS[session.steerState]}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                {session.steps.length > 0 ? (
+                  <div className="rx-sd-steps">
+                    {session.steps.map((step) => {
+                      const atMs = safeParseMs(step.at);
+                      const deltaMs =
+                        sessionStartMs > 0 && atMs >= sessionStartMs
+                          ? atMs - sessionStartMs
+                          : 0;
                       return (
-                        <div
-                          key={`${entry.id}-${idx}`}
-                          className={`rx-sky-step${idx === selectedLogIdx ? ' is-active' : ''}${isHigh ? ' is-high' : ''}`}
-                          onClick={() => setSelectedLogIdx(idx)}
-                        >
-                          <div className="rx-sky-step-top">
-                            <div className="rx-sky-step-title">
-                              <span className={`rx-sky-step-num${isHigh ? ' is-high' : ''}${isDone ? ' is-done' : ''}`}>
-                                {isDone ? <Icon name="check" size={11} /> : idx + 1}
-                              </span>
-                              <span>{ACTION_LABELS[s.action] ?? s.action}</span>
-                            </div>
-                            <span className={`rx-sky-risk is-${s.risk}`}>
-                              第{entry.turn}轮 · {entry.status === 'done' ? '已执行' : entry.status === 'simulated' ? '模拟' : entry.status === 'skipped' ? '已跳过' : entry.status}
-                            </span>
+                        <div key={`${step.n}-${step.at}`} className="rx-sd-step-row">
+                          <div className="rx-sd-step-left">
+                            <span className="rx-sd-step-num">{step.n}</span>
+                            <span className="rx-sd-step-title">{step.title}</span>
+                            {step.dry ? <span className="rx-sd-badge">dry</span> : null}
                           </div>
-                          <p className="rx-sky-step-reason">{s.reason}</p>
-                          <div className="rx-sky-step-meta">
-                            {typeof s.x === 'number' && typeof s.y === 'number'
-                              ? `(${Math.round(s.x * 100)}%, ${Math.round(s.y * 100)}%) `
-                              : ''}
-                            {typeof s.elementId === 'number' ? `AX#${s.elementId} ` : ''}
-                            {s.command ? `$ ${s.command} ` : ''}
-                            {s.app ? `app=${s.app} ` : ''}
-                            {s.url ? `url=${s.url} ` : ''}
-                            {s.keys ? `keys=${s.keys} ` : ''}
-                            {s.text ? `text="${s.text.slice(0, 50)}"` : ''}
-                          </div>
-                          {entry.output ? (
-                            <pre className="rx-sky-tool-output">{entry.output}</pre>
-                          ) : null}
-                          <div className="rx-sky-step-note">
-                            {entry.detail} · {entry.dispatchMs}ms
-                          </div>
+                          <span className="rx-sd-step-meta">{stepMeta(step.n, deltaMs)}</span>
                         </div>
                       );
                     })}
                   </div>
-                </>
-              ) : (
-                <div className="rx-sky-empty-note">
-                  默认已就绪 <strong>Drive 实操模式</strong>。<br />
-                  在下方输入或说出指令，点击「接管执行」或顶部「弹出桌面悬浮条」，Skydive 会自动多轮看屏幕并直接操控鼠标与键盘完成任务。
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="rx-sky-pane">
-              <div className="rx-sky-card">
-                <div className="rx-sky-card-head">
-                  <span>桌面控制权限自检（Doctor）</span>
-                  <button
-                    type="button"
-                    className="rx-sky-btn"
-                    style={{ height: 24, padding: '0 8px', fontSize: 11 }}
-                    onClick={() => void loadStatusAndHistory()}
-                    disabled={statusLoading}
-                  >
-                    <Icon name="sync" size={11} />
-                    刷新
-                  </button>
-                </div>
-
-                <div className="rx-sky-perm-row">
-                  <div className="rx-sky-perm-info">
-                    <strong>辅助功能（键鼠控制）</strong>
-                    <span>{status?.accessibilityMessage ?? '控制真实鼠标移动、点击、输入与快捷键'}</span>
+                ) : (
+                  <div className="rx-sd-muted">
+                    {session.message || (session.active ? '正在规划下一步…' : '暂无步骤记录')}
                   </div>
-                  <button type="button" className="rx-sky-btn" onClick={() => void skydiveApi.openSettings('accessibility')}>
-                    <Icon name={status?.accessibilityOk ? 'checkCircle' : 'externalLink'} size={12} />
-                    {status?.accessibilityOk ? '已就绪' : '去授权'}
-                  </button>
-                </div>
+                )}
 
-                <div className="rx-sky-perm-row">
-                  <div className="rx-sky-perm-info">
-                    <strong>屏幕录制（实时视觉）</strong>
-                    <span>允许 ReadX 连续截取桌面画面供视觉模型观察</span>
+                {session.guides.length > 0 ? (
+                  <div className="rx-sd-guides">
+                    {session.guides.map((g) => (
+                      <div key={`guide-${g.n}-${g.label}`} className="rx-sd-guide-item">
+                        <div className="rx-sd-item-head">
+                          <strong>
+                            引导 {g.n}/{g.total} · {g.title}
+                          </strong>
+                          <span className="rx-sd-badge is-warn">
+                            {g.shape} ({g.x},{g.y} {g.w}×{g.h})
+                          </span>
+                        </div>
+                        {g.label ? <div className="rx-sd-muted">{g.label}</div> : null}
+                      </div>
+                    ))}
                   </div>
-                  <button type="button" className="rx-sky-btn" onClick={() => void skydiveApi.openSettings('screen')}>
-                    <Icon name="externalLink" size={12} />
-                    打开设置
-                  </button>
-                </div>
-
-                <div className="rx-sky-perm-row">
-                  <div className="rx-sky-perm-info">
-                    <strong>麦克风（语音下达指令）</strong>
-                    <span>{voice.supported ? '支持 Web Speech 语音识别（说完自动执行）' : '当前内核不支持 Web Speech，请用文字'}</span>
-                  </div>
-                  <button type="button" className="rx-sky-btn" onClick={() => void skydiveApi.openSettings('microphone')}>
-                    <Icon name="externalLink" size={12} />
-                    设置
-                  </button>
-                </div>
-
-                <div className="rx-sky-perm-row">
-                  <div className="rx-sky-perm-info">
-                    <strong>视觉大模型</strong>
-                    <span>
-                      {status?.modelReady
-                        ? `${status.provider || '已配置'} · ${status.model}`
-                        : '未配置 API Key（请在 AI 设置中配置支持视觉的模型）'}
-                    </span>
-                  </div>
-                  {onOpenAISettings ? (
-                    <button type="button" className="rx-sky-btn" onClick={onOpenAISettings}>
-                      配置
-                    </button>
-                  ) : null}
-                </div>
+                ) : null}
               </div>
+            ) : (
+              <div className="rx-sd-idle-box">
+                <span
+                  className="rx-sd-companion-orb"
+                  style={{ width: 34, height: 34 }}
+                  data-state={companionState}
+                />
+                <strong>{COMPANION_LABELS[companionState]}</strong>
+                <span>
+                  模式：{MODE_OPTIONS.find((m) => m.id === mode)?.label} · 范围：
+                  {privateApp || '全屏'}
+                </span>
+              </div>
+            )}
 
-              <div className="rx-sky-card-head" style={{ padding: '0 2px' }}>
-                <span>历史控制记录（{history.length}）</span>
-                {history.length > 0 ? (
-                  <button
-                    type="button"
-                    className="rx-sky-btn"
-                    style={{ height: 24, padding: '0 8px', fontSize: 11 }}
-                    onClick={() => void handleClearHistory()}
-                  >
-                    <Icon name="trash" size={11} />
-                    清空
-                  </button>
+            {session?.summary ? (
+              <div className="rx-sd-summary-card">
+                <div className="rx-sd-summary-head">
+                  <span>任务结果</span>
+                  <span>
+                    {session.stepCount} 步 · {elapsed(sessionElapsedMs)}
+                  </span>
+                </div>
+                {session.summary}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Voice-Only Control Bar */}
+          <div className="rx-sd-composer">
+            <div className="rx-sd-voice-bar">
+              {voice.armed ? (
+                <button
+                  type="button"
+                  className="rx-sd-btn is-voice-stop"
+                  onClick={voice.stopAll}
+                  title="关闭麦克风并退出语音监听"
+                >
+                  <Icon name="stop" size={12} />
+                  关闭语音
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="rx-sd-btn is-primary is-voice-start"
+                  disabled={!voice.supported}
+                  onClick={voice.start}
+                  title={`开启语音输入 (${voice.modelLabel})`}
+                >
+                  <Icon name="microphone" size={14} />
+                  开启语音
+                </button>
+              )}
+
+              <div
+                className={`rx-sd-voice-status-box${voice.armed ? ' is-armed' : ''}${
+                  voice.speaking ? ' is-speaking' : ''
+                }${voice.recognizing ? ' is-recognizing' : ''}`}
+                aria-live="polite"
+              >
+                <div className="rx-sd-voice-status-line">
+                  <span
+                    className={`rx-sd-voice-dot${voice.armed ? ' is-armed' : ''}${
+                      voice.speaking ? ' is-speaking' : ''
+                    }${voice.recognizing ? ' is-recognizing' : ''}`}
+                  />
+                  <span className="rx-sd-voice-status-text">{voiceStatusText}</span>
+                </div>
+                {heardText ? (
+                  <div className="rx-sd-voice-transcript" title={heardText}>
+                    「{heardText}」
+                  </div>
                 ) : null}
               </div>
 
-              {history.length === 0 ? (
-                <div className="rx-sky-empty-note">暂无历史记录</div>
-              ) : (
-                history.map((run) => (
+              {isRunning ? (
+                <>
+                  {isPaused ? (
+                    <button
+                      type="button"
+                      className="rx-sd-btn is-primary"
+                      disabled={session?.resumable === false}
+                      onClick={() => void handleResume()}
+                      title="继续当前任务"
+                    >
+                      <Icon name="play" size={13} />
+                      继续
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="rx-sd-btn is-warn"
+                      onClick={() => void handlePause()}
+                      title="暂停当前任务（语音保持开启）"
+                    >
+                      <Icon name="pause" size={13} />
+                      暂停
+                    </button>
+                  )}
                   <button
-                    key={run.id}
                     type="button"
-                    className="rx-sky-history-item"
-                    onClick={() => {
-                      setGoal(run.goal);
-                      setTab('steps');
-                    }}
+                    className="rx-sd-btn is-danger"
+                    onClick={() => void handleStop()}
+                    title="立即停止当前任务（语音保持开启）"
                   >
-                    <div className="rx-sky-history-top">
-                      <span>{run.mode} · {run.source}</span>
-                      <span>{formatTime(run.at)}</span>
-                    </div>
-                    <div className="rx-sky-history-goal">{run.goal}</div>
-                    <div style={{ fontSize: 11, color: 'var(--color-ink-faint)' }}>
-                      {run.steps?.length ?? 0} 步操作{run.timings ? ` · ${run.timings.totalMs}ms` : ''}
-                    </div>
+                    <Icon name="x" size={14} />
+                    急停
                   </button>
-                ))
-              )}
+                </>
+              ) : null}
             </div>
-          )}
+
+            <div className="rx-sd-composer-meta">
+              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                <label className="rx-sd-check-label">
+                  <input
+                    type="checkbox"
+                    checked={stepAside}
+                    onChange={(e) => setStepAside(e.target.checked)}
+                  />
+                  执行时最小化主窗并弹出悬浮 HUD
+                </label>
+                <label className="rx-sd-check-label">
+                  <input
+                    type="checkbox"
+                    checked={speakReplies}
+                    onChange={(e) => setSpeakReplies(e.target.checked)}
+                  />
+                  语音播报结果
+                </label>
+                <label className="rx-sd-check-label">
+                  <input
+                    type="checkbox"
+                    checked={confirmationsEnabled}
+                    onChange={(e) => setConfirmationsEnabled(e.target.checked)}
+                  />
+                  高危动作确认
+                </label>
+              </div>
+              <span>{session?.message || '双击 Esc 全局急停'}</span>
+            </div>
+          </div>
+        </section>
+
+        {/* Right Inspector: Doctor / History / App Notes */}
+        <aside className="rx-sd-right">
+          <div className="rx-sd-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'doctor'}
+              className={`rx-sd-tab${tab === 'doctor' ? ' is-active' : ''}`}
+              onClick={() => setTab('doctor')}
+            >
+              Doctor
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'history'}
+              className={`rx-sd-tab${tab === 'history' ? ' is-active' : ''}`}
+              onClick={() => setTab('history')}
+            >
+              历史 ({history.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'notes'}
+              className={`rx-sd-tab${tab === 'notes' ? ' is-active' : ''}`}
+              onClick={() => setTab('notes')}
+            >
+              应用笔记 ({notes.reduce((acc, n) => acc + n.notes.length, 0)})
+            </button>
+          </div>
+
+          <div className="rx-sd-panel">
+            {tab === 'doctor' ? (
+              <>
+                <div className="rx-sd-item">
+                  <div className="rx-sd-item-head">
+                    <strong>openSkydive Bridge &amp; CUA 健康</strong>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      <button
+                        type="button"
+                        className="rx-sd-chip-btn"
+                        disabled={doctorLoading}
+                        onClick={() => void runDoctor(false)}
+                      >
+                        {doctorLoading ? '检测中…' : '刷新'}
+                      </button>
+                      <button
+                        type="button"
+                        className="rx-sd-chip-btn"
+                        disabled={doctorLoading}
+                        onClick={() => void runDoctor(true)}
+                      >
+                        Ping 桥接
+                      </button>
+                    </div>
+                  </div>
+                  <div className="rx-sd-session-meta" style={{ marginTop: 4 }}>
+                    <span
+                      className={`rx-sd-badge ${
+                        (doctor?.bridgeReady ?? status?.bridgeReady) ? 'is-ok' : 'is-error'
+                      }`}
+                    >
+                      Bridge {(doctor?.bridgeReady ?? status?.bridgeReady) ? '就绪' : '未就绪'}
+                    </span>
+                    <span
+                      className={`rx-sd-badge ${
+                        (doctor?.bridgeAlive ?? status?.bridgeAlive) ? 'is-ok' : 'is-warn'
+                      }`}
+                    >
+                      进程 {(doctor?.bridgeAlive ?? status?.bridgeAlive) ? '运行中' : '按需拉起'}
+                    </span>
+                    <span
+                      className={`rx-sd-badge ${
+                        (doctor?.aiReady ?? status?.aiReady) ? 'is-ok' : 'is-error'
+                      }`}
+                    >
+                      模型 {(doctor?.aiReady ?? status?.aiReady) ? '已配置' : '待配置'}
+                    </span>
+                    {typeof status?.sttReady === 'boolean' ? (
+                      <span className={`rx-sd-badge ${status.sttReady ? 'is-ok' : 'is-warn'}`}>
+                        STT {status.sttReady ? status.sttModel || '本地就绪' : '浏览器回退'}
+                      </span>
+                    ) : null}
+                    {typeof doctor?.pingMs === 'number' ? (
+                      <span className="rx-sd-badge is-ok">Ping {doctor.pingMs}ms</span>
+                    ) : null}
+                  </div>
+                  {doctor?.detail ? <div className="rx-sd-muted">{doctor.detail}</div> : null}
+                </div>
+
+                {doctorChecks.map((c) => (
+                  <div key={c.id} className="rx-sd-item">
+                    <div className="rx-sd-item-head">
+                      <strong>{c.label}</strong>
+                      <span className={`rx-sd-badge ${c.ok ? 'is-ok' : 'is-error'}`}>
+                        {c.ok ? '就绪' : '待处理'}
+                      </span>
+                    </div>
+                    <div className="rx-sd-muted">{c.detail}</div>
+                  </div>
+                ))}
+
+                <div className="rx-sd-item">
+                  <div className="rx-sd-item-head">
+                    <strong>系统权限</strong>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="rx-sd-chip-btn"
+                      onClick={() => void skydiveApi.openSettings('microphone')}
+                    >
+                      麦克风设置
+                    </button>
+                    <button
+                      type="button"
+                      className="rx-sd-chip-btn"
+                      onClick={() => void skydiveApi.openSettings('screen')}
+                    >
+                      屏幕录制
+                    </button>
+                    <button
+                      type="button"
+                      className="rx-sd-chip-btn"
+                      onClick={() => void skydiveApi.openSettings('accessibility')}
+                    >
+                      辅助功能
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : null}
+
+            {tab === 'history' ? (
+              <>
+                <div className="rx-sd-item-head">
+                  <strong>最近运行记录</strong>
+                  {history.length > 0 ? (
+                    <button
+                      type="button"
+                      className="rx-sd-chip-btn"
+                      onClick={() => {
+                        void skydiveApi.clearHistory().then(() => setHistory([]));
+                      }}
+                    >
+                      清空
+                    </button>
+                  ) : null}
+                </div>
+
+                {history.length > 0 ? (
+                  history.map((h) => {
+                    const atMs = safeParseMs(h.finishedAt || h.startedAt);
+                    const stepTotal = h.stepCount ?? h.steps ?? 0;
+                    return (
+                      <div key={h.id} className="rx-sd-item">
+                        <div className="rx-sd-item-head">
+                          <strong>{inSentenceCase(h.goal).slice(0, 56)}</strong>
+                          <span
+                            className={`rx-sd-badge ${
+                              h.phase === 'done' || h.phase === 'completed'
+                                ? 'is-ok'
+                                : h.phase === 'failed'
+                                  ? 'is-error'
+                                  : 'is-accent'
+                            }`}
+                          >
+                            {h.mode} · {h.phase}
+                          </span>
+                        </div>
+                        <div className="rx-sd-muted">
+                          {h.summary || h.error || '无摘要'}
+                        </div>
+                        <div className="rx-sd-muted">
+                          {historyMeta(stepTotal, h.durationMs, true)}
+                          {atMs > 0 ? ` · ${historyWhen(atMs, Date.now(), true)}` : ''}
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div className="rx-sd-muted">暂无历史记录。</div>
+                )}
+              </>
+            ) : null}
+
+            {tab === 'notes' ? (
+              <>
+                <div className="rx-sd-item" style={{ gap: 8 }}>
+                  <input
+                    className="rx-sd-input"
+                    value={noteApp}
+                    onChange={(e) => setNoteApp(e.target.value)}
+                    placeholder={privateApp ? `应用名（默认 ${privateApp}）` : '应用名（如 chrome / notepad）'}
+                  />
+                  <input
+                    className="rx-sd-input"
+                    value={noteText}
+                    onChange={(e) => setNoteText(e.target.value)}
+                    placeholder="给该应用的专属规则"
+                  />
+                  <button
+                    type="button"
+                    className="rx-sd-btn is-primary"
+                    onClick={() => void handleAddNote()}
+                  >
+                    添加应用笔记
+                  </button>
+                </div>
+
+                {notes.map((entry) => (
+                  <div key={entry.app} className="rx-sd-item">
+                    <div className="rx-sd-item-head">
+                      <strong>{entry.app}</strong>
+                      <button
+                        type="button"
+                        className="rx-sd-chip-btn"
+                        onClick={() => void handleDeleteNote(entry.app)}
+                      >
+                        清除全部
+                      </button>
+                    </div>
+                    {entry.notes.map((n, idx) => (
+                      <div key={idx} className="rx-sd-item-head">
+                        <span className="rx-sd-muted">• {n}</span>
+                        <button
+                          type="button"
+                          className="rx-sd-chip-btn"
+                          onClick={() => void handleDeleteNote(entry.app, idx)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </>
+            ) : null}
+          </div>
         </aside>
       </div>
     </div>

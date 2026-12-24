@@ -21,7 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -481,53 +482,94 @@ pub(crate) fn scan_installed_skills_with_roots(
     out
 }
 
+const SKILLS_CACHE_TTL: Duration = Duration::from_secs(20);
+static SKILLS_SCAN_CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, Vec<InstalledSkill>)>>> =
+    OnceLock::new();
+
+pub fn invalidate_skills_cache() {
+    if let Some(lock) = SKILLS_SCAN_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub fn scan_installed_skills(
     data_root: &Path,
     disabled: &HashSet<String>,
     pinned: &HashSet<String>,
 ) -> Vec<InstalledSkill> {
-    let primary = managed_skills_root(data_root);
-    let mut roots = vec![SkillRootSpec {
-        dir: primary.clone(),
-        source: "managed",
-        pack_hint: String::new(),
-        removable: true,
-    }];
-    let alt = data_root.join("researchbot").join("skills");
-    if alt != primary {
-        roots.push(SkillRootSpec {
-            dir: alt,
+    let cache = SKILLS_SCAN_CACHE.get_or_init(|| Mutex::new(None));
+    let mut skills = if let Ok(guard) = cache.lock() {
+        if let Some((ts, cached_root, cached_skills)) = guard.as_ref() {
+            if cached_root == data_root && ts.elapsed() < SKILLS_CACHE_TTL {
+                Some(cached_skills.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if skills.is_none() {
+        let primary = managed_skills_root(data_root);
+        let mut roots = vec![SkillRootSpec {
+            dir: primary.clone(),
             source: "managed",
             pack_hint: String::new(),
-            removable: false,
-        });
-    }
-    if std::env::var("RESEARCHBOT_DISABLE_HOME_SKILLS")
-        .unwrap_or_default()
-        .is_empty()
-    {
-        if let Some(home) = user_home_dir() {
+            removable: true,
+        }];
+        let alt = data_root.join("researchbot").join("skills");
+        if alt != primary {
             roots.push(SkillRootSpec {
-                dir: home.join(".claude").join("skills"),
-                source: "local",
-                pack_hint: "claude".into(),
-                removable: false,
-            });
-            roots.push(SkillRootSpec {
-                dir: home.join(".codex").join("skills"),
-                source: "local",
-                pack_hint: "codex".into(),
-                removable: false,
-            });
-            roots.push(SkillRootSpec {
-                dir: home.join(".agents").join("skills"),
-                source: "local",
-                pack_hint: "agents".into(),
+                dir: alt,
+                source: "managed",
+                pack_hint: String::new(),
                 removable: false,
             });
         }
+        if std::env::var("RESEARCHBOT_DISABLE_HOME_SKILLS")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            if let Some(home) = user_home_dir() {
+                roots.push(SkillRootSpec {
+                    dir: home.join(".claude").join("skills"),
+                    source: "local",
+                    pack_hint: "claude".into(),
+                    removable: false,
+                });
+                roots.push(SkillRootSpec {
+                    dir: home.join(".codex").join("skills"),
+                    source: "local",
+                    pack_hint: "codex".into(),
+                    removable: false,
+                });
+                roots.push(SkillRootSpec {
+                    dir: home.join(".agents").join("skills"),
+                    source: "local",
+                    pack_hint: "agents".into(),
+                    removable: false,
+                });
+            }
+        }
+        let empty = HashSet::new();
+        let scanned = scan_installed_skills_with_roots(&roots, &empty, &empty);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), data_root.to_path_buf(), scanned.clone()));
+        }
+        skills = Some(scanned);
     }
-    scan_installed_skills_with_roots(&roots, disabled, pinned)
+
+    let mut out = skills.unwrap_or_default();
+    for sk in &mut out {
+        sk.enabled = !disabled.contains(&sk.id);
+        sk.pinned = pinned.contains(&sk.id);
+    }
+    out
 }
 
 fn load_team_prefs_value(state: &AppState) -> Value {
@@ -1214,6 +1256,7 @@ pub fn install_skill_repo(data_root: &Path, repo_spec: &str) -> Result<(String, 
     }
     let _ = fs::remove_dir_all(&backup_dir);
     let _ = fs::remove_dir_all(&tmp_dir);
+    invalidate_skills_cache();
     Ok((pack, installed_count))
 }
 
@@ -1230,7 +1273,9 @@ pub fn uninstall_skill_pack(data_root: &Path, pack: &str) -> Result<(), String> 
     if !target.exists() {
         return Err(format!("未找到可卸载的技能包: {clean}"));
     }
-    fs::remove_dir_all(&target).map_err(|e| format!("卸载技能包失败: {e}"))
+    fs::remove_dir_all(&target).map_err(|e| format!("卸载技能包失败: {e}"))?;
+    invalidate_skills_cache();
+    Ok(())
 }
 
 pub fn auto_assign_skills_by_role_sync(state: &AppState) -> Result<HashMap<String, Vec<String>>, String> {
@@ -1326,7 +1371,9 @@ pub async fn skills_install_handler(
             .unwrap_or_else(|e| Err(format!("安装任务异常: {e}")));
         return match res {
             Ok((pack, count)) => {
-                let _ = rebuild_skills_lock(&state);
+                invalidate_skills_cache();
+                let st_lock = state.clone();
+                let _ = tokio::task::spawn_blocking(move || rebuild_skills_lock(&st_lock)).await;
                 let snap = build_roster_snapshot(&state);
                 state.publish_sse("roster", snap.clone());
                 Json(json!({
@@ -1364,7 +1411,9 @@ pub async fn skills_install_handler(
     {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
-    let _ = rebuild_skills_lock(&state);
+    invalidate_skills_cache();
+    let st_lock = state.clone();
+    let _ = tokio::task::spawn_blocking(move || rebuild_skills_lock(&st_lock)).await;
     let snap = build_roster_snapshot(&state);
     state.publish_sse("roster", snap.clone());
     Json(json!({
@@ -1496,7 +1545,9 @@ pub async fn skills_uninstall_handler(
     if let Err(e) = uninstall_skill_pack(&state.cfg.data_root, pack) {
         return api_err(StatusCode::BAD_REQUEST, e).into_response();
     }
-    let _ = rebuild_skills_lock(&state);
+    invalidate_skills_cache();
+    let st_lock = state.clone();
+    let _ = tokio::task::spawn_blocking(move || rebuild_skills_lock(&st_lock)).await;
     let snap = build_roster_snapshot(&state);
     state.publish_sse("roster", snap.clone());
     Json(json!({ "skills": snap["installedSkills"] })).into_response()
@@ -1646,15 +1697,43 @@ pub fn verify_skills_lock(state: &AppState) -> Result<Value, String> {
     }))
 }
 
-pub async fn skills_lock_get_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match rebuild_skills_lock(&state) {
+pub async fn skills_lock_get_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let refresh = q
+        .get("refresh")
+        .map(|s| {
+            let v = s.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || {
+        if !refresh {
+            let lock_path = skills_lock_path(&state.cfg.data_root);
+            if lock_path.is_file() {
+                if let Ok(raw) = fs::read_to_string(&lock_path) {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+        rebuild_skills_lock(&state)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("lock task failed: {e}")));
+    match res {
         Ok(lock) => Json(lock).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
 pub async fn skills_lock_verify_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    match verify_skills_lock(&state) {
+    let res = tokio::task::spawn_blocking(move || verify_skills_lock(&state))
+        .await
+        .unwrap_or_else(|e| Err(format!("verify task failed: {e}")));
+    match res {
         Ok(report) => Json(report).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }

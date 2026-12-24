@@ -1678,6 +1678,106 @@ impl AiClient {
         Err(anyhow!("Agent 模型请求多次重试失败"))
     }
 
+    /// Freefall 专用超低延迟流式规划调用（直接对齐 `walidboulanouar/freefall` `providers/deepseek.py`）：
+    /// - 关闭默认高强度思考（`thinking: { type: "disabled" }`），将首行命令 TTFT 压至 <1s；
+    /// - 限制 `max_tokens = 600`，避免模型冗长输出；
+    /// - 每个 SSE delta 实时回调 `on_delta`，支撑 Freefall 逐行流式解析与边生成边执行。
+    pub async fn freefall_plan_stream<F>(
+        &self,
+        cfg: &AiProviderConfig,
+        messages: &[serde_json::Value],
+        max_tokens: u32,
+        disable_thinking: bool,
+        mut on_delta: F,
+    ) -> Result<ToolChatTurn>
+    where
+        F: FnMut(&str) + Send,
+    {
+        if cfg.model.trim().is_empty() {
+            return Err(anyhow!("未配置模型名称"));
+        }
+        let started = Instant::now();
+        if Self::is_anthropic(cfg) {
+            let reply = self
+                .chat_with_tools_stream(cfg, messages, &[], |c, _| {
+                    if !c.is_empty() {
+                        on_delta(c);
+                    }
+                })
+                .await?;
+            return Ok(reply);
+        }
+
+        let endpoint = Self::openai_endpoint(cfg)?;
+        let mut use_stream = true;
+        let mut send_thinking_off = disable_thinking;
+
+        for attempt in 0..3 {
+            let mut body = serde_json::json!({
+                "model": cfg.model.trim(),
+                "messages": messages,
+                "stream": use_stream,
+                "max_tokens": max_tokens,
+                "temperature": 0.1,
+            });
+            if send_thinking_off {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+                body["enable_thinking"] = serde_json::json!(false);
+            }
+            let base_req = self.http.post(&endpoint).json(&body);
+            let (req, secret_to_redact) = self.apply_auth_headers(cfg, base_req, use_stream).await?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| anyhow!("Freefall 模型请求失败: {}", redact_secret(&e.to_string(), &secret_to_redact)))?;
+            let status = resp.status();
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                let clipped: String = redact_secret(&text, &secret_to_redact).chars().take(360).collect();
+                if attempt < 2
+                    && send_thinking_off
+                    && (clipped.to_lowercase().contains("thinking")
+                        || clipped.to_lowercase().contains("unknown")
+                        || clipped.to_lowercase().contains("extra_forbidden"))
+                {
+                    send_thinking_off = false;
+                    continue;
+                }
+                if attempt < 2 && use_stream && looks_like_stream_unsupported_error(&clipped) {
+                    use_stream = false;
+                    continue;
+                }
+                if attempt < 2 && !use_stream && looks_like_stream_required_error(&clipped) {
+                    use_stream = true;
+                    continue;
+                }
+                return Err(anyhow!("Freefall 模型返回 HTTP {}: {clipped}", status.as_u16()));
+            }
+            let (content, reasoning_txt, calls, prompt_tokens, completion_tokens) =
+                read_openai_auto_stream(resp, &ct, &mut |c: &str, _: &str| {
+                    if !c.is_empty() {
+                        on_delta(c);
+                    }
+                })
+                .await?;
+            return Ok(ToolChatTurn {
+                content,
+                reasoning: reasoning_txt,
+                tool_calls: calls,
+                elapsed_ms: started.elapsed().as_millis(),
+                prompt_tokens,
+                completion_tokens,
+            });
+        }
+        Err(anyhow!("Freefall 模型请求多次重试失败"))
+    }
+
     /// 原生 Computer Use 单轮工具调用：
     /// - Anthropic 走官方 `computer-use-2025-01-24` Beta 协议（`computer_20250124` + `bash_20250124` + `desktop_helper`）
     /// - OpenAI / Gemini / Qwen / Magpie / WorkBuddy 等走标准多模态 Function Calling（`computer` + `bash` + `clipboard`）

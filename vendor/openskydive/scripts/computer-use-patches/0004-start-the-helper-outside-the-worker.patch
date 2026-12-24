@@ -1,0 +1,1251 @@
+What: the MCP session process starts the native helper for its worker, instead of the worker starting it. The worker
+  runs model-written Python; the helper needs Accessibility and Screen Recording (macOS), SendInput and UIA (Windows),
+  the X11 and AT-SPI session (Linux). Every system's sandbox is inherited by child processes, so as long as the
+  worker starts the helper, the worker cannot be put in an operating-system sandbox. Now:
+  - the session gives each worker one end of a Unix socket pair (COMPUTER_USE_HELPER_BROKER_FD; the worker takes it
+    out of its environment at import, and the descriptor is not inherited further);
+  - when the worker's connection needs a helper, it sends the session a fresh socket for that helper with the driver
+    it would start; the session starts its own default driver exactly as the worker did (macOS: through Launch
+    Services with `open -n -g -a … -W`, the same macos_app code, split into launch_app and start_app; Linux and
+    macOS's parent driver: driver_exec with the preview and lifetime descriptors, in its own session), and sends
+    back the host's ends of the helper's stdin, stdout and stderr (and the preview pipe) with SCM_RIGHTS;
+  - the worker reads and writes those pipes directly, as before, so a request takes the same path and the same
+    time; SIGTERM and SIGKILL are asked for on the helper's socket, and the session reports the helper's exit on it;
+  - each helper still holds the worker's lifetime pipe (the session keeps a copy for them), so the session still
+    waits for a helper's cleanup when its worker ends; a worker that dies closes the helper's stdin, and the helper
+    unwinds held input and exits, as before.
+  The session starts only its own default driver (native_driver()), for the worker's choice of the preview pipe
+  and the exact picker windows (checked as prepare_window_sharing checks them). A worker that asks for another
+  program (a test or SDK user that replaced native_driver) is refused and starts it itself, as before. So the broker
+  gives code in the worker nothing it did not already have.
+Default behaviour changed: where the helper's process comes from: the session's child (or, on macOS, launched by the
+  session through Launch Services) instead of the worker's. What the helper is, its arguments, its permissions
+  (Launch Services makes the app responsible for itself either way), its environment (the worker's start
+  environment; changes model code makes to os.environ no longer reach the helper) and the protocol are the same.
+  The SDK used without the MCP session, and Windows, start the helper as before.
+Systems: macOS and Linux. Windows keeps starting the helper in the worker (handles, not descriptors; to follow).
+Driver commit: a42ba925ad758566959737faf4af3d5f4f3e957c (after patches 0002-0003)
+Linux driver commit: 8f79c0b750aa7549c15d9632d83467f9c7c5ea9a
+Upstream: TODO
+Remove when: the pinned commit starts the helper outside the worker upstream.
+diff --git a/computer_use_engine/native/connection.py b/computer_use_engine/native/connection.py
+index b8be413..3fa002e 100644
+--- a/computer_use_engine/native/connection.py
++++ b/computer_use_engine/native/connection.py
+@@ -20,6 +20,6 @@ from pathlib import Path
+ 
+ from computer_use.diagnostics import SDK_VERSION, diagnostic, local_failure
+ from computer_use.errors import ComputerUseError
+-from computer_use.native import driver_exec
++from computer_use.native import driver_exec, helper_broker
+ from computer_use.interaction.read.accessibility.frame import NativeReadFrame
+ from computer_use.native.preview import get_preview_handler, read_previews
+@@ -240,6 +240,8 @@ class Connection:
+             raise local_failure(
+                 "Window picker setup requires the macOS app bundle.", "unsupported_operation", "connection"
+             )
++        if default_path is not None and await self._start_brokered(driver, command, bundle, deadline):
++            return
+         if bundle:
+             from computer_use.native.macos_app import start_app
+ 
+@@ -340,4 +342,43 @@ class Connection:
+
++    async def _start_brokered(self, driver, command, bundle, deadline):
++        """Have the MCP session start the default helper (helper_broker), and use its pipes as the child's.
++
++        False when this process has no broker or the session starts only another driver: the caller starts it.
++        """
++        if not helper_broker.has_broker():
++            return False
++        picker_windows = self._picker_windows
++        preview = get_preview_handler() if not bundle else None
++        provenance = startup_provenance(command)
++        if picker_windows is not None:
++            # Spent before the start, as below: a reconnect or a retry has neither this process's filter nor consent
++            # to show the picker again.
++            self._picker_windows = ()
++        try:
++            async with asyncio.timeout_at(deadline / 1000 if deadline is not None else None):
++                child = await helper_broker.start_helper(
++                    driver, preview=preview is not None, picker_windows=picker_windows
++                )
++        except TimeoutError as error:
++            raise local_failure("Jiuwen CUA launch timed out", "execution_failed", "connection") from error
++        if child is None:
++            self._picker_windows = picker_windows  # nothing was started: the worker starts it, with the same windows
++            return False
++        self._child = child
++        self._child_uses_eof = child.uses_eof
++        if child.preview_fd is not None:
++            if preview is None:
++                os.close(child.preview_fd)
++            else:
++                reader = asyncio.StreamReader()
++                transport, _ = await asyncio.get_running_loop().connect_read_pipe(
++                    lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(child.preview_fd, "rb", buffering=0)
++                )
++                self._preview_transport = transport
++                self._track(read_previews(reader, preview))
++        self._track_child(child, command, provenance)
++        return True
++
+     def _track_child(self, child, command, provenance):
+         diagnostic(
+             dict(
+diff --git a/computer_use_engine/native/helper_broker.py b/computer_use_engine/native/helper_broker.py
+new file mode 100644
+index 0000000..a7d6fdc
+--- /dev/null
++++ b/computer_use_engine/native/helper_broker.py
+@@ -0,0 +1,543 @@
++# coding: utf-8
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++
++"""Start the native helper in the MCP session process instead of in the worker that runs model code.
++
++The session gives each worker one end of a Unix socket pair (``COMPUTER_USE_HELPER_BROKER_FD``). When the worker's
++connection needs a native helper, it sends the session a new socket of its own for that helper, with the driver it
++would start. The session starts its own default driver, exactly as the worker would have, and sends back the host's
++ends of the helper's pipes; the worker then reads and writes them directly, so requests take the same path as
++before. Later the worker asks for SIGTERM or SIGKILL on that socket, and the session reports the helper's exit on it.
++
++The session starts only its own default driver (``native_driver()``), for the worker's choice of the preview pipe
++and the exact picker windows. A worker that asks for another program (a test or an SDK user that replaced
++``native_driver``) is refused and starts it itself, as before. So the broker gives code in the worker nothing that
++it did not have: it could already talk to the helper. What it allows is to keep the worker from starting programs
++at all, which an operating-system sandbox around the worker needs: helpers need permissions and system access that
++such a sandbox takes away, and every system's sandbox is inherited by child processes.
++
++POSIX only: Windows passes handles, not descriptors, and keeps starting the helper in the worker.
++"""
++
++import asyncio
++import contextlib
++import json
++import logging
++import os
++import signal
++import socket
++import sys
++from collections import deque
++from pathlib import Path
++
++BROKER_ENV = "COMPUTER_USE_HELPER_BROKER_FD"
++_MAX_LINE = 64 * 1024
++_MAX_FDS = 4
++# Windows has no SIGKILL; it never brokers, but the session and the connection import this module there too.
++_SIGNALS = {"term": signal.SIGTERM, "kill": getattr(signal, "SIGKILL", signal.SIGTERM)}
++
++_LOG = logging.getLogger(__name__)
++
++
++def _encode(message):
++    return (json.dumps(message, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
++
++
++async def _ready(sock, writer=False):
++    loop = asyncio.get_running_loop()
++    future = loop.create_future()
++    add, remove = (loop.add_writer, loop.remove_writer) if writer else (loop.add_reader, loop.remove_reader)
++    add(sock.fileno(), lambda: future.done() or future.set_result(None))
++    try:
++        await future
++    finally:
++        remove(sock.fileno())
++
++
++async def _send(sock, message, fds=()):
++    "One message on a non-blocking socket; its descriptors go with its first byte."
++    await _send_data(sock, _encode(message), fds)
++
++
++async def _send_data(sock, data, fds=()):
++    while True:
++        try:
++            sent = socket.send_fds(sock, [data], list(fds)) if fds else sock.send(data)
++            break
++        except (BlockingIOError, InterruptedError):
++            await _ready(sock, writer=True)
++    data = data[sent:]
++    while data:
++        try:
++            data = data[sock.send(data):]
++        except (BlockingIOError, InterruptedError):
++            await _ready(sock, writer=True)
++
++
++class _Lines:
++    """JSON-line messages, and the descriptors sent with them, from a non-blocking Unix stream socket.
++
++    A message names how many descriptors belong to it; they arrive with its first byte, so in order before its end.
++    """
++
++    def __init__(self, sock):
++        self.sock, self.buffer, self.fds = sock, bytearray(), deque()
++
++    async def next(self):
++        "The next message, or None at the end of the stream."
++        while True:
++            newline = self.buffer.find(b"\n")
++            if newline >= 0:
++                line = bytes(self.buffer[:newline])
++                del self.buffer[: newline + 1]
++                message = json.loads(line.decode("utf-8"))
++                if not isinstance(message, dict):
++                    raise ValueError("helper broker: a message is not an object")
++                return message
++            if len(self.buffer) > _MAX_LINE:
++                raise ValueError("helper broker: message too long")
++            try:
++                data, fds, flags, _ = socket.recv_fds(self.sock, 65536, _MAX_FDS)
++            except (BlockingIOError, InterruptedError):
++                await _ready(self.sock)
++                continue
++            for fd in fds:
++                os.set_inheritable(fd, False)
++                self.fds.append(fd)
++            if flags & getattr(socket, "MSG_CTRUNC", 0):
++                raise ValueError("helper broker: too many descriptors")
++            if not data:
++                return None
++            self.buffer += data
++
++    def take(self, count):
++        if type(count) is not int or not 0 <= count <= _MAX_FDS or len(self.fds) < count:
++            raise ValueError("helper broker: descriptors missing")
++        return [self.fds.popleft() for _ in range(count)]
++
++    def close(self):
++        while self.fds:
++            os.close(self.fds.popleft())
++
++
++def _driver_value(driver):
++    return {"command": str(driver["command"]), "args": [str(value) for value in driver.get("args", [])]}
++
++
++def _picker(value):
++    """The worker's picker windows: None (no window sharing), or the windows shared, which are none on a reconnect
++    after sharing (``()``: the helper stays limited to sharing and shows no picker again)."""
++    if value is None:
++        return None
++    if not isinstance(value, list):
++        raise ValueError("helper broker: invalid picker windows")
++    pairs = []
++    for pair in value:
++        window, pid = pair if isinstance(pair, list) and len(pair) == 2 else (None, None)
++        if not (type(window) is int and 0 < window <= 0xFFFFFFFF and type(pid) is int and 1 < pid <= 0x7FFFFFFF):
++            raise ValueError("helper broker: invalid picker window")
++        pairs.append((window, pid))
++    return tuple(pairs)
++
++
++# The worker's side.
++
++
++def _take_broker():
++    "The worker's end of its session's broker, taken from the environment so that no program started later sees it."
++    value = os.environ.pop(BROKER_ENV, None)
++    if not value or os.name == "nt":
++        return None
++    try:
++        fd = int(value)
++        os.set_inheritable(fd, False)
++        return socket.socket(fileno=fd)
++    except (ValueError, OSError):
++        _LOG.warning("The helper broker descriptor is unusable.")
++        return False
++
++
++_BROKER = _take_broker()
++
++
++def has_broker():
++    return _BROKER is not None
++
++
++class BrokeredHelper:
++    """The native helper the session started, as the connection uses a child process: pid, returncode, the host's
++    ends of its pipes (stdin, stdout, stderr), wait, terminate and kill."""
++
++    def __init__(self, lines, pid, uses_eof, stdin, stdout, stderr, preview_fd):
++        self._lines = lines
++        self.pid, self.uses_eof, self.preview_fd = pid, uses_eof, preview_fd
++        self.stdin, self.stdout, self.stderr = stdin, stdout, stderr
++        self.returncode = None
++        self._exited = asyncio.get_running_loop().create_future()
++        self._follow_task = asyncio.get_running_loop().create_task(self._follow())
++
++    async def _follow(self):
++        code = None
++        try:
++            while True:
++                message = await self._lines.next()
++                if message is None:
++                    break
++                if type(message.get("exited")) is int:
++                    code = message["exited"]
++                    break
++        except (OSError, ValueError):
++            _LOG.debug("The helper broker channel failed.", exc_info=True)
++        finally:
++            self._lines.close()
++            self._lines.sock.close()
++            # Without the session's word the helper's fate is unknown; the session is gone, and the worker with it.
++            self.returncode = code if code is not None else -1
++            if not self._exited.done():
++                self._exited.set_result(self.returncode)
++
++    async def wait(self):
++        return await asyncio.shield(self._exited)
++
++    def _signal(self, name):
++        if self.returncode is not None:
++            raise ProcessLookupError(self.pid)
++        data = _encode({"op": "signal", "signal": name})
++        try:
++            data = data[self._lines.sock.send(data):]
++        except (BlockingIOError, InterruptedError):
++            pass
++        except OSError as error:
++            raise ProcessLookupError(self.pid) from error
++        if not data:
++            return
++        try:
++            asyncio.get_running_loop().create_task(_send_data(self._lines.sock, data))
++        except RuntimeError:  # at interpreter exit: closing stdin lets the helper finish
++            _LOG.debug("The helper signal could not be sent.")
++
++    def terminate(self):
++        self._signal("term")
++
++    def kill(self):
++        self._signal("kill")
++
++
++async def start_helper(driver, *, preview, picker_windows):
++    """Ask the session to start ``driver``: a BrokeredHelper, or None when the worker has no broker or the session
++    starts only another driver (the caller then starts it itself)."""
++    if _BROKER is None:
++        return None
++    if _BROKER is False:
++        raise RuntimeError("The session's helper broker is unusable.")
++    loop = asyncio.get_running_loop()
++    ours, theirs = socket.socketpair()
++    try:
++        request = {
++            "op": "start",
++            "driver": _driver_value(driver),
++            "preview": bool(preview),
++            "picker": [list(pair) for pair in picker_windows] if picker_windows is not None else None,
++            "fds": 1,
++        }
++        # A few hundred bytes to a socket the session always reads: sent whole, without waiting on the loop.
++        socket.send_fds(_BROKER, [_encode(request)], [theirs.fileno()])
++    except OSError as error:
++        ours.close()
++        raise RuntimeError("The session's helper broker is unavailable.") from error
++    finally:
++        theirs.close()
++    ours.setblocking(False)
++    lines = _Lines(ours)
++    owned, files, transports = [], [], []
++    try:
++        reply = await lines.next()
++        if reply is None:
++            raise RuntimeError("The session's helper broker closed before starting the helper.")
++        if reply.get("ok") is not True:
++            if reply.get("refused") == "not_default":
++                lines.close()
++                ours.close()
++                return None
++            raise RuntimeError(str(reply.get("error") or "The session could not start the helper."))
++        pid, count = reply.get("pid"), reply.get("fds")
++        if type(pid) is not int or pid <= 1 or count not in (3, 4):
++            raise ValueError("helper broker: invalid reply")
++        owned = lines.take(count)
++        stdin_fd, stdout_fd, stderr_fd = owned[:3]
++        preview_fd = owned[3] if count == 4 else None
++        # Every pipe handed over so far is closed if a later one fails or the call is cancelled: a stdin left open
++        # would keep the helper waiting for an EOF for as long as the worker lives.
++        stdin_file = os.fdopen(stdin_fd, "wb", buffering=0)
++        owned[0] = None
++        files.append(stdin_file)
++        stdin, _ = await loop.connect_write_pipe(asyncio.Protocol, stdin_file)
++        transports.append(stdin)
++        readers = []
++        for index in (1, 2):
++            reader = asyncio.StreamReader()
++            file = os.fdopen(owned[index], "rb", buffering=0)
++            owned[index] = None
++            files.append(file)
++            transport, _ = await loop.connect_read_pipe(
++                lambda reader=reader: asyncio.StreamReaderProtocol(reader), file
++            )
++            transports.append(transport)
++            readers.append(reader)
++        helper = BrokeredHelper(lines, pid, reply.get("usesEof") is True, stdin, readers[0], readers[1], preview_fd)
++        owned, files, transports = [], [], []
++        return helper
++    except BaseException:
++        # Each one on its own: one that fails to close must not keep the rest open or replace the original error.
++        for transport in transports:
++            with contextlib.suppress(Exception):
++                transport.close()
++        for file in files:
++            with contextlib.suppress(OSError):
++                file.close()
++        for fd in owned:
++            if fd is not None:
++                with contextlib.suppress(OSError):
++                    os.close(fd)
++        for close in (lines.close, ours.close):
++            with contextlib.suppress(OSError):
++                close()
++        raise
++
++
++# The session's side.
++
++
++class _Started:
++    def __init__(self, pid, uses_eof, fds, wait, send_signal):
++        self.pid, self.uses_eof, self.fds, self.wait, self.send_signal = pid, uses_eof, fds, wait, send_signal
++
++
++class HelperBroker:
++    """Starts the session's default native helper for one worker, on the worker's request.
++
++    It owns ``sock`` (the session's end of the pair) and ``lifetime_fd`` (a copy of the worker's lifetime pipe,
++    which each helper holds as the worker's helpers did, so that the session still waits for their cleanup).
++    ``env`` is the environment the worker was started with.
++    """
++
++    def __init__(self, sock, *, env, lifetime_fd=-1, driver=None):
++        sock.setblocking(False)
++        self._sock, self._env, self._lifetime = sock, dict(env), lifetime_fd
++        self._env.pop(BROKER_ENV, None)
++        self._driver = driver
++        self._serving = None
++        self._starting = 0
++        self._tasks = set()
++        self.helpers = set()
++
++    def start(self):
++        self._serving = asyncio.get_running_loop().create_task(self._serve())
++        return self
++
++    def default_driver(self):
++        if self._driver is None:
++            from computer_use.paths import native_driver
++
++            self._driver = _driver_value(native_driver())
++        return self._driver
++
++    def _track(self, coroutine):
++        task = asyncio.get_running_loop().create_task(coroutine)
++        self._tasks.add(task)
++        task.add_done_callback(self._tasks.discard)
++        return task
++
++    def _release_lifetime(self):
++        if self._lifetime >= 0 and self._starting == 0 and (self._serving is None or self._serving.done()):
++            os.close(self._lifetime)
++            self._lifetime = -1
++
++    async def _serve(self):
++        lines = _Lines(self._sock)
++        try:
++            while True:
++                message = await lines.next()
++                if message is None:
++                    break
++                if message.get("op") != "start" or message.get("fds") != 1:
++                    raise ValueError("helper broker: unexpected request")
++                (fd,) = lines.take(1)
++                channel = socket.socket(fileno=fd)
++                channel.setblocking(False)
++                self._starting += 1
++                self._track(self._helper(channel, message))
++        except (OSError, ValueError):
++            _LOG.debug("The worker's helper broker requests ended.", exc_info=True)
++        finally:
++            lines.close()
++            self._sock.close()
++            asyncio.get_running_loop().call_soon(self._release_lifetime)
++
++    async def close(self):
++        "Stop serving; helpers already started stay with the worker that holds their pipes."
++        if self._serving is not None:
++            self._serving.cancel()
++            await asyncio.gather(self._serving, return_exceptions=True)
++        else:
++            self._sock.close()
++        self._release_lifetime()
++
++    async def _helper(self, channel, request):
++        started = None
++        try:
++            launch = asyncio.get_running_loop().create_task(self._launch(request))
++            closed = asyncio.get_running_loop().create_task(_closed(channel))
++            try:
++                await asyncio.wait((launch, closed), return_when=asyncio.FIRST_COMPLETED)
++            finally:
++                closed.cancel()  # and wait: its reader on the channel must be gone before the signal reader's
++                await asyncio.gather(closed, return_exceptions=True)
++                if not launch.done():  # the worker gave up waiting: do not leave a launch behind
++                    launch.cancel()
++                    await asyncio.gather(launch, return_exceptions=True)
++            self._starting -= 1
++            self._release_lifetime()
++            try:
++                started = launch.result()
++            except (asyncio.CancelledError, Exception) as error:  # noqa: BLE001 - reported to the worker, by type only
++                if not isinstance(error, asyncio.CancelledError):
++                    await _send(channel, {"ok": False, "error": _launch_error(error)})
++                return
++            if started is None:
++                await _send(channel, {"ok": False, "refused": "not_default"})
++                return
++            self.helpers.add(started.pid)
++            try:
++                await _send(
++                    channel,
++                    {"ok": True, "pid": started.pid, "usesEof": started.uses_eof, "fds": len(started.fds)},
++                    started.fds,
++                )
++            finally:
++                for fd in started.fds:
++                    os.close(fd)
++            signals = asyncio.get_running_loop().create_task(_signals(channel, started))
++            code = await started.wait()
++            signals.cancel()
++            await asyncio.gather(signals, return_exceptions=True)
++            try:
++                await _send(channel, {"exited": code if type(code) is int else -1})
++            except OSError:
++                pass  # the worker is gone
++        except OSError:
++            _LOG.debug("The worker's helper channel failed.", exc_info=True)
++            if started is not None and started.pid in self.helpers:
++                await started.wait()
++        finally:
++            channel.close()
++
++    async def _launch(self, request):
++        driver = request.get("driver")
++        if not isinstance(driver, dict) or _driver_value(driver) != self.default_driver():
++            return None
++        if sys.platform not in ("darwin", "linux"):
++            return None
++        picker = _picker(request.get("picker"))
++        command = Path(self.default_driver()["command"])
++        if sys.platform == "darwin" and command.match("*.app/Contents/MacOS/*"):
++            from computer_use.native.macos_app import launch_app
++
++            launcher, pid, fds = await launch_app(command.parents[2], lifetime_fd=self._lifetime, picker_windows=picker)
++
++            def send_signal(number):
++                if launcher.returncode is None:
++                    os.kill(pid, number)
++
++            return _Started(pid, True, list(fds), launcher.wait, send_signal)
++        if picker is not None:
++            raise RuntimeError("Window picker setup requires the macOS app bundle.")
++        return await self._spawn(request.get("preview") is True)
++
++    async def _spawn(self, preview):
++        from computer_use.native import driver_exec
++
++        driver = self.default_driver()
++        env = dict(self._env)
++        made, give = [], []
++        try:
++            for _ in range(3):
++                made.extend(os.pipe())
++            stdin_read, stdin_write, stdout_read, stdout_write, stderr_read, stderr_write = made
++            preview_read = preview_write = -1
++            if preview:
++                preview_read, preview_write = os.pipe()
++                made.extend((preview_read, preview_write))
++            env["COMPUTER_USE_PREVIEW_FD"] = "3" if preview else ""
++            program = [
++                sys.executable,
++                driver_exec.__file__,
++                str(preview_write),
++                str(self._lifetime),
++                driver["command"],
++                *driver["args"],
++            ]
++            child = await asyncio.create_subprocess_exec(
++                *program,
++                stdin=stdin_read,
++                stdout=stdout_write,
++                stderr=stderr_write,
++                env=env,
++                pass_fds=tuple(fd for fd in (preview_write, self._lifetime) if fd >= 0),
++                # Its own process group: a reset of the worker's group does not cut its cleanup short.
++                start_new_session=True,
++            )
++            give = [stdin_write, stdout_read, stderr_read] + ([preview_read] if preview else [])
++        finally:
++            for fd in made:
++                if fd not in give:
++                    os.close(fd)
++
++        def send_signal(number):
++            if child.returncode is None:
++                child.send_signal(number)
++
++        return _Started(child.pid, False, give, child.wait, send_signal)
++
++
++def _launch_error(error):
++    # A launch failure's text is Launch Services' or the session's own (macos_app.start_app); anything else is
++    # named by type only, as the session does for other unexpected failures.
++    if isinstance(error, (RuntimeError, ValueError)):
++        return str(error)
++    return f"The helper could not start ({type(error).__name__})."
++
++
++async def _closed(channel):
++    "Returns when the worker closes the channel."
++    while True:
++        await _ready(channel)
++        try:
++            if not channel.recv(1, socket.MSG_PEEK):
++                return
++        except (BlockingIOError, InterruptedError):
++            continue
++        except OSError:
++            return
++        # A request before the reply is not part of the protocol; leave it for the signal reader.
++        await asyncio.sleep(0.05)
++
++
++async def _signals(channel, started):
++    lines = _Lines(channel)
++    try:
++        while True:
++            message = await lines.next()
++            if message is None:
++                return
++            number = _SIGNALS.get(message.get("signal")) if message.get("op") == "signal" else None
++            if number is None:
++                raise ValueError("helper broker: unexpected message")
++            try:
++                started.send_signal(number)
++            except ProcessLookupError:
++                pass
++    except (OSError, ValueError):
++        _LOG.debug("The worker's helper channel ended.", exc_info=True)
++    finally:
++        lines.close()
+diff --git a/computer_use_engine/native/macos_app.py b/computer_use_engine/native/macos_app.py
+index 7010ade..c46c735 100644
+--- a/computer_use_engine/native/macos_app.py
++++ b/computer_use_engine/native/macos_app.py
+@@ -123,6 +123,26 @@ class MacAppProcess:
+ async def start_app(bundle, *, lifetime_fd, picker_windows=None):
+     """Hand the existing protocol pipes to a fresh Launch Services app instance."""
+     loop = asyncio.get_running_loop()
++    launcher, pid, descriptors = await launch_app(bundle, lifetime_fd=lifetime_fd, picker_windows=picker_windows)
++    with ExitStack() as host:
++        input_write, output_read, error_read = (
++            host.enter_context(os.fdopen(fd, mode, buffering=0)) for fd, mode in zip(descriptors, ("wb", "rb", "rb"))
++        )
++        stdin, _ = await loop.connect_write_pipe(asyncio.Protocol, input_write)
++        host.callback(stdin.close)
++        stdout = await _reader(loop, output_read, host)
++        stderr = await _reader(loop, error_read, host)
++        host.pop_all()  # The asyncio transports now own their end of each pipe.
++    return MacAppProcess(launcher, pid, stdin, stdout, stderr)
++
++
++async def launch_app(bundle, *, lifetime_fd, picker_windows=None):
++    """Start a fresh Launch Services app instance on new protocol pipes.
++
++    Returns the ``open -W`` launcher, the app's pid and the host's ends of its stdin, stdout and stderr pipes, as
++    descriptors the caller owns. The MCP session starts the app this way for its worker (helper_broker).
++    """
++    loop = asyncio.get_running_loop()
+     # Darwin Unix socket paths are limited to 103 bytes. Use a private directory
+     # on a short path independent of the installation and TMPDIR.
+     with (
+@@ -139,10 +159,6 @@ async def start_app(bundle, *, lifetime_fd, picker_windows=None):
+         input_read, input_write = _pipe(app, host)
+         output_read, output_write = _pipe(host, app)
+         error_read, error_write = _pipe(host, app)
+-        stdin, _ = await loop.connect_write_pipe(asyncio.Protocol, input_write)
+-        host.callback(stdin.close)
+-        stdout = await _reader(loop, output_read, host)
+-        stderr = await _reader(loop, error_read, host)
+         arguments = ["--connect-stdio", endpoint]
+         if picker_windows is not None:
+             arguments.append("--capture-picker-only")
+@@ -172,6 +188,12 @@ async def start_app(bundle, *, lifetime_fd, picker_windows=None):
+             if lifetime_fd >= 0:
+                 files.append(lifetime_fd)
+             socket.send_fds(peer, [b"J"], files)
++            with ExitStack() as copies:
++                descriptors = []
++                for file in (input_write, output_read, error_read):
++                    descriptors.append(os.dup(file.fileno()))
++                    copies.callback(os.close, descriptors[-1])
++                copies.pop_all()  # Each copy is the caller's now; a failed copy closes the earlier ones.
+         except BaseException:
+             # Closing the broker and the pipes also lets a late app exit.
+             if launcher.returncode is None:
+@@ -185,5 +207,4 @@ async def start_app(bundle, *, lifetime_fd, picker_windows=None):
+             connection, _ = await asyncio.gather(accepted, exited, return_exceptions=True)
+             if isinstance(connection, tuple):
+                 connection[0].close()
+-        host.pop_all()  # The asyncio transports now own their end of each pipe.
+-        return MacAppProcess(launcher, pid, stdin, stdout, stderr)
++        return launcher, pid, tuple(descriptors)
+diff --git a/interface_adapter/mcp/session.py b/interface_adapter/mcp/session.py
+index b45ff42..b17f648 100644
+--- a/interface_adapter/mcp/session.py
++++ b/interface_adapter/mcp/session.py
+@@ -12,6 +12,7 @@ import sys
+ from collections import deque
+ 
+ from computer_use.native import driver_exec
++from computer_use.native.helper_broker import BROKER_ENV, HelperBroker
+ from computer_use.native.preview import is_preview_event
+ from computer_use.session.operations import env_milliseconds
+ 
+@@ -504,7 +505,12 @@ class ExecutionSession:
+             await self._wait_ready(worker)
+             return
+         parent_value, child_socket = socket.socketpair()
++        # The native helper is started here, outside the worker, on the worker's request (helper_broker).
++        broker_value, broker_socket = socket.socketpair()
++        env[BROKER_ENV] = str(broker_socket.fileno())
+         life_read, life_write = os.pipe()
++        helper_env = {name: value for name, value in env.items() if name not in (READY_ENV, PIPELINE_TAG_ENV)}
++        broker = HelperBroker(broker_value, env=helper_env, lifetime_fd=os.dup(life_write))
+         try:
+             child = await asyncio.create_subprocess_exec(
+                 sys.executable,
+@@ -518,17 +524,20 @@ class ExecutionSession:
+                 stdin=asyncio.subprocess.DEVNULL,
+                 stdout=asyncio.subprocess.DEVNULL,
+                 stderr=asyncio.subprocess.PIPE,
+-                pass_fds=(child_socket.fileno(), life_write),
++                pass_fds=(child_socket.fileno(), life_write, broker_socket.fileno()),
+                 env=env,
+                 start_new_session=True,  # its own process group: a reset kills what its code started too
+             )
+         except BaseException:
+             parent_value.close()
+             os.close(life_read)
++            await broker.close()
+             raise
+         finally:
+             child_socket.close()
++            broker_socket.close()
+             os.close(life_write)
++        broker.start()
+         self._child = child
+         self._helpers = set()
+         self._worker_pid = None
+diff --git a/tests/unit_tests/test_helper_broker.py b/tests/unit_tests/test_helper_broker.py
+new file mode 100644
+index 0000000..34f292c
+--- /dev/null
++++ b/tests/unit_tests/test_helper_broker.py
+@@ -0,0 +1,492 @@
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++
++"""The MCP session starts the native helper for its worker (computer_use_engine/native/helper_broker.py)."""
++
++import asyncio
++import json
++import os
++import signal
++import socket
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from computer_use.native import helper_broker
++from computer_use.native.helper_broker import HelperBroker
++
++POSIX = pytest.mark.skipif(os.name == "nt", reason="the broker passes POSIX descriptors")
++
++
++def test_the_session_and_the_connection_import_without_sigkill():
++    # Windows has no signal.SIGKILL, and the session and the connection import the broker there too (review 12-19).
++    code = ("import signal\n"
++            "if hasattr(signal, 'SIGKILL'):\n"
++            "    del signal.SIGKILL\n"
++            "import computer_use.native.helper_broker, computer_use.native.connection, computer_use_mcp.session\n")
++    env = {key: value for key, value in os.environ.items() if key != helper_broker.BROKER_ENV}
++    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
++    assert done.returncode == 0, done.stderr
++
++
++FIXTURE = str(Path(__file__).resolve())
++
++
++def _driver(*args):
++    return {"command": sys.executable, "args": [FIXTURE, *args]}
++
++
++async def _pair(monkeypatch, driver, env=None):
++    session_end, worker_end = socket.socketpair()
++    broker = HelperBroker(session_end, env=env or os.environ, driver=helper_broker._driver_value(driver)).start()
++    monkeypatch.setattr(helper_broker, "_BROKER", worker_end)
++    return broker, worker_end
++
++
++async def _line(reader):
++    return json.loads(await asyncio.wait_for(reader.readline(), 10))
++
++
++@POSIX
++def test_the_session_starts_the_default_helper_and_the_worker_talks_to_it(monkeypatch):
++    async def run():
++        broker, worker_end = await _pair(monkeypatch, _driver("echo"))
++        try:
++            child = await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=None)
++            assert child.pid in broker.helpers and child.returncode is None and child.uses_eof is False
++            child.stdin.write(b'{"ping": 1}\n')
++            assert await _line(child.stdout) == {"ping": 1, "ppid": os.getpid(), "preview": ""}
++            child.terminate()
++            assert await asyncio.wait_for(child.wait(), 10) == -signal.SIGTERM
++            assert child.returncode == -signal.SIGTERM
++            with pytest.raises(ProcessLookupError):
++                child.kill()
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_closing_the_helper_stdin_lets_it_finish_and_the_worker_hears_its_exit(monkeypatch):
++    async def run():
++        broker, worker_end = await _pair(monkeypatch, _driver("echo"))
++        try:
++            child = await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=None)
++            child.stdin.close()
++            assert await asyncio.wait_for(child.wait(), 10) == 0
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_another_driver_is_refused_and_left_to_the_worker(monkeypatch):
++    async def run():
++        broker, worker_end = await _pair(monkeypatch, _driver("echo"))
++        try:
++            assert await helper_broker.start_helper(_driver("other"), preview=False, picker_windows=None) is None
++            assert not broker.helpers
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_a_picker_needs_the_app_bundle_and_an_invalid_one_is_refused(monkeypatch):
++    async def run():
++        broker, worker_end = await _pair(monkeypatch, _driver("echo"))
++        try:
++            with pytest.raises(RuntimeError, match="app bundle"):
++                await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=((5, 77),))
++            with pytest.raises(RuntimeError, match="invalid picker"):
++                await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=((0, 1),))
++            assert not broker.helpers
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_the_preview_pipe_reaches_the_worker(monkeypatch):
++    async def run():
++        broker, worker_end = await _pair(monkeypatch, _driver("echo"))
++        try:
++            child = await helper_broker.start_helper(_driver("echo"), preview=True, picker_windows=None)
++            child.stdin.write(b'{"preview": true}\n')
++            assert (await _line(child.stdout))["preview"] == "3"
++            with os.fdopen(child.preview_fd, "rb") as preview:
++                assert preview.readline() == b"frame\n"
++            child.stdin.close()
++            assert await asyncio.wait_for(child.wait(), 10) == 0
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_the_session_waits_for_helpers_through_the_lifetime_pipe(monkeypatch):
++    async def run():
++        life_read, life_write = os.pipe()
++        session_end, worker_end = socket.socketpair()
++        broker = HelperBroker(
++            session_end, env=os.environ, lifetime_fd=life_write, driver=helper_broker._driver_value(_driver("echo"))
++        ).start()
++        monkeypatch.setattr(helper_broker, "_BROKER", worker_end)
++        child = await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=None)
++        worker_end.close()  # the worker is gone: the broker lets its copy of the lifetime pipe go
++        await asyncio.sleep(0.2)
++        os.set_blocking(life_read, False)
++        with pytest.raises(BlockingIOError):
++            os.read(life_read, 1)  # the helper still holds it
++        child.stdin.close()
++        await asyncio.wait_for(child.wait(), 10)
++        os.set_blocking(life_read, True)
++        assert os.read(life_read, 1) == b""
++        os.close(life_read)
++        await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_a_start_cancelled_while_it_connects_the_pipes_closes_the_helper_stdin(monkeypatch):
++    # Review 12-19: once stdin was connected, a cancel while stdout or stderr connected left stdin open, so the
++    # helper got no EOF for as long as the worker lived. The echo helper exits at EOF and lets the lifetime pipe go.
++    async def run():
++        life_read, life_write = os.pipe()
++        session_end, worker_end = socket.socketpair()
++        broker = HelperBroker(
++            session_end, env=os.environ, lifetime_fd=life_write, driver=helper_broker._driver_value(_driver("echo"))
++        ).start()
++        monkeypatch.setattr(helper_broker, "_BROKER", worker_end)
++        loop = asyncio.get_running_loop()
++        connect, connected = loop.connect_read_pipe, []
++
++        async def cancelled_second(*args, **kwargs):
++            if connected:
++                raise asyncio.CancelledError
++            connected.append(True)
++            return await connect(*args, **kwargs)
++
++        monkeypatch.setattr(loop, "connect_read_pipe", cancelled_second)
++        with pytest.raises(asyncio.CancelledError):
++            await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=None)
++        worker_end.close()  # only the helper's own copy of the lifetime pipe is left
++        os.set_blocking(life_read, False)
++        for _ in range(100):
++            try:
++                assert os.read(life_read, 1) == b""
++                break
++            except BlockingIOError:
++                await asyncio.sleep(0.1)
++        else:
++            pytest.fail("the helper still runs: its stdin was left open")
++        os.close(life_read)
++        await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_a_worker_that_dies_ends_its_helper(monkeypatch):
++    async def run():
++        broker, worker_end = await _pair(monkeypatch, _driver("echo"))
++        child = await helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=None)
++        pid = child.pid
++        # What a killed worker leaves: its ends of the helper's pipes and channels close.
++        child.stdin.close()
++        child._lines.sock.close()
++        worker_end.close()
++        for _ in range(100):
++            await asyncio.sleep(0.05)
++            if not broker._tasks:
++                break
++        assert not broker._tasks
++        with pytest.raises(ProcessLookupError):
++            os.kill(pid, 0)
++        await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_without_a_broker_the_worker_starts_the_helper_itself(monkeypatch):
++    monkeypatch.setattr(helper_broker, "_BROKER", None)
++    assert asyncio.run(helper_broker.start_helper(_driver("echo"), preview=False, picker_windows=None)) is None
++
++
++@POSIX
++def test_the_worker_takes_the_descriptor_out_of_its_environment(monkeypatch):
++    first, second = socket.socketpair()
++    try:
++        monkeypatch.setenv(helper_broker.BROKER_ENV, str(os.dup(second.fileno())))
++        taken = helper_broker._take_broker()
++        assert helper_broker.BROKER_ENV not in os.environ
++        assert not os.get_inheritable(taken.fileno())
++        taken.close()
++    finally:
++        first.close()
++        second.close()
++
++
++@POSIX
++def test_an_execution_session_starts_the_worker_helper_outside_the_worker(monkeypatch, tmp_path):
++    from computer_use import paths
++    from computer_use_mcp.session import ExecutionSession
++
++    report = tmp_path / "parent"
++    driver = _driver("driver", str(report))
++    monkeypatch.setattr(paths, "native_driver", lambda: driver)
++    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
++
++    async def run():
++        session = ExecutionSession(allow_global_input=False)
++        try:
++            result = await session.execute(
++                "from computer_use.native import connection\n"
++                f"connection.native_driver = lambda: {driver!r}\n"
++                "print(computer.list_apps())"
++            )
++            text = "\n".join(block["text"] for block in result["content"])
++            assert not result.get("isError"), text
++            assert "Fixture app" in text
++            assert int(report.read_text()) == os.getpid()  # the helper is this session's child, not the worker's
++        finally:
++            await session.close()
++
++    asyncio.run(run())
++
++
++@pytest.mark.skipif(sys.platform != "darwin", reason="the app bundle is started through Launch Services")
++@POSIX
++def test_the_session_starts_the_app_bundle_and_hands_its_pipes_to_the_worker(monkeypatch, tmp_path):
++    from computer_use.native import macos_app
++
++    # Launch Services stands in: the "launcher" is the app, which connects back as Jiuwen CUA does.
++    monkeypatch.setattr(macos_app, "_launch", lambda bundle: [sys.executable, FIXTURE, "app"])
++    driver = {"command": str(tmp_path / "Jiuwen CUA.app/Contents/MacOS/computer-use-driver"), "args": []}
++
++    async def run():
++        life_read, life_write = os.pipe()
++        session_end, worker_end = socket.socketpair()
++        broker = HelperBroker(session_end, env=os.environ, lifetime_fd=life_write, driver=driver).start()
++        monkeypatch.setattr(helper_broker, "_BROKER", worker_end)
++        try:
++            child = await helper_broker.start_helper(driver, preview=True, picker_windows=((5, 77),))
++            assert child.uses_eof is True and child.preview_fd is None and child.pid in broker.helpers
++            child.stdin.write(b'{"ping": 2}\n')
++            reply = await _line(child.stdout)
++            assert reply["ping"] == 2 and reply["ppid"] == os.getpid()
++            arguments = reply["args"]
++            assert arguments[:2] == ["-W", "--args"] and arguments[2] == "--connect-stdio"
++            assert arguments[4:] == ["--capture-picker-only", "--capture-picker-window", "5:77"]
++            assert reply["lifetime"] is True
++            child.stdin.close()
++            assert await asyncio.wait_for(child.wait(), 10) == 0
++        finally:
++            worker_end.close()
++            await broker.close()
++        assert os.read(life_read, 1) == b""
++        os.close(life_read)
++
++    asyncio.run(run())
++
++
++@pytest.mark.skipif(sys.platform != "darwin", reason="the app bundle is started through Launch Services")
++@POSIX
++def test_an_app_start_that_runs_out_of_descriptors_leaves_no_pipe_open(monkeypatch, tmp_path):
++    import errno
++
++    from computer_use.native import macos_app
++
++    # Review 12-19: the host's ends were copied one by one; when a later copy hit the descriptor limit, the earlier
++    # copies stayed open, so the app never saw EOF on its stdin. The app stands in for Launch Services and exits at
++    # EOF, which lets its copy of the lifetime pipe go.
++    monkeypatch.setattr(macos_app, "_launch", lambda bundle: [sys.executable, FIXTURE, "app"])
++    dup, copied = os.dup, []
++
++    def out_of_descriptors(fd):
++        if copied:
++            raise OSError(errno.EMFILE, "Too many open files")
++        copied.append(fd)
++        return dup(fd)
++
++    async def run():
++        life_read, life_write = os.pipe()
++        monkeypatch.setattr(macos_app.os, "dup", out_of_descriptors)
++        try:
++            with pytest.raises(OSError, match="Too many open files"):
++                await macos_app.launch_app(tmp_path / "Jiuwen CUA.app", lifetime_fd=life_write)
++        finally:
++            monkeypatch.setattr(macos_app.os, "dup", dup)
++        assert copied
++        os.close(life_write)
++        os.set_blocking(life_read, False)
++        for _ in range(100):
++            try:
++                assert os.read(life_read, 1) == b""
++                break
++            except BlockingIOError:
++                await asyncio.sleep(0.1)
++        else:
++            pytest.fail("the app still runs: a copy of its stdin was left open")
++        os.close(life_read)
++
++    asyncio.run(run())
++
++
++def _picker_connection(monkeypatch, tmp_path, modes):
++    """A real Connection with a broker whose app bundle is a fixture: each launch takes the next of ``modes``
++    ("argsapp" records its arguments and serves, "fail" exits before it connects)."""
++    from computer_use.native import connection, macos_app
++
++    report = tmp_path / "launches"
++    launches = iter(modes)
++    monkeypatch.setattr(macos_app, "_launch", lambda bundle: [sys.executable, FIXTURE, next(launches), str(report)])
++    monkeypatch.setattr(connection, "startup_provenance", lambda command: None)
++    driver = {"command": str(tmp_path / "Jiuwen CUA.app/Contents/MacOS/computer-use-driver"), "args": []}
++    session_end, worker_end = socket.socketpair()
++    broker = HelperBroker(session_end, env=os.environ, driver=driver).start()
++    monkeypatch.setattr(helper_broker, "_BROKER", worker_end)
++    client = connection.Connection(lambda *args: None, driver)
++    client._picker_windows = ((5, 77),)  # as _prepare_picker leaves it after the user shared a window
++    return client, driver, broker, worker_end, report
++
++
++async def _end(client):
++    client._child.stdin.close()
++    await asyncio.wait_for(client._child.wait(), 10)
++
++
++def _launched(report):
++    return [json.loads(line)[4:] for line in report.read_text().splitlines()]
++
++
++@pytest.mark.skipif(sys.platform != "darwin", reason="window sharing is the macOS app bundle's")
++@POSIX
++def test_a_reconnect_after_window_sharing_keeps_the_restriction_without_the_windows(monkeypatch, tmp_path):
++    # Review 12-19 (P2): () after the first start means "still only the shared windows, no new picker"; the broker
++    # sent it as [] and refused it, so a reconnect failed with "invalid picker windows".
++    async def run():
++        client, driver, broker, worker_end, report = _picker_connection(monkeypatch, tmp_path, ["argsapp"] * 2)
++        try:
++            assert await client._start_brokered(driver, driver["command"], True, None)
++            await _end(client)
++            assert await client._start_brokered(driver, driver["command"], True, None)
++            await _end(client)
++            assert _launched(report) == [
++                ["--capture-picker-only", "--capture-picker-window", "5:77"],
++                ["--capture-picker-only"],  # kept narrow: not None, which would lift the restriction
++            ]
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@pytest.mark.skipif(sys.platform != "darwin", reason="window sharing is the macOS app bundle's")
++@POSIX
++def test_a_retry_after_a_failed_first_start_does_not_ask_for_the_windows_again(monkeypatch, tmp_path):
++    # Review 12-19 (P2): the worker's own path spends the one-time windows before it waits for the start, so a
++    # retry after a failed start does not send them again; the broker path sent them again.
++    async def run():
++        client, driver, broker, worker_end, report = _picker_connection(monkeypatch, tmp_path, ["fail", "argsapp"])
++        try:
++            with pytest.raises(RuntimeError):
++                await client._start_brokered(driver, driver["command"], True, None)
++            assert await client._start_brokered(driver, driver["command"], True, None)
++            await _end(client)
++            assert _launched(report) == [["--capture-picker-only"]]
++        finally:
++            worker_end.close()
++            await broker.close()
++
++    asyncio.run(run())
++
++
++@POSIX
++def test_the_broker_reads_picker_windows_as_the_worker_meant_them():
++    assert helper_broker._picker(None) is None
++    assert helper_broker._picker([]) == ()  # the restriction stays, with no window to offer
++    assert helper_broker._picker([[5, 77]]) == ((5, 77),)
++    for wrong in ("5:77", {}, [[5]], [[0, 77]], [[5, 1]]):
++        with pytest.raises(ValueError):
++            helper_broker._picker(wrong)
++
++
++def _echo():
++    preview = os.environ.get("COMPUTER_USE_PREVIEW_FD", "")
++    if preview:
++        with os.fdopen(3, "wb") as pipe:
++            pipe.write(b"frame\n")
++    for line in sys.stdin:
++        sys.stdout.write(json.dumps({**json.loads(line), "ppid": os.getppid(), "preview": preview}) + "\n")
++        sys.stdout.flush()
++
++
++def _fixture_driver(report):
++    # driver_exec replaces itself with this program, so the parent is whoever started driver_exec.
++    Path(report).write_text(str(os.getppid()))
++    inventory = {"session": "fixture", "platform": "linux", "observed": {"id": "inventory", "startedAt": 1,
++                                                                        "completedAt": 2}, "stopReasons": []}
++    applications = dict(inventory, kind="applications", applications=[
++        {"id": "app", "displayName": "Fixture app", "isRunning": True, "path": None, "identifier": None,
++         "matchKeys": []},
++    ])
++    for line in sys.stdin:
++        request = json.loads(line)
++        match request["method"]:
++            case "hello":
++                result = {"platform": "linux", "globalInputAllowed": False, "maxTimeoutMs": 30000,
++                          "capabilities": ["cancel", "requestDedup", "nativeOperations", "nativeDirectory"]}
++            case "begin":
++                result = {"operation": str(request["id"]), "target": request["params"]["target"], "remainingMs": 30000}
++            case "inspect":
++                result = applications
++            case "finish":
++                result = {"cleanup": "complete"}
++            case unexpected:
++                raise AssertionError(f"Unexpected driver method {unexpected}")
++        sys.stdout.write(json.dumps({"version": 6, "session": "fixture", "id": request["id"], "result": result}) + "\n")
++        sys.stdout.flush()
++
++
++def _app():
++    endpoint = sys.argv[sys.argv.index("--connect-stdio") + 1]
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as broker:
++        broker.connect(endpoint)
++        _, fds, _, _ = socket.recv_fds(broker, 1, 4)
++    for target, fd in zip((0, 1, 2), fds):
++        os.dup2(fd, target)
++    lifetime = len(fds) == 4
++    for line in sys.stdin:
++        sys.stdout.write(json.dumps({**json.loads(line), "ppid": os.getppid(), "args": sys.argv[2:],
++                                     "lifetime": lifetime}) + "\n")
++        sys.stdout.flush()
++
++
++if __name__ == "__main__":
++    if sys.argv[1] == "echo":
++        _echo()
++    elif sys.argv[1] == "app":
++        _app()
++    elif sys.argv[1] == "argsapp":
++        with open(sys.argv[2], "a") as report:
++            report.write(json.dumps(sys.argv[3:]) + "\n")
++        _app()
++    elif sys.argv[1] == "fail":
++        sys.exit(1)
++    elif sys.argv[1] == "driver":
++        _fixture_driver(sys.argv[2])

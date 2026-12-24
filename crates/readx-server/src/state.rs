@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -114,10 +115,16 @@ impl AppState {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -64000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA wal_autocheckpoint = 1000;",
         )?;
         ensure_schema_if_fresh(&conn)?;
         ensure_mail_schema(&conn)?;
+        ensure_performance_indexes(&conn);
 
         let (sse_tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
@@ -244,7 +251,13 @@ impl AppState {
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;
+             PRAGMA cache_size = -32000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;",
+        )?;
         Ok(conn)
     }
 
@@ -349,7 +362,16 @@ impl AppState {
     }
 
     pub fn library_pdf_names(&self) -> Vec<String> {
-        let Ok(rd) = std::fs::read_dir(self.cfg.library_dir()) else {
+        let lib_dir = self.cfg.library_dir();
+        let cache = library_pdf_cache();
+        if let Ok(map) = cache.lock() {
+            if let Some((ts, names)) = map.get(&lib_dir) {
+                if ts.elapsed() < Duration::from_secs(3) {
+                    return names.clone();
+                }
+            }
+        }
+        let Ok(rd) = std::fs::read_dir(&lib_dir) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -366,8 +388,25 @@ impl AppState {
                 }
             }
         }
+        if let Ok(mut map) = cache.lock() {
+            if map.len() > 16 {
+                map.clear();
+            }
+            map.insert(lib_dir, (Instant::now(), out.clone()));
+        }
         out
     }
+
+    pub fn invalidate_library_pdf_cache(&self) {
+        if let Ok(mut map) = library_pdf_cache().lock() {
+            map.remove(&self.cfg.library_dir());
+        }
+    }
+}
+
+fn library_pdf_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Vec<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Vec<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub fn find_file_in_library(lib_dir: &Path, key: &str, ext: &str) -> Option<PathBuf> {
@@ -824,6 +863,40 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 幂等补齐所有高频查询的二级索引（对既有旧库同样生效；单条失败忽略以兼容缺表旧库）。
+fn ensure_performance_indexes(conn: &Connection) {
+    const INDEX_STATEMENTS: &[&str] = &[
+        "CREATE INDEX IF NOT EXISTS idx_documents_key ON documents(key);",
+        "CREATE INDEX IF NOT EXISTS idx_documents_status_added ON documents(status, added_at DESC, id);",
+        "CREATE INDEX IF NOT EXISTS idx_documents_added_at ON documents(added_at DESC, id);",
+        "CREATE INDEX IF NOT EXISTS idx_annotations_doc_page_created ON annotations(document_id, page, created_at);",
+        "CREATE INDEX IF NOT EXISTS idx_annotations_doc_created ON annotations(document_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_translations_doc_updated ON translations(document_id, updated_at ASC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_messages_chat_part ON researchbot_messages(chat_kind, chat_id, part_id, seq, created_at);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_messages_chat_status ON researchbot_messages(chat_kind, chat_id, status);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_messages_created ON researchbot_messages(created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_works_room_status ON researchbot_works(room_id, status);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_works_updated ON researchbot_works(updated_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_calls_created ON researchbot_calls(created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_waits_room_status ON researchbot_waits(room_id, status);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_waits_created ON researchbot_waits(created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_exp_runs_group ON researchbot_experiment_runs(group_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_exp_runs_created ON researchbot_experiment_runs(created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_memories_scope ON researchbot_memories(scope, owner_id, updated_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_memories_enabled ON researchbot_memories(enabled, scope, owner_id);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_mem_snaps_scope ON researchbot_memory_snapshots(scope, owner_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_rb_schedules_active ON researchbot_schedules(active, next_run_at);",
+        "CREATE INDEX IF NOT EXISTS idx_latex_builds_project ON latex_builds(project_id, started_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_latex_snapshots_project ON latex_snapshots(project_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_mail_messages_acc_role_read ON mail_messages(account_id, folder_role, is_read);",
+        "CREATE INDEX IF NOT EXISTS idx_mail_messages_acc_folder_sent ON mail_messages(account_id, folder, sent_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_mail_messages_starred ON mail_messages(is_starred, sent_at DESC) WHERE is_starred = 1;",
+    ];
+    for sql in INDEX_STATEMENTS {
+        let _ = conn.execute_batch(sql);
+    }
 }
 
 /// 幂等持久化单条智能体消息的有序时间线（独立侧表，不修改原版 v25 `researchbot_messages` 结构）。

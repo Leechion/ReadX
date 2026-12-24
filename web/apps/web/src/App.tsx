@@ -1097,7 +1097,7 @@ export default function App() {
 
             {(skydiveActivated || screen === 'skydive') ? (
               <Activity mode={screen === 'skydive' ? 'visible' : 'hidden'}>
-                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">正在加载 Skydive 工作区…</p>}>
+                <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">正在加载 openSkydive 工作区…</p>}>
                   <SkydiveWorkspace
                     active={screen === 'skydive'}
                     onOpenAISettings={() => setSettingsTarget({ tab: 'ai' })}

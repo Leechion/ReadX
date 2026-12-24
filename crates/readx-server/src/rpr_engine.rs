@@ -16,10 +16,11 @@ use crate::cjk_pdf::{pdf_page_display_sizes, OverlayBlock, OverlayPage};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const ENGINE_NAME: &str = "lee-pdf-rendering";
@@ -70,9 +71,36 @@ pub struct RprReport {
     pub timings: Value,
 }
 
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn probe_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, RprProbe)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, RprProbe)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl RprEngine {
-    /// 探测并校验引擎资源；缺失时给出与 Go 版一致的明确错误。
+    /// 探测并校验引擎资源（60s TTL 缓存，避免翻页/状态轮询重复 spawn `node --version`）。
     pub fn probe(data_root: &Path) -> RprProbe {
+        let key = data_root.to_path_buf();
+        if let Ok(map) = probe_cache().lock() {
+            if let Some((ts, cached)) = map.get(&key) {
+                if ts.elapsed() < PROBE_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let fresh = Self::probe_fresh(data_root);
+        if let Ok(mut map) = probe_cache().lock() {
+            if map.len() > 16 {
+                map.clear();
+            }
+            map.insert(key, (Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    /// 跳过缓存直接执行引擎探测。
+    pub fn probe_fresh(data_root: &Path) -> RprProbe {
         let mut probe = RprProbe::default();
         match resolve_engine(data_root) {
             Ok((engine_dir, font_dir, script, node_modules_dir, node_bin)) => {
@@ -94,6 +122,13 @@ impl RprEngine {
             }
         }
         probe
+    }
+
+    /// 手动清空探测缓存。
+    pub fn invalidate_probe_cache() {
+        if let Ok(mut map) = probe_cache().lock() {
+            map.clear();
+        }
     }
 
     /// 用于缓存键：引擎提交变化后自动失效，避免复用上一版引擎生成的 PDF。

@@ -1,0 +1,90 @@
+[
+  {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "address": "https://openrouter.ai/api/v1",
+    "keyVariable": "OPENROUTER_API_KEY",
+    "keyPage": "openrouter.ai/keys",
+    "keyOptional": false,
+    "suggestedModel": "qwen/qwen4-35b-a3b",
+    "exampleModel": "qwen/qwen4-35b-a3b",
+    "about": ""
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "address": "https://api.anthropic.com",
+    "keyVariable": "ANTHROPIC_API_KEY",
+    "keyPage": "console.anthropic.com",
+    "keyOptional": false,
+    "suggestedModel": "",
+    "exampleModel": "claude-haiku-5-5",
+    "about": ""
+  },
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "address": "https://api.openai.com/v1",
+    "keyVariable": "OPENAI_API_KEY",
+    "keyPage": "platform.openai.com/api-keys",
+    "keyOptional": false,
+    "suggestedModel": "",
+    "exampleModel": "YOUR_MODEL_ID",
+    "about": ""
+  },
+  {
+    "id": "google",
+    "name": "Google",
+    "address": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "keyVariable": "GEMINI_API_KEY",
+    "keyPage": "aistudio.google.com/apikey",
+    "keyOptional": false,
+    "suggestedModel": "",
+    "exampleModel": "YOUR_MODEL_ID",
+    "about": ""
+  },
+  {
+    "id": "deepseek",
+    "name": "DeepSeek",
+    "address": "https://api.deepseek.com",
+    "keyVariable": "DEEPSEEK_API_KEY",
+    "keyPage": "platform.deepseek.com/api_keys",
+    "keyOptional": false,
+    "suggestedModel": "",
+    "exampleModel": "deepseek-flash",
+    "about": ""
+  },
+  {
+    "id": "ollama",
+    "name": "Ollama",
+    "address": "http://localhost:11434/v1",
+    "keyVariable": null,
+    "keyPage": null,
+    "keyOptional": false,
+    "suggestedModel": "",
+    "exampleModel": "qwen3.5:9b",
+    "about": "No key needed. Start Ollama and load the model first."
+  },
+  {
+    "id": "lmstudio",
+    "name": "LM Studio",
+    "address": "http://localhost:1234/v1",
+    "keyVariable": null,
+    "keyPage": null,
+    "keyOptional": false,
+    "suggestedModel": "",
+    "exampleModel": "YOUR_MODEL_ID",
+    "about": "No key needed. Start the LM Studio server and load the model first."
+  },
+  {
+    "id": "custom",
+    "name": "Custom server",
+    "address": null,
+    "keyVariable": "OPENSKYDIVE_API_KEY",
+    "keyPage": null,
+    "keyOptional": true,
+    "suggestedModel": "",
+    "exampleModel": "YOUR_MODEL_ID",
+    "about": "Any OpenAI-compatible server. A key you set is sent to this address. Use https:// for a server on another computer."
+  }
+]

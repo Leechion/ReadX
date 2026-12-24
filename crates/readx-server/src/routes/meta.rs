@@ -68,7 +68,8 @@ fn top_named_counts(map: HashMap<String, i64>, limit: usize) -> Vec<Value> {
 }
 
 pub async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let meta_map = load_meta_map(&state);
+    let mut meta_map: HashMap<String, Value> = HashMap::new();
+    let mut shelves_from_state: Option<i64> = None;
     let mut by_status: HashMap<String, i64> = HashMap::new();
     let mut total = 0i64;
     let mut years: HashMap<i64, i64> = HashMap::new();
@@ -98,7 +99,36 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let mut stage_labels: HashMap<String, String> = HashMap::new();
     let mut slowest: Vec<(String, String, String, i64)> = Vec::new();
 
-    if let Ok(conn) = state.db_lock() {
+    let read_conn_owned = state.open_read_conn().ok();
+    let write_conn_guard = if read_conn_owned.is_none() {
+        state.db_lock().ok()
+    } else {
+        None
+    };
+    let conn_ref: Option<&rusqlite::Connection> = read_conn_owned
+        .as_ref()
+        .or_else(|| write_conn_guard.as_deref());
+
+    if let Some(conn) = conn_ref {
+        if let Ok(raw) = conn.query_row(
+            "SELECT value_json FROM app_state WHERE key = 'documents.meta'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                meta_map = map.into_iter().collect();
+            }
+        }
+        if let Ok(raw) = conn.query_row(
+            "SELECT value_json FROM app_state WHERE key = 'categories'",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+                shelves_from_state = Some(arr.len() as i64);
+            }
+        }
+
         if let Ok(mut stmt) = conn.prepare("SELECT id, status, year FROM documents") {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
@@ -163,7 +193,7 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
         reading_notes = conn.query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0)).unwrap_or(0);
         if let Ok((d, p)) = conn.query_row(
-            "SELECT COUNT(DISTINCT document_id), COUNT(*) FROM document_pages WHERE length(text) > 0",
+            "SELECT COUNT(DISTINCT document_id), COUNT(*) FROM document_pages WHERE text <> ''",
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ) {
@@ -171,10 +201,16 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             indexed_pages = p;
         }
 
-        for prefix in ["import-job:", "import-job-document:"] {
-            let pat = format!("{prefix}%");
-            if let Ok(mut stmt) = conn.prepare("SELECT key, value_json FROM app_state WHERE key LIKE ?1") {
-                if let Ok(rows) = stmt.query_map([pat], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        for (prefix, upper) in [
+            ("import-job:", "import-job;"),
+            ("import-job-document:", "import-job-document;"),
+        ] {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value_json FROM app_state WHERE key >= ?1 AND key < ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map([prefix, upper], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
                     for (k, raw) in rows.flatten() {
                         let Ok(job) = serde_json::from_str::<Value>(&raw) else { continue };
                         let Some(obj) = job.as_object() else { continue };
@@ -257,12 +293,7 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         }
     }
 
-    let shelves_total = state
-        .load_app_state_value("categories")
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_array().map(|a| a.len() as i64))
-        .unwrap_or_else(|| shelf_counts.len() as i64);
+    let shelves_total = shelves_from_state.unwrap_or_else(|| shelf_counts.len() as i64);
 
     let mut year_list: Vec<Value> = years
         .into_iter()

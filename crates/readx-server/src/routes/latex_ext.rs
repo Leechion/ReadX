@@ -10,7 +10,7 @@ use axum::Json;
 use readx_ai::ChatMessage;
 use readx_core::{resolve_safe_in_dir, validate_rel_path};
 use readx_latex::synctex::{find_synctex_file, parse_synctex_file};
-use readx_latex::{detect_toolchains, LatexProjectInfo, LatexWorkspace};
+use readx_latex::{detect_toolchains, LatexProjectInfo, LatexWorkspace, ToolchainStatus};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,10 +18,30 @@ use std::convert::Infallible;
 use std::io::Read;
 use std::path::{Path as StdPath, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 use walkdir::WalkDir;
+
+const TOOLCHAIN_CACHE_TTL: Duration = Duration::from_secs(60);
+static TOOLCHAIN_CACHE: OnceLock<Mutex<Option<(Instant, ToolchainStatus)>>> = OnceLock::new();
+
+pub(crate) fn cached_detect_toolchains() -> ToolchainStatus {
+    let cache = TOOLCHAIN_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref tc)) = *guard {
+            if ts.elapsed() < TOOLCHAIN_CACHE_TTL {
+                return tc.clone();
+            }
+        }
+    }
+    let tc = detect_toolchains();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), tc.clone()));
+    }
+    tc
+}
 
 fn hide_console(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -120,7 +140,9 @@ pub async fn synctex_reverse(
 
 /// GET / POST /v1/latex/realtime/runtime — 纯 Rust 增量实时编译运行时探测
 pub async fn realtime_runtime() -> impl IntoResponse {
-    let tc = detect_toolchains();
+    let tc = tokio::task::spawn_blocking(cached_detect_toolchains)
+        .await
+        .unwrap_or_default();
     let ready = tc.lualatex || tc.xelatex || tc.pdflatex;
     let engine = if tc.lualatex {
         "lualatex"
@@ -565,41 +587,46 @@ pub async fn snapshot_diff(
     };
     let snap_src = pdir.join("snapshots").join(&id).join("src");
     let cur_src = pdir.join("src");
-    let collect = |root: &StdPath| -> BTreeMap<String, String> {
-        let mut m = BTreeMap::new();
-        if root.is_dir() {
-            for e in WalkDir::new(root).into_iter().flatten() {
-                if e.file_type().is_file() {
-                    if let Ok(rel) = e.path().strip_prefix(root) {
-                        let key = rel.to_string_lossy().replace('\\', "/");
-                        if let Ok(txt) = std::fs::read_to_string(e.path()) {
-                            m.insert(key, txt);
+    let files = tokio::task::spawn_blocking(move || {
+        let collect = |root: &StdPath| -> BTreeMap<String, String> {
+            let mut m = BTreeMap::new();
+            if root.is_dir() {
+                for e in WalkDir::new(root).into_iter().flatten() {
+                    if e.file_type().is_file() {
+                        if let Ok(rel) = e.path().strip_prefix(root) {
+                            let key = rel.to_string_lossy().replace('\\', "/");
+                            if let Ok(txt) = std::fs::read_to_string(e.path()) {
+                                m.insert(key, txt);
+                            }
                         }
                     }
                 }
             }
+            m
+        };
+        let old_map = collect(&snap_src);
+        let cur_map = collect(&cur_src);
+        let mut keys: BTreeSet<String> = old_map.keys().cloned().collect();
+        keys.extend(cur_map.keys().cloned());
+        let mut files = Vec::new();
+        for k in keys {
+            match (old_map.get(&k), cur_map.get(&k)) {
+                (Some(a), Some(b)) if a != b => files.push(json!({
+                    "path": k, "status": "modified", "before": a, "after": b,
+                })),
+                (Some(a), None) => files.push(json!({
+                    "path": k, "status": "deleted", "before": a, "after": "",
+                })),
+                (None, Some(b)) => files.push(json!({
+                    "path": k, "status": "added", "before": "", "after": b,
+                })),
+                _ => {}
+            }
         }
-        m
-    };
-    let old_map = collect(&snap_src);
-    let cur_map = collect(&cur_src);
-    let mut keys: BTreeSet<String> = old_map.keys().cloned().collect();
-    keys.extend(cur_map.keys().cloned());
-    let mut files = Vec::new();
-    for k in keys {
-        match (old_map.get(&k), cur_map.get(&k)) {
-            (Some(a), Some(b)) if a != b => files.push(json!({
-                "path": k, "status": "modified", "before": a, "after": b,
-            })),
-            (Some(a), None) => files.push(json!({
-                "path": k, "status": "deleted", "before": a, "after": "",
-            })),
-            (None, Some(b)) => files.push(json!({
-                "path": k, "status": "added", "before": "", "after": b,
-            })),
-            _ => {}
-        }
-    }
+        files
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "snapshotId": id, "projectId": project_id, "files": files, "changed": files.len() })).into_response()
 }
 
@@ -609,14 +636,18 @@ pub async fn git_init(State(state): State<Arc<AppState>>, Path(id): Path<String>
         return api_err(StatusCode::BAD_REQUEST, "非法项目 ID").into_response();
     };
     let sdir = dir.join("src");
-    let _ = std::fs::create_dir_all(&sdir);
-    let out = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["init", "-b", "main"])
-        .output();
+    let out = tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&sdir);
+        hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["init", "-b", "main"])
+            .output()
+    })
+    .await;
     match out {
-        Ok(o) if o.status.success() => Json(json!({ "initialized": true, "branch": "main" })).into_response(),
-        Ok(o) => api_err(StatusCode::CONFLICT, String::from_utf8_lossy(&o.stderr).to_string()).into_response(),
+        Ok(Ok(o)) if o.status.success() => Json(json!({ "initialized": true, "branch": "main" })).into_response(),
+        Ok(Ok(o)) => api_err(StatusCode::CONFLICT, String::from_utf8_lossy(&o.stderr).to_string()).into_response(),
+        Ok(Err(e)) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -637,25 +668,29 @@ pub async fn git_commit(
         .filter(|s| !s.is_empty())
         .unwrap_or("ReadX LaTeX commit")
         .to_string();
-    let _ = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["add", "-A"])
-        .output();
-    let out = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["commit", "-m", &msg])
-        .output();
+    let out = tokio::task::spawn_blocking(move || {
+        let _ = hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["add", "-A"])
+            .output();
+        hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["commit", "-m", &msg])
+            .output()
+    })
+    .await;
     match out {
-        Ok(o) if o.status.success() => Json(json!({
+        Ok(Ok(o)) if o.status.success() => Json(json!({
             "committed": true,
             "stdout": String::from_utf8_lossy(&o.stdout).trim(),
         }))
         .into_response(),
-        Ok(o) => Json(json!({
+        Ok(Ok(o)) => Json(json!({
             "committed": false,
             "message": format!("{} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim(),
         }))
         .into_response(),
+        Ok(Err(e)) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -669,21 +704,26 @@ pub async fn git_remote(
         return api_err(StatusCode::BAD_REQUEST, "非法项目 ID").into_response();
     };
     let sdir = dir.join("src");
-    let url = body.get("url").or_else(|| body.get("remote")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let url = body.get("url").or_else(|| body.get("remote")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     if url.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "缺少远程仓库 URL").into_response();
     }
-    let _ = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["remote", "remove", "origin"])
-        .output();
-    let out = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["remote", "add", "origin", url])
-        .output();
+    let url_clone = url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let _ = hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["remote", "remove", "origin"])
+            .output();
+        hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["remote", "add", "origin", &url_clone])
+            .output()
+    })
+    .await;
     match out {
-        Ok(o) if o.status.success() => Json(json!({ "ok": true, "remote": url })).into_response(),
-        Ok(o) => api_err(StatusCode::CONFLICT, String::from_utf8_lossy(&o.stderr).to_string()).into_response(),
+        Ok(Ok(o)) if o.status.success() => Json(json!({ "ok": true, "remote": url })).into_response(),
+        Ok(Ok(o)) => api_err(StatusCode::CONFLICT, String::from_utf8_lossy(&o.stderr).to_string()).into_response(),
+        Ok(Err(e)) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -693,22 +733,27 @@ pub async fn git_sync(State(state): State<Arc<AppState>>, Path(id): Path<String>
         return api_err(StatusCode::BAD_REQUEST, "非法项目 ID").into_response();
     };
     let sdir = dir.join("src");
-    let pull = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["pull", "--rebase", "origin", "HEAD"])
-        .output();
-    let push = hide_console(&mut Command::new("git"))
-        .current_dir(&sdir)
-        .args(["push", "-u", "origin", "HEAD"])
-        .output();
-    match push {
-        Ok(o) if o.status.success() => Json(json!({
+    let res = tokio::task::spawn_blocking(move || {
+        let pull = hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["pull", "--rebase", "origin", "HEAD"])
+            .output();
+        let push = hide_console(&mut Command::new("git"))
+            .current_dir(&sdir)
+            .args(["push", "-u", "origin", "HEAD"])
+            .output();
+        (pull, push)
+    })
+    .await;
+    match res {
+        Ok((pull, Ok(o))) if o.status.success() => Json(json!({
             "synced": true,
             "pull": pull.map(|p| String::from_utf8_lossy(&p.stdout).to_string()).unwrap_or_default(),
             "push": String::from_utf8_lossy(&o.stdout).to_string(),
         }))
         .into_response(),
-        Ok(o) => api_err(StatusCode::CONFLICT, String::from_utf8_lossy(&o.stderr).trim().to_string()).into_response(),
+        Ok((_, Ok(o))) => api_err(StatusCode::CONFLICT, String::from_utf8_lossy(&o.stderr).trim().to_string()).into_response(),
+        Ok((_, Err(e))) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -778,22 +823,25 @@ pub async fn duplicate_project(
     if let (Ok(src_pdir), Ok(dst_pdir)) = (proj_dir(&state, &id), proj_dir(&state, &new_id)) {
         let src_s = src_pdir.join("src");
         let dst_s = dst_pdir.join("src");
-        let _ = std::fs::create_dir_all(&dst_s);
-        if src_s.is_dir() {
-            for e in WalkDir::new(&src_s).into_iter().flatten() {
-                if let Ok(rel) = e.path().strip_prefix(&src_s) {
-                    let target = dst_s.join(rel);
-                    if e.file_type().is_dir() {
-                        let _ = std::fs::create_dir_all(&target);
-                    } else if e.file_type().is_file() {
-                        if let Some(p) = target.parent() {
-                            let _ = std::fs::create_dir_all(p);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(&dst_s);
+            if src_s.is_dir() {
+                for e in WalkDir::new(&src_s).into_iter().flatten() {
+                    if let Ok(rel) = e.path().strip_prefix(&src_s) {
+                        let target = dst_s.join(rel);
+                        if e.file_type().is_dir() {
+                            let _ = std::fs::create_dir_all(&target);
+                        } else if e.file_type().is_file() {
+                            if let Some(p) = target.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            let _ = std::fs::copy(e.path(), &target);
                         }
-                        let _ = std::fs::copy(e.path(), &target);
                     }
                 }
             }
-        }
+        })
+        .await;
     }
     if let Ok(conn) = state.db_lock() {
         let _ = conn.execute(
@@ -878,7 +926,12 @@ pub async fn import_zip(
         if bytes.is_empty() {
             continue;
         }
-        return match extract_safe_zip_to_src(&bytes, &sdir) {
+        let bytes_vec = bytes.to_vec();
+        let sdir_clone = sdir.clone();
+        let extracted = tokio::task::spawn_blocking(move || extract_safe_zip_to_src(&bytes_vec, &sdir_clone))
+            .await
+            .unwrap_or_else(|e| Err(format!("ZIP 解压任务异常: {e}")));
+        return match extracted {
             Ok((files, total_bytes, skipped, main_file)) => {
                 if !main_file.is_empty() {
                     if let Ok(conn) = state.db_lock() {
@@ -920,10 +973,7 @@ pub async fn import_url(
             return api_err(StatusCode::BAD_REQUEST, "拒绝访问内网或回环地址").into_response();
         }
     }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .unwrap_or_default();
+    let client = crate::http_client::public_client(Duration::from_secs(60), "ReadX-Rust/2.5");
     let resp = match client.get(url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return api_err(StatusCode::BAD_GATEWAY, format!("模板下载失败 HTTP {}", r.status().as_u16())).into_response(),
@@ -934,7 +984,11 @@ pub async fn import_url(
     };
     let id = Uuid::new_v4().to_string();
     let sdir = state.cfg.latex_projects_dir().join(&id).join("src");
-    match extract_safe_zip_to_src(&bytes, &sdir) {
+    let bytes_vec = bytes.to_vec();
+    let extracted = tokio::task::spawn_blocking(move || extract_safe_zip_to_src(&bytes_vec, &sdir))
+        .await
+        .unwrap_or_else(|e| Err(format!("ZIP 解压任务异常: {e}")));
+    match extracted {
         Ok((files, total_bytes, skipped, main_file)) => {
             let mf = if main_file.is_empty() { "main.tex".to_string() } else { main_file };
             let now = now_iso();
@@ -990,42 +1044,61 @@ pub async fn cite_library(
     let mut added_keys = Vec::new();
     let mut skipped_keys = Vec::new();
 
-    if let Ok(conn) = state.db_lock() {
-        for k in &keys {
-            let row = conn
-                .query_row(
-                    "SELECT title, authors, year, venue, doi FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
-                    params![k],
-                    |r| {
+    type DocCiteRow = (String, String, Option<i64>, String, String);
+    let mut by_id: HashMap<String, DocCiteRow> = HashMap::new();
+    let mut by_key: HashMap<String, DocCiteRow> = HashMap::new();
+
+    if !keys.is_empty() {
+        if let Ok(conn) = state.db_lock() {
+            for chunk in keys.chunks(400) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT id, key, title, authors, year, venue, doi FROM documents WHERE id IN ({placeholders}) OR key IN ({placeholders})"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
+                            (
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<i64>>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                            ),
                         ))
-                    },
-                )
-                .optional()
-                .ok()
-                .flatten();
-            let Some((title, authors_raw, year, venue, doi)) = row else {
-                skipped_keys.push(k.clone());
-                continue;
-            };
-            let cite_key = k.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "_");
-            if existing.contains(&format!("{{{cite_key},")) || appended.contains(&format!("{{{cite_key},")) {
-                skipped_keys.push(cite_key);
-                continue;
+                    }) {
+                        for (doc_id, doc_key, info) in rows.flatten() {
+                            by_id.entry(doc_id).or_insert_with(|| info.clone());
+                            by_key.entry(doc_key).or_insert(info);
+                        }
+                    }
+                }
             }
-            let authors: Vec<String> = serde_json::from_str(&authors_raw).unwrap_or_default();
-            let yr = year.map(|y| y.to_string()).unwrap_or_default();
-            appended.push_str(&format!(
-                "\n@article{{{cite_key},\n  title = {{{title}}},\n  author = {{{}}},\n  year = {{{yr}}},\n  journal = {{{venue}}},\n  doi = {{{doi}}}\n}}\n",
-                authors.join(" and ")
-            ));
-            added_keys.push(cite_key);
         }
+    }
+
+    for k in &keys {
+        let Some((title, authors_raw, year, venue, doi)) = by_id.get(k).or_else(|| by_key.get(k)) else {
+            skipped_keys.push(k.clone());
+            continue;
+        };
+        let cite_key = k.replace(|c: char| !c.is_alphanumeric() && c != '_' && c != '-', "_");
+        if existing.contains(&format!("{{{cite_key},")) || appended.contains(&format!("{{{cite_key},")) {
+            skipped_keys.push(cite_key);
+            continue;
+        }
+        let authors: Vec<String> = serde_json::from_str(authors_raw).unwrap_or_default();
+        let yr = year.map(|y| y.to_string()).unwrap_or_default();
+        appended.push_str(&format!(
+            "\n@article{{{cite_key},\n  title = {{{title}}},\n  author = {{{}}},\n  year = {{{yr}}},\n  journal = {{{venue}}},\n  doi = {{{doi}}}\n}}\n",
+            authors.join(" and ")
+        ));
+        added_keys.push(cite_key);
     }
 
     if !appended.is_empty() {

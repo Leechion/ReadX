@@ -35,15 +35,19 @@ use crate::routes::{
 use crate::state::{AppState, ServerConfig};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde_json::json;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 use tokio::net::TcpListener;
 
 pub use state::{generate_bearer_token, resolve_data_root, resolve_static_dir};
@@ -374,20 +378,54 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/voice-studio/recordings",
             post(voice_zotero::voice_studio_recording),
         )
-        // ---- Skydive (Freefall-inspired Voice & Screen Computer-Use Agent) ----
+        // ---- openSkydive (Verbatim ThinkFlowLab/openSkydive v0.3.1 + openJiuwen CUA Engine) ----
         .route("/skydive/status", get(skydive::skydive_status))
-        .route("/skydive/sessions/start", post(skydive::skydive_session_start))
-        .route("/skydive/sessions/active", get(skydive::skydive_session_active))
-        .route("/skydive/sessions/{id}/confirm", post(skydive::skydive_session_confirm))
-        .route("/skydive/sessions/{id}/stop", post(skydive::skydive_session_stop))
-        .route("/skydive/capture", post(skydive::skydive_capture))
-        .route("/skydive/plan", post(skydive::skydive_plan))
-        .route("/skydive/execute", post(skydive::skydive_execute))
+        .route("/skydive/doctor", get(skydive::skydive_doctor))
+        .route("/skydive/apps", get(skydive::skydive_apps))
+        .route(
+            "/skydive/sessions/start",
+            post(skydive::skydive_session_start),
+        )
+        .route(
+            "/skydive/sessions/active",
+            get(skydive::skydive_session_active),
+        )
+        .route(
+            "/skydive/sessions/{id}/follow-up",
+            post(skydive::skydive_session_follow_up),
+        )
+        .route(
+            "/skydive/sessions/{id}/pause",
+            post(skydive::skydive_session_pause),
+        )
+        .route(
+            "/skydive/sessions/{id}/resume",
+            post(skydive::skydive_session_resume),
+        )
+        .route(
+            "/skydive/sessions/{id}/confirm",
+            post(skydive::skydive_session_confirm),
+        )
+        .route(
+            "/skydive/sessions/{id}/stop",
+            post(skydive::skydive_session_stop),
+        )
+        .route(
+            "/skydive/notes",
+            get(skydive::skydive_notes_get)
+                .post(skydive::skydive_notes_add)
+                .delete(skydive::skydive_notes_delete),
+        )
         .route(
             "/skydive/history",
             get(skydive::skydive_history_get).delete(skydive::skydive_history_clear),
         )
-        .route("/skydive/open-settings", post(skydive::skydive_open_settings))
+        .route(
+            "/skydive/open-settings",
+            post(skydive::skydive_open_settings),
+        )
+        .route("/skydive/stt/status", get(skydive::skydive_stt_status))
+        .route("/skydive/stt", post(skydive::skydive_stt_transcribe))
         // ---- LaTeX Studio (Full Pure Rust SyncTeX, Realtime SSE, Snapshots, Git, Import/Cite) ----
         .route(
             "/latex/projects",
@@ -989,8 +1027,88 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/v1", api_v1)
         .fallback(any(serve_static))
         .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
+        .layer(middleware::from_fn(gzip_response_middleware))
         .layer(middleware::from_fn(security_headers_and_cors))
         .with_state(state)
+}
+
+fn is_compressible_content_type(ct: &str) -> bool {
+    let media = ct.split(';').next().unwrap_or("").trim();
+    if media.eq_ignore_ascii_case("text/event-stream") {
+        return false;
+    }
+    media.starts_with("text/")
+        || media.eq_ignore_ascii_case("application/json")
+        || media.eq_ignore_ascii_case("application/javascript")
+        || media.eq_ignore_ascii_case("application/wasm")
+        || media.eq_ignore_ascii_case("image/svg+xml")
+        || media.eq_ignore_ascii_case("application/xml")
+}
+
+async fn gzip_response_middleware(req: Request<Body>, next: middleware::Next) -> Response {
+    let accepts_gzip = req.method() != Method::HEAD
+        && req
+            .headers()
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase().contains("gzip"))
+            .unwrap_or(false);
+
+    let resp = next.run(req).await;
+    if !accepts_gzip || resp.status() != StatusCode::OK {
+        return resp;
+    }
+    if resp.headers().contains_key(header::CONTENT_ENCODING)
+        || resp.headers().contains_key(header::CONTENT_RANGE)
+    {
+        return resp;
+    }
+    let compressible = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(is_compressible_content_type)
+        .unwrap_or(false);
+    if !compressible {
+        return resp;
+    }
+    if let Some(len) = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        if len < 1024 || len > 64 * 1024 * 1024 {
+            return resp;
+        }
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, 64 * 1024 * 1024).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to buffer response").into_response();
+    };
+    if raw.len() < 1024 {
+        return Response::from_parts(parts, Body::from(raw));
+    }
+
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+    if encoder.write_all(&raw).is_ok() {
+        if let Ok(compressed) = encoder.finish() {
+            if compressed.len() < raw.len() {
+                parts
+                    .headers
+                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                parts
+                    .headers
+                    .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                if let Ok(val) = HeaderValue::from_str(&compressed.len().to_string()) {
+                    parts.headers.insert(header::CONTENT_LENGTH, val);
+                }
+                return Response::from_parts(parts, Body::from(compressed));
+            }
+        }
+    }
+    Response::from_parts(parts, Body::from(raw))
 }
 
 async fn api_not_found() -> impl IntoResponse {
@@ -1039,6 +1157,52 @@ fn safe_join_static(root: &Path, uri_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
+    let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let trimmed = inm.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|tag| tag.trim() == etag)
+}
+
+fn cache_control_for_static_path(path: &Path) -> &'static str {
+    let is_index = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case("index.html"))
+        .unwrap_or(false);
+    if is_index {
+        return "no-cache";
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if normalized.contains("/assets/") {
+        return "public, max-age=31536000, immutable";
+    }
+    if normalized.contains("/fonts/")
+        || normalized.contains("/logos/")
+        || normalized.contains("/conference-logos/")
+    {
+        return "public, max-age=86400";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wasm" | "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico" | "woff2" | "woff" | "ttf") => {
+            "public, max-age=86400"
+        }
+        _ => "no-cache",
+    }
+}
+
 async fn serve_static(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
     let uri_path = req.uri().path();
     if uri_path.starts_with("/v1/") || uri_path == "/v1" {
@@ -1060,8 +1224,12 @@ async fn serve_static(State(state): State<Arc<AppState>>, req: Request<Body>) ->
     };
 
     if let Some(path) = candidate {
-        if path.is_file() {
-            return read_static_file(&path);
+        if tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            return read_static_file(&path, req.headers()).await;
         }
     }
 
@@ -1071,37 +1239,58 @@ async fn serve_static(State(state): State<Arc<AppState>>, req: Request<Body>) ->
     }
 
     let index_path = static_dir.join("index.html");
-    if index_path.is_file() {
-        return read_static_file(&index_path);
+    if tokio::fs::metadata(&index_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return read_static_file(&index_path, req.headers()).await;
     }
 
     (StatusCode::NOT_FOUND, "index.html not found").into_response()
 }
 
-fn read_static_file(path: &Path) -> Response {
-    match std::fs::read(path) {
+async fn read_static_file(path: &Path, req_headers: &HeaderMap) -> Response {
+    let Ok(meta) = tokio::fs::metadata(path).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to read static asset").into_response();
+    };
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("W/\"{}-{}\"", meta.len(), mtime_secs);
+    let cache_control = cache_control_for_static_path(path);
+
+    if etag_matches(req_headers, &etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, val);
+        }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        return resp;
+    }
+
+    match tokio::fs::read(path).await {
         Ok(bytes) => {
             let ct = content_type_for_path(path);
+            let len = bytes.len();
             let mut resp = Response::new(Body::from(bytes));
             *resp.status_mut() = StatusCode::OK;
             if let Ok(val) = HeaderValue::from_str(&ct) {
                 resp.headers_mut().insert(header::CONTENT_TYPE, val);
             }
-            if path
-                .to_string_lossy()
-                .contains(&format!("{}assets{}", std::path::MAIN_SEPARATOR, std::path::MAIN_SEPARATOR))
-                || path.to_string_lossy().contains("/assets/")
-            {
-                resp.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-            } else {
-                resp.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-cache"),
-                );
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, val);
             }
+            if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, val);
+            }
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
             resp
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to read static asset").into_response(),

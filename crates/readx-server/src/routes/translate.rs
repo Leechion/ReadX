@@ -8,7 +8,7 @@ use crate::cjk_pdf::{
     TranslatedPageInput,
 };
 use crate::rpr_engine::{RprEngine, ENGINE_NAME};
-use crate::routes::documents::serve_file_with_range;
+use crate::routes::documents::serve_file_with_range_async;
 use crate::state::{api_err, now_iso, AppState};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -374,7 +374,7 @@ pub async fn translated_page_post(
     }
 
     // 3) 解析块级/整页译文；缺失或 force 时调用 AI 并写回 translations
-    let (by_hash, pairs) = state
+    let (by_hash, by_norm_source) = state
         .db_lock()
         .ok()
         .map(|conn| load_doc_translation_index(&conn, &doc_id))
@@ -388,7 +388,7 @@ pub async fn translated_page_post(
             if !s.translated.trim().is_empty() {
                 return Some(s.translated.clone());
             }
-            resolve_block_translation(&s.source, &by_hash, &pairs)
+            resolve_block_translation(&s.source, &by_hash, &by_norm_source)
         })
         .collect();
 
@@ -428,16 +428,19 @@ pub async fn translated_page_post(
                 let now = now_iso();
                 let h = legacy_para_hash(&full_source);
                 if let Ok(conn) = state.db_lock() {
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
-                         VALUES(?1, ?2, ?3, ?4, ?5)",
-                        params![doc_id, format!("page:{page}"), full_source, reply.content, now],
-                    );
-                    let _ = conn.execute(
-                        "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
-                         VALUES(?1, ?2, ?3, ?4, ?5)",
-                        params![doc_id, h, full_source, reply.content, now],
-                    );
+                    if let Ok(tx) = conn.unchecked_transaction() {
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
+                             VALUES(?1, ?2, ?3, ?4, ?5)",
+                            params![doc_id, format!("page:{page}"), full_source, reply.content, now],
+                        );
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
+                             VALUES(?1, ?2, ?3, ?4, ?5)",
+                            params![doc_id, h, full_source, reply.content, now],
+                        );
+                        let _ = tx.commit();
+                    }
                 }
                 page_translation = reply.content;
                 block_tr = vec![None; slots.len()];
@@ -736,12 +739,118 @@ fn role_for_layout_kind(kind: &str) -> &'static str {
     }
 }
 
+/// 整篇文档一次性加载的译文查找索引，消除按页循环时的 O(P×T) SQL 与重复 SHA-256 开销。
+struct DocTranslationLookup {
+    latest_by_hash: HashMap<String, String>,
+    para_by_hash: HashMap<String, String>,
+    para_by_source: HashMap<String, String>,
+}
+
+impl DocTranslationLookup {
+    fn load(conn: &rusqlite::Connection, key: &str) -> Self {
+        let mut latest_by_hash: HashMap<String, String> = HashMap::new();
+        let mut para_by_hash: HashMap<String, String> = HashMap::new();
+        let mut para_by_source: HashMap<String, String> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT para_hash, source, target FROM translations WHERE document_id = ?1 AND trim(target) <> '' ORDER BY updated_at ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (h, src, tgt) in rows.flatten() {
+                    latest_by_hash.insert(h.clone(), tgt.clone());
+                    if h.starts_with("page:") {
+                        continue;
+                    }
+                    para_by_hash.entry(h).or_insert_with(|| tgt.clone());
+                    let s = src.trim();
+                    if !s.is_empty() {
+                        let full = sha256_hex(s);
+                        para_by_hash
+                            .entry(full[..full.len().min(32)].to_string())
+                            .or_insert_with(|| tgt.clone());
+                        para_by_hash.entry(full).or_insert_with(|| tgt.clone());
+                        let norm = normalize_ws(s).to_lowercase();
+                        if !norm.is_empty() {
+                            para_by_source.entry(norm).or_insert_with(|| tgt.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            latest_by_hash,
+            para_by_hash,
+            para_by_source,
+        }
+    }
+
+    fn resolve_page(&self, page: i64, page_src: &str) -> String {
+        // 1) 按页缓存键
+        if let Some(hit) = self.latest_by_hash.get(&format!("page:{page}")) {
+            if !hit.trim().is_empty() {
+                return hit.clone();
+            }
+        }
+
+        let trimmed = page_src.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+
+        // 2) 整页原文指纹
+        let norm_page = normalize_ws(trimmed);
+        let mut page_hashes = vec![
+            legacy_para_hash(trimmed),
+            sha256_hex(trimmed),
+            legacy_para_hash(&norm_page),
+            sha256_hex(&norm_page),
+        ];
+        page_hashes.sort();
+        page_hashes.dedup();
+        for h in &page_hashes {
+            if let Some(hit) = self.latest_by_hash.get(h) {
+                if !hit.trim().is_empty() {
+                    return hit.clone();
+                }
+            }
+        }
+
+        // 3) 段落级精确匹配
+        let mut matched = Vec::new();
+        for para in split_paragraphs(page_src) {
+            let s = para.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let norm = normalize_ws(s).to_lowercase();
+            let full = sha256_hex(s);
+            let short = &full[..full.len().min(32)];
+            if let Some(t) = self
+                .para_by_source
+                .get(&norm)
+                .or_else(|| self.para_by_hash.get(short))
+                .or_else(|| self.para_by_hash.get(&full))
+            {
+                if !t.trim().is_empty() {
+                    matched.push(t.clone());
+                }
+            }
+        }
+        matched.join("\n\n")
+    }
+}
+
 fn load_doc_translation_index(
     conn: &rusqlite::Connection,
     key: &str,
-) -> (HashMap<String, String>, Vec<(String, String)>) {
+) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut by_hash = HashMap::new();
-    let mut pairs = Vec::new();
+    let mut by_norm_source = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT para_hash, source, target FROM translations WHERE document_id = ?1 ORDER BY updated_at ASC",
     ) {
@@ -762,18 +871,18 @@ fn load_doc_translation_index(
                     let fh = sha256_hex(&norm);
                     by_hash.entry(fh[..32].to_string()).or_insert_with(|| tgt.clone());
                     by_hash.entry(fh).or_insert_with(|| tgt.clone());
-                    pairs.push((norm.to_lowercase(), tgt));
+                    by_norm_source.entry(norm.to_lowercase()).or_insert(tgt);
                 }
             }
         }
     }
-    (by_hash, pairs)
+    (by_hash, by_norm_source)
 }
 
 fn resolve_block_translation(
     block_text: &str,
     by_hash: &HashMap<String, String>,
-    pairs: &[(String, String)],
+    by_norm_source: &HashMap<String, String>,
 ) -> Option<String> {
     let trimmed = block_text.trim();
     if trimmed.is_empty() {
@@ -790,7 +899,7 @@ fn resolve_block_translation(
     let norm_low = normalize_ws(trimmed).to_lowercase();
     for prefix in ["abstract. ", "abstract: ", "abstract ", "keywords: ", "keywords. "] {
         if let Some(rest) = norm_low.strip_prefix(prefix) {
-            if let Some((_, tgt)) = pairs.iter().find(|(s, _)| s == rest) {
+            if let Some(tgt) = by_norm_source.get(rest) {
                 let cn_pre = if prefix.starts_with("abstract") {
                     "摘要："
                 } else {
@@ -800,8 +909,8 @@ fn resolve_block_translation(
             }
         }
     }
-    // 精确规范化文本匹配（不再用子串前缀探测拼段，避免把相邻段落译文混入当前块）
-    if let Some((_, tgt)) = pairs.iter().find(|(s, _)| s == &norm_low) {
+    // 精确规范化文本 O(1) 哈希匹配（不再用子串前缀探测拼段，避免把相邻段落译文混入当前块）
+    if let Some(tgt) = by_norm_source.get(&norm_low) {
         return Some(tgt.clone());
     }
     None
@@ -818,7 +927,7 @@ fn build_overlay_pages_from_layout(state: &AppState, key: &str) -> Vec<OverlayPa
     let Ok(conn) = state.db_lock() else {
         return Vec::new();
     };
-    let (by_hash, pairs) = load_doc_translation_index(&conn, key);
+    let (by_hash, by_norm_source) = load_doc_translation_index(&conn, key);
 
     let mut out = Vec::new();
     for pg in pages_arr {
@@ -883,7 +992,7 @@ fn build_overlay_pages_from_layout(state: &AppState, key: &str) -> Vec<OverlayPa
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
-                .or_else(|| resolve_block_translation(src_text, &by_hash, &pairs));
+                .or_else(|| resolve_block_translation(src_text, &by_hash, &by_norm_source));
 
             let Some(tr_text) = translated else {
                 continue;
@@ -1430,9 +1539,18 @@ pub async fn translated_page_render(
         .map(|s| s.eq_ignore_ascii_case("svg"))
         .unwrap_or(false);
 
-    let overlay_page = build_overlay_pages_from_layout(&state, &key)
-        .into_iter()
-        .find(|p| p.page_num == page as u32);
+    // 延迟加载 ocr-layout，缓存命中路径完全跳过数 MB JSON 解析
+    let mut overlay_loaded: Option<Option<OverlayPage>> = None;
+    let load_overlay_page = |slot: &mut Option<Option<OverlayPage>>| -> Option<OverlayPage> {
+        if let Some(ref existing) = slot {
+            return existing.clone();
+        }
+        let found = build_overlay_pages_from_layout(&state, &key)
+            .into_iter()
+            .find(|p| p.page_num == page as u32);
+        *slot = Some(found.clone());
+        found
+    };
 
     if !want_svg {
         // 1) 若最终精排整本译文 PDF 已就绪且无正在运行的重译任务，直接抽取精排成品对应页，
@@ -1443,7 +1561,8 @@ pub async fn translated_page_render(
             let job_running = is_document_job_running(&state, &key);
             if final_pdf.is_file() && !job_running {
                 if let Some(rpr) = RprEngine::probe(&state.cfg.data_root).engine {
-                    let skip_fallback = overlay_page.is_some() && is_rust_fallback_pdf(&final_pdf);
+                    let skip_fallback = is_rust_fallback_pdf(&final_pdf)
+                        && load_overlay_page(&mut overlay_loaded).is_some();
                     if !skip_fallback {
                         let sig = file_signature(&final_pdf);
                         let cache_dir = state
@@ -1483,8 +1602,11 @@ pub async fn translated_page_render(
                 return api_err(StatusCode::NOT_FOUND, "该页译文尚未排版完成").into_response();
             }
         }
+        let overlay_page = load_overlay_page(&mut overlay_loaded);
         return render_translated_page_pdf(&state, &key, page, overlay_page).await;
     }
+
+    let overlay_page = load_overlay_page(&mut overlay_loaded);
 
     // 显式请求 SVG 预览时保留矢量输出（仅用于调试/降级查看）
     if let Some(ov) = overlay_page {
@@ -1876,13 +1998,17 @@ async fn spawn_translation_pipeline(state: Arc<AppState>, key: String, resume_on
                 let extracted = crate::routes::documents::extract_pdf_pages(&bytes);
                 if !extracted.is_empty() {
                     if let Ok(conn) = state.db_lock() {
-                        for (idx, text) in extracted.iter().enumerate() {
-                            let pnum = (idx + 1) as i64;
-                            let _ = conn.execute(
+                        if let Ok(tx) = conn.unchecked_transaction() {
+                            if let Ok(mut stmt) = tx.prepare(
                                 "INSERT OR REPLACE INTO document_pages(document_id, page, text) VALUES(?1, ?2, ?3)",
-                                params![key, pnum, text],
-                            );
-                            pages.push((pnum, text.clone()));
+                            ) {
+                                for (idx, text) in extracted.iter().enumerate() {
+                                    let pnum = (idx + 1) as i64;
+                                    let _ = stmt.execute(params![key, pnum, text]);
+                                    pages.push((pnum, text.clone()));
+                                }
+                            }
+                            let _ = tx.commit();
                         }
                     }
                 }
@@ -1967,7 +2093,7 @@ async fn spawn_translation_pipeline(state: Arc<AppState>, key: String, resume_on
             let mut translated_inputs: Vec<TranslatedPageInput> = Vec::new();
             let mut done_cnt = 0usize;
             let mut failed_cnt = 0usize;
-            let (mut by_hash, mut pairs) = st
+            let (mut by_hash, mut by_norm_source) = st
                 .db_lock()
                 .ok()
                 .map(|c| load_doc_translation_index(&c, &doc_key))
@@ -2031,7 +2157,7 @@ async fn spawn_translation_pipeline(state: Arc<AppState>, key: String, resume_on
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.trim().is_empty())
                             .map(str::to_string)
-                            .or_else(|| resolve_block_translation(&text, &by_hash, &pairs))
+                            .or_else(|| resolve_block_translation(&text, &by_hash, &by_norm_source))
                     } else {
                         None
                     };
@@ -2052,21 +2178,31 @@ async fn spawn_translation_pipeline(state: Arc<AppState>, key: String, resume_on
                         .collect();
                     let result = translate_page_blocks(&st, &cfg, &sys, &items).await;
                     let now = now_iso();
+                    let mut db_rows: Vec<(String, String, String)> = Vec::new();
                     for (id, text, bi) in &to_translate {
                         if let Some(target) = result.get(id).cloned().filter(|t| !t.trim().is_empty()) {
                             blocks[*bi]["translated"] = json!(target);
                             let h = legacy_para_hash(text);
-                            if let Ok(conn) = st.db_lock() {
-                                let _ = conn.execute(
-                                    "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
-                                     VALUES(?1, ?2, ?3, ?4, ?5)",
-                                    params![doc_key, h, text, target, now],
-                                );
-                            }
-                            by_hash.insert(legacy_para_hash(text), target.clone());
-                            pairs.push((normalize_ws(text).to_lowercase(), target));
+                            db_rows.push((h.clone(), text.clone(), target.clone()));
+                            by_hash.insert(h, target.clone());
+                            by_norm_source.insert(normalize_ws(text).to_lowercase(), target);
                         } else {
                             failed_cnt += 1;
+                        }
+                    }
+                    if !db_rows.is_empty() {
+                        if let Ok(conn) = st.db_lock() {
+                            if let Ok(tx) = conn.unchecked_transaction() {
+                                if let Ok(mut stmt) = tx.prepare(
+                                    "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
+                                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                                ) {
+                                    for (h, text, target) in &db_rows {
+                                        let _ = stmt.execute(params![doc_key, h, text, target, now]);
+                                    }
+                                }
+                                let _ = tx.commit();
+                            }
                         }
                     }
                 }
@@ -2282,16 +2418,19 @@ async fn spawn_translation_pipeline(state: Arc<AppState>, key: String, resume_on
                         let now = now_iso();
                         let h = legacy_para_hash(text);
                         if let Ok(conn) = st.db_lock() {
-                            let _ = conn.execute(
-                                "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
-                                 VALUES(?1, ?2, ?3, ?4, ?5)",
-                                params![doc_key, format!("page:{pnum}"), text, reply.content, now],
-                            );
-                            let _ = conn.execute(
-                                "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
-                                 VALUES(?1, ?2, ?3, ?4, ?5)",
-                                params![doc_key, h, text, reply.content, now],
-                            );
+                            if let Ok(tx) = conn.unchecked_transaction() {
+                                let _ = tx.execute(
+                                    "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
+                                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                                    params![doc_key, format!("page:{pnum}"), text, reply.content, now],
+                                );
+                                let _ = tx.execute(
+                                    "INSERT OR REPLACE INTO translations(document_id, para_hash, source, target, updated_at)
+                                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                                    params![doc_key, h, text, reply.content, now],
+                                );
+                                let _ = tx.commit();
+                            }
                         }
                         reply.content
                     }
@@ -2873,6 +3012,7 @@ pub async fn translation_qa(
     let mut translated_pages = 0usize;
 
     if let Ok(conn) = state.db_lock() {
+        let lookup = DocTranslationLookup::load(&conn, &key);
         if let Ok(mut stmt) = conn.prepare("SELECT page, text FROM document_pages WHERE document_id = ?1 ORDER BY page ASC") {
             let rows: Vec<(i64, String)> = stmt
                 .query_map(params![key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
@@ -2881,7 +3021,7 @@ pub async fn translation_qa(
                 .unwrap_or_default();
             total_pages = rows.len();
             for (pnum, src) in rows {
-                let tr = resolve_page_translation(&conn, &key, pnum, &src);
+                let tr = lookup.resolve_page(pnum, &src);
                 let has_tr = !tr.trim().is_empty();
                 if has_tr {
                     translated_pages += 1;
@@ -3049,6 +3189,7 @@ pub async fn translated_pdf_post(
             Ok(Some(t)) => t,
             _ => return api_err(StatusCode::NOT_FOUND, "文档不存在").into_response(),
         };
+        let lookup = DocTranslationLookup::load(&conn, &key);
         let mut inputs = Vec::new();
         if let Ok(mut stmt) = conn.prepare("SELECT page, text FROM document_pages WHERE document_id = ?1 ORDER BY page ASC") {
             let rows: Vec<(i64, String)> = stmt
@@ -3057,7 +3198,7 @@ pub async fn translated_pdf_post(
                 .map(|it| it.flatten().collect())
                 .unwrap_or_default();
             for (pnum, src) in rows {
-                let tr = resolve_page_translation(&conn, &key, pnum, &src);
+                let tr = lookup.resolve_page(pnum, &src);
                 let content = if tr.trim().is_empty() { src } else { tr };
                 inputs.push(TranslatedPageInput {
                     page_num: pnum,
@@ -3180,7 +3321,7 @@ pub async fn translated_pdf_get(
         if is_rust_fallback_pdf(&primary) {
             let _ = upgrade_fallback_translated_pdf_if_ready(&state, &key, &primary).await;
         }
-        return serve_file_with_range(&primary, "application/pdf", &headers);
+        return serve_file_with_range_async(&primary, "application/pdf", &headers).await;
     }
     let legacy = state
         .cfg
@@ -3191,7 +3332,7 @@ pub async fn translated_pdf_get(
         .join("translated-pdfs")
         .join(format!("{key}.pdf"));
     if legacy.is_file() {
-        return serve_file_with_range(&legacy, "application/pdf", &headers);
+        return serve_file_with_range_async(&legacy, "application/pdf", &headers).await;
     }
     api_err(StatusCode::NOT_FOUND, "尚未导出整本译文 PDF").into_response()
 }

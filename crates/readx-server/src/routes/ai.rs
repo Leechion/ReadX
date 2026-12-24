@@ -17,10 +17,11 @@ use serde_json::{json, Value};
 
 const BAOYU_SLIDE_DECK_SKILL: &str =
     include_str!("../../assets/skills/baoyu-slide-deck/SKILL.md");
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
 #[derive(Debug, Clone, Default)]
@@ -36,16 +37,60 @@ fn wb_login_state() -> &'static Mutex<WorkBuddyLoginState> {
     LOCK.get_or_init(|| Mutex::new(WorkBuddyLoginState::default()))
 }
 
-pub(crate) fn load_cfg(state: &AppState) -> AiProviderConfig {
-    let mut cfg = readx_core::load_app_ai_config(&state.cfg.data_root)
+type CfgFileSig = Option<(u128, u64)>;
+
+fn cfg_cache() -> &'static Mutex<HashMap<PathBuf, (CfgFileSig, AiProviderConfig)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (CfgFileSig, AiProviderConfig)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn config_file_sig(path: &std::path::Path) -> CfgFileSig {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
         .ok()
-        .flatten()
-        .unwrap_or_default();
-    if cfg.workbuddy_auth_path.trim().is_empty() {
-        cfg.workbuddy_auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root)
-            .display()
-            .to_string();
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+pub(crate) fn invalidate_cfg_cache() {
+    if let Ok(mut map) = cfg_cache().lock() {
+        map.clear();
     }
+}
+
+pub(crate) fn load_cfg(state: &AppState) -> AiProviderConfig {
+    let cfg_path = readx_core::config_path(&state.cfg.data_root);
+    let sig = config_file_sig(&cfg_path);
+    let cached = cfg_cache().lock().ok().and_then(|map| {
+        map.get(&cfg_path)
+            .filter(|(s, _)| *s == sig)
+            .map(|(_, c)| c.clone())
+    });
+    let cfg = match cached {
+        Some(c) => c,
+        None => {
+            let mut fresh = readx_core::load_app_ai_config(&state.cfg.data_root)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if fresh.workbuddy_auth_path.trim().is_empty() {
+                fresh.workbuddy_auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root)
+                    .display()
+                    .to_string();
+            }
+            if let Ok(mut map) = cfg_cache().lock() {
+                if map.len() > 16 {
+                    map.clear();
+                }
+                map.insert(cfg_path, (sig, fresh.clone()));
+            }
+            fresh
+        }
+    };
     crate::routes::automation_ecosystem::apply_offline_override(state, cfg)
 }
 
@@ -95,14 +140,30 @@ pub(crate) fn workbuddy_status_value(state: &AppState) -> Value {
 }
 
 fn cli_available(bin: &str) -> bool {
+    static CLI_CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    let cache = CLI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((ts, ok)) = map.get(bin) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return *ok;
+            }
+        }
+    }
     let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
-    std::env::var_os("PATH")
+    let ok = std::env::var_os("PATH")
         .map(|paths| {
             std::env::split_paths(&paths).any(|dir| {
                 exts.iter().any(|ext| dir.join(format!("{bin}{ext}")).is_file())
             })
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(bin.to_string(), (Instant::now(), ok));
+    }
+    ok
 }
 
 pub(crate) fn redacted_status(cfg: &AiProviderConfig) -> Value {
@@ -352,6 +413,7 @@ pub async fn ai_settings_put(
         }
     }
 
+    invalidate_cfg_cache();
     ai_settings_get(State(state)).await.into_response()
 }
 

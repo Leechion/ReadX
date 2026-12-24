@@ -1,0 +1,851 @@
+What: on Windows app.reopen() for File Explorer opens a folder window when none exists. The desktop and the taskbar
+  belong to the Windows Shell process and are always visible, so the driver took them for an open window of File
+  Explorer: reopen did nothing and said "already has a window", and a first read of File Explorer was bound to the
+  desktop. A task that needed a folder window had no way to get one. Now the Shell's desktop and taskbar windows
+  (the Shell's own process and their window classes, not names or titles) do not count as an open window there.
+  For the application that shows them, reopen does one of three things:
+  - a folder window (CabinetWClass or ExploreWClass) of any process is open: nothing is sent;
+  - every folder window is minimized: one that belongs to this application is restored, as before;
+  - there is none: the desktop Shell is asked, as when an application is started, to open This PC. The location is
+    fixed in the driver; a caller cannot pass one. The driver waits up to 2 s for the window.
+    If none has appeared, the result says so. For 10 s after such a request, another reopen first looks for that
+    window and fails with observation_incomplete if it is still missing, so a slow computer does not get two.
+    Once a reopen has seen the window, nothing is pending: a window that was closed can be requested at once.
+    Only if the driver session was replaced before the window was seen can that still be refused, for those 10 s.
+    The Python process keeps that time, so a replaced driver process or session does not lose it; a restart of
+    the Python process does. Starting File Explorer by its installed name does not use it.
+  If Windows cannot list the windows, reopen fails with observation_incomplete and opens nothing. A list of
+  applications and an application read say when only the desktop and the taskbar are there and name app.reopen().
+Default behaviour changed: yes, in the case above on Windows. A read of the running Shell opens nothing. File
+  Explorer selected by its installed name, with only the desktop there, now counts as not running and is started,
+  as any other application that is not running. reopen()
+  opens one window, which can come to the front although it is asked not to. It is the same call as before, so the
+  host's checks before reopen apply unchanged.
+Systems: Windows (native C# and the texts); the shared Python code accepts one new optional field that only the
+  Windows driver sends.
+Not for: 8f79c0b750aa7549c15d9632d83467f9c7c5ea9a (the Linux driver commit; its Windows driver has no app.reopen()).
+Driver commit: a42ba925ad758566959737faf4af3d5f4f3e957c (after patches 0002-0009)
+Upstream: TODO
+Remove when: the pinned commit opens a folder window for a File Explorer that shows only the desktop upstream.
+Test: tests/native/windows/ShellWindowTests.cs (which window counts, which of the three things is done),
+  tests/regression/test_windows_reopen.py (also: no second request), test_compat_window_catalogue.py and
+  test_compat_d34_read_contracts.py.
+
+diff --git a/computer_use_engine/interaction/application_reopen.py b/computer_use_engine/interaction/application_reopen.py
+index 996a3ed..cb098c6 100644
+--- a/computer_use_engine/interaction/application_reopen.py
++++ b/computer_use_engine/interaction/application_reopen.py
+@@ -3,6 +3,7 @@
+ """One background lifecycle request on the retained application and its bounded read suffix."""
+ 
+ import asyncio
++import time
+ 
+ from computer_use.diagnostics import local_failure
+ from computer_use.errors import ComputerUseError
+@@ -18,6 +19,31 @@ from computer_use.session.results import action_result
+ from computer_use.session.surface_content import content_kind
+ 
+ APP_REOPEN_HINT = "To request a window from this running application in the background, call app.reopen()."
++ONLY_DESKTOP = "only the desktop and taskbar, no folder window"
++FOLDER_WINDOW_HINT = "Only the desktop and taskbar are open. To open a folder window, call app.reopen()."
++FOLDER_WINDOW_PENDING = (
++    "Windows accepted the request for a folder window, but none has appeared yet. "
++    "Read the application again before another app.reopen()."
++)
++FOLDER_WINDOW_MISSING = (
++    "A folder window was requested a moment ago and has not appeared yet. No second request was sent. "
++    "Read the application again."
++)
++# Windows can need longer than one call to show a folder window, and a second
++# request could then open a second one. The driver process and its session can
++# be replaced in between, so the time of each request is kept here.
++FOLDER_REQUEST_S = 10
++_folder_requests = {}
++
++
++def _folder_requested(target):
++    """A recent request for this application, or one from a session whose tokens no longer compare."""
++    now = time.monotonic()
++    for key, sent in list(_folder_requests.items()):
++        if now - sent >= FOLDER_REQUEST_S:
++            del _folder_requests[key]
++    return any(session != target.session or application == target.application
++               for session, application in _folder_requests)
+ 
+ 
+ def has_working_window(directory):
+@@ -40,7 +66,8 @@ async def observe_reopened(controller, ui):
+     for delay in (0.08, 0.16, 0.32, 0.64):
+         # A complete list of window roots is still a point-in-time observation.
+         # In particular, partial menu content does not settle a dispatched reopen.
+-        if has_working_window(directory):
++        # Nor does the desktop, which is there with or without the new window.
++        if has_working_window(directory) and not directory.get("onlyDesktop"):
+             break
+         remaining = budget.remaining() if budget is not None else None
+         if remaining is not None and remaining <= int(delay * 1000) + 100:
+@@ -69,6 +96,11 @@ async def reopen_application(controller, ui, collect):
+     if not windows and not window_present and not can_reopen_application(controller, directory):
+         raise local_failure("The application's current window catalogue is incomplete.", "observation_incomplete")
+ 
++    if windows and _folder_requested(target):
++        if (await observe_reopened(controller, ui)).get("onlyDesktop"):
++            raise local_failure(FOLDER_WINDOW_MISSING, "observation_incomplete")
++        _folder_requests.pop((target.session, target.application), None)
++
+     receipt = {
+         "intent": "reopen", "target": target.application, "status": "verified",
+         "detail": "The original running application already has a window.",
+@@ -83,6 +115,9 @@ async def reopen_application(controller, ui, collect):
+                 async with controller.port.calls.operation(target, remaining, intent=Intent("reopen")) as lease:
+                     native = await controller.port.reopen_application(lease.token, lease.target, lease.remaining())
+                     dispatched = native["dispatch"] == "dispatched"
++                    impact = native.get("impact")
++                    if windows and impact and any(effect.transport == "launch" for effect in impact.effects):
++                        _folder_requests[target.session, target.application] = time.monotonic()
+                     if dispatched:
+                         receipt.update(
+                             status="dispatched", detail="The original running application accepted a background reopen."
+@@ -93,6 +128,9 @@ async def reopen_application(controller, ui, collect):
+                         )
+                     action_completed(receipt)
+         except BaseException as error:
++            if windows and getattr(error, "effect", None) != "none":
++                # The request may have been sent. A later one looks first.
++                _folder_requests[target.session, target.application] = time.monotonic()
+             if receipt["status"] == "dispatched":
+                 error.action_receipt = receipt
+                 error.add_note("The background reopen was already dispatched.")
+@@ -101,6 +139,11 @@ async def reopen_application(controller, ui, collect):
+     try:
+         if receipt["status"] == "dispatched":
+             directory = await observe_reopened(controller, ui)
++            if directory.get("onlyDesktop"):
++                receipt["detail"] = FOLDER_WINDOW_PENDING
++            elif windows and has_working_window(directory):
++                # It appeared. If only the desktop is there next time, the window was closed.
++                _folder_requests.pop((target.session, target.application), None)
+         elif not window_present:
+             # A window appeared before the native recheck. No request is pending.
+             directory, _ = await resolve(controller, ui, "tree", allow_startup=False)
+diff --git a/computer_use_engine/interaction/query/instances/pipeline.py b/computer_use_engine/interaction/query/instances/pipeline.py
+index 8245697..1aa3576 100644
+--- a/computer_use_engine/interaction/query/instances/pipeline.py
++++ b/computer_use_engine/interaction/query/instances/pipeline.py
+@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
+ 
+ from computer_use.diagnostics import local_failure
+ from computer_use.identity import FrozenRecord
++from computer_use.interaction.application_reopen import ONLY_DESKTOP
+ from computer_use.session.interfaces import ApplicationEntry
+ 
+ if TYPE_CHECKING:
+@@ -56,6 +57,8 @@ class ApplicationDiscoveryPipeline:
+                 display += f" · {count} window" + ("" if count == 1 else "s")
+                 if titles:
+                     display += " " + ", ".join(repr(title) for title in titles)
++                if summary.get("onlyDesktop"):
++                    display += f" ({ONLY_DESKTOP}: use app.reopen())"
+             result.append(
+                 FrozenRecord(
+                     {
+diff --git a/computer_use_engine/interaction/read/presentation/headers.py b/computer_use_engine/interaction/read/presentation/headers.py
+index ddb147c..93d153b 100644
+--- a/computer_use_engine/interaction/read/presentation/headers.py
++++ b/computer_use_engine/interaction/read/presentation/headers.py
+@@ -9,6 +9,7 @@ from collections.abc import Mapping
+ from dataclasses import dataclass, fields, is_dataclass
+ from typing import Literal
+ 
++from computer_use.interaction.application_reopen import FOLDER_WINDOW_HINT
+ from computer_use.interaction.read.delivery.image_caption import window_state_notes
+ from computer_use.interaction.read.presentation.formatting import json_string
+ from computer_use.identity import freeze
+@@ -195,6 +196,8 @@ def interface_header(header: InterfaceHeader, *, name_in_body: bool = False) ->
+     for window in header.windows:
+         if not window.in_scope or not window.expanded:
+             lines.append(member_heading(window))
++    if header.scope == "application" and header.directory.get("onlyDesktop"):
++        lines.append(FOLDER_WINDOW_HINT)
+     lines.extend("Directory partial: " + reason for reason in header.directory_gaps)
+     return "\n".join(lines)
+ 
+diff --git a/computer_use_engine/protocol/directory.py b/computer_use_engine/protocol/directory.py
+index 5680529..cf2e5b9 100644
+--- a/computer_use_engine/protocol/directory.py
++++ b/computer_use_engine/protocol/directory.py
+@@ -18,7 +18,9 @@ _application = obj(
+         identifier=string().nullable(),
+         aliases=array(identity, max=16).optional(),
+         matchKeys=array(identity, max=64).optional(),
+-        windowSummary=obj({"count": count, "titles": array(identity, max=2)}).optional(),
++        windowSummary=obj({
++            "count": count, "titles": array(identity, max=2), "onlyDesktop": boolean().optional(),
++        }).optional(),
+         windows=array(obj(dict(selector=identity, window=identity)), max=512).optional(),
+     )
+ )
+@@ -86,6 +88,7 @@ _schemas = {
+             appChange=app_change.nullable().optional(),
+             surfaces=array(obj({**_surface_fields, "windowLayoutToken": unknown().optional()}), max=512),
+             rootDiscoveryComplete=boolean(),
++            onlyDesktop=boolean().optional(),
+             endedWindows=array(
+                 obj({"window": identity, "instance": identity, "surface": identity}), max=4096
+             ).optional(),
+diff --git a/computer_use_engine/protocol/records.py b/computer_use_engine/protocol/records.py
+index 6b21f5f..459c25f 100644
+--- a/computer_use_engine/protocol/records.py
++++ b/computer_use_engine/protocol/records.py
+@@ -126,6 +126,7 @@ class FactCollection(TypedDict):
+ class WindowSummary(TypedDict):
+     count: int
+     titles: list[str]
++    onlyDesktop: NotRequired[bool]
+ 
+ 
+ class ApplicationInfo(TypedDict):
+@@ -222,6 +223,8 @@ are complete, independently of attached-content discovery. stopReasons retain
+ diagnostic details and full-catalogue gaps; their wording does not select a root.
+ macOS and Windows endedWindows carries positive native/process end evidence independently
+ of visible catalogue completeness; a hidden window's absence is not its end.
++onlyDesktop on a Windows summary or surface directory: the application shows the
++desktop or the taskbar while no folder window exists.
+ The existing query/schema determines the variant.
+ """
+ 
+diff --git a/docs/mcp.en.md b/docs/mcp.en.md
+index 0c0a779..96ed630 100644
+--- a/docs/mcp.en.md
++++ b/docs/mcp.en.md
+@@ -181,6 +181,7 @@ same-name instances. On macOS, if a display name has no match, an exact bundle n
+ `computer.app(row.app_id).read(window=row.window_ref)`.
+ On Windows, `computer.app(window_title=title)` binds a unique window by full title.
+ Windows `app.reopen()` can restore a hidden or minimized window of the bound instance.
++For File Explorer with only the desktop and taskbar open, it opens one folder window at This PC. That window can come to the front.
+ Windows accepts spellings such as `Enter`, `Esc` and `Ctrl+Shift+N`. Each line break in `type_text`
+ sends one Return character. Use `paste` for literal multiline text or tabs. Check the original
+ target after dispatch before choosing another action.
+diff --git a/docs/mcp.md b/docs/mcp.md
+index 40492fd..23a2eaa 100644
+--- a/docs/mcp.md
++++ b/docs/mcp.md
+@@ -163,7 +163,7 @@ macOS 和支持窗口目录的 Windows 驱动可用 `computer.list_windows(app_n
+ 在 macOS 上，显示名无匹配时，也可以按准确的应用包名称定位唯一运行实例，例如使用 `TextEdit` 查找本地化显示名的文本编辑应用。
+ 从 `catalogue.windows` 选择后调用 `computer.app(row.app_id).read(window=row.window_ref)`。
+ Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。
+-Windows 上的 `app.reopen()` 可恢复已绑定实例的隐藏或最小化窗口。若有多个候选，先按窗口引用消歧。
++Windows 上的 `app.reopen()` 可恢复已绑定实例的隐藏或最小化窗口。资源管理器只剩桌面和任务栏时，它会打开一个“此电脑”文件夹窗口，新窗口可能来到前台。若有多个候选，先按窗口引用消歧。
+ Windows 支持 `Enter`、`Esc` 和 `Ctrl+Shift+N` 等按键写法。每个换行在 `type_text` 中按一个回车字符派发。
+ 若要原样插入多行文本和制表符，使用 `paste`。收到派发回执后先观察原目标，再决定下一步操作。
+ macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处理。
+diff --git a/os_adapter/windows/Sources/Objects/NativeStore.cs b/os_adapter/windows/Sources/Objects/NativeStore.cs
+index 0131291..f7113f7 100644
+--- a/os_adapter/windows/Sources/Objects/NativeStore.cs
++++ b/os_adapter/windows/Sources/Objects/NativeStore.cs
+@@ -432,14 +432,64 @@ namespace ComputerUse.Windows
+             applicationNames.Dispose();
+         }
+ 
+-        internal Window ReopenTarget(string application, Request r)
++        static IEnumerable<IntPtr> FolderWindows()
+         {
++            var found = new List<IntPtr>();
++            // Window classes are readable for every process, so an elevated
++            // or separate folder process cannot be missed.
++            if (!Native.EnumWindows((handle, unused) =>
++                {
++                    if (NativeShellWindows.Folder(Native.Class(handle))) found.Add(handle);
++                    return true;
++                }, IntPtr.Zero))
++                throw new Failure("observation_incomplete", "Windows could not confirm whether a folder window is open.");
++            return found;
++        }
++
++        internal static bool FolderWindowOpen()
++        {
++            return FolderWindows().Any(Native.IsWindowVisible);
++        }
++
++        internal static bool DesktopWindow(IntPtr handle)
++        {
++            IntPtr shell = GetShellWindow();
++            return shell != IntPtr.Zero &&
++                   NativeShellWindows.Desktop(Native.Class(handle), Native.PID(handle), Native.PID(shell));
++        }
++
++        // This application shows the desktop or the taskbar, and no folder
++        // window of any process is on the screen or in the taskbar.
++        internal static bool OnlyDesktop(IEnumerable<NativeWindowRecord> application)
++        {
++            try { return application.Any(x => DesktopWindow(x.Native.Handle)) && !FolderWindowOpen(); }
++            catch (Failure) { return false; }
++        }
++
++        [DllImport("user32.dll")]
++        static extern IntPtr GetShellWindow();
++
++        internal Window ReopenTarget(string application, Request r, out bool openFolder)
++        {
++            openFolder = false;
+             // Visible, minimized and hidden are different from destroyed.
+             // Enumerate without touching unrelated UIA providers. Reuse only
+             // previously retained windows of this application lifetime.
+             var current = Catalog(r, new List<string>(), false);
+             var roots = current.Windows.Concat(windows.Values).Where(x => x.Application == application)
+                 .Select(x => x.Native).Distinct().ToList();
++            if (current.Windows.Any(x => x.Application == application && DesktopWindow(x.Native.Handle)))
++            {
++                // The Shell also owns hidden host windows. Only its folder
++                // windows can be what the caller asks to have back.
++                IntPtr folder;
++                var state = NativeShellWindows.Reopen(FolderWindows().Select(handle => new NativeFolderWindow {
++                    Handle = handle, Visible = Native.IsWindowVisible(handle), Minimized = Native.IsIconic(handle),
++                    SameApplication = roots.Any(x => x.Handle == handle)
++                }).ToArray(), out folder);
++                openFolder = state == NativeFolderReopen.Open;
++                return state == NativeFolderReopen.Restore ? roots.First(x => x.Handle == folder) : null;
++            }
+             Window minimized = null, hidden = null, otherMinimized = null, otherHidden = null;
+             bool otherOpen = false;
+             foreach (var window in roots)
+diff --git a/os_adapter/windows/Sources/Read/NativeRead.cs b/os_adapter/windows/Sources/Read/NativeRead.cs
+index b49277a..d2f961f 100644
+--- a/os_adapter/windows/Sources/Read/NativeRead.cs
++++ b/os_adapter/windows/Sources/Read/NativeRead.cs
+@@ -1458,7 +1458,9 @@ namespace ComputerUse.Windows
+                 {
+                     var visible = g.Where(w => NativeWindowDiscovery.Visible(w.Native.Handle)).ToArray();
+                     var titles = visible.Select(w => Native.Title(w.Native.Handle)).Where(t => t.Length > 0).Take(2);
+-                    row["windowSummary"] = Wire.Obj("count", visible.Length, "titles", titles.ToArray());
++                    var summary = Wire.Obj("count", visible.Length, "titles", titles.ToArray());
++                    if (NativeReadStore.OnlyDesktop(visible)) summary["onlyDesktop"] = true;
++                    row["windowSummary"] = summary;
+                 }
+                 if (item.DisplayName != item.Native.Name)
+                     row["aliases"] = new[] { NativeReadStore.Text(item.Native.Name) };
+@@ -1716,7 +1718,7 @@ namespace ComputerUse.Windows
+             var ended = store.EndedWindows(application);
+             if (selected.Count == 0 && ended.Length == 0)
+                 throw new Failure("stale_target", "the observed running application no longer has an available window");
+-            return Wire.Obj("kind", kind, "session", session, "platform", "windows", "observed", Stamp(start),
++            var directory = Wire.Obj("kind", kind, "session", session, "platform", "windows", "observed", Stamp(start),
+                             "rootDiscoveryComplete", notes.Count == 0 && rows.Cast<Dictionary<string, object>>()
+                                 .All(x => (string)x["parentState"] != "unknown"),
+                             "stopReasons", notes, "application", application, "provider",
+@@ -1728,6 +1730,8 @@ namespace ComputerUse.Windows
+                                          : "unavailable",
+                                      "attribute", null, "writeStatus", null),
+                             "surfaces", rows, "endedWindows", ended);
++            if (NativeReadStore.OnlyDesktop(entries)) directory["onlyDesktop"] = true;
++            return directory;
+         }
+ 
+         public object Inspect(Dictionary<string, object> target, Dictionary<string, object> query, Request r)
+diff --git a/os_adapter/windows/Sources/Windowing/NativeApplicationLaunch.cs b/os_adapter/windows/Sources/Windowing/NativeApplicationLaunch.cs
+index 6d8790d..bbc42cb 100644
+--- a/os_adapter/windows/Sources/Windowing/NativeApplicationLaunch.cs
++++ b/os_adapter/windows/Sources/Windowing/NativeApplicationLaunch.cs
+@@ -12,7 +12,7 @@ namespace ComputerUse.Windows
+     // window appears, the existing read store owns its running identity.
+     internal sealed class NativeApplicationLaunch
+     {
+-        const int ConfirmationMs = 7500, PublicationMs = 250, MaxEntries = 4096;
++        const int ConfirmationMs = 7500, FolderMs = 2000, PublicationMs = 250, MaxEntries = 4096;
+         readonly string session;
+         readonly NativeReadStore store;
+         readonly Dictionary<string, NativeApplicationEntry> entries = new Dictionary<string, NativeApplicationEntry>();
+@@ -50,8 +50,11 @@ namespace ComputerUse.Windows
+ 
+         internal object Reopen(Dictionary<string, object> target, Request r)
+         {
+-            var original = store.ReopenTarget(Wire.Str(target, "application"), r);
++            bool openFolder;
++            var original = store.ReopenTarget(Wire.Str(target, "application"), r, out openFolder);
+             bool show = original != null;
++            if (openFolder)
++                openFolder = OpenFolder(r);
+             if (show)
+             {
+                 original.Validate();
+@@ -71,12 +74,48 @@ namespace ComputerUse.Windows
+             {
+                 Wire.Obj("stage", "input", "device", "application", "transport", "windowServer",
+                          "mechanism", "ShowWindowAsync", "state", "invoked")
++            } : openFolder ? new object[]
++            {
++                Wire.Obj("stage", "input", "device", "application", "transport", "launch",
++                         "mechanism", "ShellExecute(SW_SHOWNOACTIVATE)", "state", "invoked")
+             } : new object[0];
+-            return Wire.Obj("kind", "applicationReopen", "binding", target, "dispatch", show ? "dispatched" : "notDispatched",
++            return Wire.Obj("kind", "applicationReopen", "binding", target, "dispatch",
++                            show || openFolder ? "dispatched" : "notDispatched",
+                             "impact", Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown",
+                                                "clipboardRestoration", "notUsed"));
+         }
+ 
++        // The Windows Shell keeps running without a folder window. Ask it for
++        // one, then wait for the window: the desktop is always observable, so
++        // a later read could not tell that the new window is still missing.
++        // Returns whether this call sent the request.
++        static bool OpenFolder(Request r)
++        {
++            bool appeared = false;
++            try
++            {
++                NativeApplicationShell.OpenThisPc(() => {
++                    r.Check();
++                    string reason;
++                    if (!Native.Interactive(out reason, requireForeground: false))
++                        throw new Failure("input_unavailable", reason);
++                    appeared = NativeReadStore.FolderWindowOpen();
++                    if (appeared)
++                        throw new Failure("input_unavailable", "a folder window opened before the request");
++                    r.Sending();
++                });
++            }
++            catch (Failure)
++            {
++                if (appeared) return false;
++                throw;
++            }
++            double until = Math.Min(r.Deadline - PublicationMs, Wire.Now + FolderMs);
++            for (int wait = 40; Wire.Now < until && !NativeReadStore.FolderWindowOpen(); wait = Math.Min(wait * 2, 250))
++                r.Wait((int)Math.Max(0, Math.Min(wait, until - Wire.Now)));
++            return true;
++        }
++
+         internal object Lookup(Dictionary<string, object> query, Request request)
+         {
+             double start = Wire.Now;
+@@ -212,7 +251,8 @@ namespace ComputerUse.Windows
+         static bool Matches(NativeApplicationEntry entry, NativeWindowRecord window, Request request)
+         {
+             request.Check();
+-            if (!NativeWindowDiscovery.Visible(window.Native.Handle))
++            // The desktop does not show that the user opened File Explorer.
++            if (!NativeWindowDiscovery.Visible(window.Native.Handle) || NativeReadStore.DesktopWindow(window.Native.Handle))
+                 return false;
+             // A hosted window can declare its own AUMID. Packaged desktop
+             // apps such as Paint can instead expose it on the owning process.
+diff --git a/os_adapter/windows/Sources/Windowing/NativeApplicationShell.cs b/os_adapter/windows/Sources/Windowing/NativeApplicationShell.cs
+index f3c2d72..025d0bb 100644
+--- a/os_adapter/windows/Sources/Windowing/NativeApplicationShell.cs
++++ b/os_adapter/windows/Sources/Windowing/NativeApplicationShell.cs
+@@ -259,9 +259,26 @@ namespace ComputerUse.Windows
+             }
+         }
+ 
++        // A fixed Shell location, never a path supplied by a caller.
++        internal static void OpenThisPc(Action sending)
++        {
++            InvokeOpen(markSending => {
++                object shell = null;
++                try
++                {
++                    shell = Shell();
++                    OpenFromDesktop(shell, "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", markSending);
++                }
++                finally
++                {
++                    Release(shell);
++                }
++            }, sending);
++        }
++
+         static void OpenEntry(NativeApplicationEntry entry, Action sending)
+         {
+-            object shell = null, windows = null, desktop = null, view = null, broker = null, folder = null;
++            object shell = null, folder = null;
+             try
+             {
+                 shell = Shell();
+@@ -280,7 +297,20 @@ namespace ComputerUse.Windows
+                         throw new Failure("stale_target", "the selected Windows launch entry changed");
+                     target = AppsFolder + @"\" + entry.ShellId;
+                 }
++                OpenFromDesktop(shell, target, sending);
++            }
++            finally
++            {
++                Release(folder);
++                Release(shell);
++            }
++        }
+ 
++        static void OpenFromDesktop(object shell, string target, Action sending)
++        {
++            object windows = null, desktop = null, view = null, broker = null;
++            try
++            {
+                 windows = ((dynamic)shell).Windows();
+                 int desktopHandle;
+                 desktop = ((dynamic)windows).FindWindowSW(0, 0, 8, out desktopHandle, 1); // SWC_DESKTOP, SWFO_NEEDDISPATCH
+@@ -299,8 +329,6 @@ namespace ComputerUse.Windows
+                 Release(view);
+                 Release(desktop);
+                 Release(windows);
+-                Release(folder);
+-                Release(shell);
+             }
+         }
+     }
+diff --git a/os_adapter/windows/Sources/Windowing/NativeShellWindows.cs b/os_adapter/windows/Sources/Windowing/NativeShellWindows.cs
+new file mode 100644
+index 0000000..027fe4e
+--- /dev/null
++++ b/os_adapter/windows/Sources/Windowing/NativeShellWindows.cs
+@@ -0,0 +1,52 @@
++// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++
++using System;
++using System.Collections.Generic;
++
++namespace ComputerUse.Windows
++{
++    internal enum NativeFolderReopen { AlreadyOpen, Restore, Open }
++
++    internal struct NativeFolderWindow
++    {
++        internal IntPtr Handle;
++        internal bool Visible, Minimized, SameApplication;
++    }
++
++    // The desktop and the taskbar are visible windows of the Windows Shell
++    // process for as long as the user is signed in. They are not evidence
++    // that a folder window is open. The Shell's window classes identify both
++    // kinds; names and titles vary with the display language.
++    internal static class NativeShellWindows
++    {
++        internal static bool Desktop(string name, uint pid, uint shell)
++        {
++            return shell != 0 && pid == shell && (name == "Progman" || name == "WorkerW" ||
++                                                  name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd");
++        }
++
++        // A folder window can belong to another process than the desktop.
++        internal static bool Folder(string name)
++        {
++            return name == "CabinetWClass" || name == "ExploreWClass";
++        }
++
++        internal static NativeFolderReopen Reopen(IEnumerable<NativeFolderWindow> folders, out IntPtr minimized)
++        {
++            minimized = IntPtr.Zero;
++            bool exists = false;
++            foreach (var folder in folders)
++            {
++                // The Shell can keep a hidden window that it prepared itself.
++                // The user has not opened it, so it is neither shown nor counted.
++                if (!folder.Visible) continue;
++                if (!folder.Minimized) return NativeFolderReopen.AlreadyOpen;
++                exists = true;
++                if (folder.SameApplication && minimized == IntPtr.Zero) minimized = folder.Handle;
++            }
++            // Never change a window of another application identity.
++            return minimized != IntPtr.Zero ? NativeFolderReopen.Restore
++                   : exists ? NativeFolderReopen.AlreadyOpen : NativeFolderReopen.Open;
++        }
++    }
++}
+diff --git a/tests/native/windows/IntentTests.cs b/tests/native/windows/IntentTests.cs
+index b5f5082..8691a28 100644
+--- a/tests/native/windows/IntentTests.cs
++++ b/tests/native/windows/IntentTests.cs
+@@ -1536,6 +1536,7 @@ namespace ComputerUse.Windows
+             TargetOrder();
+             HeldDragTests.Run();
+             AppHeldDragTests.Run();
++            ShellWindowTests.Run();
+             GeometryRecoveryTests.Run();
+             WindowLifetimeTests.Run();
+             PreviewHandoff.Check(false);
+diff --git a/tests/native/windows/IntentTests.csproj b/tests/native/windows/IntentTests.csproj
+index 4bcab50..133fe81 100644
+--- a/tests/native/windows/IntentTests.csproj
++++ b/tests/native/windows/IntentTests.csproj
+@@ -10,6 +10,7 @@
+   <ItemGroup>
+     <Compile Include="$(NativeSources)/Objects/NativeObservationScope.cs" />
+     <Compile Include="$(NativeSources)/Windowing/NativeProcessLifetime.cs" />
++    <Compile Include="$(NativeSources)/Windowing/NativeShellWindows.cs" />
+     <Compile Include="$(NativeSources)/Control/NativeGlobalPointer.cs" />
+     <Compile Include="$(NativeSources)/Control/NativeWindowPoint.cs;$(NativeSources)/Control/NativeWindowWheel.cs;$(NativeSources)/Control/NativeWindowDrag.cs" />
+     <Compile Include="$(NativeSources)/Control/Keyboard/NativeWindowKeyboard.cs" />
+diff --git a/tests/native/windows/ShellWindowTests.cs b/tests/native/windows/ShellWindowTests.cs
+new file mode 100644
+index 0000000..3984637
+--- /dev/null
++++ b/tests/native/windows/ShellWindowTests.cs
+@@ -0,0 +1,52 @@
++// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++
++using System;
++
++namespace ComputerUse.Windows
++{
++    internal static class ShellWindowTests
++    {
++        internal static void Run()
++        {
++            foreach (var name in new[] { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
++            {
++                Require(NativeShellWindows.Desktop(name, 7, 7), "the desktop and the taskbar belong to the Shell process");
++                Require(!NativeShellWindows.Desktop(name, 8, 7) && !NativeShellWindows.Desktop(name, 0, 0),
++                        "another process cannot pass as the desktop, nor can any without a running Shell");
++                Require(!NativeShellWindows.Folder(name), "the desktop and the taskbar are not folder windows");
++            }
++            Require(NativeShellWindows.Folder("CabinetWClass") && !NativeShellWindows.Desktop("CabinetWClass", 7, 7) &&
++                    !NativeShellWindows.Folder("#32770"), "only the Shell's folder window class is a folder window");
++
++            Expect(NativeFolderReopen.Open, 0);
++            Expect(NativeFolderReopen.Open, 0, Folder(1, false, false, true));
++            Expect(NativeFolderReopen.Open, 0, Folder(1, false, true, true));
++            Expect(NativeFolderReopen.AlreadyOpen, 0, Folder(1, true, false, true));
++            Expect(NativeFolderReopen.AlreadyOpen, 0, Folder(1, true, false, false));
++            Expect(NativeFolderReopen.Restore, 2, Folder(1, false, false, true), Folder(2, true, true, true));
++            Expect(NativeFolderReopen.AlreadyOpen, 0, Folder(2, true, true, false));
++            IntPtr minimized;
++            Require(NativeShellWindows.Reopen(new[] { Folder(2, true, true, true), Folder(3, true, false, true) },
++                                              out minimized) == NativeFolderReopen.AlreadyOpen,
++                    "an open folder window is enough even when another one is minimized");
++        }
++
++        static NativeFolderWindow Folder(int handle, bool visible, bool minimized, bool same)
++        {
++            return new NativeFolderWindow { Handle = new IntPtr(handle), Visible = visible, Minimized = minimized,
++                                            SameApplication = same };
++        }
++
++        static void Expect(NativeFolderReopen expected, int restored, params NativeFolderWindow[] folders)
++        {
++            IntPtr minimized;
++            Require(NativeShellWindows.Reopen(folders, out minimized) == expected && minimized == new IntPtr(restored),
++                    "folder windows " + folders.Length + " must give " + expected);
++        }
++
++        static void Require(bool condition, string message)
++        {
++            if (!condition) throw new InvalidOperationException(message);
++        }
++    }
++}
+diff --git a/tests/regression/test_compat_d34_read_contracts.py b/tests/regression/test_compat_d34_read_contracts.py
+index 52ddedc..34489a0 100644
+--- a/tests/regression/test_compat_d34_read_contracts.py
++++ b/tests/regression/test_compat_d34_read_contracts.py
+@@ -199,6 +199,18 @@ def test_application_header_preserves_all_windows_and_unknown_parent_selection()
+     assert len(header.scoped) == 2
+ 
+ 
++@pytest.mark.parametrize("only_desktop", [True, False])
++def test_application_header_says_how_to_open_a_folder_window(only_desktop):
++    current = directory(window("desktop", title="Program Manager"), window("taskbar", title=""))
++    if only_desktop:
++        current["onlyDesktop"] = True
++    controller, app, _ = setup(current)
++    from computer_use.interaction.read.presentation.headers import interface_header
++
++    text = interface_header(capture_header(controller, app, current, parts=()))
++    assert ("To open a folder window, call app.reopen()." in text) is only_desktop
++
++
+ @pytest.mark.parametrize("seed, focused", [("confirmed", True), ("unavailable", True), ("confirmed", False)])
+ def test_window_reads_and_related_diffs_publish_the_confirmed_ax_focus(monkeypatch, seed, focused, native_read):
+     from computer_use.interaction.read.delivery.diff.formatting import plan_document_diff
+diff --git a/tests/regression/test_compat_window_catalogue.py b/tests/regression/test_compat_window_catalogue.py
+index ca4776c..3dfe8bb 100644
+--- a/tests/regression/test_compat_window_catalogue.py
++++ b/tests/regression/test_compat_window_catalogue.py
+@@ -201,6 +201,7 @@ def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
+         ("a", "Fixture", {"count": 0, "titles": []}),
+         ("b", "Fixture", {"count": 3, "titles": ["Document", "Long\n" + "x" * 70]}),
+         ("c", "Unknown", None),
++        ("d", "explorer", {"count": 2, "titles": ["Program Manager"], "onlyDesktop": True}),
+     ]
+ 
+     async def discover(_token, _binding, query, _timeout):
+@@ -217,12 +218,14 @@ def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
+ 
+     native.directory = AsyncMock(side_effect=discover)
+     with computer_for_controller(session_controller(native)) as computer:
+-        empty, owner, unknown = computer.list_apps()
++        empty, owner, unknown, desktop = computer.list_apps()
+         assert empty.id != owner.id
+         assert (empty.visible_window_count, owner.visible_window_count, unknown.visible_window_count) == (0, 3, None)
+         assert owner.window_titles == ("Document", "Long " + "x" * 58 + "…")
+         assert "0 windows" in repr(empty) and "Document" in repr(owner)
+         assert "0 windows" not in repr(unknown)
++        assert "no folder window: use app.reopen()" in repr(desktop)
++        assert "app.reopen()" not in repr(owner)
+         native.directory.assert_awaited_once()
+         assert not native.queries
+ 
+diff --git a/tests/regression/test_windows_reopen.py b/tests/regression/test_windows_reopen.py
+index 101810e..72fb094 100644
+--- a/tests/regression/test_windows_reopen.py
++++ b/tests/regression/test_windows_reopen.py
+@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock
+ import pytest
+ from computer_use import App
+ from computer_use.client.factory import session_controller
++from computer_use.diagnostics import local_failure
++from computer_use.interaction import application_reopen
+ from computer_use.native.contracts import ApplicationBinding, Intent
+ from computer_use.native.lifecycle import OperationLease
+ from computer_use.native.scopes import RunningApplication
+@@ -19,7 +21,11 @@ from computer_use.session.state import AppState
+ 
+ @pytest.mark.parametrize("cold", [False, True])
+ @pytest.mark.parametrize("dispatched", [True, False])
+-def test_reopen_windows_app_when_tree_fails(monkeypatch, dispatched, cold):
++@pytest.mark.parametrize(("transport", "mechanism"), [
++    ("windowServer", "ShowWindowAsync"),
++    ("launch", "ShellExecute(SW_SHOWNOACTIVATE)"),  # File Explorer without a folder window
++])
++def test_reopen_windows_app_when_tree_fails(monkeypatch, transport, mechanism, dispatched, cold):
+     controller = session_controller(allow_global_input=False)
+     session, key = "session", "application:original"
+     monkeypatch.setattr(controller.transport, "_hello", {
+@@ -66,8 +72,8 @@ def test_reopen_windows_app_when_tree_fails(monkeypatch, dispatched, cold):
+         "impact": decode_native_impact({
+             "coverage": "complete", "foregroundChanged": "no", "clipboardRestoration": "notUsed",
+             "effects": [{
+-                "stage": "input", "device": "application", "transport": "windowServer",
+-                "mechanism": "ShowWindowAsync", "state": "invoked",
++                "stage": "input", "device": "application", "transport": transport,
++                "mechanism": mechanism, "state": "invoked",
+             }] if dispatched else [],
+         }),
+     })
+@@ -80,8 +86,128 @@ def test_reopen_windows_app_when_tree_fails(monkeypatch, dispatched, cold):
+     if dispatched:
+         (attempt,) = result.impact.attempts
+         assert attempt.dispatch == "dispatched"
+-        assert attempt.actual.effects[0].mechanism == "ShowWindowAsync"
++        assert attempt.actual.effects[0].mechanism == mechanism
+         assert attempt.actual.foreground_changed == "no"
+     else:
+         assert result.impact.attempts == ()
+         assert result.impact.decisions[0].reason == "alreadyOpen"
++
++
++
++@pytest.fixture(autouse=True)
++def forget_folder_requests():
++    application_reopen._folder_requests.clear()
++    yield
++    application_reopen._folder_requests.clear()
++
++
++def folder_reopen(monkeypatch, *, session="session", key="application:shell", only_desktop=(), native=None,
++                  transport="launch"):
++    """One reopen on a fresh controller, as after the driver was replaced. only_desktop: one value per read."""
++    controller = session_controller(allow_global_input=False)
++    monkeypatch.setattr(controller.transport, "_hello", {
++        "session": session, "platform": "windows", "capabilities": ["nativeBackgroundApplicationReopen"],
++    })
++    app = object.__new__(App)
++    app._controller = controller
++    app._instance = controller.interfaces.windows.application(session, key, "File Explorer")
++    app._anchor = app._window_title = None
++    controller.register(app, {"selector": key, "_nativeState": AppState(
++        key, running=RunningApplication(key, "File Explorer", session),
++    )})
++    answers, reads = iter(only_desktop), []
++
++    async def lookup(*args, **kwargs):
++        reads.append(next(answers, bool(only_desktop) and only_desktop[-1]))
++        return {
++            "application": key, "session": session, "surfaces": [{"kind": "window"}],
++            **({"onlyDesktop": True} if reads[-1] else {}),
++        }, None
++
++    @asynccontextmanager
++    async def opened(target, remaining, *, intent):
++        yield OperationLease("op", target, lambda: 2000)
++
++    deliver = AsyncMock(**(native or {"return_value": {
++        "dispatch": "dispatched", "impact": decode_native_impact({
++            "coverage": "complete", "foregroundChanged": "unknown", "clipboardRestoration": "notUsed", "effects": [{
++                "stage": "input", "device": "application", "transport": transport, "mechanism": "test",
++                "state": "invoked",
++            }],
++        }),
++    }}))
++    monkeypatch.setattr(application_reopen, "resolve", lookup)
++    monkeypatch.setattr(application_reopen.asyncio, "sleep", AsyncMock())
++    monkeypatch.setattr(controller.port.calls, "operation", opened)
++    monkeypatch.setattr(controller.port, "reopen_application", deliver)
++    try:
++        result = asyncio.run(application_reopen.reopen_application(controller, app, AsyncMock(side_effect=TimeoutError())))
++    except Exception as error:  # noqa: BLE001 - the caller checks it
++        result = error
++    return result, deliver.await_count, reads
++
++
++@pytest.mark.parametrize("answers", [[True], [False], [True, True, False]])
++def test_requested_folder_window_that_is_still_missing_is_named(monkeypatch, answers):
++    """The desktop is always observable; it must not pass as the requested folder window."""
++    result, sent, reads = folder_reopen(monkeypatch, only_desktop=answers)
++    assert result.status == "dispatched" and sent == 1
++    if answers == [True]:
++        assert reads == [True] * 5
++        assert result.detail == application_reopen.FOLDER_WINDOW_PENDING
++    else:
++        assert reads == answers
++        assert result.detail == "The original running application accepted a background reopen."
++
++
++@pytest.mark.parametrize("session", ["session", "after reconnecting"])
++@pytest.mark.parametrize("first", [
++    None, {"side_effect": TimeoutError()}, {"side_effect": asyncio.CancelledError()},
++])
++def test_slow_folder_window_is_not_requested_twice(monkeypatch, first, session):
++    try:
++        folder_reopen(monkeypatch, only_desktop=[True], native=first)
++    except asyncio.CancelledError:
++        pass
++    # Reopening another application in between proves nothing about the folder window.
++    _, sent, reads = folder_reopen(monkeypatch, key="application:notes", transport="windowServer")
++    assert sent == 1 and len(reads) == 1
++    result, sent, _ = folder_reopen(monkeypatch, session=session, only_desktop=[True])
++    assert sent == 0
++    assert (result.code, result.effect) == ("observation_incomplete", "none")
++    assert application_reopen.FOLDER_WINDOW_MISSING in str(result)
++    # It appears late: the driver decides again, and then finds the window.
++    assert folder_reopen(monkeypatch, session=session, only_desktop=[True, False])[1] == 1
++
++
++def test_folder_window_can_be_requested_again_later(monkeypatch):
++    folder_reopen(monkeypatch, only_desktop=[True])
++    later = application_reopen.time.monotonic() + application_reopen.FOLDER_REQUEST_S
++    monkeypatch.setattr(application_reopen, "time", SimpleNamespace(monotonic=lambda: later))
++    assert folder_reopen(monkeypatch, only_desktop=[True])[1] == 1
++
++
++def test_a_refused_request_does_not_hold_back_the_next_one(monkeypatch):
++    refused = local_failure("the desktop is locked", "input_unavailable")
++    assert folder_reopen(monkeypatch, only_desktop=[True], native={"side_effect": refused})[0] is refused
++    assert folder_reopen(monkeypatch, only_desktop=[True])[1] == 1
++
++
++@pytest.mark.parametrize("answers", [[False], [True, True, False]])
++def test_a_closed_folder_window_can_be_requested_again_at_once(monkeypatch, answers):
++    """The window appeared, so nothing is pending: only the desktop now means that it was closed."""
++    folder_reopen(monkeypatch, only_desktop=answers)
++    result, sent, _ = folder_reopen(monkeypatch, only_desktop=[True])
++    assert sent == 1 and result.status == "dispatched"
++    # This second window has not appeared, so it is pending again.
++    assert folder_reopen(monkeypatch, only_desktop=[True])[1] == 0
++
++
++def test_a_window_seen_only_by_the_next_call_is_not_pending_either(monkeypatch):
++    folder_reopen(monkeypatch, only_desktop=[True])
++    already_open = {"return_value": {"dispatch": "notDispatched", "impact": decode_native_impact({
++        "coverage": "complete", "foregroundChanged": "no", "clipboardRestoration": "notUsed", "effects": [],
++    })}}
++    assert folder_reopen(monkeypatch, only_desktop=[False], native=already_open)[0].status == "verified"
++    # It was closed since.
++    assert folder_reopen(monkeypatch, only_desktop=[True])[1] == 1

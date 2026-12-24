@@ -17,9 +17,21 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+
+fn discovery_daily_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn discovery_feed_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
@@ -49,20 +61,10 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
 }
 
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
-    let builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("ReadX-Rust/2.5.3 (mailto:readx@local)")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 8 {
-                return attempt.error("重定向次数过多");
-            }
-            if let Err(msg) = is_safe_public_url(attempt.url().as_str()) {
-                return attempt.error(msg);
-            }
-            attempt.follow()
-        }));
-    let (builder, _) = crate::http_client::apply_system_proxy(builder);
-    builder.build().unwrap_or_default()
+    crate::http_client::public_client(
+        Duration::from_secs(timeout_secs),
+        "ReadX-Rust/2.5.3 (mailto:readx@local)",
+    )
 }
 
 fn is_safe_public_url(url: &str) -> Result<reqwest::Url, String> {
@@ -311,12 +313,18 @@ async fn query_arxiv(client: &reqwest::Client, q: &str, max_results: usize) -> R
         .await
         .map_err(|e| format!("arXiv 请求失败: {e}"))?;
     let xml = resp.text().await.map_err(|e| e.to_string())?;
-    let re_entry = Regex::new(r"(?s)<entry>(.*?)</entry>").unwrap();
-    let re_title = Regex::new(r"(?s)<title>(.*?)</title>").unwrap();
-    let re_id = Regex::new(r"(?s)<id>(.*?)</id>").unwrap();
-    let re_sum = Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap();
-    let re_pub = Regex::new(r"(?s)<published>(\d{4})").unwrap();
-    let re_auth = Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap();
+    static RE_ENTRY: OnceLock<Regex> = OnceLock::new();
+    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
+    static RE_ID: OnceLock<Regex> = OnceLock::new();
+    static RE_SUM: OnceLock<Regex> = OnceLock::new();
+    static RE_PUB: OnceLock<Regex> = OnceLock::new();
+    static RE_AUTH: OnceLock<Regex> = OnceLock::new();
+    let re_entry = RE_ENTRY.get_or_init(|| Regex::new(r"(?s)<entry>(.*?)</entry>").unwrap());
+    let re_title = RE_TITLE.get_or_init(|| Regex::new(r"(?s)<title>(.*?)</title>").unwrap());
+    let re_id = RE_ID.get_or_init(|| Regex::new(r"(?s)<id>(.*?)</id>").unwrap());
+    let re_sum = RE_SUM.get_or_init(|| Regex::new(r"(?s)<summary>(.*?)</summary>").unwrap());
+    let re_pub = RE_PUB.get_or_init(|| Regex::new(r"(?s)<published>(\d{4})").unwrap());
+    let re_auth = RE_AUTH.get_or_init(|| Regex::new(r"(?s)<author>\s*<name>(.*?)</name>").unwrap());
 
     let mut out = Vec::new();
     for cap in re_entry.captures_iter(&xml) {
@@ -363,21 +371,39 @@ pub async fn scholar_search(
         return api_err(StatusCode::BAD_REQUEST, "请提供至少一个检索来源").into_response();
     }
     let client = ext_http_client(25);
+    let tasks: Vec<(String, String)> = queries
+        .into_iter()
+        .filter_map(|(src, qv)| {
+            let q = qv.as_str().unwrap_or("").trim().to_string();
+            if q.is_empty() {
+                None
+            } else {
+                Some((src, q))
+            }
+        })
+        .collect();
+
+    let futs = tasks.iter().map(|(src, q)| {
+        let client = client.clone();
+        let src = src.clone();
+        let q = q.clone();
+        async move {
+            let res = match src.as_str() {
+                "openalex" => query_openalex(&client, &q, page).await,
+                "crossref" => query_crossref(&client, &q, page).await,
+                "pubmed" => query_pubmed(&client, &q, page).await,
+                _ => Err("不支持的检索来源".into()),
+            };
+            (src, q, res)
+        }
+    });
+    let outcomes = futures_util::future::join_all(futs).await;
+
     let mut runs = Vec::new();
     let mut all_hits = Vec::new();
     let mut seen = HashSet::new();
 
-    for (src, qv) in queries {
-        let q = qv.as_str().unwrap_or("").trim();
-        if q.is_empty() {
-            continue;
-        }
-        let res = match src.as_str() {
-            "openalex" => query_openalex(&client, q, page).await,
-            "crossref" => query_crossref(&client, q, page).await,
-            "pubmed" => query_pubmed(&client, q, page).await,
-            _ => Err("不支持的检索来源".into()),
-        };
+    for (src, q, res) in outcomes {
         match res {
             Ok((items, total)) => {
                 runs.push(json!({ "source": src, "query": q, "total": total, "retrieved": items.len() }));
@@ -493,8 +519,12 @@ pub async fn import_search(Query(q): Query<HashMap<String, String>>) -> impl Int
         return Json(json!({ "items": [], "results": [] }));
     }
     let client = ext_http_client(20);
-    let mut items = query_arxiv(&client, query, 10).await.unwrap_or_default();
-    if let Ok((oa, _)) = query_openalex(&client, query, 1).await {
+    let (arxiv_res, oa_res) = tokio::join!(
+        query_arxiv(&client, query, 10),
+        query_openalex(&client, query, 1),
+    );
+    let mut items = arxiv_res.unwrap_or_default();
+    if let Ok((oa, _)) = oa_res {
         items.extend(oa.into_iter().take(10));
     }
     Json(json!({ "items": items, "results": items }))
@@ -505,7 +535,9 @@ fn normalize_import_url(raw: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let arxiv_re = Regex::new(r"(?i)^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap();
+    static ARXIV_RE: OnceLock<Regex> = OnceLock::new();
+    let arxiv_re = ARXIV_RE
+        .get_or_init(|| Regex::new(r"(?i)^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)$").unwrap());
     if let Some(c) = arxiv_re.captures(s) {
         return format!("https://arxiv.org/pdf/{}.pdf", &c[1]);
     }
@@ -710,6 +742,7 @@ pub async fn discovery_daily(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    const DEFAULT_TOPIC: &str = "CBCT OR medical imaging OR diffusion";
     let topic = q
         .get("topic")
         .or_else(|| q.get("field"))
@@ -717,12 +750,64 @@ pub async fn discovery_daily(
         .or_else(|| q.get("q"))
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .unwrap_or("CBCT OR medical imaging OR diffusion");
+        .unwrap_or(DEFAULT_TOPIC);
+    let force_refresh = q
+        .get("refresh")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let cache_key = topic.to_lowercase();
+
+    if !force_refresh {
+        if let Ok(guard) = discovery_daily_cache().lock() {
+            if let Some((at, val)) = guard.get(&cache_key) {
+                if at.elapsed() < DISCOVERY_CACHE_TTL {
+                    return Json(val.clone());
+                }
+            }
+        }
+        // 内存未命中时，先检查持久化缓存 `discovery.daily.cache` 是否在 20 分钟有效期内，避免启动即阻塞查 arXiv
+        if let Ok(Some(cached)) = state.load_app_state_value("discovery.daily.cache") {
+            let has_papers = cached
+                .get("papers")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let topic_matches = match cached.get("topic").and_then(|v| v.as_str()) {
+                Some(t) => t.eq_ignore_ascii_case(topic),
+                None => topic == DEFAULT_TOPIC,
+            };
+            let is_fresh = cached
+                .get("fetchedAt")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| {
+                    let age = chrono::Utc::now().signed_duration_since(dt.with_timezone(&chrono::Utc));
+                    age >= chrono::Duration::zero() && age < chrono::Duration::minutes(20)
+                })
+                .unwrap_or(false);
+            if has_papers && topic_matches && is_fresh {
+                if let Ok(mut guard) = discovery_daily_cache().lock() {
+                    if guard.len() > 32 {
+                        guard.clear();
+                    }
+                    guard.insert(cache_key, (Instant::now(), cached.clone()));
+                }
+                return Json(cached);
+            }
+        }
+    }
+
     let client = ext_http_client(5);
     let papers = query_arxiv(&client, topic, 12).await.unwrap_or_default();
     if !papers.is_empty() {
-        let payload = json!({ "papers": papers, "fetchedAt": now_iso() });
+        let payload = json!({ "papers": papers, "fetchedAt": now_iso(), "topic": topic });
         let _ = state.save_app_state_value("discovery.daily.cache", &payload);
+        if let Ok(mut guard) = discovery_daily_cache().lock() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (Instant::now(), payload.clone()));
+        }
         return Json(payload);
     }
     if let Ok(Some(cached)) = state.load_app_state_value("discovery.daily.cache") {
@@ -733,6 +818,22 @@ pub async fn discovery_daily(
 
 pub async fn discovery_feed(Query(q): Query<HashMap<String, String>>) -> impl IntoResponse {
     let source = q.get("source").map(|s| s.as_str()).unwrap_or("arxiv");
+    let force_refresh = q
+        .get("refresh")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let cache_key = source.to_lowercase();
+
+    let mut stale_fallback: Option<Value> = None;
+    if let Ok(guard) = discovery_feed_cache().lock() {
+        if let Some((at, val)) = guard.get(&cache_key) {
+            if !force_refresh && at.elapsed() < DISCOVERY_CACHE_TTL {
+                return Json(val.clone());
+            }
+            stale_fallback = Some(val.clone());
+        }
+    }
+
     let topic = match source {
         "cv" => "cat:cs.CV",
         "nlp" => "cat:cs.CL",
@@ -741,6 +842,19 @@ pub async fn discovery_feed(Query(q): Query<HashMap<String, String>>) -> impl In
     };
     let client = ext_http_client(5);
     let items = query_arxiv(&client, topic, 15).await.unwrap_or_default();
+    if !items.is_empty() {
+        let payload = json!({ "items": items, "fetchedAt": now_iso() });
+        if let Ok(mut guard) = discovery_feed_cache().lock() {
+            if guard.len() > 32 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (Instant::now(), payload.clone()));
+        }
+        return Json(payload);
+    }
+    if let Some(stale) = stale_fallback {
+        return Json(stale);
+    }
     Json(json!({ "items": items, "fetchedAt": now_iso() }))
 }
 

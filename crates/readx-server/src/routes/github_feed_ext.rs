@@ -365,39 +365,43 @@ pub(crate) async fn discover_readme_languages(
         }
     }
 
-    // 2) 若尚未发现中文/英文/日文同级文件，并发轻量 HEAD 探测最常见命名
-    let probes: &[(&str, &str, &str)] = &[
-        ("zh", "简体中文", "README_zh.md"),
-        ("zh", "简体中文", "README_CN.md"),
-        ("zh", "简体中文", "README.zh-CN.md"),
-        ("zh", "简体中文", "README_zh-CN.md"),
-        ("en", "English", "README.md"),
-        ("en", "English", "README_en.md"),
-        ("ja", "日本語", "README_ja.md"),
-        ("ko", "한국어", "README_ko.md"),
-    ];
-    let client = cover_http_client();
-    let mut tasks = Vec::new();
-    for &(code, label, fname) in probes {
-        if seen_codes.contains(code) || seen_files.contains(&fname.to_lowercase()) {
-            continue;
+    // 2) 若内联 README 链接已发现多语言切换，直接跳过 7-HEAD 探测；否则并发轻量 HEAD 探测并将总耗时上限卡死在 600ms
+    if found.len() <= 1 {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let probes: &[(&str, &str, &str)] = &[
+            ("zh", "简体中文", "README_zh.md"),
+            ("zh", "简体中文", "README_CN.md"),
+            ("zh", "简体中文", "README.zh-CN.md"),
+            ("zh", "简体中文", "README_zh-CN.md"),
+            ("en", "English", "README.md"),
+            ("en", "English", "README_en.md"),
+            ("ja", "日本語", "README_ja.md"),
+            ("ko", "한국어", "README_ko.md"),
+        ];
+        let client = cover_http_client();
+        let mut futs = FuturesUnordered::new();
+        for &(code, label, fname) in probes {
+            if seen_codes.contains(code) || seen_files.contains(&fname.to_lowercase()) {
+                continue;
+            }
+            let url = format!("https://raw.githubusercontent.com/{full_name}/{branch}/{fname}");
+            let cli = client.clone();
+            futs.push(async move {
+                let ok = cli
+                    .head(&url)
+                    .timeout(Duration::from_millis(600))
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false);
+                (ok, code, label, fname)
+            });
         }
-        let url = format!("https://raw.githubusercontent.com/{full_name}/{branch}/{fname}");
-        let cli = client.clone();
-        tasks.push(tokio::spawn(async move {
-            let ok = cli
-                .head(&url)
-                .timeout(Duration::from_millis(2200))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            (ok, code, label, fname)
-        }));
-    }
-    for t in tasks {
-        if let Ok((true, code, label, fname)) = t.await {
-            if seen_codes.insert(code.to_string()) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while let Ok(Some((ok, code, label, fname))) =
+            tokio::time::timeout_at(deadline, futs.next()).await
+        {
+            if ok && seen_codes.insert(code.to_string()) {
                 seen_files.insert(fname.to_lowercase());
                 found.push((code.to_string(), label.to_string(), fname.to_string()));
             }
@@ -994,10 +998,13 @@ async fn handle_star_toggle(
     let url = format!("https://api.github.com/user/starred/{owner}/{repo}");
     let want_star = method == reqwest::Method::PUT;
     match send_github_method(method, &url, Some(&tok)).await {
-        Ok(r) if r.status().is_success() || r.status().as_u16() == 204 => (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "starred": want_star })),
-        ),
+        Ok(r) if r.status().is_success() || r.status().as_u16() == 204 => {
+            crate::routes::github_feed::invalidate_starred_cache();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "starred": want_star })),
+            )
+        }
         Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => (
             StatusCode::FORBIDDEN,
             Json(json!({

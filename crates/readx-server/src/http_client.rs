@@ -6,11 +6,36 @@
 
 use std::collections::HashMap;
 use std::error::Error as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROXY_PROBE_TTL: Duration = Duration::from_secs(5);
+const PROXY_CIRCUIT_BREAKER_SECS: u64 = 45;
 const LOCAL_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+static PROXY_FAILED_AT_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 记录代理连接失败，触发 45 秒死代理熔断（后续请求直接走直连，不再重复等待 8–15s）。
+pub fn mark_proxy_failed() {
+    PROXY_FAILED_AT_EPOCH_SECS.store(now_epoch_secs(), Ordering::Relaxed);
+}
+
+/// 若过去 45 秒内发生过代理失败，返回 `true`（表示代理正处于熔断冷却期，应直接走直连）。
+pub fn is_proxy_cooled_down() -> bool {
+    let failed_at = PROXY_FAILED_AT_EPOCH_SECS.load(Ordering::Relaxed);
+    if failed_at == 0 {
+        return false;
+    }
+    now_epoch_secs().saturating_sub(failed_at) < PROXY_CIRCUIT_BREAKER_SECS
+}
 
 fn proxy_probe_cache() -> &'static Mutex<Option<(Instant, Option<String>)>> {
     static CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
@@ -20,6 +45,11 @@ fn proxy_probe_cache() -> &'static Mutex<Option<(Instant, Option<String>)>> {
 fn client_pool() -> &'static Mutex<HashMap<(Option<String>, u64, String), reqwest::Client>> {
     static POOL: OnceLock<Mutex<HashMap<(Option<String>, u64, String), reqwest::Client>>> =
         OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn local_client_pool() -> &'static Mutex<HashMap<u64, reqwest::Client>> {
+    static POOL: OnceLock<Mutex<HashMap<u64, reqwest::Client>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -173,8 +203,11 @@ fn detect_env_proxy() -> Option<String> {
     None
 }
 
-/// 探测当前生效的系统代理（环境变量优先，其次 Windows WinINET 注册表代理，5 秒缓存）。
+/// 探测当前生效的系统代理（环境变量优先，其次 Windows WinINET 注册表代理，5 秒缓存；熔断冷却期内返回 None）。
 pub fn detect_system_proxy() -> Option<String> {
+    if is_proxy_cooled_down() {
+        return None;
+    }
     if let Ok(guard) = proxy_probe_cache().lock() {
         if let Some((at, ref cached)) = *guard {
             if at.elapsed() < PROXY_PROBE_TTL {
@@ -193,8 +226,11 @@ pub fn detect_system_proxy() -> Option<String> {
     detected
 }
 
-/// 为任意 `reqwest::ClientBuilder` 自动注入系统代理（并排除 localhost 回环地址）。
+/// 为任意 `reqwest::ClientBuilder` 自动注入系统代理（并排除 localhost 回环地址；熔断冷却期内强制直连）。
 pub fn apply_system_proxy(builder: reqwest::ClientBuilder) -> (reqwest::ClientBuilder, Option<String>) {
+    if is_proxy_cooled_down() {
+        return (builder.no_proxy(), None);
+    }
     if let Some(proxy_url) = detect_system_proxy() {
         if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
             let proxy = proxy.no_proxy(reqwest::NoProxy::from_string(LOCAL_NO_PROXY));
@@ -204,8 +240,11 @@ pub fn apply_system_proxy(builder: reqwest::ClientBuilder) -> (reqwest::ClientBu
     (builder, None)
 }
 
-/// 获取带系统代理的复用连接池客户端。
+/// 获取带系统代理的复用连接池客户端（若死代理熔断生效，立即复用直连客户端）。
 pub fn public_client(timeout: Duration, user_agent: &str) -> reqwest::Client {
+    if is_proxy_cooled_down() {
+        return direct_client(timeout, user_agent);
+    }
     let proxy = detect_system_proxy();
     get_or_build_client(proxy, timeout, user_agent)
 }
@@ -213,6 +252,33 @@ pub fn public_client(timeout: Duration, user_agent: &str) -> reqwest::Client {
 /// 获取强制直连（绕过代理）的复用连接池客户端，用于代理失效时的兜底回退。
 pub fn direct_client(timeout: Duration, user_agent: &str) -> reqwest::Client {
     get_or_build_client(Some("__DIRECT__".to_string()), timeout, user_agent)
+}
+
+/// 获取本机服务专用连接池客户端（强制 `no_proxy` + 250ms 快速连接超时，按 timeout 毫秒桶复用）。
+/// 适用于 Ollama、LM Studio、llama.cpp、Voice Studio、Zotero 7 等 `127.0.0.1` 接口。
+pub fn local_client(timeout: Duration) -> reqwest::Client {
+    let key = timeout.as_millis() as u64;
+    if let Ok(guard) = local_client_pool().lock() {
+        if let Some(c) = guard.get(&key) {
+            return c.clone();
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_millis(250)))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    if let Ok(mut guard) = local_client_pool().lock() {
+        if guard.len() > 24 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    client
 }
 
 fn get_or_build_client(
@@ -307,5 +373,24 @@ mod tests {
         );
         assert_eq!(parse_win_proxy_server("socks=127.0.0.1:1080"), None);
         assert_eq!(parse_win_proxy_server(""), None);
+    }
+
+    #[test]
+    fn proxy_circuit_breaker_trips_and_resets() {
+        PROXY_FAILED_AT_EPOCH_SECS.store(0, Ordering::Relaxed);
+        assert!(!is_proxy_cooled_down());
+        mark_proxy_failed();
+        assert!(is_proxy_cooled_down());
+        let expired = now_epoch_secs().saturating_sub(PROXY_CIRCUIT_BREAKER_SECS + 5);
+        PROXY_FAILED_AT_EPOCH_SECS.store(expired, Ordering::Relaxed);
+        assert!(!is_proxy_cooled_down());
+        PROXY_FAILED_AT_EPOCH_SECS.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn local_client_reuses_pooled_instance() {
+        let _c1 = local_client(Duration::from_millis(800));
+        let _c2 = local_client(Duration::from_millis(800));
+        assert!(local_client_pool().lock().unwrap().contains_key(&800));
     }
 }

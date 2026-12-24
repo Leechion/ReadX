@@ -1,0 +1,416 @@
+What: finding a control by name no longer returns one that has been renamed since. The search reads the name, then
+ goes on through the rest of the window to prove that only one control matches, which takes seconds on a large page.
+ At the end it reads the control again for its result, but did not compare the name. A page that uses one control for
+ another item in the meantime got the click meant for the first item: in a test page on Linux Chrome 6 of 12 renames
+ during a search were clicked, and in all of them that last read already had the new name.
+ The last read's name is now compared with the name asked for. If it differs, every window in scope is searched again
+ for as long as the call's own `timeout_ms` lasts, so an item that moved to another control is still found. When that
+ time is over the search fails with `stale_target` and effect none: nothing is clicked and the window has to be read
+ again. A control that keeps its name costs no additional request.
+ The limit decides when a search may start, not when it ends. On a page where one search takes longer than the limit
+ there is no second search, only the refusal.
+ A control whose name the last read lacks, one with an empty name on macOS and Linux (a label can have supplied it),
+ and a search by role or identifier alone are left as before; on macOS and Linux a description is compared where the
+ name is missing. On Windows an empty name, or a control that reports having none, counts as another name. A
+ Windows menu item can still be asked for without its shortcut.
+ Not covered: only the last name of a path is compared, not the names above it; a role, an identifier or a separately
+ reported shortcut that changed; a change after that last read; and a name answered from a window already read for the
+ caller (without `fresh=True`), which reads nothing again.
+Default behaviour changed: a search by name can now take up to its `timeout_ms` plus one search and then fail with
+ `stale_target` where it returned a renamed control. That includes a control that does the same under its new name.
+Systems: all three; Python only.
+Driver commit: a42ba925ad758566959737faf4af3d5f4f3e957c
+Linux driver commit: 8f79c0b750aa7549c15d9632d83467f9c7c5ea9a
+Upstream: TODO
+Remove when: the pinned commits compare the name.
+Test: tests/regression/test_main_read_transport_compat.py and test_member_lookup_scheduling.py (in this patch).
+
+diff --git a/computer_use_engine/interaction/agent/pipeline.py b/computer_use_engine/interaction/agent/pipeline.py
+index 606505c..fcc468a 100644
+--- a/computer_use_engine/interaction/agent/pipeline.py
++++ b/computer_use_engine/interaction/agent/pipeline.py
+@@ -652,10 +652,12 @@ class AgentInterfacePipeline:
+             if cached is not None:
+                 self.validate_snapshot(ui, cached)
+                 return cached
++        from computer_use.interaction.query.pipeline import RenamedDuringLookup
+         from computer_use.native.query.graph import UnavailableRelationSlots
+         from computer_use.session.observed_lookup import describe_published_name_candidates, invalidate_lookup_result
+ 
+         matched = {}
++        renamed = None
+         end = monotonic() + timeout_ms / 1000
+         # Waiting belongs to the complete lookup, not its first member. A
+         # toolbar with no match must not consume the deadline before the
+@@ -687,6 +689,13 @@ class AgentInterfacePipeline:
+                         raise
+                     recovery = owner, error
+                     break
++                except RenamedDuringLookup as error:
++                    # The page changed under this search, so none of its matches
++                    # is proven unique. Search every scope again while the
++                    # original wait lasts, then refuse.
++                    renamed = error
++                    matched.clear()
++                    break
+                 except ComputerUseError as error:
+                     if error.code == "element_not_found":
+                         continue
+@@ -738,6 +747,8 @@ class AgentInterfacePipeline:
+                 "some member lookup scopes have not been observed or have no AX root",
+                 "observation_incomplete",
+             )
++        if not matched and renamed is not None:
++            raise renamed
+         if not matched:
+             raise local_failure(
+                 "no matching element in the completed observed scope",
+diff --git a/computer_use_engine/interaction/query/pipeline.py b/computer_use_engine/interaction/query/pipeline.py
+index ebb447b..fe0561a 100644
+--- a/computer_use_engine/interaction/query/pipeline.py
++++ b/computer_use_engine/interaction/query/pipeline.py
+@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
+ from dataclasses import replace
+ from typing import TYPE_CHECKING, cast
+ 
++from computer_use.errors import ComputerUseError
+ from computer_use.interaction.query.model import FindLease
+ from computer_use.interaction.query.passes.build_lookup_snapshot import (
+     stage as build_lookup_snapshot,
+@@ -25,10 +26,11 @@ from computer_use.pipeline import Contract, Pipeline, Scope, Sequence
+ from computer_use.pipeline.core import Node
+ 
+ if TYPE_CHECKING:
+-    from typing import AsyncIterator, Callable
++    from typing import AsyncIterator, Callable, Mapping
+ 
+     from computer_use.interaction.controller import SessionController
+     from computer_use.interaction.query.model import FindPlan
++    from computer_use.interaction.read.accessibility.snapshot import ReadCaptureHandle
+     from computer_use.interaction.records import ElementSnapshot
+     from computer_use.interaction.requests import FindElement, InteractionRequest
+     from computer_use.pipeline.core import Control, Step
+@@ -69,6 +71,55 @@ class AppScopeReconciliation(Node["FindPlan", "FindPlan"]):
+         raise TypeError("Scope reconciliation requires arun()")
+ 
+ 
++class RenamedDuringLookup(ComputerUseError):
++    """The matched element carries another name by its last read; a caller with time left may search again."""
++
++    def __init__(self) -> None:
++        super().__init__({
++            "code": "stale_target", "effect": "none", "target": "element path",
++            "detail": "The element was renamed while it was being looked up. Observe the window again.",
++        })
++
++
++def newest_name_facts(platform: str, capture: ReadCaptureHandle, node: str) -> Mapping[str, object]:
++    """The newest role and name of an element, from what was just read.
++
++    Windows can report that a control has no name as a state instead of an empty string. The matcher reads both as an
++    empty name. The view of the element drops the state, so it is looked up here; a failed read stays "not read".
++    """
++    facts = dict(capture.node_view(node, ("role", "name", "description")) or {})
++    if platform == "windows" and facts and "name" not in facts:
++        rows = capture.lookup_evidence(["Name"])["nodes"]
++        status = next((row["fieldStatus"].get("Name", {}) for row in rows if row["node"] == node), {})
++        if status.get("state") in ("unsupported", "absent"):
++            facts["name"] = ""
++    return facts
++
++
++def renamed_since_match(platform: str, facts: Mapping[str, object], condition: Mapping[str, object]) -> bool:
++    """Whether a matched element's newest facts carry a different name from the one that was asked for.
++
++    Matching reads the name once, and the search for a second match can take seconds after that. Only a name that was
++    read counts: an element whose name is missing here is left as matched, and so is one with an empty name on macOS
++    and Linux, where a label can have supplied it. On Windows an empty name is the provider's whole answer. A Windows
++    menu item can be asked for by its label alone, without the shortcut after the tab.
++    """
++    if "name" not in condition:
++        return False
++    expected = condition["name"]
++    name = facts.get("name")
++    if platform != "windows" and name in (None, ""):
++        name = facts.get("description")
++    if not isinstance(name, str) or name == expected or (not name and platform != "windows"):
++        return False
++    if platform == "windows" and facts.get("role") == "menu_item":
++        label, _, shortcut = name.partition("\t")
++        wanted, _, wanted_shortcut = str(expected).partition("\t")
++        other_shortcut = shortcut.strip().casefold() != wanted_shortcut.strip().casefold()
++        return label != wanted or bool(shortcut and wanted_shortcut and other_shortcut)
++    return True
++
++
+ class FindFacts(Node["FindLease", "FindLease"]):
+     """Collect facts beneath the element selected by path lookup.
+ 
+@@ -94,6 +145,13 @@ class FindFacts(Node["FindLease", "FindLease"]):
+             strict_window=value.plan.request.strict_window,
+             _control=control,
+         )
++        # The selected node was read again just now. A page that reuses one control for another item renames it while
++        # the search goes on, and the element found under the old name is then not the one that was asked for.
++        selected = cast("Binding", value.selected).node
++        platform = self.controller.port.platform
++        facts = newest_name_facts(platform, tree.capture, selected)
++        if renamed_since_match(platform, facts, dict(value.plan.request.path[-1])):
++            raise RenamedDuringLookup()
+         return replace(value, tree=tree)
+ 
+     def _run(self, value: FindLease, control: Control) -> FindLease:
+diff --git a/tests/regression/test_main_read_transport_compat.py b/tests/regression/test_main_read_transport_compat.py
+index dd7de97..efbcab1 100644
+--- a/tests/regression/test_main_read_transport_compat.py
++++ b/tests/regression/test_main_read_transport_compat.py
+@@ -2103,6 +2103,88 @@ def test_startup_adoption_requests_native_read_without_changing_observation_scop
+     assert owner._instance.anchor is selected
+ 
+ 
++def _look_up(platform, condition, newest, name_state=None):
++    """Collect the facts of an already matched element whose newest read returned ``newest``."""
++    target = Binding("s", "instance", "window", "surface")
++    lookup = FindElement(object(), (condition,), 3000, False)
++    plan = FindPlan(lookup, SimpleNamespace(query_scope_kind="window"), target)
++    lease = FindLease(plan, OperationLease("lease", target, lambda: 1000), selected=replace(target, node="selected"))
++    rows = [
++        {"node": "other", "fieldStatus": {"Name": {"state": "unsupported"}}},
++        {"node": "selected", "fieldStatus": {"Name": {"state": name_state}} if name_state else {}},
++    ]
++    tree = SimpleNamespace(capture=SimpleNamespace(
++        node_view=lambda token, _fields: {"selected": newest}.get(token),
++        lookup_evidence=lambda _fields: {"nodes": rows},
++    ))
++
++    async def collect(*_args, **_options):
++        return tree
++
++    controller = SimpleNamespace(
++        port=SimpleNamespace(platform=platform),
++        reader=SimpleNamespace(reader=SimpleNamespace(collect=collect)),
++    )
++    facts = FindFacts.__new__(FindFacts)
++    facts.controller = controller
++    return asyncio.run(facts._arun(lease, Control())), tree
++
++
++@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
++@pytest.mark.parametrize("condition", [{"name": "Add item 15"}, {"role": "button", "name": "Add item 15"}])
++def test_lookup_refuses_an_element_renamed_during_the_search(platform, condition):
++    with pytest.raises(ComputerUseError) as caught:
++        _look_up(platform, condition, {"role": "button", "name": "Old item"})
++    assert (caught.value.code, caught.value.effect) == ("stale_target", "none")
++
++
++@pytest.mark.parametrize("platform, condition, newest", [
++    ("windows", {"name": "Save"}, {"role": "button", "name": "Save"}),
++    ("macos", {"name": "Save"}, {"role": "button", "name": "", "description": "Save"}),
++    ("linux", {"name": "Save"}, {"role": "button", "description": "Save"}),
++    # Named by a label, or not read again: there is no other name to compare.
++    ("macos", {"name": "Email"}, {"role": "text_field", "name": ""}),
++    ("windows", {"name": "Save"}, {"role": "button"}),
++    ("windows", {"name": "Save"}, None),
++    # Not asked for by name.
++    ("windows", {"role": "button"}, {"role": "button", "name": "Old item"}),
++    ("windows", {"identifier": "ok"}, {"role": "button", "name": "Old item"}),
++    # A Windows menu item can be asked for without its shortcut, or with it.
++    ("windows", {"name": "Copy"}, {"role": "menu_item", "name": "Copy\tCtrl+C"}),
++    ("windows", {"name": "Copy\tCtrl+C"}, {"role": "menu_item", "name": "Copy"}),
++    ("windows", {"name": "Copy\tCtrl+C"}, {"role": "menu_item", "name": "Copy\tCTRL+C"}),
++])
++def test_lookup_keeps_an_element_without_a_different_name(platform, condition, newest):
++    lease, tree = _look_up(platform, condition, newest)
++    assert lease.tree is tree
++
++
++@pytest.mark.parametrize("platform, condition, newest", [
++    ("macos", {"name": "Save"}, {"role": "button", "description": "Delete"}),
++    ("windows", {"name": "Copy"}, {"role": "menu_item", "name": "Cut\tCtrl+X"}),
++    ("windows", {"name": "Copy"}, {"role": "button", "name": "Copy\tCtrl+C"}),
++    ("windows", {"name": "Save\tCtrl+S"}, {"role": "menu_item", "name": "Save\tCtrl+Shift+S"}),
++    # Windows has no label to fall back on: an empty name was read, and it is another one.
++    ("windows", {"name": "Save"}, {"role": "button", "name": ""}),
++])
++def test_lookup_compares_the_name_the_match_used(platform, condition, newest):
++    with pytest.raises(ComputerUseError, match="renamed while it was being looked up"):
++        _look_up(platform, condition, newest)
++
++
++@pytest.mark.parametrize("state", ["unsupported", "absent"])
++def test_lookup_refuses_a_windows_element_that_reports_no_name_any_more(state):
++    # The matcher reads these states as "this control has no name", so the last look has to as well.
++    with pytest.raises(ComputerUseError, match="renamed while it was being looked up"):
++        _look_up("windows", {"name": "Save"}, {"role": "button"}, state)
++
++
++@pytest.mark.parametrize("platform, state", [("windows", "timeout"), ("windows", "error"), ("linux", "unsupported")])
++def test_lookup_keeps_an_element_whose_name_could_not_be_read(platform, state):
++    lease, tree = _look_up(platform, {"name": "Save"}, {"role": "button"}, state)
++    assert lease.tree is tree
++
++
+ @pytest.mark.parametrize("platform", ["macos", "windows"])
+ def test_lookup_facts_keep_selected_binding_with_native_reads(monkeypatch, platform):
+     target = Binding("s", "instance", "window", "surface")
+@@ -2134,7 +2216,12 @@ def test_lookup_facts_keep_selected_binding_with_native_reads(monkeypatch, platf
+ 
+         return SimpleNamespace(retained_bindings=bindings)
+ 
+-    capture = SimpleNamespace(session="s", source_tokens=("selected", "other"), with_aliases=with_aliases)
++    capture = SimpleNamespace(
++        session="s",
++        source_tokens=("selected", "other"),
++        with_aliases=with_aliases,
++        node_view=lambda *_: {"role": "button", "name": "Chosen"},
++    )
+ 
+     async def nodes(token, scope, _fields, _max_nodes, _max_depth, _timeout_ms, **options):
+         calls.append((token, scope, options))
+@@ -2149,7 +2236,9 @@ def test_lookup_facts_keep_selected_binding_with_native_reads(monkeypatch, platf
+     )
+     references = DisplayReferences("s")
+     monkeypatch.setattr(reader, "display_references", lambda _session: references)
+-    controller = SimpleNamespace(reader=SimpleNamespace(reader=reader))
++    controller = SimpleNamespace(
++        port=SimpleNamespace(platform=platform), reader=SimpleNamespace(reader=reader)
++    )
+     facts = asyncio.run(FindFacts(controller).arun(lease, Control()))
+     result = build_lookup_snapshot(
+         native_snapshots=SessionController._native_snapshots,
+diff --git a/tests/regression/test_member_lookup_scheduling.py b/tests/regression/test_member_lookup_scheduling.py
+index 29aeed3..b2c7c07 100644
+--- a/tests/regression/test_member_lookup_scheduling.py
++++ b/tests/regression/test_member_lookup_scheduling.py
+@@ -1,6 +1,7 @@
+ """Observed member scopes share a lookup deadline rather than serial waits."""
+ 
+ import asyncio
++import itertools
+ import sys
+ from dataclasses import replace
+ from types import SimpleNamespace
+@@ -10,6 +11,8 @@ import pytest
+ from computer_use.diagnostics import local_failure
+ from computer_use.errors import ComputerUseError
+ from computer_use.interaction.agent.scope import window_scope
++from computer_use.interaction.query.model import FindLease, FindPlan
++from computer_use.interaction.query.pipeline import FindFacts
+ from regression.test_compat_application_alias_lookup import observed_query_roots
+ from regression.test_application_window_lifetimes import ref, setup, surface
+ 
+@@ -116,3 +119,114 @@ def test_recoverable_miss_leaves_its_exception_scope_before_checking_the_next_wi
+     asyncio.run(run())
+     assert len(checks) >= 2 and all(error is outer for error in checks)
+     assert miss.__context__ is outer
++
++
++def install_renames(controller, newest):
++    """Find "Add item 15" by its old name in window "a"; ``newest`` is what each last read of that control returns.
++
++    ``None`` in place of a name means that this search no longer finds the name anywhere.
++    """
++    searches, reads, newest = [], [], iter(newest)
++
++    async def collect(_read, **options):
++        reads.append(options["node"])
++        return SimpleNamespace(
++            capture=SimpleNamespace(node_view=lambda *_: {"role": "button", "name": controller.newest_name})
++        )
++
++    facts = FindFacts.__new__(FindFacts)
++    facts.controller = SimpleNamespace(
++        port=SimpleNamespace(platform=controller.transport.platform),
++        reader=SimpleNamespace(reader=SimpleNamespace(collect=collect)),
++    )
++
++    async def lookup(request, control):
++        binding = controller._query_root(request.owner)
++        searches.append(binding.root_window)
++        controller.newest_name = next(newest) if binding.root_window == "a" else None
++        if controller.newest_name is None:
++            raise local_failure("not here", "element_not_found")
++        selected = replace(binding, node=f"control-{len(searches)}")
++        plan = FindPlan(request, SimpleNamespace(query_scope_kind="window"), binding)
++        lease = FindLease(plan, SimpleNamespace(target=binding), selected=selected)
++        await facts._arun(lease, control)
++        return {"binding": selected}
++
++    controller.interfaces.lookup = SimpleNamespace(arun=lookup)
++    return searches, reads
++
++
++@pytest.fixture(params=["macos", "windows", "linux"])
++def renaming_page(request, monkeypatch):
++    controller, window = lookup_fixture()
++    monkeypatch.setattr(controller.transport, "platform", request.param, raising=False)
++    clock = SimpleNamespace(now=100.0)
++
++    async def sleep(seconds):
++        clock.now += max(seconds, 0.001)
++
++    monkeypatch.setattr("computer_use.interaction.agent.pipeline.monotonic", lambda: clock.now)
++    monkeypatch.setattr("computer_use.interaction.agent.pipeline.asyncio.sleep", sleep)
++    return controller, window, clock
++
++
++def test_a_control_renamed_during_the_search_is_looked_for_again(renaming_page):
++    controller, window, clock = renaming_page
++    searches, reads = install_renames(controller, ["Old item", "Add item 15"])
++
++    result = asyncio.run(controller.interfaces.element(window, "Add item 15", 3000, None))
++
++    assert result["binding"].node == "control-4"
++    assert (searches, len(reads)) == (["toolbar", "a", "toolbar", "a"], 2)
++    assert clock.now < 103
++
++
++@pytest.mark.parametrize("later", ["Old item", None])
++def test_a_control_that_stays_renamed_is_refused_when_the_original_wait_ends(renaming_page, later):
++    controller, window, clock = renaming_page
++    install_renames(controller, itertools.chain(["Old item"], itertools.repeat(later)))
++
++    with pytest.raises(ComputerUseError) as caught:
++        asyncio.run(controller.interfaces.element(window, "Add item 15", 3000, None))
++
++    assert (caught.value.code, caught.value.effect) == ("stale_target", "none")
++    assert 103 <= clock.now < 103.1
++
++
++def test_no_second_search_starts_after_the_original_wait(renaming_page):
++    controller, window, _clock = renaming_page
++    searches, _reads = install_renames(controller, ["Old item"])
++
++    with pytest.raises(ComputerUseError) as caught:
++        asyncio.run(controller.interfaces.element(window, "Add item 15", 0, None))
++
++    assert (caught.value.code, searches) == ("stale_target", ["toolbar", "a"])
++
++
++def test_a_control_that_keeps_its_name_is_searched_and_read_once(renaming_page):
++    controller, window, clock = renaming_page
++    searches, reads = install_renames(controller, ["Add item 15"])
++
++    result = asyncio.run(controller.interfaces.element(window, "Add item 15", 3000, None))
++
++    assert result["binding"].node == "control-2"
++    assert (searches, len(reads), clock.now) == (["toolbar", "a"], 1, 100.0)
++
++
++def test_a_rename_in_one_window_does_not_leave_the_match_in_another(renaming_page):
++    """The page is changing, so a round with a rename proves no unique match."""
++    controller, window, _clock = renaming_page
++    searches, _reads = install_renames(controller, ["Old item", "Add item 15"])
++    rename_lookup = controller.interfaces.lookup.arun
++    first = iter([True])
++
++    async def lookup(request, control):
++        binding = controller._query_root(request.owner)
++        if binding.root_window == "toolbar" and next(first, False):
++            return {"binding": replace(binding, node="toolbar-control")}
++        return await rename_lookup(request, control)
++
++    controller.interfaces.lookup = SimpleNamespace(arun=lookup)
++    result = asyncio.run(controller.interfaces.element(window, "Add item 15", 3000, None))
++
++    assert result["binding"].root_window == "a"

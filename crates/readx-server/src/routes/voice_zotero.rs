@@ -9,13 +9,69 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
+
+const VOICE_STUDIO_PROBE_TTL: Duration = Duration::from_secs(20);
+const SAPI_VOICES_CACHE_TTL: Duration = Duration::from_secs(300);
+const ZOTERO_OFFLINE_TTL: Duration = Duration::from_secs(10);
+
+fn voice_studio_probe_cache() -> &'static Mutex<Option<(Instant, String, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, String, Option<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn sapi_voices_cache() -> &'static Mutex<Option<(Instant, Vec<Value>)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn zotero_offline_cache() -> &'static Mutex<Option<Instant>> {
+    static CACHE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn is_zotero_api_offline() -> bool {
+    if let Ok(guard) = zotero_offline_cache().lock() {
+        if let Some(at) = *guard {
+            if at.elapsed() < ZOTERO_OFFLINE_TTL {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mark_zotero_api_offline() {
+    if let Ok(mut guard) = zotero_offline_cache().lock() {
+        *guard = Some(Instant::now());
+    }
+}
+
+fn clear_zotero_api_offline() {
+    if let Ok(mut guard) = zotero_offline_cache().lock() {
+        *guard = None;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ZoteroSnapshotKey {
+    source_path: PathBuf,
+    db_mtime: Option<SystemTime>,
+    db_len: u64,
+    wal_mtime: Option<SystemTime>,
+    wal_len: u64,
+}
+
+fn zotero_snapshot_cache() -> &'static Mutex<Option<(ZoteroSnapshotKey, PathBuf)>> {
+    static CACHE: OnceLock<Mutex<Option<(ZoteroSnapshotKey, PathBuf)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
 
 fn hide_console(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -27,12 +83,7 @@ fn hide_console(cmd: &mut Command) -> &mut Command {
 }
 
 fn local_http_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default()
+    crate::http_client::local_client(Duration::from_secs(timeout_secs))
 }
 
 fn voice_studio_base() -> String {
@@ -42,24 +93,52 @@ fn voice_studio_base() -> String {
 
 async fn probe_local_voice_studio() -> Option<String> {
     let base = voice_studio_base();
+    if let Ok(guard) = voice_studio_probe_cache().lock() {
+        if let Some((at, ref cached_base, ref result)) = *guard {
+            if cached_base == &base && at.elapsed() < VOICE_STUDIO_PROBE_TTL {
+                return result.clone();
+            }
+        }
+    }
+
     let client = local_http_client(2);
-    let resp = client
+    let probed = match client
         .get(format!("{base}/.well-known/voicestudio-speech"))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(v) if v.get("service").and_then(|x| x.as_str()) == Some("VoiceStudio") => {
+                Some(base.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Ok(mut guard) = voice_studio_probe_cache().lock() {
+        *guard = Some((Instant::now(), base, probed.clone()));
     }
-    let v: Value = resp.json().await.ok()?;
-    if v.get("service").and_then(|x| x.as_str()) == Some("VoiceStudio") {
-        Some(base)
-    } else {
-        None
+    probed
+}
+
+fn get_cached_sapi_voices() -> Option<Vec<Value>> {
+    if let Ok(guard) = sapi_voices_cache().lock() {
+        if let Some((at, ref voices)) = *guard {
+            if at.elapsed() < SAPI_VOICES_CACHE_TTL {
+                return Some(voices.clone());
+            }
+        }
     }
+    None
 }
 
 fn enumerate_windows_sapi_voices() -> Vec<Value> {
+    if let Some(cached) = get_cached_sapi_voices() {
+        return cached;
+    }
+
+    let mut result: Option<Vec<Value>> = None;
     #[cfg(windows)]
     {
         let script = r#"
@@ -78,23 +157,29 @@ $s.GetInstalledVoices() | ForEach-Object {
                 let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                     if let Some(arr) = v.as_array() {
-                        return arr.clone();
-                    }
-                    if v.is_object() {
-                        return vec![v];
+                        result = Some(arr.clone());
+                    } else if v.is_object() {
+                        result = Some(vec![v]);
                     }
                 }
             }
         }
     }
-    vec![json!({
-        "id": "default",
-        "name": "系统默认语音 (ReadX Rust)",
-        "language": "zh-CN",
-        "kind": "default",
-        "model": "windows-sapi",
-        "engine": "Windows SAPI",
-    })]
+    let voices = result.unwrap_or_else(|| {
+        vec![json!({
+            "id": "default",
+            "name": "系统默认语音 (ReadX Rust)",
+            "language": "zh-CN",
+            "kind": "default",
+            "model": "windows-sapi",
+            "engine": "Windows SAPI",
+        })]
+    });
+
+    if let Ok(mut guard) = sapi_voices_cache().lock() {
+        *guard = Some((Instant::now(), voices.clone()));
+    }
+    voices
 }
 
 /// GET /v1/voice-studio/voices — 优先接入本机 VoiceStudio，未启动时自动提供本机 Windows SAPI 语音列表
@@ -126,9 +211,13 @@ pub async fn voice_studio_voices(State(state): State<Arc<AppState>>) -> impl Int
         "model": "windows-sapi",
         "engine": "Windows SAPI",
     })];
-    let sapi = tokio::task::spawn_blocking(enumerate_windows_sapi_voices)
-        .await
-        .unwrap_or_default();
+    let sapi = if let Some(cached) = get_cached_sapi_voices() {
+        cached
+    } else {
+        tokio::task::spawn_blocking(enumerate_windows_sapi_voices)
+            .await
+            .unwrap_or_default()
+    };
     voices.extend(sapi);
 
     // 附加用户已保存的本地参考录音音色
@@ -408,28 +497,74 @@ fn find_local_zotero_dir() -> Option<PathBuf> {
     find_custom_zotero_dir_from_profiles()
 }
 
-fn open_zotero_readonly_copy(zdir: &std::path::Path, tmp_dir: &std::path::Path) -> Option<(Connection, PathBuf)> {
-    let _ = std::fs::create_dir_all(tmp_dir);
-    let snap = tmp_dir.join(format!("zotero-ro-{}.sqlite", Uuid::new_v4().simple()));
-    std::fs::copy(zdir.join("zotero.sqlite"), &snap).ok()?;
-    for suffix in ["-wal", "-shm"] {
-        let src = zdir.join(format!("zotero.sqlite{suffix}"));
-        if src.is_file() {
-            let dst = PathBuf::from(format!("{}{}", snap.display(), suffix));
-            let _ = std::fs::copy(&src, &dst);
-        }
-    }
-    let conn = Connection::open_with_flags(&snap, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    Some((conn, snap))
+fn build_zotero_snapshot_key(zdir: &std::path::Path) -> Option<ZoteroSnapshotKey> {
+    let source_path = zdir.join("zotero.sqlite");
+    let db_meta = std::fs::metadata(&source_path).ok()?;
+    let wal_path = zdir.join("zotero.sqlite-wal");
+    let (wal_mtime, wal_len) = match std::fs::metadata(&wal_path) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    };
+    Some(ZoteroSnapshotKey {
+        source_path,
+        db_mtime: db_meta.modified().ok(),
+        db_len: db_meta.len(),
+        wal_mtime,
+        wal_len,
+    })
 }
 
-fn cleanup_zotero_snapshot(conn: Connection, snap: &std::path::Path) {
-    drop(conn);
+fn remove_zotero_snapshot_files(snap: &std::path::Path) {
     let _ = std::fs::remove_file(snap);
     for suffix in ["-wal", "-shm"] {
         let aux = PathBuf::from(format!("{}{}", snap.display(), suffix));
         let _ = std::fs::remove_file(&aux);
     }
+}
+
+fn open_zotero_readonly_copy(zdir: &std::path::Path, tmp_dir: &std::path::Path) -> Option<Connection> {
+    let key = build_zotero_snapshot_key(zdir)?;
+    let snap_path = {
+        let mut guard = zotero_snapshot_cache().lock().ok()?;
+        if let Some((ref cached_key, ref cached_path)) = *guard {
+            if cached_key == &key && cached_path.is_file() {
+                cached_path.clone()
+            } else {
+                let _ = std::fs::create_dir_all(tmp_dir);
+                let new_snap = tmp_dir.join(format!("zotero-ro-{}.sqlite", Uuid::new_v4().simple()));
+                std::fs::copy(&key.source_path, &new_snap).ok()?;
+                for suffix in ["-wal", "-shm"] {
+                    let src = zdir.join(format!("zotero.sqlite{suffix}"));
+                    if src.is_file() {
+                        let dst = PathBuf::from(format!("{}{}", new_snap.display(), suffix));
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+                let old_snap = cached_path.clone();
+                *guard = Some((key, new_snap.clone()));
+                remove_zotero_snapshot_files(&old_snap);
+                new_snap
+            }
+        } else {
+            let _ = std::fs::create_dir_all(tmp_dir);
+            let new_snap = tmp_dir.join(format!("zotero-ro-{}.sqlite", Uuid::new_v4().simple()));
+            std::fs::copy(&key.source_path, &new_snap).ok()?;
+            for suffix in ["-wal", "-shm"] {
+                let src = zdir.join(format!("zotero.sqlite{suffix}"));
+                if src.is_file() {
+                    let dst = PathBuf::from(format!("{}{}", new_snap.display(), suffix));
+                    let _ = std::fs::copy(&src, &dst);
+                }
+            }
+            *guard = Some((key, new_snap.clone()));
+            new_snap
+        }
+    };
+    Connection::open_with_flags(
+        &snap_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()
 }
 
 fn resolve_local_attachment_pdf(zdir: &std::path::Path, key: &str, raw_path: &str) -> Option<PathBuf> {
@@ -467,15 +602,27 @@ fn resolve_local_attachment_pdf(zdir: &std::path::Path, key: &str, raw_path: &st
 }
 
 async fn zotero_api_get_with_total(path: &str, query: &[(&str, String)]) -> Result<(Value, Option<usize>), String> {
+    if is_zotero_api_offline() {
+        return Err("无法连接本机 Zotero，请打开 Zotero 7 或更新版本后重试".to_string());
+    }
     let client = local_http_client(12);
-    let resp = client
+    let resp = match client
         .get(format!("http://127.0.0.1:23119/api/users/0/{path}"))
         .header("Zotero-API-Version", "3")
         .header("Accept", "application/json")
         .query(query)
         .send()
         .await
-        .map_err(|_| "无法连接本机 Zotero，请打开 Zotero 7 或更新版本后重试".to_string())?;
+    {
+        Ok(r) => {
+            clear_zotero_api_offline();
+            r
+        }
+        Err(_) => {
+            mark_zotero_api_offline();
+            return Err("无法连接本机 Zotero，请打开 Zotero 7 或更新版本后重试".to_string());
+        }
+    };
     if !resp.status().is_success() {
         return Err(format!("Zotero 返回 HTTP {}", resp.status().as_u16()));
     }
@@ -550,7 +697,7 @@ pub async fn zotero_collections(State(state): State<Arc<AppState>>) -> impl Into
         let tmp = state.cfg.data_root.join("app").join("data").join("v2").join("tmp");
         let res = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
-            if let Some((conn, snap)) = open_zotero_readonly_copy(&zdir, &tmp) {
+            if let Some(conn) = open_zotero_readonly_copy(&zdir, &tmp) {
                 if let Ok(mut stmt) = conn.prepare(
                     "SELECT c.key, c.collectionName, p.key FROM collections c LEFT JOIN collections p ON c.parentCollectionID = p.collectionID ORDER BY c.collectionName",
                 ) {
@@ -564,7 +711,6 @@ pub async fn zotero_collections(State(state): State<Arc<AppState>>) -> impl Into
                         out.extend(rows.flatten());
                     }
                 }
-                cleanup_zotero_snapshot(conn, &snap);
             }
             out
         })
@@ -715,8 +861,53 @@ pub async fn zotero_items(
         let res = tokio::task::spawn_blocking(move || {
             let mut page_items = Vec::new();
             let mut total = 0usize;
-            if let Some((conn, snap)) = open_zotero_readonly_copy(&zdir, &tmp) {
-                let mut candidates: Vec<(i64, String, String, String, String, Option<u32>, Vec<String>)> = Vec::new();
+            if let Some(conn) = open_zotero_readonly_copy(&zdir, &tmp) {
+                // 若有关键词搜索，仅执行一次汇总查询定位作者命中的 itemID，避免在全库循环中逐条查 itemCreators
+                let author_matched_ids: HashSet<i64> = if needle.is_empty() {
+                    HashSet::new()
+                } else if needle.is_ascii() {
+                    let mut set = HashSet::new();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT DISTINCT ic.itemID
+                         FROM itemCreators ic JOIN creators c ON c.creatorID = ic.creatorID
+                         WHERE instr(lower(COALESCE(c.firstName, '') || ' ' || COALESCE(c.lastName, '')), ?1) > 0
+                            OR instr(lower(COALESCE(c.lastName, '')), ?1) > 0",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([needle.as_str()], |r| r.get::<_, i64>(0)) {
+                            set.extend(rows.flatten());
+                        }
+                    }
+                    set
+                } else {
+                    let mut set = HashSet::new();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT ic.itemID, COALESCE(c.firstName, ''), COALESCE(c.lastName, ''), COALESCE(c.fieldMode, 0)
+                         FROM itemCreators ic JOIN creators c ON c.creatorID = ic.creatorID",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                            ))
+                        }) {
+                            for (iid, first, last, field_mode) in rows.flatten() {
+                                let name = if field_mode == 1 || first.trim().is_empty() {
+                                    last.trim().to_string()
+                                } else {
+                                    format!("{} {}", first.trim(), last.trim()).trim().to_string()
+                                };
+                                if !name.is_empty() && name.to_lowercase().contains(&needle) {
+                                    set.insert(iid);
+                                }
+                            }
+                        }
+                    }
+                    set
+                };
+
+                let mut candidates: Vec<(i64, String, String, String, String, Option<u32>)> = Vec::new();
                 let sql_all = "SELECT i.itemID, i.key,
                            COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'title' LIMIT 1), i.key),
                            COALESCE((SELECT v.value FROM itemData id JOIN fields f ON f.fieldID = id.fieldID JOIN itemDataValues v ON v.valueID = id.valueID WHERE id.itemID = i.itemID AND f.fieldName = 'DOI' LIMIT 1), ''),
@@ -758,57 +949,65 @@ pub async fn zotero_items(
                     };
                     if let Ok(rows) = mapped {
                         for (iid, key, title, doi, venue, date_str) in rows.flatten() {
-                            let mut authors = Vec::new();
-                            if let Ok(mut cstmt) = conn.prepare(
-                                "SELECT c.firstName, c.lastName, c.fieldMode
-                                 FROM itemCreators ic JOIN creators c ON c.creatorID = ic.creatorID
-                                 WHERE ic.itemID = ?1 ORDER BY ic.orderIndex ASC",
-                            ) {
-                                if let Ok(crows) = cstmt.query_map([iid], |cr| {
-                                    Ok((
-                                        cr.get::<_, String>(0).unwrap_or_default(),
-                                        cr.get::<_, String>(1).unwrap_or_default(),
-                                        cr.get::<_, i64>(2).unwrap_or(0),
-                                    ))
-                                }) {
-                                    for (first, last, field_mode) in crows.flatten() {
-                                        let name = if field_mode == 1 || first.trim().is_empty() {
-                                            last.trim().to_string()
-                                        } else {
-                                            format!("{} {}", first.trim(), last.trim()).trim().to_string()
-                                        };
-                                        if !name.is_empty() {
-                                            authors.push(name);
-                                        }
-                                    }
-                                }
-                            }
                             if !needle.is_empty() {
                                 let matched = title.to_lowercase().contains(&needle)
                                     || doi.to_lowercase().contains(&needle)
-                                    || authors.iter().any(|a| a.to_lowercase().contains(&needle));
+                                    || author_matched_ids.contains(&iid);
                                 if !matched {
                                     continue;
                                 }
                             }
-                            candidates.push((iid, key, title, doi, venue, extract_year(&date_str), authors));
+                            candidates.push((iid, key, title, doi, venue, extract_year(&date_str)));
                         }
                     }
                 }
 
                 total = candidates.len();
-                for (iid, key, title, doi, venue, year, authors) in
-                    candidates.into_iter().skip(start).take(PAGE_SIZE)
-                {
-                    let mut atts = Vec::new();
-                    let mut missing_local_pdf = 0usize;
-                    if let Ok(mut asmt) = conn.prepare(
+                let mut creator_stmt = conn
+                    .prepare(
+                        "SELECT c.firstName, c.lastName, c.fieldMode
+                         FROM itemCreators ic JOIN creators c ON c.creatorID = ic.creatorID
+                         WHERE ic.itemID = ?1 ORDER BY ic.orderIndex ASC",
+                    )
+                    .ok();
+                let mut att_stmt = conn
+                    .prepare(
                         "SELECT i2.key, COALESCE(ia.path, ''), COALESCE(ia.contentType, '')
                          FROM itemAttachments ia
                          JOIN items i2 ON i2.itemID = ia.itemID
                          WHERE ia.parentItemID = ?1
                            AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)",
-                    ) {
+                    )
+                    .ok();
+
+                for (iid, key, title, doi, venue, year) in
+                    candidates.into_iter().skip(start).take(PAGE_SIZE)
+                {
+                    let mut authors = Vec::new();
+                    if let Some(ref mut cstmt) = creator_stmt {
+                        if let Ok(crows) = cstmt.query_map([iid], |cr| {
+                            Ok((
+                                cr.get::<_, String>(0).unwrap_or_default(),
+                                cr.get::<_, String>(1).unwrap_or_default(),
+                                cr.get::<_, i64>(2).unwrap_or(0),
+                            ))
+                        }) {
+                            for (first, last, field_mode) in crows.flatten() {
+                                let name = if field_mode == 1 || first.trim().is_empty() {
+                                    last.trim().to_string()
+                                } else {
+                                    format!("{} {}", first.trim(), last.trim()).trim().to_string()
+                                };
+                                if !name.is_empty() {
+                                    authors.push(name);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut atts = Vec::new();
+                    let mut missing_local_pdf = 0usize;
+                    if let Some(ref mut asmt) = att_stmt {
                         if let Ok(arows) = asmt.query_map([iid], |ar| {
                             Ok((
                                 ar.get::<_, String>(0)?,
@@ -858,8 +1057,6 @@ pub async fn zotero_items(
                     }
                     page_items.push(obj);
                 }
-
-                cleanup_zotero_snapshot(conn, &snap);
             }
             (page_items, total)
         })
@@ -881,18 +1078,26 @@ pub async fn zotero_attachment_file(
     if !is_valid_zotero_key(&key) {
         return api_err(StatusCode::BAD_REQUEST, "无效的 Zotero 附件标识").into_response();
     }
-    let client = local_http_client(30);
-    if let Ok(resp) = client
-        .get(format!("http://127.0.0.1:23119/api/users/0/items/{key}/file"))
-        .header("Zotero-API-Version", "3")
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(bytes) = resp.bytes().await {
-                let mut out = Response::new(Body::from(bytes));
-                out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
-                return out;
+    if !is_zotero_api_offline() {
+        let client = local_http_client(30);
+        match client
+            .get(format!("http://127.0.0.1:23119/api/users/0/items/{key}/file"))
+            .header("Zotero-API-Version", "3")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                clear_zotero_api_offline();
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let mut out = Response::new(Body::from(bytes));
+                        out.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/pdf"));
+                        return out;
+                    }
+                }
+            }
+            Err(_) => {
+                mark_zotero_api_offline();
             }
         }
     }
@@ -909,7 +1114,7 @@ pub async fn zotero_attachment_file(
         let k = key.clone();
         let linked_path = tokio::task::spawn_blocking(move || {
             let mut found = None;
-            if let Some((conn, snap)) = open_zotero_readonly_copy(&zdir, &tmp) {
+            if let Some(conn) = open_zotero_readonly_copy(&zdir, &tmp) {
                 let raw: Option<String> = conn
                     .query_row(
                         "SELECT COALESCE(ia.path, '') FROM itemAttachments ia JOIN items i ON i.itemID = ia.itemID WHERE i.key = ?1 LIMIT 1",
@@ -920,7 +1125,6 @@ pub async fn zotero_attachment_file(
                 if let Some(raw_p) = raw {
                     found = resolve_local_attachment_pdf(&zdir, &k, &raw_p);
                 }
-                cleanup_zotero_snapshot(conn, &snap);
             }
             found
         })

@@ -501,7 +501,7 @@ pub async fn group_worktrees_v2(
     } else {
         g.work_dir.trim().to_string()
     };
-    if repo_str.is_empty() || !StdPath::new(&repo_str).is_dir() {
+    if repo_str.is_empty() {
         return Json(json!({
             "groupId": g.id,
             "repoPath": "",
@@ -511,34 +511,59 @@ pub async fn group_worktrees_v2(
         }))
         .into_response();
     }
-    let repo_path = PathBuf::from(&repo_str);
     let base_dir = group_worktree_base_dir(&state, &g.id);
-    let list = list_worktrees(&repo_path, &base_dir);
-    let mut branches = Vec::with_capacity(list.len());
-    let mut wt_json = Vec::with_capacity(list.len());
-    for wt in &list {
-        let (intact, sha, _) = verify_worktree_frozen_intact(&repo_path, &wt.path, &g.frozen_paths);
-        let obj = json!({
-            "branch": wt.name,
-            "name": wt.name,
-            "path": wt.path.display().to_string(),
-            "head": wt.head,
-            "isMain": wt.is_main,
-            "dirty": wt.dirty,
-            "changedFiles": wt.changed_files,
-            "frozenIntact": intact,
-            "frozenSha256": sha,
-        });
-        branches.push(obj.clone());
-        wt_json.push(obj);
-    }
-    Json(json!({
-        "groupId": g.id,
-        "repoPath": repo_str,
-        "branches": branches,
-        "worktrees": wt_json,
-    }))
-    .into_response()
+    let group_id = g.id.clone();
+    let frozen_paths = g.frozen_paths.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        let repo_path = PathBuf::from(&repo_str);
+        if !repo_path.is_dir() {
+            return json!({
+                "groupId": group_id,
+                "repoPath": "",
+                "branches": [],
+                "worktrees": [],
+                "message": "未配置本地代码仓路径"
+            });
+        }
+        let list = list_worktrees(&repo_path, &base_dir);
+        let (base_hash, _) = compute_frozen_zone_sha256(&repo_path, &frozen_paths);
+        let mut branches = Vec::with_capacity(list.len());
+        let mut wt_json = Vec::with_capacity(list.len());
+        for wt in &list {
+            let (intact, sha) = if repo_path.as_os_str().is_empty() || repo_path == wt.path {
+                (true, base_hash.clone())
+            } else {
+                let (wt_hash, _) = compute_frozen_zone_sha256(&wt.path, &frozen_paths);
+                if base_hash.is_empty() && wt_hash.is_empty() {
+                    (true, String::new())
+                } else {
+                    (base_hash == wt_hash, wt_hash)
+                }
+            };
+            let obj = json!({
+                "branch": wt.name,
+                "name": wt.name,
+                "path": wt.path.display().to_string(),
+                "head": wt.head,
+                "isMain": wt.is_main,
+                "dirty": wt.dirty,
+                "changedFiles": wt.changed_files,
+                "frozenIntact": intact,
+                "frozenSha256": sha,
+            });
+            branches.push(obj.clone());
+            wt_json.push(obj);
+        }
+        json!({
+            "groupId": group_id,
+            "repoPath": repo_str,
+            "branches": branches,
+            "worktrees": wt_json,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "groupId": id, "error": e.to_string(), "branches": [], "worktrees": [] }));
+    Json(payload).into_response()
 }
 
 /// GET /v1/researchbot/groups/{id}/diff?branch=&file= — 完整分支 Diff + 冻结区哈希核验
@@ -552,99 +577,105 @@ pub async fn group_diff_v2(
     };
     let repo_path = g.effective_workspace(&state);
     let base_dir = group_worktree_base_dir(&state, &g.id);
-    let list = list_worktrees(&repo_path, &base_dir);
+    let req_branch = q.get("branch").map(|s| s.trim().to_string()).unwrap_or_default();
+    let req_file = q.get("file").map(|s| s.trim().to_string()).unwrap_or_default();
+    let group_id = g.id.clone();
+    let frozen_paths = g.frozen_paths.clone();
 
-    let req_branch = q.get("branch").map(|s| s.trim()).unwrap_or("");
-    let req_file = q.get("file").map(|s| s.trim()).unwrap_or("");
+    let payload = tokio::task::spawn_blocking(move || {
+        let list = list_worktrees(&repo_path, &base_dir);
+        let (target_path, target_name) = if !req_branch.is_empty() {
+            list.iter()
+                .find(|w| w.name == req_branch)
+                .map(|w| (w.path.clone(), w.name.clone()))
+                .unwrap_or_else(|| (repo_path.clone(), req_branch.clone()))
+        } else if let Some(last) = list.last() {
+            (last.path.clone(), last.name.clone())
+        } else {
+            (repo_path.clone(), "main".to_string())
+        };
 
-    let (target_path, target_name) = if !req_branch.is_empty() {
-        list.iter()
-            .find(|w| w.name == req_branch)
-            .map(|w| (w.path.clone(), w.name.clone()))
-            .unwrap_or_else(|| (repo_path.clone(), req_branch.to_string()))
-    } else if let Some(last) = list.last() {
-        (last.path.clone(), last.name.clone())
-    } else {
-        (repo_path.clone(), "main".to_string())
-    };
+        let inspect = readx_lab::inspect_git_diff_stats(&target_path);
+        let (intact, sha, frozen_files) = verify_worktree_frozen_intact(&repo_path, &target_path, &frozen_paths);
 
-    let inspect = readx_lab::inspect_git_diff_stats(&target_path);
-    let (intact, sha, frozen_files) = verify_worktree_frozen_intact(&repo_path, &target_path, &g.frozen_paths);
-
-    let mut total_add = 0usize;
-    let mut total_del = 0usize;
-    let mut mutable_files = Vec::new();
-    let mut changes = Vec::new();
-    for f in &inspect.files {
-        total_add += f.added;
-        total_del += f.deleted;
-        let frz = is_path_frozen(&f.path, &g.frozen_paths);
-        if !frz {
-            mutable_files.push(f.path.clone());
+        let mut total_add = 0usize;
+        let mut total_del = 0usize;
+        let mut mutable_files = Vec::new();
+        let mut changes = Vec::new();
+        for f in &inspect.files {
+            total_add += f.added;
+            total_del += f.deleted;
+            let frz = is_path_frozen(&f.path, &frozen_paths);
+            if !frz {
+                mutable_files.push(f.path.clone());
+            }
+            changes.push(json!({
+                "path": f.path,
+                "status": f.status,
+                "additions": f.added,
+                "deletions": f.deleted,
+                "frozen": frz,
+            }));
         }
-        changes.push(json!({
-            "path": f.path,
-            "status": f.status,
-            "additions": f.added,
-            "deletions": f.deleted,
-            "frozen": frz,
-        }));
-    }
 
-    let diff_text = if inspect.is_repo {
-        let mut args = vec!["-C".to_string(), target_path.to_string_lossy().to_string(), "diff".into()];
-        if !req_file.is_empty() {
-            args.push("--".into());
-            args.push(req_file.to_string());
-        }
-        hide_console(&mut Command::new("git"))
-            .args(&args)
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(64_000).collect::<String>())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+        let diff_text = if inspect.is_repo {
+            let mut args = vec!["-C".to_string(), target_path.to_string_lossy().to_string(), "diff".into()];
+            if !req_file.is_empty() {
+                args.push("--".into());
+                args.push(req_file.clone());
+            }
+            hide_console(&mut Command::new("git"))
+                .args(&args)
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(64_000).collect::<String>())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
-    let active_file = if !req_file.is_empty() {
-        req_file.to_string()
-    } else {
-        inspect.files.first().map(|f| f.path.clone()).unwrap_or_default()
-    };
-    let active_content = if !active_file.is_empty() {
-        resolve_safe_in_dir(&target_path, &active_file)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| s.chars().take(64_000).collect::<String>())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let summary = format!("{} 个变更文件（+{} / -{}）", changes.len(), total_add, total_del);
+        let active_file = if !req_file.is_empty() {
+            req_file
+        } else {
+            inspect.files.first().map(|f| f.path.clone()).unwrap_or_default()
+        };
+        let active_content = if !active_file.is_empty() {
+            resolve_safe_in_dir(&target_path, &active_file)
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.chars().take(64_000).collect::<String>())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let summary = format!("{} 个变更文件（+{} / -{}）", changes.len(), total_add, total_del);
 
-    Json(json!({
-        "groupId": g.id,
-        "repoPath": repo_path.display().to_string(),
-        "branch": target_name,
-        "worktreePath": target_path.display().to_string(),
-        "isGit": inspect.is_repo,
-        "isGitRepo": inspect.is_repo,
-        "totalAdditions": total_add,
-        "totalDeletions": total_del,
-        "frozenIntact": intact,
-        "frozenSha256": sha,
-        "frozenFiles": if frozen_files.is_empty() { g.frozen_paths.clone() } else { frozen_files },
-        "mutableFiles": mutable_files,
-        "changes": changes,
-        "files": changes,
-        "diffText": diff_text,
-        "patch": diff_text,
-        "activeFileName": active_file,
-        "activeFileContent": active_content,
-        "summary": summary,
-    }))
-    .into_response()
+        json!({
+            "groupId": group_id,
+            "repoPath": repo_path.display().to_string(),
+            "branch": target_name,
+            "worktreePath": target_path.display().to_string(),
+            "isGit": inspect.is_repo,
+            "isGitRepo": inspect.is_repo,
+            "totalAdditions": total_add,
+            "totalDeletions": total_del,
+            "frozenIntact": intact,
+            "frozenSha256": sha,
+            "frozenFiles": if frozen_files.is_empty() { frozen_paths } else { frozen_files },
+            "mutableFiles": mutable_files,
+            "changes": changes,
+            "files": changes,
+            "diffText": diff_text,
+            "patch": diff_text,
+            "activeFileName": active_file,
+            "activeFileContent": active_content,
+            "summary": summary,
+        })
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "groupId": id, "error": e.to_string() }));
+
+    Json(payload).into_response()
 }
 
 // ============================================================================
@@ -1160,17 +1191,9 @@ pub fn build_booktabs_latex_table(metric_keys: &[String], rows: &[Value], base_b
     sb
 }
 
-pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow::Result<(Value, Value)> {
-    let (g, runs) = {
-        let conn = state.db_lock()?;
-        let g = load_group_row(&conn, group_id)
-            .ok_or_else(|| anyhow::anyhow!("未找到科研课题群: {group_id}"))?;
-        let runs = list_experiment_runs(&conn, group_id);
-        (g, runs)
-    };
-
+fn build_experiment_aggregation(group_id: &str, runs: &[ExperimentRunRow]) -> (Value, String, Value) {
     // 每个分支仅保留最新一次实测，再按时间正序排列
-    let mut latest_by_branch: HashMap<String, ExperimentRunRow> = HashMap::new();
+    let mut latest_by_branch: HashMap<String, &ExperimentRunRow> = HashMap::new();
     let mut branch_order: Vec<String> = Vec::new();
     for r in runs {
         if !latest_by_branch.contains_key(&r.branch) {
@@ -1181,18 +1204,18 @@ pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow:
     branch_order.reverse();
 
     let mut metric_set = BTreeSet::new();
-    let mut baseline: Option<ExperimentRunRow> = None;
+    let mut baseline: Option<&ExperimentRunRow> = None;
     let mut agg_rows: Vec<Value> = Vec::with_capacity(branch_order.len());
 
     for br in &branch_order {
-        let r = &latest_by_branch[br];
+        let r = latest_by_branch[br];
         let (excluded, reason) = exclude_reason_for_run(r);
         if !excluded {
             for k in r.metrics.keys() {
                 metric_set.insert(k.clone());
             }
             if r.role_tag == "baseline" && baseline.is_none() {
-                baseline = Some(r.clone());
+                baseline = Some(r);
             }
         }
         agg_rows.push(json!({
@@ -1217,7 +1240,7 @@ pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow:
         for row in &agg_rows {
             if !row["excluded"].as_bool().unwrap_or(false) {
                 if let Some(br) = row["branch"].as_str() {
-                    baseline = latest_by_branch.get(br).cloned();
+                    baseline = latest_by_branch.get(br).copied();
                     break;
                 }
             }
@@ -1225,7 +1248,7 @@ pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow:
     }
 
     let metric_keys: Vec<String> = metric_set.into_iter().collect();
-    let base_branch = baseline.as_ref().map(|b| b.branch.clone()).unwrap_or_default();
+    let base_branch = baseline.map(|b| b.branch.clone()).unwrap_or_default();
     let mut valid_count = 0usize;
     let mut excluded_count = 0usize;
 
@@ -1235,7 +1258,7 @@ pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow:
             continue;
         }
         valid_count += 1;
-        if let Some(ref base) = baseline {
+        if let Some(base) = baseline {
             let br = row["branch"].as_str().unwrap_or("");
             if br != base.branch {
                 let mut deltas = serde_json::Map::new();
@@ -1261,20 +1284,6 @@ pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow:
         "latexTable": latex_table,
         "generatedAt": now_iso(),
     });
-
-    // 确定性落盘账本与三线表
-    let ws_root = g.effective_workspace(state);
-    let _ = std::fs::create_dir_all(ws_root.join("results"));
-    let _ = std::fs::create_dir_all(ws_root.join("manuscript").join("tables"));
-    let _ = std::fs::write(
-        ws_root.join("results").join("results_ledger.json"),
-        serde_json::to_string_pretty(&agg).unwrap_or_else(|_| "{}".into()),
-    );
-    let _ = std::fs::write(ws_root.join("results").join("comparison_tables.tex"), &latex_table);
-    let _ = std::fs::write(
-        ws_root.join("manuscript").join("tables").join("comparison_tables.tex"),
-        &latex_table,
-    );
 
     let mut cols: Vec<String> = vec!["分支".into(), "角色".into()];
     cols.extend(metric_keys.iter().cloned());
@@ -1323,6 +1332,34 @@ pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow:
         "status": "done",
     });
 
+    (agg, latex_table, widget)
+}
+
+pub fn aggregate_experiment_results(state: &AppState, group_id: &str) -> anyhow::Result<(Value, Value)> {
+    let (g, runs) = {
+        let conn = state.db_lock()?;
+        let g = load_group_row(&conn, group_id)
+            .ok_or_else(|| anyhow::anyhow!("未找到科研课题群: {group_id}"))?;
+        let runs = list_experiment_runs(&conn, group_id);
+        (g, runs)
+    };
+
+    let (agg, latex_table, widget) = build_experiment_aggregation(group_id, &runs);
+
+    // 确定性落盘账本与三线表
+    let ws_root = g.effective_workspace(state);
+    let _ = std::fs::create_dir_all(ws_root.join("results"));
+    let _ = std::fs::create_dir_all(ws_root.join("manuscript").join("tables"));
+    let _ = std::fs::write(
+        ws_root.join("results").join("results_ledger.json"),
+        serde_json::to_string_pretty(&agg).unwrap_or_else(|_| "{}".into()),
+    );
+    let _ = std::fs::write(ws_root.join("results").join("comparison_tables.tex"), &latex_table);
+    let _ = std::fs::write(
+        ws_root.join("manuscript").join("tables").join("comparison_tables.tex"),
+        &latex_table,
+    );
+
     Ok((agg, widget))
 }
 
@@ -1351,12 +1388,21 @@ pub async fn group_runs_v2(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let runs: Vec<Value> = state
+    let (has_group, raw_runs) = state
         .db_lock()
         .ok()
-        .map(|c| list_experiment_runs(&c, &id).into_iter().map(|r| r.to_json()).collect())
-        .unwrap_or_default();
-    let agg = aggregate_experiment_results(&state, &id).ok().map(|(a, _)| a);
+        .map(|c| {
+            let exists = load_group_row(&c, &id).is_some();
+            let rows = list_experiment_runs(&c, &id);
+            (exists, rows)
+        })
+        .unwrap_or((false, Vec::new()));
+    let agg = if has_group {
+        Some(build_experiment_aggregation(&id, &raw_runs).0)
+    } else {
+        None
+    };
+    let runs: Vec<Value> = raw_runs.into_iter().map(|r| r.to_json()).collect();
     Json(json!({
         "groupId": id,
         "runs": runs,
@@ -1677,8 +1723,11 @@ pub async fn group_manuscript_v2(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let selected = q.get("file").map(|s| s.as_str()).unwrap_or("");
-    match inspect_manuscript_bundle(&state, &id, selected) {
+    let selected = q.get("file").cloned().unwrap_or_default();
+    let res = tokio::task::spawn_blocking(move || inspect_manuscript_bundle(&state, &id, &selected))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("manuscript task failed: {e}")));
+    match res {
         Ok(bundle) => Json(bundle).into_response(),
         Err(e) => api_err(StatusCode::NOT_FOUND, e.to_string()).into_response(),
     }

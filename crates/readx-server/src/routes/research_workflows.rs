@@ -500,31 +500,16 @@ pub async fn document_paper_to_code(
             let mut candidates: Vec<Value> = Vec::new();
             let mut seen = HashSet::new();
 
-            for full in &inline_repos {
-                if let Ok(resp) = http
-                    .get(format!("https://api.github.com/repos/{full}"))
-                    .send()
-                    .await
-                {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if let Some(fn_str) = v.get("full_name").and_then(|x| x.as_str()) {
-                            if seen.insert(fn_str.to_lowercase()) {
-                                candidates.push(json!({
-                                    "fullName": fn_str,
-                                    "url": v.get("html_url").and_then(|x| x.as_str()).unwrap_or(""),
-                                    "description": v.get("description").and_then(|x| x.as_str()).unwrap_or(""),
-                                    "stars": v.get("stargazers_count").and_then(|x| x.as_u64()).unwrap_or(0),
-                                    "language": v.get("language").and_then(|x| x.as_str()).unwrap_or(""),
-                                    "official": true,
-                                    "source": "paper_inline",
-                                }));
-                            }
-                        }
-                    }
+            let inline_futs = inline_repos.iter().map(|full| {
+                let client = http.clone();
+                let url = format!("https://api.github.com/repos/{full}");
+                async move {
+                    let resp = client.get(url).send().await.ok()?;
+                    resp.json::<Value>().await.ok()
                 }
-            }
+            });
 
-            // 再按论文标题关键词在 GitHub 检索社区复现仓库
+            // 再按论文标题关键词在 GitHub 检索社区复现仓库（与内联仓库并发请求）
             let clean_q: String = title
                 .replace('$', " ")
                 .split_whitespace()
@@ -532,30 +517,56 @@ pub async fn document_paper_to_code(
                 .take(7)
                 .collect::<Vec<_>>()
                 .join(" ");
-            if !clean_q.is_empty() {
-                if let Ok(mut url) = reqwest::Url::parse("https://api.github.com/search/repositories") {
+            let search_fut = {
+                let client = http.clone();
+                async move {
+                    if clean_q.is_empty() {
+                        return None;
+                    }
+                    let mut url =
+                        reqwest::Url::parse("https://api.github.com/search/repositories").ok()?;
                     url.query_pairs_mut()
                         .append_pair("q", &clean_q)
                         .append_pair("sort", "stars")
                         .append_pair("per_page", "6");
-                    if let Ok(resp) = http.get(url).send().await {
-                        if let Ok(v) = resp.json::<Value>().await {
-                            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
-                                for it in items {
-                                    let fn_str = it.get("full_name").and_then(|x| x.as_str()).unwrap_or("");
-                                    if !fn_str.is_empty() && seen.insert(fn_str.to_lowercase()) {
-                                        candidates.push(json!({
-                                            "fullName": fn_str,
-                                            "url": it.get("html_url").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "description": it.get("description").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "stars": it.get("stargazers_count").and_then(|x| x.as_u64()).unwrap_or(0),
-                                            "language": it.get("language").and_then(|x| x.as_str()).unwrap_or(""),
-                                            "official": false,
-                                            "source": "github_search",
-                                        }));
-                                    }
-                                }
-                            }
+                    let resp = client.get(url).send().await.ok()?;
+                    resp.json::<Value>().await.ok()
+                }
+            };
+
+            let (inline_results, search_res) =
+                tokio::join!(futures_util::future::join_all(inline_futs), search_fut);
+
+            for v in inline_results.into_iter().flatten() {
+                if let Some(fn_str) = v.get("full_name").and_then(|x| x.as_str()) {
+                    if seen.insert(fn_str.to_lowercase()) {
+                        candidates.push(json!({
+                            "fullName": fn_str,
+                            "url": v.get("html_url").and_then(|x| x.as_str()).unwrap_or(""),
+                            "description": v.get("description").and_then(|x| x.as_str()).unwrap_or(""),
+                            "stars": v.get("stargazers_count").and_then(|x| x.as_u64()).unwrap_or(0),
+                            "language": v.get("language").and_then(|x| x.as_str()).unwrap_or(""),
+                            "official": true,
+                            "source": "paper_inline",
+                        }));
+                    }
+                }
+            }
+
+            if let Some(v) = search_res {
+                if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                    for it in items {
+                        let fn_str = it.get("full_name").and_then(|x| x.as_str()).unwrap_or("");
+                        if !fn_str.is_empty() && seen.insert(fn_str.to_lowercase()) {
+                            candidates.push(json!({
+                                "fullName": fn_str,
+                                "url": it.get("html_url").and_then(|x| x.as_str()).unwrap_or(""),
+                                "description": it.get("description").and_then(|x| x.as_str()).unwrap_or(""),
+                                "stars": it.get("stargazers_count").and_then(|x| x.as_u64()).unwrap_or(0),
+                                "language": it.get("language").and_then(|x| x.as_str()).unwrap_or(""),
+                                "official": false,
+                                "source": "github_search",
+                            }));
                         }
                     }
                 }
@@ -580,59 +591,75 @@ pub async fn document_paper_to_code(
                 return api_err(StatusCode::CONFLICT, "请先配置 AI 模型或开启本地离线模型").into_response();
             }
 
-            // 拉取 README 与仓库核心源码文件列表（读取最多 3 个最核心 .py 文件）
+            // 并发拉取 README 与仓库核心源码文件列表，再并发读取最多 3 个最核心 .py 文件
             let mut code_bundle = String::new();
             let mut inspected_files: Vec<String> = Vec::new();
-            if let Ok(resp) = http
-                .get(format!("https://api.github.com/repos/{repo}/readme"))
-                .header("Accept", "application/vnd.github.raw+json")
-                .send()
-                .await
-            {
-                if let Ok(txt) = resp.text().await {
-                    code_bundle.push_str("\n=== README.md ===\n");
-                    code_bundle.push_str(&truncate_str(&txt, 3000));
-                    inspected_files.push("README.md".into());
+            let readme_fut = {
+                let client = http.clone();
+                let url = format!("https://api.github.com/repos/{repo}/readme");
+                async move {
+                    let resp = client
+                        .get(url)
+                        .header("Accept", "application/vnd.github.raw+json")
+                        .send()
+                        .await
+                        .ok()?;
+                    resp.text().await.ok()
                 }
+            };
+            let tree_fut = {
+                let client = http.clone();
+                let url = format!("https://api.github.com/repos/{repo}/git/trees/HEAD?recursive=1");
+                async move {
+                    let resp = client.get(url).send().await.ok()?;
+                    resp.json::<Value>().await.ok()
+                }
+            };
+
+            let (readme_txt, tree_val) = tokio::join!(readme_fut, tree_fut);
+
+            if let Some(txt) = readme_txt {
+                code_bundle.push_str("\n=== README.md ===\n");
+                code_bundle.push_str(&truncate_str(&txt, 3000));
+                inspected_files.push("README.md".into());
             }
-            if let Ok(resp) = http
-                .get(format!("https://api.github.com/repos/{repo}/git/trees/HEAD?recursive=1"))
-                .send()
-                .await
-            {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(tree) = v.get("tree").and_then(|x| x.as_array()) {
-                        let py_paths: Vec<String> = tree
-                            .iter()
-                            .filter_map(|n| n.get("path").and_then(|x| x.as_str()).map(str::to_string))
-                            .filter(|p| p.ends_with(".py") && !p.contains("test"))
-                            .collect();
-                        // 优先选包含 model / attention / layer / net / main / train 的文件
-                        let mut ranked = py_paths.clone();
-                        ranked.sort_by_key(|p| {
-                            let low = p.to_lowercase();
-                            if low.contains("model") || low.contains("arch") || low.contains("attn") || low.contains("block") {
-                                0
-                            } else if low.contains("train") || low.contains("loss") {
-                                1
-                            } else {
-                                2
-                            }
-                        });
-                        code_bundle.push_str("\n=== REPO TREE ===\n");
-                        code_bundle.push_str(&py_paths.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
-                        for fpath in ranked.into_iter().take(3) {
-                            let raw_url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{fpath}");
-                            if let Ok(r2) = http.get(&raw_url).send().await {
-                                if r2.status().is_success() {
-                                    if let Ok(src) = r2.text().await {
-                                        code_bundle.push_str(&format!("\n=== FILE: {fpath} ===\n"));
-                                        code_bundle.push_str(&truncate_str(&src, 3500));
-                                        inspected_files.push(fpath);
-                                    }
-                                }
-                            }
+            if let Some(v) = tree_val {
+                if let Some(tree) = v.get("tree").and_then(|x| x.as_array()) {
+                    let py_paths: Vec<String> = tree
+                        .iter()
+                        .filter_map(|n| n.get("path").and_then(|x| x.as_str()).map(str::to_string))
+                        .filter(|p| p.ends_with(".py") && !p.contains("test"))
+                        .collect();
+                    // 优先选包含 model / attention / layer / net / main / train 的文件
+                    let mut ranked = py_paths.clone();
+                    ranked.sort_by_key(|p| {
+                        let low = p.to_lowercase();
+                        if low.contains("model") || low.contains("arch") || low.contains("attn") || low.contains("block") {
+                            0
+                        } else if low.contains("train") || low.contains("loss") {
+                            1
+                        } else {
+                            2
                         }
+                    });
+                    code_bundle.push_str("\n=== REPO TREE ===\n");
+                    code_bundle.push_str(&py_paths.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+                    let py_futs = ranked.into_iter().take(3).map(|fpath| {
+                        let client = http.clone();
+                        let raw_url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{fpath}");
+                        async move {
+                            let r2 = client.get(&raw_url).send().await.ok()?;
+                            if !r2.status().is_success() {
+                                return None;
+                            }
+                            let src = r2.text().await.ok()?;
+                            Some((fpath, src))
+                        }
+                    });
+                    for (fpath, src) in futures_util::future::join_all(py_futs).await.into_iter().flatten() {
+                        code_bundle.push_str(&format!("\n=== FILE: {fpath} ===\n"));
+                        code_bundle.push_str(&truncate_str(&src, 3500));
+                        inspected_files.push(fpath);
                     }
                 }
             }

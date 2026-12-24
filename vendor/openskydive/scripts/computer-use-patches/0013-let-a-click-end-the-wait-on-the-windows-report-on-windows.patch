@@ -1,0 +1,548 @@
+What: `Element.click(settle="reported")` on Windows. The picture after that one click is taken once the window has
+  reported a change since the click and has reported nothing more for 50 ms, and at the latest 500 ms after the click.
+  Every other picture after the driver's own input waits the whole 500 ms, as before.
+  It is for a caller that does not judge the picture, such as a list of steps that reads each element itself before it
+  acts on it. A report of the window is not the input's result: an application may change something at once and show the
+  result later, and nothing says that more is to come. On a test page made to do so, the picture showed the state on the
+  way in 5 of 5 clicks, so the short wait is not the default for any picture.
+  SendInput returns before the application has handled its queue, so a picture taken at once shows the old state. The
+  driver already listens to the window's UI Automation events for its reads. The listener now also keeps the time of
+  the newest one. The input's beginning is taken just before the native call, since an application can report its
+  change while that call runs; for a press and a release it is the release. An input that is only posted never says it
+  was accepted: its beginning still counts, so a report of the input before it does not end its wait, and it is dropped
+  at the next request, so no later input takes it for its own.
+  Measured with a separate listener on a Windows test machine: the first event came a median 12.0 ms (at most
+  16.3 ms) after a click in Calculator, 8.6 ms (16.4 ms) in Notepad and 4.4 ms (5.4 ms) in Edge, and the last event at
+  most 26.3 ms after it.
+  Measured on the same machine with a build that ended the wait this way after every input: a click in Calculator with
+  the read after it took a median 470 ms instead of 902 ms in a plan (40 clicks each, none lost).
+  The whole 500 ms still apply to such a click for: a window that reports nothing or never stops reporting, a window
+  the driver does not listen to now or began to listen to only after the input, a window that is disabled because a
+  modal dialog opened over it, a window that is gone, and a picture of the desktop. Moving the keyboard focus does not
+  count as a change. DwmFlush still follows the wait.
+Default behaviour changed: no. Without the option nothing is sent to the helper and it waits as before. The helper
+  says that it has the option (`nativeCaptureSettleReported`), so a helper built before it is never asked. What is
+  checked before a click is the same with the option.
+Systems: Windows. macOS and Linux accept the option and run the code they ran before. Applied on all three. The
+  diff has one line of context (`git diff -U1`), since the second differs between the two driver commits.
+Depends on: patch 0002 (the settle lines in NativeCapture.cs and beside them).
+Not covered: with the option, a page that never stops changing does not always take the whole 500 ms: one that changed
+  every 20 ms was pictured after a median 328 ms in Edge. An application that shows its result more than 500 ms after
+  the input is pictured too early, as before.
+Driver commit: a42ba925ad758566959737faf4af3d5f4f3e957c (after patches 0002-0009)
+Linux driver commit: 8f79c0b750aa7549c15d9632d83467f9c7c5ea9a
+Upstream: TODO
+Remove when: the pinned commit has such an option, or ends this wait on the application's own result.
+Test: tests/unit_tests/test_element_click_settle.py for the option, and CheckInputSettle in
+  tests/native/windows/IntentTests.cs for when the wait ends. The listener, the capture and the time saved need a
+  Windows desktop.
+
+diff --git a/computer_use_engine/client/computer.py b/computer_use_engine/client/computer.py
+index 75fdb02..95eb720 100644
+--- a/computer_use_engine/client/computer.py
++++ b/computer_use_engine/client/computer.py
+@@ -40,3 +40,3 @@ from computer_use.protocol.primitives import nonempty
+ from computer_use.protocol.validation import normalize_key, validate_paste_text, validate_text
+-from computer_use.session.capture_options import settle_scope, visual_text_scope
++from computer_use.session.capture_options import settle_reported_scope, settle_scope, visual_text_scope
+ from computer_use.session.events import drag_result_completed
+@@ -330,2 +330,7 @@ async def _with_postwrite_view(view, action):
+ 
++async def _with_reported_settle(action):
++    with settle_reported_scope():
++        return await action
++
++
+ class DragGesture:
+@@ -1121,4 +1126,13 @@ class Element:
+     @synchronous
+-    def click(self, options=None):
+-        return self._act("click", parameters.click(options))
++    def click(self, options=None, *, settle="default"):
++        """Click this element.
++
++        ``settle="reported"`` (Windows): the picture after this click is taken once the window has reported a change
++        and is quiet, not always 500 ms after the click. It can show a state on the way to the result, so it is for a
++        caller that does not judge that picture.
++        """
++        if settle not in ("default", "reported"):
++            raise local_failure('settle must be "default" or "reported"')
++        action = self._act("click", parameters.click(options))
++        return action if settle == "default" else _with_reported_settle(action)
+ 
+diff --git a/computer_use_engine/native/transport.py b/computer_use_engine/native/transport.py
+index 7095f13..1ba59fc 100644
+--- a/computer_use_engine/native/transport.py
++++ b/computer_use_engine/native/transport.py
+@@ -53,3 +53,3 @@ from computer_use.protocol.primitives import utf16_length
+ from computer_use.protocol.records import relation_end, relation_slots
+-from computer_use.session.capture_options import settle_requested
++from computer_use.session.capture_options import settle_reported_requested, settle_requested
+ from computer_use.session.capture_options import visual_text_requested
+@@ -1237,2 +1237,5 @@ class ConnectionPort:
+             parameters["settleInput"] = False
++        if settle_reported_requested() and "nativeCaptureSettleReported" in self.capabilities:
++            # Only the picture after a click that asked for it may be taken before the whole wait is over.
++            parameters["settleReported"] = True
+         if "nativeCaptureRetention" in self.capabilities:
+diff --git a/computer_use_engine/protocol/execution.py b/computer_use_engine/protocol/execution.py
+index 382eef0..0f0e92b 100644
+--- a/computer_use_engine/protocol/execution.py
++++ b/computer_use_engine/protocol/execution.py
+@@ -344,2 +344,3 @@ _capture_request = obj(
+         settleInput=boolean().optional(),
++        settleReported=boolean().optional(),
+         confirmRetainedWindow=boolean().optional(),
+diff --git a/computer_use_engine/session/capture_options.py b/computer_use_engine/session/capture_options.py
+index b1a6291..b03ac66 100644
+--- a/computer_use_engine/session/capture_options.py
++++ b/computer_use_engine/session/capture_options.py
+@@ -55 +55,23 @@ def settle_requested() -> bool:
+     return _settle_input.get()
++
++
++_settle_reported = ContextVar("computer_use_settle_reported", default=False)
++
++
++@contextmanager
++def settle_reported_scope() -> Iterator[None]:
++    """Let the wait for recent input end once the window has reported a change since it and is quiet again.
++
++    A report is not the input's result: an application may show a first change at once and the result later. So only
++    a caller that does not judge the picture asks for this. The wait is never longer than without it.
++    """
++    token = _settle_reported.set(True)
++    try:
++        yield
++    finally:
++        _settle_reported.reset(token)
++
++
++def settle_reported_requested() -> bool:
++    """Whether the current observation's captures may stop waiting on the window's own report."""
++    return _settle_reported.get()
+diff --git a/os_adapter/windows/Sources/Capture/NativeCapture.cs b/os_adapter/windows/Sources/Capture/NativeCapture.cs
+index 898b999..3356052 100644
+--- a/os_adapter/windows/Sources/Capture/NativeCapture.cs
++++ b/os_adapter/windows/Sources/Capture/NativeCapture.cs
+@@ -84,4 +84,24 @@ namespace ComputerUse.Windows
+ 
++        // null: wait the whole grace.
++        Func<double> WindowChanges(Dictionary<string, object> target, Request r)
++        {
++            var events = store.Changes;
++            if (events == null) return null;
++            NativeWindowRecord selected;
++            try { selected = store.Validate(target, r); }
++            catch (Failure)
++            {
++                // The input may have closed the window. The capture below
++                // validates it again after the grace and reports that.
++                r.Check();
++                return null;
++            }
++            if (selected == null) return null;
++            // A disabled window has just opened a modal dialog. That dialog is
++            // another window, whose painting these reports do not cover.
++            return () => Native.IsWindowEnabled(selected.Native.Handle) ? events.LastChange(selected) : 0;
++        }
++
+         public object Capture(Dictionary<string, object> target, string kind, int maxDimension, bool visualText, Request r,
+-                              bool settle = true)
++                              bool settle = true, bool reported = false)
+         {
+@@ -89,4 +109,5 @@ namespace ComputerUse.Windows
+             // settle=false: the caller asked this read not to wait for recent input to paint (settleInput: false).
++            // reported=true: nobody judges this picture, so the wait may end on the window's own report (settleReported).
+             if (settle)
+-                Native.SettleRecentInput(r);
++                Native.SettleRecentInput(r, reported && kind == "window" ? WindowChanges(target, r) : null);
+             Check(r);
+diff --git a/os_adapter/windows/Sources/Capture/Query/Model.cs b/os_adapter/windows/Sources/Capture/Query/Model.cs
+index 423c87b..606e988 100644
+--- a/os_adapter/windows/Sources/Capture/Query/Model.cs
++++ b/os_adapter/windows/Sources/Capture/Query/Model.cs
+@@ -15,6 +15,8 @@ namespace ComputerUse.Windows
+         internal readonly bool Settle;
++        internal readonly bool Reported;
+         internal NativeCaptureRequest(Dictionary<string, object> target, string kind, int dimension, bool visualText,
+-                                      bool settle = true)
++                                      bool settle = true, bool reported = false)
+         {
+             Settle = settle;
++            Reported = reported;
+             Target = target;
+diff --git a/os_adapter/windows/Sources/Capture/Query/Passes/CollectPixelsPass.cs b/os_adapter/windows/Sources/Capture/Query/Passes/CollectPixelsPass.cs
+index aeef8d8..38d0806 100644
+--- a/os_adapter/windows/Sources/Capture/Query/Passes/CollectPixelsPass.cs
++++ b/os_adapter/windows/Sources/Capture/Query/Passes/CollectPixelsPass.cs
+@@ -16,3 +16,4 @@ namespace ComputerUse.Windows
+         {
+-            var result = capture.Capture(value.Target, value.Kind, value.Dimension, value.VisualText, r, value.Settle);
++            var result = capture.Capture(value.Target, value.Kind, value.Dimension, value.VisualText, r, value.Settle,
++                                         value.Reported);
+             r.Check();
+diff --git a/os_adapter/windows/Sources/Capture/Query/Passes/ResolveCaptureScopePass.cs b/os_adapter/windows/Sources/Capture/Query/Passes/ResolveCaptureScopePass.cs
+index 7a87c0e..e2c808f 100644
+--- a/os_adapter/windows/Sources/Capture/Query/Passes/ResolveCaptureScopePass.cs
++++ b/os_adapter/windows/Sources/Capture/Query/Passes/ResolveCaptureScopePass.cs
+@@ -16,3 +16,3 @@ namespace ComputerUse.Windows
+         {
+-            Wire.Keys(p, "operation,target,kind,maxDimension", "visualText,settleInput");
++            Wire.Keys(p, "operation,target,kind,maxDimension", "visualText,settleInput,settleReported");
+             string id = Wire.Str(p, "operation");
+@@ -23,2 +23,3 @@ namespace ComputerUse.Windows
+             bool settle = !p.ContainsKey("settleInput") || Wire.Bool(p, "settleInput");
++            bool reported = p.ContainsKey("settleReported") && Wire.Bool(p, "settleReported");
+             if (state.Operation == null || id != state.Operation)
+@@ -31,3 +32,3 @@ namespace ComputerUse.Windows
+                 throw new Failure("invalid_request", "capture requires the original window or desktop read scope");
+-            return new NativeCaptureRequest(target, kind, dimension, visualText, settle);
++            return new NativeCaptureRequest(target, kind, dimension, visualText, settle, reported);
+         }
+diff --git a/os_adapter/windows/Sources/Contracts/NativeClickProgress.cs b/os_adapter/windows/Sources/Contracts/NativeClickProgress.cs
+index e313fbc..fa83ab6 100644
+--- a/os_adapter/windows/Sources/Contracts/NativeClickProgress.cs
++++ b/os_adapter/windows/Sources/Contracts/NativeClickProgress.cs
+@@ -61,2 +61,3 @@ namespace ComputerUse.Windows
+             r.Dispatched = true;
++            NativeInputSettle.Begin(Wire.Now);
+         }
+diff --git a/os_adapter/windows/Sources/Contracts/NativePorts.cs b/os_adapter/windows/Sources/Contracts/NativePorts.cs
+index ffe26ff..d9d8cb3 100644
+--- a/os_adapter/windows/Sources/Contracts/NativePorts.cs
++++ b/os_adapter/windows/Sources/Contracts/NativePorts.cs
+@@ -32,3 +32,3 @@ namespace ComputerUse.Windows
+         object Capture(Dictionary<string, object> target, string kind, int maxDimension, bool visualText, Request request,
+-                       bool settle = true);
++                       bool settle = true, bool reported = false);
+     }
+diff --git a/os_adapter/windows/Sources/Contracts/Wire.cs b/os_adapter/windows/Sources/Contracts/Wire.cs
+index 041f9de..04f2f01 100644
+--- a/os_adapter/windows/Sources/Contracts/Wire.cs
++++ b/os_adapter/windows/Sources/Contracts/Wire.cs
+@@ -161,2 +161,3 @@ namespace ComputerUse.Windows
+             Deadline = Wire.Now + timeout;
++            NativeInputSettle.Next();
+         }
+@@ -183,2 +184,3 @@ namespace ComputerUse.Windows
+             Dispatched = true;
++            NativeInputSettle.Begin(Wire.Now);
+         }
+@@ -204,2 +206,58 @@ namespace ComputerUse.Windows
+     }
++
++    // When a picture may be taken after this driver's own input, before the
++    // fixed grace has passed. A report of the application only says when to
++    // look. It never says that the input's result is there, and it admits or
++    // refuses no input. Kept with Request, which the standalone capture worker
++    // also compiles.
++    internal static class NativeInputSettle
++    {
++        const int BeginMs = 500, QuietMs = 50;
++        static readonly object gate = new object();
++        static double begun, start;
++
++        // Immediately before the native call. An application can report its
++        // change while that call is still running.
++        internal static void Begin(double now)
++        {
++            lock (gate) begun = now;
++        }
++
++        // A new request. An input that never said it was accepted (a posted
++        // message, or one that was refused) keeps its own beginning, and no
++        // later input may take that for its own.
++        internal static void Next()
++        {
++            lock (gate)
++            {
++                start = Math.Max(start, begun);
++                begun = 0;
++            }
++        }
++
++        // After the native call. An input that marked no beginning, or whose
++        // mark is old, counts only what is reported from now on.
++        internal static void Accepted(double now)
++        {
++            lock (gate)
++            {
++                start = begun > 0 && now >= begun && now - begun < BeginMs ? begun : now;
++                begun = 0;
++            }
++        }
++
++        // Whether a listener was there before the newest input. Attaching one
++        // can itself make an application report.
++        internal static bool Heard(double attached)
++        {
++            lock (gate) return attached < Math.Max(start, begun);
++        }
++
++        // lastChange: the window's newest report that is not about focus, or 0.
++        // An input that has begun and was not accepted yet counts as well.
++        internal static bool Reported(double now, double lastChange)
++        {
++            lock (gate) return lastChange > Math.Max(start, begun) && now - lastChange >= QuietMs;
++        }
++    }
+ }
+diff --git a/os_adapter/windows/Sources/Objects/NativeStore.cs b/os_adapter/windows/Sources/Objects/NativeStore.cs
+index 0131291..1a139f3 100644
+--- a/os_adapter/windows/Sources/Objects/NativeStore.cs
++++ b/os_adapter/windows/Sources/Objects/NativeStore.cs
+@@ -114,2 +114,4 @@ namespace ComputerUse.Windows
+         }
++        // The reader's listener, for a picture that waits for the window's own change.
++        internal NativeReadEvents Changes;
+         readonly Dictionary<IntPtr, NativeWindowRecord> windows = new Dictionary<IntPtr, NativeWindowRecord>();
+diff --git a/os_adapter/windows/Sources/Read/NativeRead.cs b/os_adapter/windows/Sources/Read/NativeRead.cs
+index b49277a..748ce91 100644
+--- a/os_adapter/windows/Sources/Read/NativeRead.cs
++++ b/os_adapter/windows/Sources/Read/NativeRead.cs
+@@ -109,2 +109,3 @@ namespace ComputerUse.Windows
+             store = retainedStore ?? new NativeReadStore();
++            store.Changes = events;
+         }
+diff --git a/os_adapter/windows/Sources/Read/NativeReadEvents.cs b/os_adapter/windows/Sources/Read/NativeReadEvents.cs
+index bca8254..b97174c 100644
+--- a/os_adapter/windows/Sources/Read/NativeReadEvents.cs
++++ b/os_adapter/windows/Sources/Read/NativeReadEvents.cs
+@@ -24,2 +24,18 @@ namespace ComputerUse.Windows
+             bool active = true;
++            double lastChange, attached = Double.PositiveInfinity;
++            internal void Attached()
++            {
++                lock (gate) attached = Wire.Now;
++            }
++
++            // Moving the focus is part of an input, not its result.
++            internal double LastChange
++            {
++                get
++                {
++                    lock (gate)
++                        return active && NativeInputSettle.Heard(attached) ? lastChange : 0;
++                }
++            }
++
+             internal string Token
+@@ -56,2 +72,4 @@ namespace ComputerUse.Windows
+                     changes[kind] = ++sequence;
++                    if (kind != "focus")
++                        lastChange = Wire.Now;
+                     Monitor.PulseAll(gate);
+@@ -114,2 +132,10 @@ namespace ComputerUse.Windows
+ 
++        // 0: this window has no listener now, it came after the
++        // newest input, or it reported nothing yet.
++        internal double LastChange(NativeWindowRecord selected)
++        {
++            var current = subscriptions.Current(selected);
++            return current == null ? 0 : current.LastChange;
++        }
++
+         internal string Observe(NativeWindowRecord selected)
+@@ -144,2 +170,3 @@ namespace ComputerUse.Windows
+ 
++                listener.Attached();
+                 selected.Native.Validate();
+diff --git a/os_adapter/windows/Sources/Runtime/NativeRuntime.cs b/os_adapter/windows/Sources/Runtime/NativeRuntime.cs
+index 304867b..4d44c76 100644
+--- a/os_adapter/windows/Sources/Runtime/NativeRuntime.cs
++++ b/os_adapter/windows/Sources/Runtime/NativeRuntime.cs
+@@ -44,3 +44,3 @@ namespace ComputerUse.Windows
+                     .Concat(reader is INativeReadPreparation ? new[] { "nativeObservationPreparation" } : new string[0])
+-                    .Concat(capture == null ? new string[0] : new[] { "nativeCaptureSettleOptional" })
++                    .Concat(capture == null ? new string[0] : new[] { "nativeCaptureSettleOptional", "nativeCaptureSettleReported" })
+                     .Concat(capture == null ? new string[0] : new[] { "nativeCapture", "nativeCaptureKinds", "nativeVisualText" })
+diff --git a/os_adapter/windows/Sources/Runtime/NativeWriteOperation.cs b/os_adapter/windows/Sources/Runtime/NativeWriteOperation.cs
+index 80948cf..ac8fdfb 100644
+--- a/os_adapter/windows/Sources/Runtime/NativeWriteOperation.cs
++++ b/os_adapter/windows/Sources/Runtime/NativeWriteOperation.cs
+@@ -167,2 +167,4 @@ namespace ComputerUse.Windows
+             set {
++                // Window keys and messages say only here that they send.
++                if (value) NativeInputSettle.Begin(Wire.Now);
+                 legacyDispatched = value;
+diff --git a/os_adapter/windows/Sources/System/Native.cs b/os_adapter/windows/Sources/System/Native.cs
+index 2f78548..a5cd6e0 100644
+--- a/os_adapter/windows/Sources/System/Native.cs
++++ b/os_adapter/windows/Sources/System/Native.cs
+@@ -140,2 +140,3 @@ namespace ComputerUse.Windows
+             Interlocked.Exchange(ref lastVisualInput, (long)Math.Ceiling(Wire.Now));
++            NativeInputSettle.Accepted(Wire.Now);
+         }
+@@ -162,3 +163,3 @@ namespace ComputerUse.Windows
+         static extern int DwmFlush();
+-        internal static void SettleRecentInput(Request r)
++        internal static void SettleRecentInput(Request r, Func<double> lastChange = null)
+         {
+@@ -170,3 +171,6 @@ namespace ComputerUse.Windows
+             // before pixels, without replaying input or claiming task readiness.
+-            while (Wire.Now - changed < 500)
++            // It ends early once the window reported a change since the input
++            // and is quiet again. Without such a report the whole grace runs.
++            while (Wire.Now - changed < 500 &&
++                   (lastChange == null || !NativeInputSettle.Reported(Wire.Now, lastChange())))
+                 r.Wait(Math.Max(1, Math.Min(10, (int)Math.Ceiling(500 - (Wire.Now - changed)))));
+diff --git a/tests/native/windows/HeldDragTests.cs b/tests/native/windows/HeldDragTests.cs
+index d876b1c..40cac66 100644
+--- a/tests/native/windows/HeldDragTests.cs
++++ b/tests/native/windows/HeldDragTests.cs
+@@ -448,3 +448,3 @@ namespace ComputerUse.Windows
+             public object Capture(Dictionary<string, object> target, string kind, int maxDimension, bool visualText, Request request,
+-                                  bool settle = true)
++                                  bool settle = true, bool reported = false)
+             { return Wire.Obj("image", "fixture"); }
+diff --git a/tests/native/windows/IntentTests.cs b/tests/native/windows/IntentTests.cs
+index b5f5082..1cb1da7 100644
+--- a/tests/native/windows/IntentTests.cs
++++ b/tests/native/windows/IntentTests.cs
+@@ -1448,2 +1448,41 @@ namespace ComputerUse.Windows
+ 
++        static void CheckInputSettle()
++        {
++            NativeInputSettle.Begin(0);
++            NativeInputSettle.Accepted(1000);
++            Require(!NativeInputSettle.Reported(1499, 0), "An application that reports nothing takes the whole grace");
++            Require(!NativeInputSettle.Reported(1100, 999) && !NativeInputSettle.Reported(1100, 1000),
++                    "A report from before the input is not its result");
++            Require(!NativeInputSettle.Reported(1059, 1010) && NativeInputSettle.Reported(1060, 1010),
++                    "A reported change must be followed by quiet");
++            NativeInputSettle.Begin(2000);
++            NativeInputSettle.Accepted(2040);
++            Require(NativeInputSettle.Reported(2070, 2010), "A change reported during the native call counts");
++            NativeInputSettle.Accepted(2100);
++            Require(!NativeInputSettle.Reported(2200, 2010), "An input must not take over an earlier input's beginning");
++            NativeInputSettle.Begin(3000);
++            NativeInputSettle.Accepted(3500);
++            Require(!NativeInputSettle.Reported(3600, 3100), "An old mark is not the beginning of this input");
++            // A posted click is never accepted. The window reports it, then a
++            // key without a beginning of its own follows.
++            NativeInputSettle.Begin(4000);
++            var request = new Request(CancellationToken.None, 1000);
++            NativeInputSettle.Accepted(4200);
++            Require(!NativeInputSettle.Reported(4201, 4012), "An input must not take over a mark left by an earlier request");
++            NativeInputSettle.Begin(5000);
++            NativeInputSettle.Accepted(5001);
++            NativeInputSettle.Begin(5150);
++            Require(!NativeInputSettle.Reported(5151, 5012), "An earlier input's report is not the result of the one after it");
++            NativeInputSettle.Next();
++            Require(!NativeInputSettle.Reported(5151, 5012) && NativeInputSettle.Reported(5210, 5160),
++                    "Nor is it in the next request");
++            Require(!NativeInputSettle.Heard(5151) && NativeInputSettle.Heard(5149),
++                    "A listener that came after the input cannot tell its result");
++            double before = Wire.Now;
++            request.Sending();
++            NativeInputSettle.Accepted(before + 400);
++            Require(!NativeInputSettle.Reported(before + 500, before - 1) &&
++                    NativeInputSettle.Reported(before + 500, before + 390), "A sent request marks its own beginning");
++        }
++
+         static void Main()
+@@ -1545,2 +1584,3 @@ namespace ComputerUse.Windows
+             CheckSegmentedRangeContract();
++            CheckInputSettle();
+             Require(!NativeCompositeEditorLayout.CanTraverse(false, false, true, false) &&
+diff --git a/tests/unit_tests/test_element_click_settle.py b/tests/unit_tests/test_element_click_settle.py
+new file mode 100644
+index 0000000..056158a
+--- /dev/null
++++ b/tests/unit_tests/test_element_click_settle.py
+@@ -0,0 +1,94 @@
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++
++"""Element.click(settle="reported"): for that one click only, sent only to a helper that has it, same checks before it."""
++
++import asyncio
++
++import computer_use.native.transport as transport_module
++import pytest
++from computer_use.client.computer import computer_for_controller
++from computer_use.errors import ComputerUseError
++from computer_use.interaction.agent.requests import ActOnElement
++from computer_use.native.contracts import Binding, HostPolicy
++from computer_use.native.transport import ConnectionPort
++from computer_use.protocol.execution import decode_capture_request
++from computer_use.session import operations
++from computer_use.session.capture_options import settle_reported_requested, settle_reported_scope, settle_requested
++from regression.compatibility.test_public_sync_sdk import Controller
++
++
++class Recording(Controller):
++    """What each element action was sent as, and which wait its caller had asked for by then."""
++
++    def __init__(self):
++        super().__init__()
++        self.current = {"binding": object(), "container": False}
++        self.acted = []
++
++    async def run(self, request):
++        if isinstance(request, ActOnElement):
++            self.acted.append((request.intent, request.parameters, request.by_number, settle_reported_requested()))
++            assert settle_requested()  # the wait is never left out, only allowed to end on a report
++        return await super().run(request)
++
++
++@pytest.fixture
++def controller(monkeypatch):
++    monkeypatch.setattr(operations, "_guard", None)  # a host's guard another test left
++    return Recording()
++
++
++def test_only_the_click_that_asks_may_end_the_wait_on_a_report(controller):
++    with computer_for_controller(controller) as computer:
++        element = computer.app("Editor").element(5)
++        element.click(settle="reported")
++        element.click()
++        element.press_key("Return")
++    assert [(intent, reported) for intent, _, _, reported in controller.acted] == [
++        ("click", True), ("click", False), ("key", False)]
++    assert controller.acted[0][:3] == controller.acted[1][:3]  # the same action, checked the same way
++    assert controller.acted[0][2] is True  # by number: the element's baseline is compared (element_baseline)
++
++
++def test_another_value_is_refused_before_anything_is_sent(controller):
++    with computer_for_controller(controller) as computer:
++        element = computer.app("Editor").element(5)
++        with pytest.raises(ComputerUseError, match="settle must be"):
++            element.click(settle="none")
++    assert controller.acted == []
++
++
++@pytest.mark.parametrize("has_it", [True, False])
++def test_the_helper_is_told_only_when_it_has_the_option(monkeypatch, has_it):
++    sent = []
++
++    class Connection:
++        protocol_version, platform, session_identity = 6, "windows", ("generation", "session")
++        capabilities = frozenset({"nativeCapture"} | ({"nativeCaptureSettleReported"} if has_it else set()))
++
++        async def request(self, method, params, options=None, *, decode_response=None):
++            sent.append(dict(params))
++            return {"kind": "capture", "binding": {"session": "session"}, "image": object(), "coordinates": {}}
++
++    target = Binding("session", None, None, "surface")
++    monkeypatch.setattr(transport_module, "decode_binding", lambda value: target)
++    monkeypatch.setattr(transport_module, "capture_metadata", lambda image: {"width": 10, "height": 10})
++    connection = Connection()
++    port = ConnectionPort(connection, HostPolicy())
++    port._operations["operation"] = (connection.session_identity, None)
++
++    async def run():
++        with settle_reported_scope():
++            await port.capture("operation", target, 2048, 1000)
++        await port.capture("operation", target, 2048, 1000)
++
++    asyncio.run(run())
++    assert [request.get("settleReported") for request in sent] == [True if has_it else None, None]
++
++
++def test_the_capture_schema_accepts_it():
++    target = {"session": "session", "instance": "instance", "rootWindow": "window", "surface": "surface",
++              "node": None, "capture": None}
++    request = {"operation": "operation", "target": target, "kind": "window", "maxDimension": 2048}
++    assert decode_capture_request({**request, "settleReported": True})["settleReported"] is True
++    assert "settleReported" not in decode_capture_request(request)

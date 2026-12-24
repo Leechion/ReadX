@@ -1,0 +1,25 @@
+{
+  "name": "intent",
+  "description": "What the user just said aloud, in one call per sentence. Never for text on the screen or words said to other people.",
+  "kinds": ["request", "change", "answer", "stop", "pause", "resume", "cancel_queued", "question", "chat", "ack", "unclear"],
+  "examples": [
+    {"said": "打开计算器算一下三加五", "state": "idle", "intent": {"kind": "request", "evidence": "打开计算器算一下三加五", "complete": true}},
+    {"said": "改成发给李四", "state": "running", "intent": {"kind": "change", "evidence": "改成发给李四", "complete": true}},
+    {"said": "批准粘贴", "state": "card: Paste the Apple introduction into the note? [Paste]", "intent": {"kind": "answer", "answer": "allow", "evidence": "批准粘贴", "complete": true}},
+    {"said": "嗯，可以", "state": "card", "intent": {"kind": "answer", "answer": "allow", "evidence": "嗯，可以", "complete": true}},
+    {"said": "跳过", "state": "card", "intent": {"kind": "answer", "answer": "deny", "evidence": "跳过", "complete": true}},
+    {"said": "skip", "state": "card", "intent": {"kind": "answer", "answer": "deny", "evidence": "skip", "complete": true}},
+    {"said": "stop the task", "state": "paused", "intent": {"kind": "stop", "evidence": "stop the task", "complete": true}},
+    {"said": "停", "state": "running", "intent": {"kind": "pause", "evidence": "停", "complete": true}},
+    {"said": "不做了", "state": "running", "intent": {"kind": "stop", "evidence": "不做了", "complete": true}},
+    {"said": "好了，没问题了，你继续做吧", "state": "voice_paused", "intent": {"kind": "resume", "evidence": "好了，没问题了，你继续做吧", "complete": true}},
+    {"said": "那个不要了", "state": "running, one queued", "intent": {"kind": "cancel_queued", "evidence": "那个不要了", "complete": true}},
+    {"said": "算了，不用了", "state": "idle, a request just said", "intent": {"kind": "cancel_queued", "evidence": "算了，不用了", "complete": true}},
+    {"said": "现在做到哪了？", "state": "running", "intent": {"kind": "question", "evidence": "现在做到哪了", "complete": true}},
+    {"said": "点那个", "state": "running", "intent": {"kind": "change", "evidence": "点那个", "complete": true, "needs_which": true}},
+    {"said": "click it", "state": "idle", "intent": {"kind": "request", "evidence": "click it", "complete": true, "needs_which": true}},
+    {"said": "press that button", "state": "idle", "intent": {"kind": "request", "evidence": "press that button", "complete": true, "needs_which": true}},
+    {"said": "嗯", "state": "running", "intent": {"kind": "ack", "evidence": "嗯", "complete": true}},
+    {"said": "帮我把备忘录", "state": "idle", "intent": {"kind": "request", "evidence": "帮我把备忘录", "complete": false}}
+  ]
+}

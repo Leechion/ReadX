@@ -14,56 +14,73 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
-fn doc_row_to_json(
-    row: &rusqlite::Row<'_>,
-    pdf_names: &[String],
-    lib_dir: &std::path::Path,
-) -> rusqlite::Result<Value> {
-    let id: String = row.get(0)?;
-    let key: String = row.get(1)?;
-    let title: String = row.get(2)?;
-    let authors_raw: String = row.get(3)?;
-    let year: Option<i64> = row.get(4)?;
-    let venue: String = row.get(5)?;
-    let doi: String = row.get(6)?;
-    let url: String = row.get(7)?;
-    let status: String = row.get(8)?;
-    let pdf_path: String = row.get(9)?;
-    let added_at: String = row.get(10)?;
-    let updated_at: String = row.get(11)?;
-    let format: String = row.get::<_, Option<String>>(12)?.unwrap_or_else(|| "pdf".into());
-    let translated_title: String = row.get::<_, Option<String>>(13)?.unwrap_or_default();
+struct RawDocRow {
+    id: String,
+    key: String,
+    title: String,
+    authors_raw: String,
+    year: Option<i64>,
+    venue: String,
+    doi: String,
+    url: String,
+    status: String,
+    pdf_path: String,
+    added_at: String,
+    updated_at: String,
+    format: String,
+    translated_title: String,
+}
 
-    let authors: Vec<String> = serde_json::from_str(&authors_raw).unwrap_or_default();
-    let needle = key.to_lowercase();
-    let has_pdf = if !pdf_path.is_empty() && std::path::Path::new(&pdf_path).is_file() {
-        true
-    } else if format == "pdf" {
-        pdf_names.iter().any(|n| n.to_lowercase().contains(&needle))
-    } else {
-        lib_dir.join(format!("{key}.{format}")).is_file()
-    };
+impl RawDocRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            key: row.get(1)?,
+            title: row.get(2)?,
+            authors_raw: row.get(3)?,
+            year: row.get(4)?,
+            venue: row.get(5)?,
+            doi: row.get(6)?,
+            url: row.get(7)?,
+            status: row.get(8)?,
+            pdf_path: row.get(9)?,
+            added_at: row.get(10)?,
+            updated_at: row.get(11)?,
+            format: row.get::<_, Option<String>>(12)?.unwrap_or_else(|| "pdf".into()),
+            translated_title: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+        })
+    }
 
-    Ok(json!({
-        "format": if format.is_empty() { "pdf" } else { format.as_str() },
-        "hasPdf": has_pdf,
-        "id": id,
-        "key": key,
-        "title": title,
-        "translatedTitle": translated_title,
-        "authors": authors,
-        "year": year,
-        "venue": venue,
-        "doi": doi,
-        "url": url,
-        "status": status,
-        "pdfPath": pdf_path,
-        "addedAt": added_at,
-        "updatedAt": updated_at,
-    }))
+    fn into_json(self, has_pdf: bool) -> Value {
+        let authors: Vec<String> = serde_json::from_str(&self.authors_raw).unwrap_or_default();
+        let format = if self.format.is_empty() {
+            "pdf".to_string()
+        } else {
+            self.format
+        };
+        json!({
+            "format": format,
+            "hasPdf": has_pdf,
+            "id": self.id,
+            "key": self.key,
+            "title": self.title,
+            "translatedTitle": self.translated_title,
+            "authors": authors,
+            "year": self.year,
+            "venue": self.venue,
+            "doi": self.doi,
+            "url": self.url,
+            "status": self.status,
+            "pdfPath": self.pdf_path,
+            "addedAt": self.added_at,
+            "updatedAt": self.updated_at,
+        })
+    }
 }
 
 pub async fn list_documents(
@@ -72,46 +89,79 @@ pub async fn list_documents(
 ) -> impl IntoResponse {
     let status_filter = q.get("status").map(|s| s.trim().to_string()).unwrap_or_default();
     let search = q.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    let pdf_names = state.library_pdf_names();
     let lib_dir = state.cfg.library_dir();
 
-    let conn = match state.db_lock() {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    // 先在数据库锁内一次性读取轻量行数据，立即释放 db_lock，避免在持锁期间做磁盘 stat
+    let raw_rows: Vec<RawDocRow> = {
+        let conn = match state.db_lock() {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        if !status_filter.is_empty() {
+            let mut stmt = match conn.prepare(
+                "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
+                 FROM documents
+                 WHERE status = ?1
+                 ORDER BY added_at DESC, id",
+            ) {
+                Ok(s) => s,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            };
+            stmt.query_map(params![status_filter], RawDocRow::from_row)
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            let mut stmt = match conn.prepare(
+                "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
+                 FROM documents
+                 ORDER BY CASE status WHEN 'reading' THEN 0 WHEN 'done' THEN 2 ELSE 1 END, added_at DESC, id",
+            ) {
+                Ok(s) => s,
+                Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            };
+            stmt.query_map([], RawDocRow::from_row)
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        }
     };
-    let mut stmt = match conn.prepare(
-        "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
-         FROM documents
-         ORDER BY CASE status WHEN 'reading' THEN 0 WHEN 'done' THEN 2 ELSE 1 END, added_at DESC, id",
-    ) {
-        Ok(s) => s,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let mut docs = Vec::new();
-    if let Ok(rows) = stmt.query_map([], |r| doc_row_to_json(r, &pdf_names, &lib_dir)) {
-        for doc in rows.flatten() {
-            if !status_filter.is_empty() && doc["status"].as_str() != Some(status_filter.as_str()) {
+
+    let pdf_names_lower: Vec<String> = state
+        .library_pdf_names()
+        .into_iter()
+        .map(|n| n.to_lowercase())
+        .collect();
+
+    let mut docs = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        let needle = row.key.to_lowercase();
+        let has_pdf = if !row.pdf_path.is_empty() && std::path::Path::new(&row.pdf_path).is_file() {
+            true
+        } else if row.format.is_empty() || row.format == "pdf" {
+            pdf_names_lower.iter().any(|n| n.contains(&needle))
+        } else {
+            lib_dir.join(format!("{}.{}", row.key, row.format)).is_file()
+        };
+        let doc = row.into_json(has_pdf);
+        if !search.is_empty() {
+            let hay = format!(
+                "{} {} {} {} {}",
+                doc["title"].as_str().unwrap_or(""),
+                doc["translatedTitle"].as_str().unwrap_or(""),
+                doc["venue"].as_str().unwrap_or(""),
+                doc["key"].as_str().unwrap_or(""),
+                doc["authors"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default()
+            )
+            .to_lowercase();
+            if !hay.contains(&search) {
                 continue;
             }
-            if !search.is_empty() {
-                let hay = format!(
-                    "{} {} {} {} {}",
-                    doc["title"].as_str().unwrap_or(""),
-                    doc["translatedTitle"].as_str().unwrap_or(""),
-                    doc["venue"].as_str().unwrap_or(""),
-                    doc["key"].as_str().unwrap_or(""),
-                    doc["authors"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
-                        .unwrap_or_default()
-                )
-                .to_lowercase();
-                if !hay.contains(&search) {
-                    continue;
-                }
-            }
-            docs.push(doc);
         }
+        docs.push(doc);
     }
     let total = docs.len();
     Json(json!({ "documents": docs, "total": total })).into_response()
@@ -121,84 +171,115 @@ pub async fn get_document(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
 ) -> impl IntoResponse {
-    let pdf_names = state.library_pdf_names();
     let lib_dir = state.cfg.library_dir();
-    let conn = match state.db_lock() {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let (raw_doc, pages, sections, reading, from_ocr) = {
+        let conn = match state.db_lock() {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
 
-    let doc = conn
-        .query_row(
-            "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
-             FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
-            params![key],
-            |r| doc_row_to_json(r, &pdf_names, &lib_dir),
-        )
-        .optional();
-    let doc = match doc {
-        Ok(Some(d)) => d,
-        Ok(None) => return api_err(StatusCode::NOT_FOUND, "没有这篇文档").into_response(),
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let doc_id = doc["id"].as_str().unwrap_or(&key).to_string();
+        let raw_doc = match conn
+            .query_row(
+                "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
+                 FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+                params![key],
+                RawDocRow::from_row,
+            )
+            .optional()
+        {
+            Ok(Some(d)) => d,
+            Ok(None) => return api_err(StatusCode::NOT_FOUND, "没有这篇文档").into_response(),
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        let doc_id = if raw_doc.id.is_empty() {
+            key.clone()
+        } else {
+            raw_doc.id.clone()
+        };
 
-    let mut pages = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT page, length(text), hash, updated_at FROM document_pages WHERE document_id = ?1 ORDER BY page",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![doc_id], |r| {
-            Ok(json!({
-                "page": r.get::<_, i64>(0)?,
-                "chars": r.get::<_, i64>(1)?,
-                "hash": r.get::<_, String>(2)?,
-                "updatedAt": r.get::<_, String>(3)?,
-            }))
-        }) {
-            for p in rows.flatten() {
-                pages.push(p);
+        let mut pages = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT page, length(text), hash, updated_at FROM document_pages WHERE document_id = ?1 ORDER BY page",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![doc_id], |r| {
+                Ok(json!({
+                    "page": r.get::<_, i64>(0)?,
+                    "chars": r.get::<_, i64>(1)?,
+                    "hash": r.get::<_, String>(2)?,
+                    "updatedAt": r.get::<_, String>(3)?,
+                }))
+            }) {
+                for p in rows.flatten() {
+                    pages.push(p);
+                }
             }
         }
-    }
 
-    let mut sections = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT ordinal, href, title FROM document_sections WHERE document_id = ?1 ORDER BY ordinal",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![doc_id], |r| {
-            Ok(json!({
-                "index": r.get::<_, i64>(0)?,
-                "href": r.get::<_, String>(1)?,
-                "title": r.get::<_, String>(2)?,
-            }))
-        }) {
-            for s in rows.flatten() {
-                sections.push(s);
+        let mut sections = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ordinal, href, title FROM document_sections WHERE document_id = ?1 ORDER BY ordinal",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![doc_id], |r| {
+                Ok(json!({
+                    "index": r.get::<_, i64>(0)?,
+                    "href": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                }))
+            }) {
+                for s in rows.flatten() {
+                    sections.push(s);
+                }
             }
         }
-    }
 
-    let reading: Value = conn
-        .query_row(
-            "SELECT value_json FROM readings WHERE document_id = ?1",
-            params![doc_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(Value::Null);
+        let reading: Value = conn
+            .query_row(
+                "SELECT value_json FROM readings WHERE document_id = ?1",
+                params![doc_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Value::Null);
 
-    let has_pdf = doc["hasPdf"].as_bool().unwrap_or(false);
+        let from_ocr = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM app_state WHERE key = ?1",
+                params![format!("ocr-layout:{doc_id}")],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+
+        (raw_doc, pages, sections, reading, from_ocr)
+    };
+
+    // 单文档详情仅检查当前文档对应的单文件路径（避免扫描整个 library/ 目录）
+    let fmt = if raw_doc.format.is_empty() {
+        "pdf"
+    } else {
+        raw_doc.format.as_str()
+    };
+    let has_pdf = if !raw_doc.pdf_path.is_empty()
+        && (std::path::Path::new(&raw_doc.pdf_path).is_file()
+            || state.cfg.data_root.join(&raw_doc.pdf_path).is_file())
+    {
+        true
+    } else if lib_dir.join(format!("{}.{fmt}", raw_doc.key)).is_file() {
+        true
+    } else if fmt.eq_ignore_ascii_case("pdf") {
+        let needle = raw_doc.key.to_lowercase();
+        state
+            .library_pdf_names()
+            .iter()
+            .any(|n| n.to_lowercase().contains(&needle))
+    } else {
+        false
+    };
+
+    let doc = raw_doc.into_json(has_pdf);
     let has_text = !pages.is_empty() || !sections.is_empty();
-    let from_ocr = conn
-        .query_row(
-            "SELECT COUNT(*) > 0 FROM app_state WHERE key = ?1",
-            params![format!("ocr-layout:{doc_id}")],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false);
 
     Json(json!({
         "document": doc,
@@ -269,7 +350,142 @@ pub async fn serve_publication_file(
         "fb2" => "text/xml; charset=utf-8",
         _ => "application/octet-stream",
     };
-    serve_file_with_range(&file_path, mime, &headers)
+    serve_file_with_range_async(&file_path, mime, &headers).await
+}
+
+fn weak_etag_from_metadata(meta: &std::fs::Metadata) -> String {
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("W/\"{}-{}\"", meta.len(), mtime_secs)
+}
+
+fn if_none_match_hit(req_headers: &HeaderMap, etag: &str) -> bool {
+    let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let trimmed = inm.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    trimmed.split(',').any(|tag| tag.trim() == etag)
+}
+
+fn parse_byte_range(req_headers: &HeaderMap, total: u64) -> Option<(u64, u64)> {
+    let range_val = req_headers.get(header::RANGE)?.to_str().ok()?;
+    let spec = range_val.strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: u64 = start_s.trim().parse().unwrap_or(0);
+    let end: u64 = if end_s.trim().is_empty() {
+        total.saturating_sub(1)
+    } else {
+        end_s
+            .trim()
+            .parse()
+            .unwrap_or(total.saturating_sub(1))
+            .min(total.saturating_sub(1))
+    };
+    if start < total && start <= end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn not_modified_response(etag: &str) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(header::ETAG, val);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    resp
+}
+
+pub async fn serve_file_with_range_async(
+    path: &std::path::Path,
+    content_type: &str,
+    req_headers: &HeaderMap,
+) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return api_err(StatusCode::NOT_FOUND, "文件不存在").into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法读取文件信息").into_response();
+    };
+    let total = meta.len();
+    let etag = weak_etag_from_metadata(&meta);
+
+    if !req_headers.contains_key(header::RANGE) && if_none_match_hit(req_headers, &etag) {
+        return not_modified_response(&etag);
+    }
+
+    if let Some((start, end)) = parse_byte_range(req_headers, total) {
+        let len = (end - start + 1) as usize;
+        let mut buf = vec![0u8; len];
+        if file.seek(SeekFrom::Start(start)).await.is_ok()
+            && file.read_exact(&mut buf).await.is_ok()
+        {
+            let mut resp = Response::new(Body::from(buf));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(content_type)
+                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+            );
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            h.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap(),
+            );
+            h.insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
+            );
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                h.insert(header::ETAG, val);
+            }
+            h.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
+            return resp;
+        }
+    }
+
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "读取文件失败").into_response();
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&total.to_string()).unwrap(),
+    );
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, val);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    resp
 }
 
 pub fn serve_file_with_range(path: &std::path::Path, content_type: &str, req_headers: &HeaderMap) -> Response {
@@ -280,31 +496,28 @@ pub fn serve_file_with_range(path: &std::path::Path, content_type: &str, req_hea
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法读取文件信息").into_response();
     };
     let total = meta.len();
+    let etag = weak_etag_from_metadata(&meta);
 
-    if let Some(range_val) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_val.strip_prefix("bytes=") {
-            if let Some((start_s, end_s)) = spec.split_once('-') {
-                let start: u64 = start_s.trim().parse().unwrap_or(0);
-                let end: u64 = if end_s.trim().is_empty() {
-                    total.saturating_sub(1)
-                } else {
-                    end_s.trim().parse().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
-                };
-                if start < total && start <= end {
-                    let len = (end - start + 1) as usize;
-                    let mut buf = vec![0u8; len];
-                    if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
-                        let mut resp = Response::new(Body::from(buf));
-                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
-                        let h = resp.headers_mut();
-                        h.insert(header::CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
-                        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                        h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
-                        h.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap());
-                        return resp;
-                    }
-                }
+    if !req_headers.contains_key(header::RANGE) && if_none_match_hit(req_headers, &etag) {
+        return not_modified_response(&etag);
+    }
+
+    if let Some((start, end)) = parse_byte_range(req_headers, total) {
+        let len = (end - start + 1) as usize;
+        let mut buf = vec![0u8; len];
+        if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+            let mut resp = Response::new(Body::from(buf));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap());
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                h.insert(header::ETAG, val);
             }
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            return resp;
         }
     }
 
@@ -316,6 +529,10 @@ pub fn serve_file_with_range(path: &std::path::Path, content_type: &str, req_hea
     h.insert(header::CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("application/octet-stream")));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&total.to_string()).unwrap());
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, val);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
     resp
 }
 
@@ -799,26 +1016,53 @@ pub(crate) fn normalize_document_job_value(mut v: Value, fallback_key: &str) -> 
 }
 
 pub async fn document_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut keys = Vec::new();
-    if let Ok(conn) = state.db_lock() {
-        if let Ok(mut stmt) = conn.prepare("SELECT key FROM app_state WHERE key LIKE 'import-job:%'") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for k in rows.flatten() {
-                    if let Some(jk) = k.strip_prefix("import-job:") {
-                        keys.push(jk.to_string());
+    // 单次 B-tree 范围查询一次取回 (key, value_json)，彻底消除 N+1 查询与 LIKE 全表扫描
+    let raw_rows: Vec<(String, String)> = {
+        let mut out = Vec::new();
+        if let Ok(conn) = state.db_lock() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value_json FROM app_state WHERE key >= 'import-job:' AND key < 'import-job;'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for pair in rows.flatten() {
+                        out.push(pair);
                     }
                 }
             }
         }
-    }
-    let mut jobs = Vec::with_capacity(keys.len());
-    for jk in keys {
-        if let Some(job) = crate::lee_pipeline::load_job_for_api(&state, &jk) {
-            if let Ok(v) = serde_json::to_value(job) {
-                jobs.push(normalize_document_job_value(v, &jk));
+        out
+    };
+    let live_keys: HashSet<String> = state
+        .job_cancels
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut jobs = Vec::with_capacity(raw_rows.len());
+    for (k, raw_json) in raw_rows {
+        let Some(jk) = k.strip_prefix("import-job:") else {
+            continue;
+        };
+        if let Ok(mut job) = serde_json::from_str::<crate::lee_pipeline::DocumentJob>(&raw_json) {
+            let is_live = live_keys.contains(jk);
+            if job.status == "running" && !is_live {
+                job.status = "interrupted".to_string();
+                for st in &mut job.stages {
+                    if st.status == "running" {
+                        st.status = "interrupted".to_string();
+                        st.message = "应用重启时处理被中断，可从断点继续翻译".to_string();
+                    }
+                }
+                crate::lee_pipeline::save_document_job(&state, &job);
             }
-        } else if let Ok(Some(v)) = state.load_app_state_value(&format!("import-job:{jk}")) {
-            jobs.push(normalize_document_job_value(v, &jk));
+            crate::lee_pipeline::populate_job_resumable(&state.cfg.data_root, &mut job);
+            if let Ok(v) = serde_json::to_value(job) {
+                jobs.push(normalize_document_job_value(v, jk));
+            }
+        } else if let Ok(v) = serde_json::from_str::<Value>(&raw_json) {
+            jobs.push(normalize_document_job_value(v, jk));
         }
     }
     Json(json!({ "jobs": jobs }))
@@ -1039,33 +1283,41 @@ fn infer_year_from_name(name: &str) -> Option<i64> {
 }
 
 fn find_existing_doc_by_hash(state: &AppState, file_hash: &str) -> Option<Value> {
-    let meta = load_meta_map(state);
-    let conn = state.db_lock().ok()?;
-    let lib_dir = state.cfg.library_dir();
-    let pdf_names = Vec::<String>::new();
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title, raw_json
-             FROM documents ORDER BY added_at DESC",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map([], |r| {
-            let raw_json: String = r.get::<_, Option<String>>(14)?.unwrap_or_default();
-            let doc = doc_row_to_json(r, &pdf_names, &lib_dir)?;
-            Ok((doc, raw_json))
-        })
-        .ok()?;
-    for (doc, raw_json) in rows.flatten() {
-        let key = doc["key"].as_str().unwrap_or("");
-        if meta.get(key).and_then(|v| v.get("deleted")).and_then(|d| d.as_bool()).unwrap_or(false) {
-            continue;
-        }
-        if !file_hash.is_empty() && raw_json.contains(file_hash) {
-            return Some(doc);
-        }
+    if file_hash.is_empty() {
+        return None;
     }
-    None
+    let meta = load_meta_map(state);
+    let lib_dir = state.cfg.library_dir();
+    let matched_row = {
+        let conn = state.db_lock().ok()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
+                 FROM documents
+                 WHERE instr(raw_json, ?1) > 0
+                 ORDER BY added_at DESC",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![file_hash], RawDocRow::from_row)
+            .ok()?;
+        let found = rows.flatten().find(|row| {
+            !meta
+                .get(&row.key)
+                .and_then(|v| v.get("deleted"))
+                .and_then(|d| d.as_bool())
+                .unwrap_or(false)
+        });
+        found
+    }?;
+    let has_pdf = (!matched_row.pdf_path.is_empty()
+        && std::path::Path::new(&matched_row.pdf_path).is_file())
+        || (!matched_row.format.is_empty()
+            && matched_row.format != "pdf"
+            && lib_dir
+                .join(format!("{}.{}", matched_row.key, matched_row.format))
+                .is_file());
+    Some(matched_row.into_json(has_pdf))
 }
 
 fn import_single_file_sync(
@@ -1113,6 +1365,7 @@ fn import_single_file_sync(
             "error": format!("保存文件失败: {e}"),
         });
     }
+    state.invalidate_library_pdf_cache();
 
     let hint_title = hint
         .and_then(|h| h.get("title"))
@@ -1405,18 +1658,24 @@ async fn import_single_file_async(
 
     // 先检查确定性 doc_id 或哈希是否已在书库中
     if let Some(existing_doc) = find_existing_doc_by_hash(&state, &file_hash).or_else(|| {
-        let conn = state.db_lock().ok()?;
         let lib_dir = state.cfg.library_dir();
-        let pdf_names = Vec::<String>::new();
-        conn.query_row(
-            "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
-             FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
-            params![doc_id],
-            |r| doc_row_to_json(r, &pdf_names, &lib_dir),
-        )
-        .optional()
-        .ok()
-        .flatten()
+        let row = {
+            let conn = state.db_lock().ok()?;
+            conn.query_row(
+                "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title
+                 FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+                params![doc_id],
+                RawDocRow::from_row,
+            )
+            .optional()
+            .ok()
+            .flatten()?
+        };
+        let has_pdf = (!row.pdf_path.is_empty() && std::path::Path::new(&row.pdf_path).is_file())
+            || (!row.format.is_empty()
+                && row.format != "pdf"
+                && lib_dir.join(format!("{}.{}", row.key, row.format)).is_file());
+        Some(row.into_json(has_pdf))
     }) {
         return json!({
             "name": filename,
@@ -1515,6 +1774,7 @@ async fn import_single_file_async(
         }
         return json!({ "name": filename, "existing": false, "error": format!("保存 PDF 失败: {e}") });
     }
+    state.invalidate_library_pdf_cache();
 
     // 优先取 OCR 第 1 页 title 块，否则取 hint.title 或文件名
     let ocr_title = layout_doc
@@ -2041,6 +2301,9 @@ pub async fn trash_empty(
             map.remove(k);
         }
     }
+    if copies_removed > 0 {
+        state.invalidate_library_pdf_cache();
+    }
     let _ = state.save_app_state_value("documents.meta", &Value::Object(map.into_iter().collect()));
     Json(json!({
         "deletedKeys": deleted_keys,
@@ -2095,14 +2358,14 @@ pub async fn fulltext_search(
                 .unwrap_or(0) as usize;
             indexed_pages = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM document_pages WHERE length(text) > 0",
+                    "SELECT COUNT(*) FROM document_pages WHERE text <> ''",
                     [],
                     |r| r.get::<_, i64>(0),
                 )
                 .unwrap_or(0) as usize;
             let indexed_doc_count = conn
                 .query_row(
-                    "SELECT COUNT(DISTINCT document_id) FROM document_pages WHERE length(text) > 0",
+                    "SELECT COUNT(DISTINCT document_id) FROM document_pages WHERE text <> ''",
                     [],
                     |r| r.get::<_, i64>(0),
                 )

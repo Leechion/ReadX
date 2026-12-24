@@ -535,10 +535,12 @@ struct IslandOverlay {
 
 struct SkydiveHudOverlay {
     window: tao::window::Window,
-    #[allow(dead_code)]
     webview: WebView,
     ready: bool,
     visible: bool,
+    pending_handoff_voice: bool,
+    logical_w: f64,
+    logical_h: f64,
 }
 
 struct DockOverlay {
@@ -739,16 +741,22 @@ fn spawn_island_overlay(
     })
 }
 
-fn position_skydive_hud_bottom_center(win: &tao::window::Window, logical_w: f64, logical_h: f64) {
+fn skydive_hud_visibility_js(visible: bool, handoff_voice: bool) -> String {
+    format!(
+        "window.dispatchEvent(new CustomEvent('readx:skydive-hud-visibility', {{ detail: {{ visible: {visible}, handoffVoice: {handoff_voice} }} }}));"
+    )
+}
+
+fn position_skydive_hud_top_center(win: &tao::window::Window, logical_w: f64, logical_h: f64) {
     if macos_native::position_skydive_hud_window(win, logical_w, logical_h) {
         return;
     }
     win.set_inner_size(LogicalSize::new(logical_w, logical_h));
     let scale = win.scale_factor().max(1.0);
-    let (mon_x, mon_y, mon_w, mon_h) = if let Some(mon) = win.current_monitor().or_else(|| win.primary_monitor()) {
+    let (mon_x, mon_y, mon_w) = if let Some(mon) = win.current_monitor().or_else(|| win.primary_monitor()) {
         let pos = mon.position();
         let size = mon.size();
-        (pos.x, pos.y, size.width as i32, size.height as i32)
+        (pos.x, pos.y, size.width as i32)
     } else {
         let rects = enumerate_monitors();
         let area = rects.first().copied().unwrap_or(DisplayRect {
@@ -757,13 +765,12 @@ fn position_skydive_hud_bottom_center(win: &tao::window::Window, logical_w: f64,
             width: 1920,
             height: 1080,
         });
-        (area.x, area.y, area.width, area.height)
+        (area.x, area.y, area.width)
     };
     let phys_w = (logical_w * scale).round() as i32;
-    let phys_h = (logical_h * scale).round() as i32;
     let x = mon_x + (mon_w - phys_w) / 2;
-    let y = mon_y + mon_h - phys_h - (64.0 * scale).round() as i32;
-    win.set_outer_position(PhysicalPosition::new(x, y.max(mon_y)));
+    let y = mon_y + (12.0 * scale).round() as i32;
+    win.set_outer_position(PhysicalPosition::new(x, y));
 }
 
 fn spawn_skydive_hud_overlay(
@@ -773,15 +780,16 @@ fn spawn_skydive_hud_overlay(
     token: &str,
     proxy: tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> Result<SkydiveHudOverlay> {
-    let init_w = 600.0;
-    let init_h = 156.0;
+    let init_w = 580.0;
+    let init_h = 104.0;
     let mut builder = WindowBuilder::new()
-        .with_title("ReadX · Skydive HUD")
+        .with_title("ReadX · openSkydive HUD")
         .with_inner_size(LogicalSize::new(init_w, init_h))
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
         .with_always_on_top(true)
+        .with_content_protection(true)
         .with_visible(false);
     #[cfg(windows)]
     {
@@ -793,7 +801,8 @@ fn spawn_skydive_hud_overlay(
     let window = builder
         .build(target)
         .context("failed to build skydive hud window")?;
-    position_skydive_hud_bottom_center(&window, init_w, init_h);
+    window.set_content_protection(true);
+    position_skydive_hud_top_center(&window, init_w, init_h);
     let hud_url = format!("{base_url}?readxWindow=skydive-hud");
     let webview = WebViewBuilder::with_web_context(web_context)
         .with_url(&hud_url)
@@ -812,6 +821,9 @@ fn spawn_skydive_hud_overlay(
         webview,
         ready: false,
         visible: false,
+        pending_handoff_voice: false,
+        logical_w: init_w,
+        logical_h: init_h,
     })
 }
 
@@ -1266,6 +1278,15 @@ fn main() -> Result<()> {
                     desktop_settings["dockEnabled"] = json!(false);
                     save_json_file(&desktop_cfg_path, &desktop_settings);
                     let _ = main_webview.evaluate_script(&emit_js("dock:settings-changed", &json!({ "enabled": false })));
+                } else if skydive_hud.as_ref().is_some_and(|h| h.window.id() == window_id) {
+                    if let Some(ref mut hud) = skydive_hud {
+                        hud.visible = false;
+                        hud.pending_handoff_voice = false;
+                        hud.window.set_visible(false);
+                        let _ = hud
+                            .webview
+                            .evaluate_script(&skydive_hud_visibility_js(false, false));
+                    }
                 }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } => {
@@ -1957,18 +1978,32 @@ fn main() -> Result<()> {
                         let _ = std::fs::remove_file(&pending_browser_state_path);
                         reply_to(&role, &id, &json!(true), &launcher, &pet, &dock);
                     }
-                    // ---- OS-Level Floating Skydive HUD IPC ----
+                    // ---- OS-Level Floating openSkydive Companion HUD IPC ----
                     "skydive:ready" => {
                         if let Some(ref mut hud) = skydive_hud {
                             hud.ready = true;
                             if hud.visible {
-                                position_skydive_hud_bottom_center(&hud.window, 600.0, 156.0);
+                                position_skydive_hud_top_center(&hud.window, hud.logical_w, hud.logical_h);
                                 hud.window.set_visible(true);
                                 hud.window.set_always_on_top(true);
+                                let handoff = hud.pending_handoff_voice;
+                                hud.pending_handoff_voice = false;
+                                let _ = hud
+                                    .webview
+                                    .evaluate_script(&skydive_hud_visibility_js(true, handoff));
+                            } else {
+                                hud.pending_handoff_voice = false;
+                                let _ = hud
+                                    .webview
+                                    .evaluate_script(&skydive_hud_visibility_js(false, false));
                             }
                         }
                     }
                     "skydive:open-hud" => {
+                        let handoff_voice = payload
+                            .get("handoffVoice")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         if payload.get("minimizeMain").and_then(|v| v.as_bool()) == Some(true) {
                             main_window.set_minimized(true);
                         }
@@ -1985,31 +2020,55 @@ fn main() -> Result<()> {
                         }
                         if let Some(ref mut hud) = skydive_hud {
                             hud.visible = true;
-                            position_skydive_hud_bottom_center(&hud.window, 600.0, 156.0);
+                            position_skydive_hud_top_center(&hud.window, hud.logical_w, hud.logical_h);
                             hud.window.set_visible(true);
                             hud.window.set_always_on_top(true);
                             if payload.get("focusHud").and_then(|v| v.as_bool()) != Some(false) {
                                 hud.window.set_focus();
+                            }
+                            if hud.ready {
+                                hud.pending_handoff_voice = false;
+                                let _ = hud.webview.evaluate_script(
+                                    &skydive_hud_visibility_js(true, handoff_voice),
+                                );
+                            } else {
+                                hud.pending_handoff_voice = handoff_voice;
                             }
                         }
                     }
                     "skydive:close-hud" => {
                         if let Some(ref mut hud) = skydive_hud {
                             hud.visible = false;
+                            hud.pending_handoff_voice = false;
                             hud.window.set_visible(false);
+                            let _ = hud
+                                .webview
+                                .evaluate_script(&skydive_hud_visibility_js(false, false));
                         }
                     }
                     "skydive:resize-hud" => {
-                        let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(600.0).clamp(380.0, 760.0);
-                        let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(156.0).clamp(84.0, 320.0);
-                        if let Some(ref hud) = skydive_hud {
-                            position_skydive_hud_bottom_center(&hud.window, w, h);
+                        let w = payload.get("width").and_then(|v| v.as_f64()).unwrap_or(580.0).clamp(380.0, 760.0);
+                        let h = payload.get("height").and_then(|v| v.as_f64()).unwrap_or(104.0).clamp(72.0, 280.0);
+                        if let Some(ref mut hud) = skydive_hud {
+                            hud.logical_w = w;
+                            hud.logical_h = h;
+                            position_skydive_hud_top_center(&hud.window, w, h);
                         }
                     }
                     "skydive:minimize-main" => {
                         main_window.set_minimized(true);
                     }
                     "skydive:focus-main" => {
+                        if payload.get("closeHud").and_then(|v| v.as_bool()) == Some(true) {
+                            if let Some(ref mut hud) = skydive_hud {
+                                hud.visible = false;
+                                hud.pending_handoff_voice = false;
+                                hud.window.set_visible(false);
+                                let _ = hud
+                                    .webview
+                                    .evaluate_script(&skydive_hud_visibility_js(false, false));
+                            }
+                        }
                         main_window.set_visible(true);
                         main_window.set_minimized(false);
                         main_window.set_focus();

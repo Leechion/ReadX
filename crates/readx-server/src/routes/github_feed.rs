@@ -9,18 +9,32 @@ use axum::Json;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const FEED_CACHE_TTL: Duration = Duration::from_secs(600);
 const README_CACHE_TTL: Duration = Duration::from_secs(900);
+const STARRED_CACHE_TTL: Duration = Duration::from_secs(300);
 const SAVED_REPOS_KEY: &str = "github.feed.saved.v1";
 const GITHUB_AUTH_KEY: &str = "github.auth.v1";
 
 fn user_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn starred_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_starred_cache() {
+    if let Ok(mut guard) = starred_cache().lock() {
+        guard.clear();
+    }
 }
 
 fn load_saved_auth(state: &AppState) -> (Option<String>, Option<Value>) {
@@ -153,7 +167,7 @@ pub(crate) async fn read_response_text_capped(mut resp: reqwest::Response, max_b
 }
 
 pub(crate) async fn enrich_items_with_readme_covers(items: &mut [Value]) {
-    let sem = Arc::new(tokio::sync::Semaphore::new(6));
+    let sem = Arc::new(tokio::sync::Semaphore::new(12));
     let mut handles = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         let full = item.get("fullName").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -203,7 +217,7 @@ fn readme_img_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>>
 }
 
 pub(crate) fn cover_http_client() -> reqwest::Client {
-    crate::http_client::public_client(Duration::from_secs(5), "ReadX-GitHub-Feed/2.5.3")
+    crate::http_client::public_client(Duration::from_millis(1500), "ReadX-GitHub-Feed/2.5.3")
 }
 
 fn is_badge_or_junk_url(url: &str, alt: &str) -> bool {
@@ -470,15 +484,12 @@ async fn fetch_readme_cover_urls(full_name: &str, default_branch: &str) -> Vec<S
         default_branch.trim()
     };
     let mut found: Vec<String> = Vec::new();
-    for filename in ["README.md", "readme.md", "README.MD"] {
-        let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{branch}/{filename}");
-        if let Ok(resp) = client.get(&raw_url).send().await {
-            if resp.status().is_success() {
-                if let Some(text) = read_response_text_capped(resp, 96 * 1024).await {
-                    let snippet: String = text.chars().take(32_000).collect();
-                    found = extract_readme_images(&snippet, full_name, branch, 4);
-                    break;
-                }
+    let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{branch}/README.md");
+    if let Ok(resp) = client.get(&raw_url).send().await {
+        if resp.status().is_success() {
+            if let Some(text) = read_response_text_capped(resp, 96 * 1024).await {
+                let snippet: String = text.chars().take(32_000).collect();
+                found = extract_readme_images(&snippet, full_name, branch, 4);
             }
         }
     }
@@ -502,7 +513,11 @@ pub(crate) async fn send_github_method(
     url: &str,
     token: Option<&str>,
 ) -> Result<reqwest::Response, String> {
-    let used_proxy = crate::http_client::detect_system_proxy();
+    let used_proxy = if crate::http_client::is_proxy_cooled_down() {
+        None
+    } else {
+        crate::http_client::detect_system_proxy()
+    };
     let build = |client: reqwest::Client| {
         let mut req = apply_gh_headers(client.request(method.clone(), url), token);
         if matches!(method, reqwest::Method::PUT | reqwest::Method::DELETE) {
@@ -515,6 +530,7 @@ pub(crate) async fn send_github_method(
         Ok(resp) => Ok(resp),
         Err(err1) => {
             if used_proxy.is_some() {
+                crate::http_client::mark_proxy_failed();
                 let fallback = build(crate::http_client::direct_client(
                     Duration::from_secs(12),
                     "ReadX-GitHub-Feed/2.5.3",
@@ -862,54 +878,86 @@ pub(crate) async fn fetch_github_readme_with_file(
 
     let client = http_client();
     let full_name = format!("{owner}/{repo}");
-    let mut candidate_branches: Vec<String> = Vec::new();
-    if valid_seg(requested_branch) {
-        candidate_branches.push(requested_branch.to_string());
-    }
-    for fb in ["main", "master"] {
-        if !candidate_branches.iter().any(|b| b == fb) {
-            candidate_branches.push(fb.to_string());
-        }
-    }
-
-    let mut fetched_raw: Option<(String, String, String, &'static str)> = None;
-    let candidate_files: Vec<&str> = if let Some(f) = requested_file {
-        vec![f]
+    let primary_branch = if valid_seg(requested_branch) {
+        requested_branch
     } else {
-        vec!["README.md", "readme.md", "README.MD", "Readme.md", "README.rst", "README"]
+        "main"
     };
 
-    'outer: for br in &candidate_branches {
-        for filename in &candidate_files {
-            let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{br}/{filename}");
+    let mut fetched_raw: Option<(String, String, String, &'static str)> = None;
+    if let Some(f) = requested_file {
+        // 指定语言/子路径 README：优先查目标分支，未命中时最多兜底一次 main/master
+        let mut branches: Vec<&str> = vec![primary_branch];
+        for fb in ["main", "master"] {
+            if !branches.contains(&fb) {
+                branches.push(fb);
+            }
+        }
+        for br in branches {
+            let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{br}/{f}");
             if let Ok(resp) = client.get(&raw_url).send().await {
                 if resp.status().is_success() {
                     if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
                         if !text.trim().is_empty() {
-                            fetched_raw = Some((text, br.clone(), (*filename).to_string(), "raw"));
-                            break 'outer;
+                            fetched_raw = Some((text, br.to_string(), f.to_string(), "raw"));
+                            break;
                         }
+                    }
+                }
+            }
+        }
+    } else {
+        // 默认 README：仅尝试 1 次主分支 README.md 直链，未命中立即走 1-RTT GitHub REST /readme 兜底（取代 18 次串行猜测）
+        let raw_url = format!("https://raw.githubusercontent.com/{full_name}/{primary_branch}/README.md");
+        if let Ok(resp) = client.get(&raw_url).send().await {
+            if resp.status().is_success() {
+                if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
+                    if !text.trim().is_empty() {
+                        fetched_raw = Some((text, primary_branch.to_string(), "README.md".into(), "raw"));
                     }
                 }
             }
         }
     }
 
-    // 若 raw 直链未命中，回退到 GitHub REST API
+    // 若 raw 直链未命中，立即回退到 1-RTT GitHub REST API（自动识别默认分支与任意 README 文件名）
     if fetched_raw.is_none() && requested_file.is_none() {
         let url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
-        let mut req = client
-            .get(&url)
-            .header("Accept", "application/vnd.github.raw+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = resolve_github_token(state) {
-            req = req.bearer_auth(tok);
-        }
-        if let Ok(resp) = req.send().await {
+        let tok = resolve_github_token(state);
+        let build_req = |cli: reqwest::Client| {
+            let mut req = cli
+                .get(&url)
+                .header("Accept", "application/vnd.github.raw+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(ref t) = tok {
+                req = req.bearer_auth(t);
+            }
+            req
+        };
+        let used_proxy = if crate::http_client::is_proxy_cooled_down() {
+            None
+        } else {
+            crate::http_client::detect_system_proxy()
+        };
+        let resp_res = match build_req(client).send().await {
+            Ok(r) => Ok(r),
+            Err(e) if used_proxy.is_some() => {
+                crate::http_client::mark_proxy_failed();
+                build_req(crate::http_client::direct_client(
+                    Duration::from_secs(12),
+                    "ReadX-GitHub-Feed/2.5.3",
+                ))
+                .send()
+                .await
+                .map_err(|_| e)
+            }
+            Err(e) => Err(e),
+        };
+        if let Ok(resp) = resp_res {
             if resp.status().is_success() {
                 if let Some(text) = read_response_text_capped(resp, 256 * 1024).await {
                     if !text.trim().is_empty() {
-                        fetched_raw = Some((text, requested_branch.to_string(), "README.md".into(), "api"));
+                        fetched_raw = Some((text, primary_branch.to_string(), "README.md".into(), "api"));
                     }
                 }
             }
@@ -1268,9 +1316,11 @@ pub async fn github_user_repos_get(
 #[derive(Debug, Deserialize)]
 pub struct StarredQuery {
     pub page: Option<u32>,
+    #[serde(default)]
+    pub refresh: Option<u8>,
 }
 
-/// GET /v1/github/starred?page=1 — 浏览当前授权账号在 GitHub 上的 Star 仓库
+/// GET /v1/github/starred?page=1 — 浏览当前授权账号在 GitHub 上的 Star 仓库（300 秒内存 TTL 缓存）
 pub async fn github_starred_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<StarredQuery>,
@@ -1282,6 +1332,21 @@ pub async fn github_starred_get(
         );
     };
     let page = q.page.unwrap_or(1).clamp(1, 10);
+    let force_refresh = q.refresh.unwrap_or(0) == 1;
+    let mut hasher = DefaultHasher::new();
+    tok.hash(&mut hasher);
+    let cache_key = format!("{:x}:p{page}", hasher.finish());
+
+    if !force_refresh {
+        if let Ok(guard) = starred_cache().lock() {
+            if let Some((at, val)) = guard.get(&cache_key) {
+                if at.elapsed() < STARRED_CACHE_TTL {
+                    return (StatusCode::OK, Json(val.clone()));
+                }
+            }
+        }
+    }
+
     let url = format!("https://api.github.com/user/starred?per_page=24&page={page}");
     let resp = match send_github_get(&url, Some(&tok)).await {
         Ok(r) => r,
@@ -1301,8 +1366,12 @@ pub async fn github_starred_get(
     let raw: Vec<Value> = resp.json().await.unwrap_or_default();
     let mut items: Vec<Value> = raw.iter().filter_map(map_repo_item).collect();
     enrich_items_with_readme_covers(&mut items).await;
-    (
-        StatusCode::OK,
-        Json(json!({ "items": items, "page": page, "hasMore": raw.len() >= 24 })),
-    )
+    let payload = json!({ "items": items, "page": page, "hasMore": raw.len() >= 24 });
+    if let Ok(mut guard) = starred_cache().lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), payload.clone()));
+    }
+    (StatusCode::OK, Json(payload))
 }

@@ -17,8 +17,8 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 // ============================================================================
@@ -560,18 +560,22 @@ pub async fn calendar_subscribe_ics(
 }
 
 pub async fn dispatch_webhooks(state: &AppState, title: &str, body: &str) -> usize {
-    let hooks = load_webhooks(state);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    let mut ok_count = 0usize;
-    for h in hooks.into_iter().filter(|x| x.enabled && !x.url.trim().is_empty()) {
-        if send_single_webhook(&client, &h, title, body).await.is_ok() {
-            ok_count += 1;
-        }
+    let hooks: Vec<WebhookTarget> = load_webhooks(state)
+        .into_iter()
+        .filter(|x| x.enabled && !x.url.trim().is_empty())
+        .collect();
+    if hooks.is_empty() {
+        return 0;
     }
-    ok_count
+    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.3");
+    let futs = hooks
+        .iter()
+        .map(|h| send_single_webhook(&client, h, title, body));
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .filter(|r| r.is_ok())
+        .count()
 }
 
 async fn send_single_webhook(
@@ -646,10 +650,7 @@ pub async fn webhooks_test(
     if hook.url.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "Webhook URL 不能为空").into_response();
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.3");
     match send_single_webhook(
         &client,
         &hook,
@@ -729,17 +730,15 @@ pub fn apply_offline_override(state: &AppState, mut cfg: AiProviderConfig) -> Ai
     cfg
 }
 
-/// GET /v1/ai/local-models/probe
-pub async fn ai_local_models_probe(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1600))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+const LOCAL_MODELS_PROBE_TTL: Duration = Duration::from_secs(20);
 
-    let mut engines = Vec::new();
-    let mut all_models = Vec::new();
+fn local_models_probe_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
 
-    // 1) Ollama (127.0.0.1:11434/api/tags)
+async fn probe_ollama_engine(client: &reqwest::Client) -> (Value, Vec<Value>) {
+    let base_url = "http://127.0.0.1:11434/v1";
     match client.get("http://127.0.0.1:11434/api/tags").send().await {
         Ok(resp) if resp.status().is_success() => {
             let mut models = Vec::new();
@@ -761,93 +760,134 @@ pub async fn ai_local_models_probe(State(_state): State<Arc<AppState>>) -> impl 
                             .and_then(|x| x.as_str())
                             .unwrap_or("")
                             .to_string();
-                        let entry = json!({
+                        models.push(json!({
                             "id": name,
                             "engine": "ollama",
-                            "baseUrl": "http://127.0.0.1:11434/v1",
+                            "baseUrl": base_url,
                             "sizeGb": (size_bytes as f64 / 1_073_741_824.0 * 10.0).round() / 10.0,
                             "quantization": quant,
                             "parameterSize": params,
-                        });
-                        models.push(entry.clone());
-                        all_models.push(entry);
+                        }));
                     }
                 }
             }
-            engines.push(json!({
+            let engine = json!({
                 "id": "ollama",
                 "label": "Ollama",
-                "baseUrl": "http://127.0.0.1:11434/v1",
+                "baseUrl": base_url,
                 "online": true,
                 "modelCount": models.len(),
                 "models": models,
-            }));
+            });
+            (engine, models)
         }
-        _ => {
-            engines.push(json!({
+        _ => (
+            json!({
                 "id": "ollama",
                 "label": "Ollama",
-                "baseUrl": "http://127.0.0.1:11434/v1",
+                "baseUrl": base_url,
                 "online": false,
                 "modelCount": 0,
                 "models": [],
-            }));
-        }
+            }),
+            Vec::new(),
+        ),
     }
+}
 
-    // 2) llama.cpp server (127.0.0.1:8080/v1/models) & LM Studio (127.0.0.1:1234/v1/models)
-    for (eid, label, base_url) in [
-        ("llamacpp", "llama.cpp Server", "http://127.0.0.1:8080/v1"),
-        ("lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
-    ] {
-        match client.get(format!("{base_url}/models")).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let mut models = Vec::new();
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
-                        for m in arr {
-                            if let Some(id) = m.get("id").and_then(|x| x.as_str()) {
-                                let entry = json!({
-                                    "id": id,
-                                    "engine": eid,
-                                    "baseUrl": base_url,
-                                    "sizeGb": 0,
-                                    "quantization": "",
-                                    "parameterSize": "",
-                                });
-                                models.push(entry.clone());
-                                all_models.push(entry);
-                            }
+async fn probe_openai_compat_engine(
+    client: &reqwest::Client,
+    eid: &'static str,
+    label: &'static str,
+    base_url: &'static str,
+) -> (Value, Vec<Value>) {
+    match client.get(format!("{base_url}/models")).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let mut models = Vec::new();
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+                    for m in arr {
+                        if let Some(id) = m.get("id").and_then(|x| x.as_str()) {
+                            models.push(json!({
+                                "id": id,
+                                "engine": eid,
+                                "baseUrl": base_url,
+                                "sizeGb": 0,
+                                "quantization": "",
+                                "parameterSize": "",
+                            }));
                         }
                     }
                 }
-                engines.push(json!({
-                    "id": eid,
-                    "label": label,
-                    "baseUrl": base_url,
-                    "online": true,
-                    "modelCount": models.len(),
-                    "models": models,
-                }));
             }
-            _ => {
-                engines.push(json!({
-                    "id": eid,
-                    "label": label,
-                    "baseUrl": base_url,
-                    "online": false,
-                    "modelCount": 0,
-                    "models": [],
-                }));
+            let engine = json!({
+                "id": eid,
+                "label": label,
+                "baseUrl": base_url,
+                "online": true,
+                "modelCount": models.len(),
+                "models": models,
+            });
+            (engine, models)
+        }
+        _ => (
+            json!({
+                "id": eid,
+                "label": label,
+                "baseUrl": base_url,
+                "online": false,
+                "modelCount": 0,
+                "models": [],
+            }),
+            Vec::new(),
+        ),
+    }
+}
+
+/// GET /v1/ai/local-models/probe
+pub async fn ai_local_models_probe(
+    State(_state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let force_refresh = q
+        .get("refresh")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    if !force_refresh {
+        if let Ok(guard) = local_models_probe_cache().lock() {
+            if let Some((at, ref cached)) = *guard {
+                if at.elapsed() < LOCAL_MODELS_PROBE_TTL {
+                    return Json(cached.clone());
+                }
             }
         }
     }
 
-    Json(json!({
+    let client = crate::http_client::local_client(Duration::from_millis(800));
+    let ((ollama_eng, ollama_models), (llama_eng, llama_models), (lms_eng, lms_models)) = tokio::join!(
+        probe_ollama_engine(&client),
+        probe_openai_compat_engine(&client, "llamacpp", "llama.cpp Server", "http://127.0.0.1:8080/v1"),
+        probe_openai_compat_engine(&client, "lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
+    );
+
+    let engines = vec![ollama_eng, llama_eng, lms_eng];
+    let mut all_models = Vec::with_capacity(ollama_models.len() + llama_models.len() + lms_models.len());
+    all_models.extend(ollama_models);
+    all_models.extend(llama_models);
+    all_models.extend(lms_models);
+
+    let payload = json!({
         "engines": engines,
         "models": all_models,
         "anyOnline": engines.iter().any(|e| e.get("online").and_then(|x| x.as_bool()).unwrap_or(false)),
-    }))
+    });
+
+    if let Ok(mut guard) = local_models_probe_cache().lock() {
+        *guard = Some((Instant::now(), payload.clone()));
+    }
+
+    Json(payload)
 }
 
 /// GET /v1/ai/offline-mode

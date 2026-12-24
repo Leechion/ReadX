@@ -916,6 +916,19 @@ fn execute_agent_tool(
                 Err(e) => (false, e),
             }
         }
+        "skydive" | "freefall" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+                .trim();
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => handle.block_on(crate::routes::skydive::call_skydive_agent_tool(
+                    state, action, &args,
+                )),
+                Err(e) => (false, format!("无法获取异步运行时调用 openSkydive: {e}")),
+            }
+        }
         "acp_run_cli" => {
             let driver = args.get("driver").and_then(|v| v.as_str()).unwrap_or("claude");
             let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
@@ -2136,31 +2149,36 @@ pub async fn group_goal(State(state): State<Arc<AppState>>, Path(id): Path<Strin
 
 pub async fn group_worktrees(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
     let wd = crate::routes::researchbot::group_work_dir(&state, &id);
-    let mut branches = Vec::new();
-    if let Ok(out) = hide_console(&mut Command::new("git"))
-        .current_dir(&wd)
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-    {
-        if out.status.success() {
-            let mut cur_path = String::new();
-            let mut cur_branch = String::new();
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(p) = line.strip_prefix("worktree ") {
-                    if !cur_path.is_empty() {
-                        branches.push(json!({ "path": cur_path, "branch": cur_branch }));
+    let branches = tokio::task::spawn_blocking(move || {
+        let mut out_branches = Vec::new();
+        if let Ok(out) = hide_console(&mut Command::new("git"))
+            .current_dir(&wd)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+        {
+            if out.status.success() {
+                let mut cur_path = String::new();
+                let mut cur_branch = String::new();
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some(p) = line.strip_prefix("worktree ") {
+                        if !cur_path.is_empty() {
+                            out_branches.push(json!({ "path": cur_path, "branch": cur_branch }));
+                        }
+                        cur_path = p.trim().to_string();
+                        cur_branch.clear();
+                    } else if let Some(b) = line.strip_prefix("branch ") {
+                        cur_branch = b.trim().trim_start_matches("refs/heads/").to_string();
                     }
-                    cur_path = p.trim().to_string();
-                    cur_branch.clear();
-                } else if let Some(b) = line.strip_prefix("branch ") {
-                    cur_branch = b.trim().trim_start_matches("refs/heads/").to_string();
+                }
+                if !cur_path.is_empty() {
+                    out_branches.push(json!({ "path": cur_path, "branch": cur_branch }));
                 }
             }
-            if !cur_path.is_empty() {
-                branches.push(json!({ "path": cur_path, "branch": cur_branch }));
-            }
         }
-    }
+        out_branches
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "worktrees": branches, "branches": branches }))
 }
 
@@ -2194,15 +2212,20 @@ pub async fn group_artifact(
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let rel = q.get("path").map(|s| s.trim()).unwrap_or("");
+    let rel = q.get("path").map(|s| s.trim().to_string()).unwrap_or_default();
     let wd = crate::routes::researchbot::group_work_dir(&state, &id);
-    let Ok(target) = resolve_safe_in_dir(&wd, rel) else {
-        return api_err(StatusCode::BAD_REQUEST, "非法产物路径").into_response();
+    let res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), (StatusCode, &'static str)> {
+        let target = resolve_safe_in_dir(&wd, &rel).map_err(|_| (StatusCode::BAD_REQUEST, "非法产物路径"))?;
+        let bytes = std::fs::read(&target).map_err(|_| (StatusCode::NOT_FOUND, "产物文件不存在"))?;
+        let ct = mime_guess::from_path(&target).first_or_octet_stream().as_ref().to_string();
+        Ok((bytes, ct))
+    })
+    .await;
+    let (bytes, ct) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return api_err(code, msg).into_response(),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let Ok(bytes) = std::fs::read(&target) else {
-        return api_err(StatusCode::NOT_FOUND, "产物文件不存在").into_response();
-    };
-    let ct = mime_guess::from_path(&target).first_or_octet_stream().as_ref().to_string();
     let mut r = Response::new(Body::from(bytes));
     if let Ok(v) = HeaderValue::from_str(&ct) {
         r.headers_mut().insert(header::CONTENT_TYPE, v);
@@ -2212,12 +2235,17 @@ pub async fn group_artifact(
 
 pub async fn group_manuscript(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
     let wd = crate::routes::researchbot::group_work_dir(&state, &id);
-    let files: Vec<Value> = readx_lab::list_workspace_files(&wd, 200)
-        .into_iter()
-        .filter(|p| p.ends_with(".tex") || p.ends_with(".bib") || p.ends_with(".md"))
-        .map(|p| json!({ "path": p }))
-        .collect();
-    Json(json!({ "groupId": id, "workDir": wd.display().to_string(), "files": files }))
+    let wd_str = wd.display().to_string();
+    let files: Vec<Value> = tokio::task::spawn_blocking(move || {
+        readx_lab::list_workspace_files(&wd, 200)
+            .into_iter()
+            .filter(|p| p.ends_with(".tex") || p.ends_with(".bib") || p.ends_with(".md"))
+            .map(|p| json!({ "path": p }))
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    Json(json!({ "groupId": id, "workDir": wd_str, "files": files }))
 }
 
 pub async fn group_manuscript_import_latex(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> impl IntoResponse {
@@ -2702,53 +2730,69 @@ pub async fn providers_sync_global(State(state): State<Arc<AppState>>) -> impl I
         existing_by_ch.insert(k, rec);
     }
 
-    let mut synced = 0usize;
-    let now = now_iso();
+    let readx_providers: Vec<_> = crate::routes::researchbot::list_readx_synced_providers(&state)
+        .into_iter()
+        .filter(|bp| bp.id != "readx-default")
+        .collect();
 
-    // 1. 探测本机 Magpie 网关（若在线则同步最新完整模型目录）
-    let magpie_st = readx_ai::probe_magpie(state.ai_client.http_client(), "").await;
-    if magpie_st.available {
-        if let Ok(items) = readx_ai::fetch_magpie_models(state.ai_client.http_client(), &magpie_st.base_url, "").await {
-            let models_json = serde_json::to_string(&magpie_items_to_provider_models(&items)).unwrap_or_else(|_| "[]".into());
-            let ch_key = crate::routes::researchbot::provider_channel_key("magpie", &magpie_st.base_url, "");
-            if let Ok(conn) = state.db_lock() {
-                if let Some(prev) = existing_by_ch.get(&ch_key) {
-                    let _ = conn.execute(
-                        "UPDATE researchbot_providers SET models_json = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![models_json, now, prev.id],
-                    );
-                } else {
-                    let nid = format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]);
-                    let _ = conn.execute(
-                        "INSERT INTO researchbot_providers(id, name, kind, base_url, api_key, models_json, enabled, created_at, updated_at)
-                         VALUES(?1, 'Magpie 本机网关', 'magpie', ?2, '', ?3, 1, ?4, ?4)",
-                        params![nid, magpie_st.base_url, models_json, now],
-                    );
-                }
-                synced += 1;
+    // 1 & 2. 并发探测本机 Magpie 网关与所有 ReadX 全局渠道模型目录
+    let http = state.ai_client.http_client();
+    let magpie_fut = async {
+        let magpie_st = readx_ai::probe_magpie(http, "").await;
+        if magpie_st.available {
+            if let Ok(items) = readx_ai::fetch_magpie_models(http, &magpie_st.base_url, "").await {
+                let models_json = serde_json::to_string(&magpie_items_to_provider_models(&items))
+                    .unwrap_or_else(|_| "[]".into());
+                return Some((magpie_st.base_url, models_json));
             }
         }
-    }
+        None
+    };
 
-    // 2. 同步 ReadX 全局保存的渠道（WorkBuddy / HTTP connections）
-    for bp in crate::routes::researchbot::list_readx_synced_providers(&state) {
-        if bp.id == "readx-default" {
-            continue;
-        }
-        let ch_key = crate::routes::researchbot::provider_channel_key(&bp.kind, &bp.base_url, &bp.api_key);
+    let data_root = &state.cfg.data_root;
+    let bp_futs = readx_providers.into_iter().map(|bp| async move {
         let mut models = bp.models.clone();
         if bp.kind == "workbuddy" {
-            let auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root);
-            if let Ok(names) = readx_ai::fetch_workbuddy_models(state.ai_client.http_client(), &auth_path).await {
+            let auth_path = readx_core::workbuddy_auth_path(data_root);
+            if let Ok(names) = readx_ai::fetch_workbuddy_models(http, &auth_path).await {
                 models = names.into_iter().map(|id| json!({ "id": id, "name": id })).collect();
             }
-        } else if let Ok(names) = crate::routes::ai::fetch_http_models(state.ai_client.http_client(), &bp.kind, &bp.base_url, &bp.api_key).await {
+        } else if let Ok(names) =
+            crate::routes::ai::fetch_http_models(http, &bp.kind, &bp.base_url, &bp.api_key).await
+        {
             if !names.is_empty() {
                 models = names.into_iter().map(|id| json!({ "id": id, "name": id })).collect();
             }
         }
         let models_json = serde_json::to_string(&models).unwrap_or_else(|_| "[]".into());
-        if let Ok(conn) = state.db_lock() {
+        (bp, models_json)
+    });
+
+    let (magpie_res, bp_results) = tokio::join!(magpie_fut, futures_util::future::join_all(bp_futs));
+
+    let mut synced = 0usize;
+    let now = now_iso();
+    if let Ok(conn) = state.db_lock() {
+        if let Some((base_url, models_json)) = magpie_res {
+            let ch_key = crate::routes::researchbot::provider_channel_key("magpie", &base_url, "");
+            if let Some(prev) = existing_by_ch.get(&ch_key) {
+                let _ = conn.execute(
+                    "UPDATE researchbot_providers SET models_json = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![models_json, now, prev.id],
+                );
+            } else {
+                let nid = format!("prv_{}", &Uuid::new_v4().simple().to_string()[..16]);
+                let _ = conn.execute(
+                    "INSERT INTO researchbot_providers(id, name, kind, base_url, api_key, models_json, enabled, created_at, updated_at)
+                     VALUES(?1, 'Magpie 本机网关', 'magpie', ?2, '', ?3, 1, ?4, ?4)",
+                    params![nid, base_url, models_json, now],
+                );
+            }
+            synced += 1;
+        }
+
+        for (bp, models_json) in bp_results {
+            let ch_key = crate::routes::researchbot::provider_channel_key(&bp.kind, &bp.base_url, &bp.api_key);
             if let Some(prev) = existing_by_ch.get(&ch_key) {
                 let _ = conn.execute(
                     "UPDATE researchbot_providers SET models_json = ?1, api_key = CASE WHEN length(?2)>0 THEN ?2 ELSE api_key END, updated_at = ?3 WHERE id = ?4",

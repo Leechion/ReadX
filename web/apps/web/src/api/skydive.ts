@@ -1,147 +1,199 @@
 import { request } from './client';
+import {
+  agentMode,
+  isPreviewDataUrl,
+  isScreenText,
+  isTarget,
+  type Mode,
+  type OverlayMode,
+  type SteerState,
+} from '../components/skydive/openskydive-core/protocol';
 
-export type SkydiveMode = 'drive' | 'confirm' | 'guide' | 'dry-run';
-export type SkydiveRisk = 'low' | 'medium' | 'high';
-export type SkydiveStepStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed' | 'simulated' | 'waiting_confirm';
+export { agentMode, isPreviewDataUrl, isScreenText, isTarget };
+export type { Mode, OverlayMode, SteerState };
 
-export interface SkydiveStep {
-  id: string;
-  action:
-    | 'click'
-    | 'double_click'
-    | 'triple_click'
-    | 'right_click'
-    | 'middle_click'
-    | 'drag'
-    | 'move'
-    | 'type'
-    | 'press'
-    | 'scroll'
-    | 'open_app'
-    | 'open_url'
-    | 'click_element'
-    | 'bash'
-    | 'clipboard_read'
-    | 'clipboard_write'
-    | 'cursor_position'
-    | 'screenshot'
-    | 'wait'
-    | 'say'
-    | string;
-  toolName?: string | null;
-  x?: number | null;
-  y?: number | null;
-  toX?: number | null;
-  toY?: number | null;
-  elementId?: number | null;
-  text?: string | null;
-  command?: string | null;
-  submit?: boolean | null;
-  keys?: string | null;
-  delta?: number | null;
-  scrollDirection?: string | null;
-  app?: string | null;
-  url?: string | null;
-  ms?: number | null;
-  reason: string;
-  risk: SkydiveRisk;
-  needsConfirm: boolean;
-  source: 'instant' | 'demo' | 'model' | 'computer-use' | string;
-}
+export type SkydiveMode = OverlayMode;
 
-export interface SkydiveTimings {
-  captureMs: number;
-  inferMs: number;
-  totalMs: number;
-}
+export type SkydiveCompanionState =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'working'
+  | 'paused'
+  | 'error'
+  | 'done';
 
-export interface SkydiveStatus {
-  platform: 'macos' | 'windows' | 'linux' | string;
-  defaultMode: SkydiveMode;
-  computerUseProtocol?: string;
-  capabilities?: string[];
-  screenWidth: number;
-  screenHeight: number;
-  cursorPosition?: [number, number];
-  frontApp?: string;
-  accessibilityOk: boolean;
-  accessibilityMessage: string;
-  modelReady: boolean;
-  provider: string;
-  model: string;
-  nativeEngine?: string;
-  instantCommands: string[];
-}
-
-export interface SessionLogEntry {
-  id: string;
-  turn: number;
-  step: SkydiveStep;
-  status: SkydiveStepStatus;
-  detail: string;
-  output?: string | null;
-  dispatchMs: number;
+export interface SkydiveStepItem {
+  n: number;
+  title: string;
+  dry: boolean;
   at: string;
+}
+
+export interface SkydiveGuideMark {
+  n: number;
+  total: number;
+  title: string;
+  shape: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  label: string;
+}
+
+export interface SkydiveConfirmRequest {
+  id: string;
+  question: string;
+  allow: string;
+  preview?: string | null;
+  screenText?: string[];
+  target?: string | null;
+  whole?: boolean;
 }
 
 export interface SkydiveSessionSnapshot {
   id: string;
+  active: boolean;
+  phase:
+    | 'idle'
+    | 'thinking'
+    | 'working'
+    | 'guiding'
+    | 'paused'
+    | 'confirm'
+    | 'done'
+    | 'failed'
+    | 'stopped'
+    | string;
+  companionState: SkydiveCompanionState;
   goal: string;
   mode: SkydiveMode;
-  protocol?: string;
-  enableBash?: boolean;
-  useGrid?: boolean;
-  phase: 'idle' | 'starting' | 'observing' | 'thinking' | 'acting' | 'awaiting_confirm' | 'completed' | 'stopped' | 'failed' | string;
-  active: boolean;
-  turn: number;
-  maxSteps: number;
-  frontApp: string;
-  axElementsCount?: number;
-  thought: string;
+  privateApp?: string | null;
+  taskModel?: string | null;
+  isLiveBrain?: boolean;
+  stepCount: number;
+  steps: SkydiveStepItem[];
+  guides: SkydiveGuideMark[];
+  pendingConfirm?: SkydiveConfirmRequest | null;
+  resumable?: boolean;
+  steerState?: SteerState | null;
   message: string;
-  error?: string | null;
   warning?: string | null;
-  pendingConfirm?: SkydiveStep | null;
-  currentStep?: SkydiveStep | null;
-  logs: SessionLogEntry[];
-  screenWidth: number;
-  screenHeight: number;
-  lastScreenshotBase64?: string | null;
+  error?: string | null;
+  detail?: string | null;
+  summary?: string | null;
   startedAt: string;
   updatedAt: string;
-  captureMs: number;
-  inferMs: number;
-  dispatchMs: number;
 }
 
-export interface SkydiveCaptureResult {
-  imageBase64: string;
-  screenWidth: number;
-  screenHeight: number;
-  captureMs: number;
-  bytes: number;
+export interface SkydiveAppEntry {
+  name: string;
+  pid: number;
+  title: string;
 }
 
-export interface SkydiveHistoryRun {
+export interface SkydiveCheckItem {
   id: string;
-  at: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface SkydiveStatusResponse {
+  engine: string;
+  version: string;
+  protocol: string;
+  platform: string;
+  ready: boolean;
+  bridgeReady: boolean;
+  bridgeAlive: boolean;
+  aiReady: boolean;
+  activeModel: string;
+  activeProvider: string;
+  modes: SkydiveMode[];
+  defaultMode: SkydiveMode;
+  sttModel?: string;
+  sttReady?: boolean;
+  screenStreamReady?: boolean;
+  runningApps: SkydiveAppEntry[];
+  appNotesCount: number;
+  historyCount: number;
+  checks: SkydiveCheckItem[];
+}
+
+export interface SkydiveDoctorResponse {
+  ok?: boolean;
+  ready?: boolean;
+  bridgeReady?: boolean;
+  bridgeAlive?: boolean;
+  aiReady?: boolean;
+  activeModel?: string;
+  activeProvider?: string;
+  pingMs?: number | null;
+  detail?: string | null;
+  checks?: SkydiveCheckItem[];
+}
+
+export interface SkydiveNoteEntry {
+  app: string;
+  notes: string[];
+}
+
+export interface SkydiveHistoryItem {
+  id: string;
   goal: string;
   mode: SkydiveMode;
-  source: string;
-  model?: string;
-  thought: string;
-  message: string;
-  steps: SkydiveStep[];
-  timings?: SkydiveTimings;
+  privateApp?: string | null;
+  phase: string;
+  summary?: string | null;
+  error?: string | null;
+  stepCount?: number;
+  steps?: number;
+  durationMs?: number | null;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface SkydiveSttStatusResponse {
+  engine: 'local-whisper' | 'browser-fallback' | string;
+  model: string;
+  installed: boolean;
+  ready: boolean;
+  loaded: boolean;
+  loading: boolean;
+  loadMs?: number | null;
+  modelDir?: string | null;
+  pythonPath?: string | null;
+  error?: string | null;
+}
+
+export interface SkydiveSttTranscribeResponse {
+  ok: boolean;
+  text: string;
+  model: string;
+  elapsedMs: number;
+  error?: string | null;
+}
+
+export interface SkydiveActiveSessionQuery {
+  sinceRev?: number;
+  lite?: boolean;
+}
+
+export interface SkydiveActiveSessionResponse {
+  session?: SkydiveSessionSnapshot | null;
+  unchanged?: boolean;
+  rev?: number;
 }
 
 export interface SkydiveDesktopBridge {
   ready: () => void;
-  openHud: (opts?: { minimizeMain?: boolean; focusHud?: boolean }) => void;
+  openHud: (opts?: { minimizeMain?: boolean; focusHud?: boolean; handoffVoice?: boolean }) => void;
   closeHud: () => void;
   resizeHud: (width: number, height: number) => void;
   minimizeMain: () => void;
-  focusMain: () => void;
+  focusMain: (opts?: { closeHud?: boolean }) => void;
 }
 
 export function getSkydiveBridge(): SkydiveDesktopBridge | null {
@@ -150,37 +202,83 @@ export function getSkydiveBridge(): SkydiveDesktopBridge | null {
 }
 
 export const skydiveApi = {
-  status: () => request<SkydiveStatus>('/v1/skydive/status'),
-  capture: () => request<SkydiveCaptureResult>('/v1/skydive/capture', { method: 'POST' }),
-  startSession: (payload: {
+  status: () => request<SkydiveStatusResponse>('/v1/skydive/status'),
+  doctor: (ping?: boolean) => {
+    const qs = typeof ping === 'boolean' ? `?ping=${ping ? 'true' : 'false'}` : '';
+    return request<SkydiveDoctorResponse>(`/v1/skydive/doctor${qs}`);
+  },
+  apps: () => request<{ apps: SkydiveAppEntry[] }>('/v1/skydive/apps'),
+  startSession: (body: {
     goal: string;
-    mode: SkydiveMode;
-    maxSteps?: number;
+    mode?: SkydiveMode;
+    privateApp?: string | null;
     useDemo?: boolean;
-    stepAside?: boolean;
-    enableBash?: boolean;
-    useGrid?: boolean;
-    modelOverride?: string;
+    confirmationsEnabled?: boolean;
+    language?: string;
   }) =>
     request<SkydiveSessionSnapshot>('/v1/skydive/sessions/start', {
       method: 'POST',
-      body: payload,
+      body,
     }),
-  activeSession: () => request<{ session: SkydiveSessionSnapshot | null }>('/v1/skydive/sessions/active'),
-  confirmSession: (id: string, approve: boolean) =>
-    request<{ ok: boolean; approved: boolean }>(`/v1/skydive/sessions/${encodeURIComponent(id)}/confirm`, {
+  activeSession: (opts?: SkydiveActiveSessionQuery) => {
+    const params = new URLSearchParams();
+    if (typeof opts?.sinceRev === 'number') params.set('sinceRev', String(opts.sinceRev));
+    if (opts?.lite) params.set('lite', 'true');
+    const qs = params.toString();
+    return request<SkydiveActiveSessionResponse>(
+      qs ? `/v1/skydive/sessions/active?${qs}` : '/v1/skydive/sessions/active',
+    );
+  },
+  followUp: (id: string, body: { text: string; steer?: boolean }) =>
+    request<{ ok: boolean; steerState?: SteerState | null; session?: SkydiveSessionSnapshot | null }>(
+      `/v1/skydive/sessions/${encodeURIComponent(id)}/follow-up`,
+      {
+        method: 'POST',
+        body,
+      },
+    ),
+  pauseSession: (id = 'active') =>
+    request<{ ok: boolean }>(`/v1/skydive/sessions/${encodeURIComponent(id)}/pause`, {
       method: 'POST',
-      body: { approve },
     }),
-  stopSession: (id: string) =>
+  resumeSession: (id = 'active') =>
+    request<{ ok: boolean }>(`/v1/skydive/sessions/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+    }),
+  confirmSession: (id: string, approve: boolean, confirmId?: string) =>
+    request<{ ok: boolean; approved: boolean }>(
+      `/v1/skydive/sessions/${encodeURIComponent(id)}/confirm`,
+      {
+        method: 'POST',
+        body: confirmId !== undefined ? { approve, id: confirmId } : { approve },
+      },
+    ),
+  stopSession: (id = 'active') =>
     request<{ ok: boolean }>(`/v1/skydive/sessions/${encodeURIComponent(id)}/stop`, {
       method: 'POST',
     }),
-  history: () => request<{ runs: SkydiveHistoryRun[] }>('/v1/skydive/history'),
-  clearHistory: () => request<{ ok: boolean }>('/v1/skydive/history', { method: 'DELETE' }),
-  openSettings: (pane: 'screen' | 'accessibility' | 'microphone') =>
-    request<{ ok: boolean; opened?: string }>('/v1/skydive/open-settings', {
+  notes: () => request<{ notes: SkydiveNoteEntry[] }>('/v1/skydive/notes'),
+  addNote: (app: string, note: string) =>
+    request<{ ok: boolean; notes: SkydiveNoteEntry[] }>('/v1/skydive/notes', {
       method: 'POST',
-      body: { pane },
+      body: { app, note },
+    }),
+  deleteNote: (app: string, index?: number) =>
+    request<{ ok: boolean; notes: SkydiveNoteEntry[] }>('/v1/skydive/notes', {
+      method: 'DELETE',
+      body: { app, index },
+    }),
+  history: () => request<{ history: SkydiveHistoryItem[] }>('/v1/skydive/history'),
+  clearHistory: () => request<{ ok: boolean }>('/v1/skydive/history', { method: 'DELETE' }),
+  openSettings: (target: 'privacy' | 'microphone' | 'accessibility' | 'screen' = 'privacy') =>
+    request<{ ok: boolean }>('/v1/skydive/open-settings', {
+      method: 'POST',
+      body: { target },
+    }),
+  sttStatus: () => request<SkydiveSttStatusResponse>('/v1/skydive/stt/status'),
+  sttTranscribe: (body: { pcmBase64: string; sampleRate?: number; language?: string }) =>
+    request<SkydiveSttTranscribeResponse>('/v1/skydive/stt', {
+      method: 'POST',
+      body,
     }),
 };

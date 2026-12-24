@@ -7,13 +7,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use readx_core::models::sha256_hex;
 use readx_core::resolve_safe_in_dir;
-use readx_latex::{detect_toolchains, LatexProjectInfo, LatexWorkspace};
+use readx_latex::{LatexProjectInfo, LatexWorkspace};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -199,32 +199,37 @@ pub async fn get_tree(
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e).into_response(),
     };
-    let mut nodes = Vec::new();
-    if sdir.is_dir() {
-        for entry in WalkDir::new(&sdir).min_depth(1).into_iter().flatten() {
-            let Ok(rel_path) = entry.path().strip_prefix(&sdir) else { continue };
-            let rel = rel_path.to_string_lossy().replace('\\', "/");
-            if rel.starts_with(".git") {
-                continue;
+    let nodes = tokio::task::spawn_blocking(move || {
+        let mut nodes = Vec::new();
+        if sdir.is_dir() {
+            for entry in WalkDir::new(&sdir).min_depth(1).into_iter().flatten() {
+                let Ok(rel_path) = entry.path().strip_prefix(&sdir) else { continue };
+                let rel = rel_path.to_string_lossy().replace('\\', "/");
+                if rel.starts_with(".git") {
+                    continue;
+                }
+                let is_dir = entry.file_type().is_dir();
+                let meta = entry.metadata().ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime = meta
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                    .unwrap_or_default();
+                let name = entry.file_name().to_string_lossy().to_string();
+                nodes.push(json!({
+                    "path": rel,
+                    "name": name,
+                    "kind": node_kind_for_path(&rel, is_dir),
+                    "size": size,
+                    "modifiedAt": mtime,
+                }));
             }
-            let is_dir = entry.file_type().is_dir();
-            let meta = entry.metadata().ok();
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mtime = meta
-                .and_then(|m| m.modified().ok())
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-                .unwrap_or_default();
-            let name = entry.file_name().to_string_lossy().to_string();
-            nodes.push(json!({
-                "path": rel,
-                "name": name,
-                "kind": node_kind_for_path(&rel, is_dir),
-                "size": size,
-                "modifiedAt": mtime,
-            }));
         }
-    }
-    nodes.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        nodes.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        nodes
+    })
+    .await
+    .unwrap_or_default();
     let total = nodes.len();
     Json(json!({ "nodes": nodes, "total": total })).into_response()
 }
@@ -233,66 +238,93 @@ pub async fn get_index(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    static RE_BIB: OnceLock<Regex> = OnceLock::new();
+    static RE_LABEL: OnceLock<Regex> = OnceLock::new();
+    static RE_CITE: OnceLock<Regex> = OnceLock::new();
+    static RE_REF: OnceLock<Regex> = OnceLock::new();
+
     let sdir = match src_dir(&state, &id) {
         Ok(d) => d,
         Err(e) => return api_err(StatusCode::BAD_REQUEST, e).into_response(),
     };
-    let re_bib = Regex::new(r"@\w+\s*\{\s*([^,\s\}]+)").unwrap();
-    let re_label = Regex::new(r"\\label\{([^}]+)\}").unwrap();
-    let re_cite = Regex::new(r"\\cite[a-zA-Z]*\s*(?:\[[^\]]*\])*\s*\{([^}]+)\}").unwrap();
-    let re_ref = Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref|pageref)\{([^}]+)\}").unwrap();
+    let payload = tokio::task::spawn_blocking(move || {
+        let re_bib = RE_BIB.get_or_init(|| Regex::new(r"@\w+\s*\{\s*([^,\s\}]+)").unwrap());
+        let re_label = RE_LABEL.get_or_init(|| Regex::new(r"\\label\{([^}]+)\}").unwrap());
+        let re_cite = RE_CITE
+            .get_or_init(|| Regex::new(r"\\cite[a-zA-Z]*\s*(?:\[[^\]]*\])*\s*\{([^}]+)\}").unwrap());
+        let re_ref = RE_REF.get_or_init(|| {
+            Regex::new(r"\\(?:ref|eqref|autoref|cref|Cref|pageref)\{([^}]+)\}").unwrap()
+        });
 
-    let mut citations = HashSet::new();
-    let mut labels = HashSet::new();
-    let mut used_citations = HashSet::new();
-    let mut used_labels = HashSet::new();
-    let mut scanned = 0usize;
+        let mut citations = HashSet::new();
+        let mut labels = HashSet::new();
+        let mut used_citations = HashSet::new();
+        let mut used_labels = HashSet::new();
+        let mut scanned = 0usize;
 
-    if sdir.is_dir() {
-        for entry in WalkDir::new(&sdir).into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            if ext != "tex" && ext != "bib" {
-                continue;
-            }
-            let Ok(txt) = std::fs::read_to_string(entry.path()) else { continue };
-            scanned += 1;
-            if ext == "bib" {
-                for cap in re_bib.captures_iter(&txt) {
-                    citations.insert(cap[1].trim().to_string());
+        if sdir.is_dir() {
+            for entry in WalkDir::new(&sdir).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
                 }
-            } else {
-                for cap in re_label.captures_iter(&txt) {
-                    labels.insert(cap[1].trim().to_string());
+                let ext = entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if ext != "tex" && ext != "bib" {
+                    continue;
                 }
-                for cap in re_cite.captures_iter(&txt) {
-                    for k in cap[1].split(',') {
-                        let k = k.trim();
-                        if !k.is_empty() {
-                            used_citations.insert(k.to_string());
+                let Ok(txt) = std::fs::read_to_string(entry.path()) else { continue };
+                scanned += 1;
+                if ext == "bib" {
+                    for cap in re_bib.captures_iter(&txt) {
+                        citations.insert(cap[1].trim().to_string());
+                    }
+                } else {
+                    for cap in re_label.captures_iter(&txt) {
+                        labels.insert(cap[1].trim().to_string());
+                    }
+                    for cap in re_cite.captures_iter(&txt) {
+                        for k in cap[1].split(',') {
+                            let k = k.trim();
+                            if !k.is_empty() {
+                                used_citations.insert(k.to_string());
+                            }
                         }
                     }
-                }
-                for cap in re_ref.captures_iter(&txt) {
-                    used_labels.insert(cap[1].trim().to_string());
+                    for cap in re_ref.captures_iter(&txt) {
+                        used_labels.insert(cap[1].trim().to_string());
+                    }
                 }
             }
         }
-    }
-    let missing_citations: Vec<String> = used_citations.difference(&citations).cloned().collect();
-    let missing_labels: Vec<String> = used_labels.difference(&labels).cloned().collect();
-    Json(json!({
-        "citations": citations.into_iter().collect::<Vec<_>>(),
-        "labels": labels.into_iter().collect::<Vec<_>>(),
-        "usedCitations": used_citations.into_iter().collect::<Vec<_>>(),
-        "usedLabels": used_labels.into_iter().collect::<Vec<_>>(),
-        "missingCitations": missing_citations,
-        "missingLabels": missing_labels,
-        "scannedFiles": scanned,
-    }))
-    .into_response()
+        let missing_citations: Vec<String> = used_citations.difference(&citations).cloned().collect();
+        let missing_labels: Vec<String> = used_labels.difference(&labels).cloned().collect();
+        json!({
+            "citations": citations.into_iter().collect::<Vec<_>>(),
+            "labels": labels.into_iter().collect::<Vec<_>>(),
+            "usedCitations": used_citations.into_iter().collect::<Vec<_>>(),
+            "usedLabels": used_labels.into_iter().collect::<Vec<_>>(),
+            "missingCitations": missing_citations,
+            "missingLabels": missing_labels,
+            "scannedFiles": scanned,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        json!({
+            "citations": [],
+            "labels": [],
+            "usedCitations": [],
+            "usedLabels": [],
+            "missingCitations": [],
+            "missingLabels": [],
+            "scannedFiles": 0,
+        })
+    });
+    Json(payload).into_response()
 }
 
 pub async fn get_file(
@@ -443,7 +475,7 @@ pub async fn file_ops(
 }
 
 pub async fn toolchains() -> impl IntoResponse {
-    let tc = tokio::task::spawn_blocking(detect_toolchains)
+    let tc = tokio::task::spawn_blocking(crate::routes::latex_ext::cached_detect_toolchains)
         .await
         .unwrap_or_default();
     let entry = |name: &str, ok: bool| {
@@ -503,57 +535,97 @@ fn resolve_build_artifact(state: &AppState, project_id: &str, raw: &str) -> Opti
     None
 }
 
-fn row_to_build(state: &AppState, r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let project_id: String = r.get(1)?;
-    let diag_raw: String = r.get::<_, Option<String>>(15)?.unwrap_or_else(|| "[]".into());
-    let diagnostics: Value = serde_json::from_str(&diag_raw).unwrap_or_else(|_| json!([]));
-    let log_path: String = r.get(12)?;
-    let pdf_path: String = r.get(13)?;
-    let has_pdf = resolve_build_artifact(state, &project_id, &pdf_path).is_some();
-    let has_log = resolve_build_artifact(state, &project_id, &log_path).is_some();
-    Ok(json!({
-        "id": r.get::<_, String>(0)?,
-        "projectId": project_id,
-        "revision": r.get::<_, String>(2)?,
-        "status": r.get::<_, String>(3)?,
-        "reason": r.get::<_, String>(4)?,
-        "engine": r.get::<_, String>(5)?,
-        "mainFile": r.get::<_, String>(6)?,
-        "startedAt": r.get::<_, String>(7)?,
-        "finishedAt": r.get::<_, String>(8)?,
-        "exitCode": r.get::<_, i64>(9)?,
-        "errorCount": r.get::<_, i64>(10)?,
-        "warningCount": r.get::<_, i64>(11)?,
-        "pages": 0,
-        "message": r.get::<_, String>(14)?,
-        "diagnostics": diagnostics,
-        "hasPdf": has_pdf,
-        "hasLog": has_log,
-        "stale": false,
-        "missingCitations": [],
-        "missingReferences": [],
-    }))
+struct RawBuildRow {
+    id: String,
+    project_id: String,
+    revision: String,
+    status: String,
+    reason: String,
+    engine: String,
+    main_file: String,
+    started_at: String,
+    finished_at: String,
+    exit_code: i64,
+    error_count: i64,
+    warning_count: i64,
+    log_path: String,
+    pdf_path: String,
+    message: String,
+    diag_raw: String,
+}
+
+impl RawBuildRow {
+    fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            project_id: r.get(1)?,
+            revision: r.get(2)?,
+            status: r.get(3)?,
+            reason: r.get(4)?,
+            engine: r.get(5)?,
+            main_file: r.get(6)?,
+            started_at: r.get(7)?,
+            finished_at: r.get(8)?,
+            exit_code: r.get(9)?,
+            error_count: r.get(10)?,
+            warning_count: r.get(11)?,
+            log_path: r.get(12)?,
+            pdf_path: r.get(13)?,
+            message: r.get(14)?,
+            diag_raw: r.get::<_, Option<String>>(15)?.unwrap_or_else(|| "[]".into()),
+        })
+    }
+
+    fn into_json(self, state: &AppState) -> Value {
+        let diagnostics: Value = serde_json::from_str(&self.diag_raw).unwrap_or_else(|_| json!([]));
+        let has_pdf = resolve_build_artifact(state, &self.project_id, &self.pdf_path).is_some();
+        let has_log = resolve_build_artifact(state, &self.project_id, &self.log_path).is_some();
+        json!({
+            "id": self.id,
+            "projectId": self.project_id,
+            "revision": self.revision,
+            "status": self.status,
+            "reason": self.reason,
+            "engine": self.engine,
+            "mainFile": self.main_file,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+            "exitCode": self.exit_code,
+            "errorCount": self.error_count,
+            "warningCount": self.warning_count,
+            "pages": 0,
+            "message": self.message,
+            "diagnostics": diagnostics,
+            "hasPdf": has_pdf,
+            "hasLog": has_log,
+            "stale": false,
+            "missingCitations": [],
+            "missingReferences": [],
+        })
+    }
 }
 
 pub async fn list_builds(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let conn = match state.db_lock() {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let mut builds = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, project_id, revision, status, reason, engine, main_file, started_at, finished_at, exit_code, error_count, warning_count, log_path, pdf_path, message, diagnostics
-         FROM latex_builds WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 30",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![id], |r| row_to_build(&state, r)) {
-            for b in rows.flatten() {
-                builds.push(b);
+    let raw_rows: Vec<RawBuildRow> = {
+        let conn = match state.db_lock() {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        let mut collected = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, project_id, revision, status, reason, engine, main_file, started_at, finished_at, exit_code, error_count, warning_count, log_path, pdf_path, message, diagnostics
+             FROM latex_builds WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![id], RawBuildRow::from_row) {
+                collected.extend(rows.flatten());
             }
         }
-    }
+        collected
+    };
+    let builds: Vec<Value> = raw_rows.into_iter().map(|r| r.into_json(&state)).collect();
     let total = builds.len();
     Json(json!({ "builds": builds, "total": total })).into_response()
 }
@@ -702,20 +774,21 @@ pub async fn get_build(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let conn = match state.db_lock() {
-        Ok(c) => c,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let row = conn
-        .query_row(
+    let row = {
+        let conn = match state.db_lock() {
+            Ok(c) => c,
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        conn.query_row(
             "SELECT id, project_id, revision, status, reason, engine, main_file, started_at, finished_at, exit_code, error_count, warning_count, log_path, pdf_path, message, diagnostics
              FROM latex_builds WHERE id = ?1",
             params![id],
-            |r| row_to_build(&state, r),
+            RawBuildRow::from_row,
         )
-        .optional();
+        .optional()
+    };
     match row {
-        Ok(Some(v)) => Json(v).into_response(),
+        Ok(Some(raw)) => Json(raw.into_json(&state)).into_response(),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "构建记录不存在").into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -811,10 +884,13 @@ pub async fn create_snapshot(
         engine: "pdflatex".into(),
         root_dir: root.join(&id),
     };
-    let Ok(ws) = LatexWorkspace::new(root) else {
-        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "初始化 LaTeX 工作区失败").into_response();
-    };
-    match ws.create_snapshot(&proj_info) {
+    let snap_res = tokio::task::spawn_blocking(move || {
+        let ws = LatexWorkspace::new(root).map_err(|_| "初始化 LaTeX 工作区失败".to_string())?;
+        ws.create_snapshot(&proj_info).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match snap_res {
         Ok(snap_id) => {
             let now = now_iso();
             if let Ok(conn) = state.db_lock() {
@@ -838,7 +914,7 @@ pub async fn create_snapshot(
             )
                 .into_response()
         }
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -849,12 +925,17 @@ pub async fn git_status(
     let Ok(dir) = proj_dir(&state, &id) else {
         return api_err(StatusCode::BAD_REQUEST, "非法项目 ID").into_response();
     };
-    let inspect = readx_lab::inspect_git_diff_stats(&dir);
+    let (initialized, changed_files) = tokio::task::spawn_blocking(move || {
+        let inspect = readx_lab::inspect_git_diff_stats(&dir);
+        (inspect.is_repo, inspect.files.len())
+    })
+    .await
+    .unwrap_or((false, 0));
     Json(json!({
-        "initialized": inspect.is_repo,
+        "initialized": initialized,
         "branch": "main",
-        "dirty": !inspect.files.is_empty(),
-        "changedFiles": inspect.files.len(),
+        "dirty": changed_files > 0,
+        "changedFiles": changed_files,
         "remote": "",
     }))
     .into_response()
@@ -880,24 +961,29 @@ pub async fn export_zip(
     let Ok(sdir) = src_dir(&state, &id) else {
         return api_err(StatusCode::BAD_REQUEST, "非法项目 ID").into_response();
     };
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zw = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default();
-        for entry in WalkDir::new(&sdir).into_iter().flatten() {
-            if !entry.file_type().is_file() {
-                continue;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            for entry in WalkDir::new(&sdir).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let Ok(rel) = entry.path().strip_prefix(&sdir) else { continue };
+                let name = rel.to_string_lossy().replace('\\', "/");
+                if let Ok(data) = std::fs::read(entry.path()) {
+                    let _ = zw.start_file(name, opts);
+                    let _ = std::io::Write::write_all(&mut zw, &data);
+                }
             }
-            let Ok(rel) = entry.path().strip_prefix(&sdir) else { continue };
-            let name = rel.to_string_lossy().replace('\\', "/");
-            if let Ok(data) = std::fs::read(entry.path()) {
-                let _ = zw.start_file(name, opts);
-                let _ = std::io::Write::write_all(&mut zw, &data);
-            }
+            let _ = zw.finish();
         }
-        let _ = zw.finish();
-    }
-    let mut resp = Response::new(Body::from(buf.into_inner()));
+        buf.into_inner()
+    })
+    .await
+    .unwrap_or_default();
+    let mut resp = Response::new(Body::from(bytes));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/zip"),

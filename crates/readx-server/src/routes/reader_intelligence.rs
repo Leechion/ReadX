@@ -11,6 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::stream::{self, StreamExt};
 use readx_ai::{is_config_ready, ChatMessage};
 use readx_core::models::sha256_hex;
 use regex::Regex;
@@ -945,6 +946,50 @@ pub async fn document_math_index(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
 ) -> impl IntoResponse {
+    static MATH_CACHE: OnceLock<std::sync::Mutex<HashMap<String, Value>>> = OnceLock::new();
+    let pdf_sig = state
+        .find_pdf_file(&key)
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}:{}", m.len(), mt)
+        })
+        .unwrap_or_default();
+    let db_sig = state
+        .db_lock()
+        .ok()
+        .map(|conn| {
+            let layout_ts: String = conn
+                .query_row(
+                    "SELECT updated_at FROM app_state WHERE key = ?1",
+                    params![format!("ocr-layout:{key}")],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let (pg_cnt, pg_ts): (i64, String) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM document_pages WHERE document_id = ?1",
+                    params![key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, String::new()));
+            format!("{layout_ts}|{pg_cnt}|{pg_ts}")
+        })
+        .unwrap_or_default();
+    let cache_key = format!("v1|{key}|{pdf_sig}|{db_sig}");
+    let cache = MATH_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&cache_key) {
+            return Json(hit.clone());
+        }
+    }
+
     let pages = load_doc_pages_ordered(&state, &key);
     let layout_val = state
         .load_app_state_value(&format!("ocr-layout:{key}"))
@@ -1050,11 +1095,18 @@ pub async fn document_math_index(
     }
 
     let symbol_origins = find_symbol_origins(&all_symbols, &corpus);
-    Json(json!({
+    let payload = json!({
         "documentKey": key,
         "formulas": formulas,
         "symbolOrigins": symbol_origins,
-    }))
+    });
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(cache_key, payload.clone());
+    }
+    Json(payload)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1248,11 +1300,23 @@ pub async fn evidence_matrix_extract(
             .collect()
     };
 
-    let cfg = load_cfg(&state);
+    let cfg = Arc::new(load_cfg(&state));
     let ai_ready = is_config_ready(&cfg);
-    let mut rows = Vec::new();
+    let columns_arc = Arc::new(columns.clone());
 
-    for doc_key in req.document_keys.iter().take(20) {
+    // 先批量预读取论文元数据与正文摘录，再并发执行独立 LLM 抽取（并发上限 4，结果严格保序）
+    struct ExtractWorkItem {
+        idx: usize,
+        doc_key: String,
+        title: String,
+        year: Option<i64>,
+        venue: String,
+        pages: Vec<(i64, String)>,
+        excerpt: String,
+    }
+
+    let mut work_items = Vec::new();
+    for (idx, doc_key) in req.document_keys.iter().take(20).enumerate() {
         let (title, year, venue) = state
             .db_lock()
             .ok()
@@ -1282,71 +1346,100 @@ pub async fn evidence_matrix_extract(
                 truncate_chars(&collapse_ws(text), 900)
             ));
         }
-
-        let mut cells: BTreeMap<String, EvidenceCell> = BTreeMap::new();
-        if ai_ready && !excerpt.trim().is_empty() {
-            let cols_json = serde_json::to_string(&columns).unwrap_or_default();
-            let messages = vec![
-                ChatMessage {
-                    role: "system".into(),
-                    content: "你是学术文献证据矩阵抽取引擎。严格输出合法 JSON 对象，键为请求的列名，值为 {\"value\": \"简明中文结论(<=80字)\", \"page\": 整数页码或null, \"quote\": \"原文依据片段(<=100字)\"}。不要输出任何 markdown 代码块或额外解释。".into(),
-                },
-                ChatMessage {
-                    role: "user".into(),
-                    content: format!(
-                        "论文标题：{title}\n需要抽取的列：{cols_json}\n论文带页码摘录：\n{}",
-                        truncate_chars(&excerpt, 6500)
-                    ),
-                },
-            ];
-            if let Ok(reply) = state.ai_client.chat(&cfg, &messages).await {
-                if let Some(parsed) = extract_json_object(&reply.content) {
-                    for col in &columns {
-                        if let Some(obj) = parsed.get(col) {
-                            let val = obj
-                                .get("value")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_else(|| obj.as_str().unwrap_or("—"))
-                                .trim()
-                                .to_string();
-                            let page = obj.get("page").and_then(|v| v.as_i64());
-                            let quote = obj
-                                .get("quote")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            cells.insert(
-                                col.clone(),
-                                EvidenceCell {
-                                    value: if val.is_empty() { "未提及".into() } else { val },
-                                    page,
-                                    quote,
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 若无 AI 或个别列未抽出，基于正文关键词规则兜底定位页码与摘要
-        for col in &columns {
-            if cells.contains_key(col) {
-                continue;
-            }
-            let (val, page, quote) = heuristic_extract_column(col, &pages);
-            cells.insert(col.clone(), EvidenceCell { value: val, page, quote });
-        }
-
-        rows.push(EvidenceRow {
-            document_key: doc_key.clone(),
+        work_items.push(ExtractWorkItem {
+            idx,
+            doc_key: doc_key.clone(),
             title,
             year,
             venue,
-            cells,
+            pages,
+            excerpt,
         });
     }
+
+    let cols_json_arc = Arc::new(serde_json::to_string(&columns).unwrap_or_default());
+    let mut indexed_rows: Vec<(usize, EvidenceRow)> = stream::iter(work_items)
+        .map(|item| {
+            let st = state.clone();
+            let cfg_c = cfg.clone();
+            let cols_c = columns_arc.clone();
+            let cols_json_c = cols_json_arc.clone();
+            async move {
+                let mut cells: BTreeMap<String, EvidenceCell> = BTreeMap::new();
+                if ai_ready && !item.excerpt.trim().is_empty() {
+                    let messages = vec![
+                        ChatMessage {
+                            role: "system".into(),
+                            content: "你是学术文献证据矩阵抽取引擎。严格输出合法 JSON 对象，键为请求的列名，值为 {\"value\": \"简明中文结论(<=80字)\", \"page\": 整数页码或null, \"quote\": \"原文依据片段(<=100字)\"}。不要输出任何 markdown 代码块或额外解释。".into(),
+                        },
+                        ChatMessage {
+                            role: "user".into(),
+                            content: format!(
+                                "论文标题：{}\n需要抽取的列：{}\n论文带页码摘录：\n{}",
+                                item.title,
+                                cols_json_c,
+                                truncate_chars(&item.excerpt, 6500)
+                            ),
+                        },
+                    ];
+                    if let Ok(reply) = st.ai_client.chat(&cfg_c, &messages).await {
+                        if let Some(parsed) = extract_json_object(&reply.content) {
+                            for col in cols_c.iter() {
+                                if let Some(obj) = parsed.get(col) {
+                                    let val = obj
+                                        .get("value")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_else(|| obj.as_str().unwrap_or("—"))
+                                        .trim()
+                                        .to_string();
+                                    let page = obj.get("page").and_then(|v| v.as_i64());
+                                    let quote = obj
+                                        .get("quote")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    cells.insert(
+                                        col.clone(),
+                                        EvidenceCell {
+                                            value: if val.is_empty() { "未提及".into() } else { val },
+                                            page,
+                                            quote,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 若无 AI 或个别列未抽出，基于正文关键词规则兜底定位页码与摘要
+                for col in cols_c.iter() {
+                    if cells.contains_key(col) {
+                        continue;
+                    }
+                    let (val, page, quote) = heuristic_extract_column(col, &item.pages);
+                    cells.insert(col.clone(), EvidenceCell { value: val, page, quote });
+                }
+
+                (
+                    item.idx,
+                    EvidenceRow {
+                        document_key: item.doc_key,
+                        title: item.title,
+                        year: item.year,
+                        venue: item.venue,
+                        cells,
+                    },
+                )
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+
+    indexed_rows.sort_by_key(|(idx, _)| *idx);
+    let rows: Vec<EvidenceRow> = indexed_rows.into_iter().map(|(_, row)| row).collect();
 
     let matrix = EvidenceMatrix {
         id: req
@@ -1632,12 +1725,53 @@ fn build_snippet(query: &str, text: &str) -> String {
     }
 }
 
+/// 提取用于 SQL `instr(lower(col), ?)` 预过滤的安全候选子串，
+/// 将无效行的过滤下推到 SQLite C 引擎，避免把上万条非匹配文本拷贝进 Rust 再做 bigram 评分。
+fn spotlight_sql_terms(query: &str) -> Vec<String> {
+    let q_low = query.trim().to_lowercase();
+    if q_low.is_empty() {
+        return Vec::new();
+    }
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_term = |t: String| {
+        if !t.is_empty() && seen.insert(t.clone()) {
+            terms.push(t);
+        }
+    };
+
+    push_term(q_low.clone());
+    for tok in q_low
+        .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
+        .filter(|t| t.chars().count() >= 2)
+    {
+        push_term(tok.to_string());
+    }
+    // 对短查询补充适量 2-gram，保证字符级模糊召回（recall >= 0.45）不被 SQL 预过滤漏掉
+    let non_ws: Vec<char> = q_low.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.len() >= 2 && non_ws.len() <= 16 {
+        let need = ((non_ws.len().saturating_sub(1) as f64) * 0.55).floor() as usize + 1;
+        for w in non_ws.windows(2).take(need.min(8)) {
+            push_term(format!("{}{}", w[0], w[1]));
+        }
+    }
+    terms.truncate(10);
+    terms
+}
+
+fn build_instr_or_clause(col_expr: &str, count: usize) -> String {
+    (1..=count)
+        .map(|i| format!("instr(lower({col_expr}), ?{i}) > 0"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 /// GET /v1/search/spotlight?q=...&limit=30
 pub async fn spotlight_search(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SpotlightQuery>,
 ) -> impl IntoResponse {
-    let query = q.q.trim();
+    let query = q.q.trim().to_string();
     if query.is_empty() {
         return Json(json!({ "query": "", "hits": [], "counts": {} }));
     }
@@ -1648,277 +1782,418 @@ pub async fn spotlight_search(
             .filter(|x| !x.is_empty())
             .collect()
     });
-    let want = |k: &str| allowed.as_ref().map(|s| s.contains(k)).unwrap_or(true);
 
-    let mut hits: Vec<SpotlightHit> = Vec::new();
-    let mut doc_titles: HashMap<String, String> = HashMap::new();
+    let st_bg = state.clone();
+    let q_bg = query.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        let want = |k: &str| allowed.as_ref().map(|s| s.contains(k)).unwrap_or(true);
+        let sql_terms = spotlight_sql_terms(&q_bg);
+        let mut hits: Vec<SpotlightHit> = Vec::new();
+        let mut doc_titles: HashMap<String, String> = HashMap::new();
+        let mut latex_projects: Vec<(String, String)> = Vec::new();
 
-    if let Ok(conn) = state.db_lock() {
-        // 先加载文档标题映射
-        if let Ok(mut stmt) = conn.prepare("SELECT key, title, COALESCE(translated_title, ''), COALESCE(authors, ''), COALESCE(venue, '') FROM documents") {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            }) {
-                for (key, title, tr_title, authors, venue) in rows.flatten() {
-                    let display_title = if !tr_title.trim().is_empty() {
-                        format!("{title} · {tr_title}")
-                    } else {
-                        title.clone()
-                    };
-                    doc_titles.insert(key.clone(), title.clone());
-                    if want("paper") {
-                        let s = hybrid_text_score(query, &format!("{display_title} {authors} {venue}"));
-                        if s >= 1.8 {
-                            hits.push(SpotlightHit {
-                                kind: "paper".into(),
-                                id: format!("doc:{key}"),
-                                title,
-                                subtitle: if !venue.is_empty() { venue } else { "书库论文".into() },
-                                snippet: if !tr_title.is_empty() { tr_title } else { truncate_chars(&authors, 120) },
-                                score: s + 1.5,
-                                document_key: Some(key),
-                                page: Some(1),
-                                mail_id: None,
-                                project_id: None,
-                                file_path: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        // 使用独立 WAL 只读连接，绝不持有全局写锁 `state.db_lock()` 扫描上万行或执行 WalkDir
+        {
+            let read_conn_owned = st_bg.open_read_conn().ok();
+            let write_conn_guard = if read_conn_owned.is_none() {
+                st_bg.db_lock().ok()
+            } else {
+                None
+            };
+            let conn_ref: Option<&rusqlite::Connection> = read_conn_owned
+                .as_ref()
+                .or_else(|| write_conn_guard.as_deref());
 
-        // 1) 论文原文页（document_pages）
-        if want("paper") {
-            if let Ok(mut stmt) = conn.prepare("SELECT document_id, page, text FROM document_pages LIMIT 4000") {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-                }) {
-                    let mut per_doc: HashMap<String, usize> = HashMap::new();
-                    for (doc_id, page, text) in rows.flatten() {
-                        let s = hybrid_text_score(query, &text);
-                        if s >= 2.2 {
-                            let c = per_doc.entry(doc_id.clone()).or_insert(0);
-                            if *c >= 3 {
-                                continue;
+            if let Some(conn) = conn_ref {
+                // 先加载文档标题映射
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT key, title, COALESCE(translated_title, ''), COALESCE(authors, ''), COALESCE(venue, '') FROM documents",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    }) {
+                        for (key, title, tr_title, authors, venue) in rows.flatten() {
+                            let display_title = if !tr_title.trim().is_empty() {
+                                format!("{title} · {tr_title}")
+                            } else {
+                                title.clone()
+                            };
+                            doc_titles.insert(key.clone(), title.clone());
+                            if want("paper") {
+                                let s = hybrid_text_score(
+                                    &q_bg,
+                                    &format!("{display_title} {authors} {venue}"),
+                                );
+                                if s >= 1.8 {
+                                    hits.push(SpotlightHit {
+                                        kind: "paper".into(),
+                                        id: format!("doc:{key}"),
+                                        title,
+                                        subtitle: if !venue.is_empty() {
+                                            venue
+                                        } else {
+                                            "书库论文".into()
+                                        },
+                                        snippet: if !tr_title.is_empty() {
+                                            tr_title
+                                        } else {
+                                            truncate_chars(&authors, 120)
+                                        },
+                                        score: s + 1.5,
+                                        document_key: Some(key),
+                                        page: Some(1),
+                                        mail_id: None,
+                                        project_id: None,
+                                        file_path: None,
+                                    });
+                                }
                             }
-                            *c += 1;
-                            let title = doc_titles
-                                .get(&doc_id)
-                                .cloned()
-                                .unwrap_or_else(|| doc_id.clone());
-                            hits.push(SpotlightHit {
-                                kind: "paper".into(),
-                                id: format!("page:{doc_id}:{page}"),
-                                title,
-                                subtitle: format!("论文正文 · 第 {page} 页"),
-                                snippet: build_snippet(query, &text),
-                                score: s,
-                                document_key: Some(doc_id),
-                                page: Some(page),
-                                mail_id: None,
-                                project_id: None,
-                                file_path: None,
-                            });
                         }
                     }
                 }
-            }
-        }
 
-        // 2) 中文译文（translations）
-        if want("translation") {
-            if let Ok(mut stmt) = conn.prepare("SELECT document_id, para_hash, target FROM translations LIMIT 5000") {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-                }) {
+                // 1) 论文原文页（优先 FTS5 倒排索引 + SQL 预过滤补充，避免全表扫 4000 页）
+                if want("paper") {
                     let mut per_doc: HashMap<String, usize> = HashMap::new();
-                    for (doc_id, ph, target) in rows.flatten() {
-                        let s = hybrid_text_score(query, &target);
-                        if s >= 2.4 {
-                            let c = per_doc.entry(doc_id.clone()).or_insert(0);
-                            if *c >= 2 {
-                                continue;
+                    let mut seen_pages: HashSet<(String, i64)> = HashSet::new();
+
+                    let fts_tokens: Vec<String> = q_bg
+                        .to_lowercase()
+                        .split(|c: char| {
+                            !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c)
+                        })
+                        .filter(|t| t.chars().count() >= 2)
+                        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                        .collect();
+                    let mut fts_hits = 0usize;
+                    if !fts_tokens.is_empty() {
+                        let fts_query = fts_tokens.join(" OR ");
+                        if let Ok(mut stmt) = conn.prepare(
+                            "SELECT p.document_id, p.page, p.text
+                             FROM document_pages_fts f
+                             JOIN document_pages p ON p.rowid = f.rowid
+                             WHERE document_pages_fts MATCH ?1
+                             LIMIT 200",
+                        ) {
+                            if let Ok(rows) = stmt.query_map(params![fts_query], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
+                            }) {
+                                for (doc_id, page, text) in rows.flatten() {
+                                    if !seen_pages.insert((doc_id.clone(), page)) {
+                                        continue;
+                                    }
+                                    let s = hybrid_text_score(&q_bg, &text);
+                                    if s >= 2.2 {
+                                        let c = per_doc.entry(doc_id.clone()).or_insert(0);
+                                        if *c >= 3 {
+                                            continue;
+                                        }
+                                        *c += 1;
+                                        fts_hits += 1;
+                                        let title = doc_titles
+                                            .get(&doc_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| doc_id.clone());
+                                        hits.push(SpotlightHit {
+                                            kind: "paper".into(),
+                                            id: format!("page:{doc_id}:{page}"),
+                                            title,
+                                            subtitle: format!("论文正文 · 第 {page} 页"),
+                                            snippet: build_snippet(&q_bg, &text),
+                                            score: s,
+                                            document_key: Some(doc_id),
+                                            page: Some(page),
+                                            mail_id: None,
+                                            project_id: None,
+                                            file_path: None,
+                                        });
+                                    }
+                                }
                             }
-                            *c += 1;
-                            let page = ph
-                                .strip_prefix("page:")
-                                .and_then(|n| n.parse::<i64>().ok())
-                                .unwrap_or(1);
-                            let title = doc_titles
-                                .get(&doc_id)
-                                .cloned()
-                                .unwrap_or_else(|| doc_id.clone());
-                            hits.push(SpotlightHit {
-                                kind: "translation".into(),
-                                id: format!("tr:{doc_id}:{ph}"),
-                                title,
-                                subtitle: format!("中文译文 · 第 {page} 页"),
-                                snippet: build_snippet(query, &target),
-                                score: s + 0.3,
-                                document_key: Some(doc_id),
-                                page: Some(page),
-                                mail_id: None,
-                                project_id: None,
-                                file_path: None,
-                            });
+                        }
+                    }
+
+                    if fts_hits < limit && !sql_terms.is_empty() {
+                        let where_clause = build_instr_or_clause("text", sql_terms.len());
+                        let sql = format!(
+                            "SELECT document_id, page, text FROM document_pages WHERE ({where_clause}) LIMIT 1000"
+                        );
+                        if let Ok(mut stmt) = conn.prepare(&sql) {
+                            let param_refs = rusqlite::params_from_iter(sql_terms.iter());
+                            if let Ok(rows) = stmt.query_map(param_refs, |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
+                            }) {
+                                for (doc_id, page, text) in rows.flatten() {
+                                    if !seen_pages.insert((doc_id.clone(), page)) {
+                                        continue;
+                                    }
+                                    let s = hybrid_text_score(&q_bg, &text);
+                                    if s >= 2.2 {
+                                        let c = per_doc.entry(doc_id.clone()).or_insert(0);
+                                        if *c >= 3 {
+                                            continue;
+                                        }
+                                        *c += 1;
+                                        let title = doc_titles
+                                            .get(&doc_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| doc_id.clone());
+                                        hits.push(SpotlightHit {
+                                            kind: "paper".into(),
+                                            id: format!("page:{doc_id}:{page}"),
+                                            title,
+                                            subtitle: format!("论文正文 · 第 {page} 页"),
+                                            snippet: build_snippet(&q_bg, &text),
+                                            score: s,
+                                            document_key: Some(doc_id),
+                                            page: Some(page),
+                                            mail_id: None,
+                                            project_id: None,
+                                            file_path: None,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        // 3) 高亮批注与笔记（annotations）
-        if want("annotation") {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, document_id, page, COALESCE(quote, ''), COALESCE(note, '') FROM annotations LIMIT 3000",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                }) {
-                    for (id, doc_id, page, quote, note) in rows.flatten() {
-                        let combined = format!("{note} {quote}");
-                        let s = hybrid_text_score(query, &combined);
-                        if s >= 2.0 {
-                            let title = doc_titles
-                                .get(&doc_id)
-                                .cloned()
-                                .unwrap_or_else(|| doc_id.clone());
-                            hits.push(SpotlightHit {
-                                kind: "annotation".into(),
-                                id: format!("ann:{id}"),
-                                title,
-                                subtitle: format!("高亮批注 · 第 {page} 页"),
-                                snippet: build_snippet(query, &combined),
-                                score: s + 0.8,
-                                document_key: Some(doc_id),
-                                page: Some(page),
-                                mail_id: None,
-                                project_id: None,
-                                file_path: None,
-                            });
+                // 2) 中文译文（translations，SQL 预过滤下推）
+                if want("translation") && !sql_terms.is_empty() {
+                    let where_clause = build_instr_or_clause("target", sql_terms.len());
+                    let sql = format!(
+                        "SELECT document_id, para_hash, target FROM translations WHERE ({where_clause}) LIMIT 1000"
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        let param_refs = rusqlite::params_from_iter(sql_terms.iter());
+                        if let Ok(rows) = stmt.query_map(param_refs, |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        }) {
+                            let mut per_doc: HashMap<String, usize> = HashMap::new();
+                            for (doc_id, ph, target) in rows.flatten() {
+                                let s = hybrid_text_score(&q_bg, &target);
+                                if s >= 2.4 {
+                                    let c = per_doc.entry(doc_id.clone()).or_insert(0);
+                                    if *c >= 2 {
+                                        continue;
+                                    }
+                                    *c += 1;
+                                    let page = ph
+                                        .strip_prefix("page:")
+                                        .and_then(|n| n.parse::<i64>().ok())
+                                        .unwrap_or(1);
+                                    let title = doc_titles
+                                        .get(&doc_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| doc_id.clone());
+                                    hits.push(SpotlightHit {
+                                        kind: "translation".into(),
+                                        id: format!("tr:{doc_id}:{ph}"),
+                                        title,
+                                        subtitle: format!("中文译文 · 第 {page} 页"),
+                                        snippet: build_snippet(&q_bg, &target),
+                                        score: s + 0.3,
+                                        document_key: Some(doc_id),
+                                        page: Some(page),
+                                        mail_id: None,
+                                        project_id: None,
+                                        file_path: None,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        // 4) 灵枢长期记忆（researchbot_memories）
-        if want("memory") {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, COALESCE(scope, ''), COALESCE(kind, ''), COALESCE(content, '') FROM researchbot_memories WHERE enabled = 1 LIMIT 2000",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                }) {
-                    for (id, scope, kind, content) in rows.flatten() {
-                        let s = hybrid_text_score(query, &content);
-                        if s >= 2.0 {
-                            let first_line = content
-                                .lines()
-                                .map(str::trim)
-                                .find(|l| !l.is_empty())
-                                .unwrap_or("灵枢长期记忆");
-                            hits.push(SpotlightHit {
-                                kind: "memory".into(),
-                                id: format!("mem:{id}"),
-                                title: truncate_chars(first_line, 72),
-                                subtitle: format!("灵枢记忆 · {scope}/{kind}"),
-                                snippet: build_snippet(query, &content),
-                                score: s + 0.5,
-                                document_key: None,
-                                page: None,
-                                mail_id: None,
-                                project_id: None,
-                                file_path: None,
-                            });
+                // 3) 高亮批注与笔记（annotations，SQL 预过滤下推）
+                if want("annotation") && !sql_terms.is_empty() {
+                    let where_clause = build_instr_or_clause(
+                        "COALESCE(note, '') || ' ' || COALESCE(quote, '')",
+                        sql_terms.len(),
+                    );
+                    let sql = format!(
+                        "SELECT id, document_id, page, COALESCE(quote, ''), COALESCE(note, '') FROM annotations WHERE ({where_clause}) LIMIT 800"
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        let param_refs = rusqlite::params_from_iter(sql_terms.iter());
+                        if let Ok(rows) = stmt.query_map(param_refs, |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
+                        }) {
+                            for (id, doc_id, page, quote, note) in rows.flatten() {
+                                let combined = format!("{note} {quote}");
+                                let s = hybrid_text_score(&q_bg, &combined);
+                                if s >= 2.0 {
+                                    let title = doc_titles
+                                        .get(&doc_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| doc_id.clone());
+                                    hits.push(SpotlightHit {
+                                        kind: "annotation".into(),
+                                        id: format!("ann:{id}"),
+                                        title,
+                                        subtitle: format!("高亮批注 · 第 {page} 页"),
+                                        snippet: build_snippet(&q_bg, &combined),
+                                        score: s + 0.8,
+                                        document_key: Some(doc_id),
+                                        page: Some(page),
+                                        mail_id: None,
+                                        project_id: None,
+                                        file_path: None,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
 
-        // 5) 邮箱邮件（mail_messages）
-        if want("mail") {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, COALESCE(subject, ''), COALESCE(sender_name, ''), COALESCE(sender_email, ''), COALESCE(snippet, ''), COALESCE(body_text, '') FROM mail_messages ORDER BY sent_at DESC LIMIT 1000",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                }) {
-                    for (id, subject, sname, semail, snip, body) in rows.flatten() {
-                        let from = if !sname.trim().is_empty() {
-                            format!("{sname} <{semail}>")
-                        } else {
-                            semail
-                        };
-                        let combined = format!("{subject} {from} {snip} {}", truncate_chars(&body, 800));
-                        let s = hybrid_text_score(query, &combined);
-                        if s >= 2.0 {
-                            hits.push(SpotlightHit {
-                                kind: "mail".into(),
-                                id: format!("mail:{id}"),
-                                title: if subject.trim().is_empty() {
-                                    "(无主题邮件)".into()
+                // 4) 灵枢长期记忆（researchbot_memories，SQL 预过滤下推）
+                if want("memory") && !sql_terms.is_empty() {
+                    let where_clause =
+                        build_instr_or_clause("COALESCE(content, '')", sql_terms.len());
+                    let sql = format!(
+                        "SELECT id, COALESCE(scope, ''), COALESCE(kind, ''), COALESCE(content, '') FROM researchbot_memories WHERE enabled = 1 AND ({where_clause}) LIMIT 500"
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        let param_refs = rusqlite::params_from_iter(sql_terms.iter());
+                        if let Ok(rows) = stmt.query_map(param_refs, |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        }) {
+                            for (id, scope, kind, content) in rows.flatten() {
+                                let s = hybrid_text_score(&q_bg, &content);
+                                if s >= 2.0 {
+                                    let first_line = content
+                                        .lines()
+                                        .map(str::trim)
+                                        .find(|l| !l.is_empty())
+                                        .unwrap_or("灵枢长期记忆");
+                                    hits.push(SpotlightHit {
+                                        kind: "memory".into(),
+                                        id: format!("mem:{id}"),
+                                        title: truncate_chars(first_line, 72),
+                                        subtitle: format!("灵枢记忆 · {scope}/{kind}"),
+                                        snippet: build_snippet(&q_bg, &content),
+                                        score: s + 0.5,
+                                        document_key: None,
+                                        page: None,
+                                        mail_id: None,
+                                        project_id: None,
+                                        file_path: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5) 邮箱邮件（mail_messages，SQL 预过滤下推）
+                if want("mail") && !sql_terms.is_empty() {
+                    let where_clause = build_instr_or_clause(
+                        "COALESCE(subject, '') || ' ' || COALESCE(sender_name, '') || ' ' || COALESCE(sender_email, '') || ' ' || COALESCE(snippet, '') || ' ' || COALESCE(body_text, '')",
+                        sql_terms.len(),
+                    );
+                    let sql = format!(
+                        "SELECT id, COALESCE(subject, ''), COALESCE(sender_name, ''), COALESCE(sender_email, ''), COALESCE(snippet, ''), COALESCE(body_text, '') FROM mail_messages WHERE ({where_clause}) ORDER BY sent_at DESC LIMIT 400"
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        let param_refs = rusqlite::params_from_iter(sql_terms.iter());
+                        if let Ok(rows) = stmt.query_map(param_refs, |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5)?,
+                            ))
+                        }) {
+                            for (id, subject, sname, semail, snip, body) in rows.flatten() {
+                                let from = if !sname.trim().is_empty() {
+                                    format!("{sname} <{semail}>")
                                 } else {
-                                    subject
-                                },
-                                subtitle: format!("邮件 · {from}"),
-                                snippet: build_snippet(query, if !body.is_empty() { &body } else { &snip }),
-                                score: s + 0.4,
-                                document_key: None,
-                                page: None,
-                                mail_id: Some(id),
-                                project_id: None,
-                                file_path: None,
-                            });
+                                    semail
+                                };
+                                let combined = format!(
+                                    "{subject} {from} {snip} {}",
+                                    truncate_chars(&body, 800)
+                                );
+                                let s = hybrid_text_score(&q_bg, &combined);
+                                if s >= 2.0 {
+                                    hits.push(SpotlightHit {
+                                        kind: "mail".into(),
+                                        id: format!("mail:{id}"),
+                                        title: if subject.trim().is_empty() {
+                                            "(无主题邮件)".into()
+                                        } else {
+                                            subject
+                                        },
+                                        subtitle: format!("邮件 · {from}"),
+                                        snippet: build_snippet(
+                                            &q_bg,
+                                            if !body.is_empty() { &body } else { &snip },
+                                        ),
+                                        score: s + 0.4,
+                                        document_key: None,
+                                        page: None,
+                                        mail_id: Some(id),
+                                        project_id: None,
+                                        file_path: None,
+                                    });
+                                }
+                            }
                         }
                     }
+                }
+
+                // 6) 先读取 LaTeX 工程清单，随后立即释放数据库连接再执行磁盘 WalkDir
+                if want("latex") {
+                    latex_projects = conn
+                        .prepare("SELECT id, title FROM latex_projects LIMIT 100")
+                        .ok()
+                        .and_then(|mut stmt| {
+                            stmt.query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })
+                            .ok()
+                            .map(|it| it.flatten().collect())
+                        })
+                        .unwrap_or_default();
                 }
             }
         }
 
-        // 6) LaTeX 工程与源码文件（latex_projects）
         if want("latex") {
-            let projects: Vec<(String, String)> = conn
-                .prepare("SELECT id, title FROM latex_projects LIMIT 100")
-                .ok()
-                .and_then(|mut stmt| {
-                    stmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .ok()
-                    .map(|it| it.flatten().collect())
-                })
-                .unwrap_or_default();
-            drop(conn);
-            for (pid, pname) in projects {
-                let root = state.cfg.latex_projects_dir().join(&pid);
-                let s_name = hybrid_text_score(query, &pname);
+            for (pid, pname) in latex_projects {
+                let root = st_bg.cfg.latex_projects_dir().join(&pid);
+                let s_name = hybrid_text_score(&q_bg, &pname);
                 if s_name >= 1.8 {
                     hits.push(SpotlightHit {
                         kind: "latex".into(),
@@ -1955,7 +2230,7 @@ pub async fn spotlight_search(
                         let Ok(content) = std::fs::read_to_string(entry.path()) else {
                             continue;
                         };
-                        let s = hybrid_text_score(query, &truncate_chars(&content, 4000));
+                        let s = hybrid_text_score(&q_bg, &truncate_chars(&content, 4000));
                         if s >= 2.2 {
                             let rel = entry
                                 .path()
@@ -1967,7 +2242,7 @@ pub async fn spotlight_search(
                                 id: format!("latex:{pid}:{rel}"),
                                 title: format!("{pname} / {rel}"),
                                 subtitle: "LaTeX 源码".into(),
-                                snippet: build_snippet(query, &content),
+                                snippet: build_snippet(&q_bg, &content),
                                 score: s + 0.2,
                                 document_key: None,
                                 page: None,
@@ -1980,10 +2255,17 @@ pub async fn spotlight_search(
                 }
             }
         }
-    }
 
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    hits.truncate(limit);
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(limit);
+        hits
+    })
+    .await
+    .unwrap_or_default();
 
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for h in &hits {

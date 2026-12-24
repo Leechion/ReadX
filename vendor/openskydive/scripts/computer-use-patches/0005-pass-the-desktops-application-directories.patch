@@ -1,0 +1,108 @@
+What: the agent starts the computer-use MCP server with the host's XDG application variables, XDG_DATA_HOME,
+  XDG_DATA_DIRS, XDG_CONFIG_HOME, XDG_CONFIG_DIRS and XDG_CURRENT_DESKTOP, as it already does for DISPLAY and the
+  D-Bus address. Before, `_DESKTOP_ENV` dropped them, so on Linux the server's Gio app list read only the built-in
+  fallbacks (~/.local/share, /usr/local/share, /usr/share). The snap entries in /var/lib/snapd/desktop and the
+  Flatpak exports are found only through XDG_DATA_DIRS. Without it, Ubuntu's default browser (the Firefox snap) was
+  neither in computer.list_apps() nor launchable with computer.app(); an entry in a custom XDG_DATA_HOME was missed
+  too. Measured on an Ubuntu X11 desktop (openSkydive's browser check): `Computer().list_apps()` run directly listed
+  65 apps with Firefox, and the same driver started by the agent listed 62 without it. The agent then said it could
+  not open a browser. Apps the server launches now inherit these variables too, as they would from the desktop.
+Default behaviour changed: only where the host sets these variables. The server's app list and its launches then
+  match the desktop's menu: apps found through them are added, and apps hidden on this desktop (OnlyShowIn/NotShowIn
+  against XDG_CURRENT_DESKTOP) are left out, as Gio's should_show() means. A key in McpConfig.env still wins; an
+  unset variable stays unset. Nothing else of the host's environment is passed.
+Systems: the variables are read on Linux (Gio); macOS and Windows normally have none of them set, and the server
+  ignores them there. Applied on all three.
+Linux driver commit: 8f79c0b750aa7549c15d9632d83467f9c7c5ea9a
+Driver commit: a42ba925ad758566959737faf4af3d5f4f3e957c (after patches 0002-0004)
+Upstream: TODO
+Remove when: the pinned commit passes these variables to the MCP server upstream.
+Test: tests/unit_tests/test_connection_desktop_env.py (fails on the pinned commit, passes with the patch).
+
+diff --git a/computer_use_agent/connection.py b/computer_use_agent/connection.py
+index 352376a..1a54cfe 100644
+--- a/computer_use_agent/connection.py
++++ b/computer_use_agent/connection.py
+@@ -25,6 +25,18 @@ _DESKTOP_ENV = (
+     "XDG_RUNTIME_DIR",
+     "XDG_SESSION_TYPE",
+     "WAYLAND_DISPLAY",
++    # Where the desktop's applications and their defaults are found (Linux):
++    # Gio's app list reads .desktop entries from XDG_DATA_HOME and XDG_DATA_DIRS
++    # (snap's /var/lib/snapd/desktop, Flatpak's exports), and hides or shows
++    # them by XDG_CURRENT_DESKTOP; default handlers come from mimeapps.list in
++    # XDG_CONFIG_HOME and XDG_CONFIG_DIRS. Without these the server sees only the
++    # built-in fallbacks, so Ubuntu's snap Firefox is neither listed nor
++    # launchable, and the apps it launches miss them too.
++    "XDG_DATA_HOME",
++    "XDG_DATA_DIRS",
++    "XDG_CONFIG_HOME",
++    "XDG_CONFIG_DIRS",
++    "XDG_CURRENT_DESKTOP",
+     "COMPUTER_USE_PACKAGES_DIR",
+     "COMPUTER_USE_MACOS_DRIVER",
+     "COMPUTER_USE_MACOS_BACKGROUND_COMPATIBILITY",
+diff --git a/tests/unit_tests/test_connection_desktop_env.py b/tests/unit_tests/test_connection_desktop_env.py
+new file mode 100644
+index 0000000..f0fc980
+--- /dev/null
++++ b/tests/unit_tests/test_connection_desktop_env.py
+@@ -0,0 +1,58 @@
++# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++
++"""The stdio MCP server gets the desktop's application directories, and nothing else of the host's."""
++
++import asyncio
++
++import pytest
++from computer_use_agent import McpConfig
++from computer_use_agent import connection as connection_module
++from computer_use_agent.connection import McpConnection
++
++XDG = {
++    "XDG_DATA_HOME": "/home/u/.local/share",
++    "XDG_DATA_DIRS": "/usr/share/ubuntu:/usr/local/share:/usr/share:/var/lib/snapd/desktop",
++    "XDG_CONFIG_HOME": "/home/u/.config",
++    "XDG_CONFIG_DIRS": "/etc/xdg/xdg-ubuntu:/etc/xdg",
++    "XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
++}
++
++
++class _Started(Exception):
++    pass
++
++
++def _server_environment(monkeypatch, config_env=None):
++    seen = {}
++
++    def stdio_client(params, **_):
++        seen["env"] = params.env
++        raise _Started
++
++    monkeypatch.setattr(connection_module, "stdio_client", stdio_client)
++
++    async def run():
++        connection = McpConnection(McpConfig(command="unused", args=[], env=config_env or {}))
++        with pytest.raises(_Started):
++            await connection.start()
++
++    asyncio.run(run())
++    return seen["env"]
++
++
++def test_the_desktop_application_directories_reach_the_server(monkeypatch):
++    for key, value in XDG.items():
++        monkeypatch.setenv(key, value)
++    monkeypatch.setenv("CUA_TEST_UNRELATED_ENV", "do-not-inherit")
++    env = _server_environment(monkeypatch)
++    assert {key: env.get(key) for key in XDG} == XDG
++    assert "CUA_TEST_UNRELATED_ENV" not in env
++
++
++def test_an_unset_variable_stays_unset_and_config_env_still_wins(monkeypatch):
++    for key in XDG:
++        monkeypatch.delenv(key, raising=False)
++    monkeypatch.setenv("XDG_DATA_DIRS", XDG["XDG_DATA_DIRS"])
++    env = _server_environment(monkeypatch, {"XDG_DATA_DIRS": "/configured"})
++    assert env["XDG_DATA_DIRS"] == "/configured"
++    assert not any(key in env for key in XDG if key != "XDG_DATA_DIRS")

@@ -633,33 +633,7 @@ pub fn build_roster_snapshot(state: &AppState) -> Value {
                 })
                 .unwrap_or_default();
 
-            let nodes: Vec<Value> = conn
-                .prepare("SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, host_fingerprint, env_init_cmd, last_hardware_json, last_probed_at, created_at, updated_at FROM researchbot_compute_nodes")
-                .ok()
-                .and_then(|mut s| {
-                    s.query_map([], |r| {
-                        Ok(json!({
-                            "id": r.get::<_, String>(0)?,
-                            "name": r.get::<_, String>(1)?,
-                            "kind": r.get::<_, String>(2)?,
-                            "host": r.get::<_, String>(3)?,
-                            "port": r.get::<_, i64>(4)?,
-                            "sshUser": r.get::<_, String>(5)?,
-                            "proxyJump": r.get::<_, String>(6)?,
-                            "authKind": r.get::<_, String>(7)?,
-                            "authRef": r.get::<_, String>(8)?,
-                            "hostFingerprint": r.get::<_, String>(9)?,
-                            "envInitCmd": r.get::<_, String>(10)?,
-                            "lastHardware": parse_json_or(&r.get::<_, String>(11)?, Value::Null),
-                            "lastProbedAt": r.get::<_, String>(12)?,
-                            "createdAt": r.get::<_, String>(13)?,
-                            "updatedAt": r.get::<_, String>(14)?,
-                        }))
-                    })
-                    .ok()
-                    .map(|rows| rows.flatten().collect())
-                })
-                .unwrap_or_default();
+            let nodes = load_compute_nodes(&conn);
 
             let mut previews = serde_json::Map::new();
             if let Ok(mut s) = conn.prepare(
@@ -1818,9 +1792,12 @@ pub async fn memories_get(
     let mut md_lines = Vec::new();
     if let Ok(conn) = state.db_lock() {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, scope, owner_id, content, kind, enabled, created_at, updated_at FROM researchbot_memories ORDER BY updated_at DESC",
+            "SELECT id, scope, owner_id, content, kind, enabled, created_at, updated_at
+             FROM researchbot_memories
+             WHERE (?1 = '' OR scope = ?1) AND (?2 = '' OR owner_id = ?2)
+             ORDER BY updated_at DESC",
         ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+            if let Ok(rows) = stmt.query_map(params![scope_filter, owner_filter], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1833,12 +1810,6 @@ pub async fn memories_get(
                 ))
             }) {
                 for (id, scope, owner_id, content, kind, enabled, created_at, updated_at) in rows.flatten() {
-                    if !scope_filter.is_empty() && scope != scope_filter {
-                        continue;
-                    }
-                    if !owner_filter.is_empty() && owner_id != owner_filter {
-                        continue;
-                    }
                     if enabled && !content.trim().is_empty() {
                         md_lines.push(content.trim().to_string());
                     }
@@ -1850,9 +1821,12 @@ pub async fn memories_get(
             }
         }
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, scope, owner_id, markdown, note, created_at FROM researchbot_memory_snapshots ORDER BY created_at DESC LIMIT 30",
+            "SELECT id, scope, owner_id, markdown, note, created_at
+             FROM researchbot_memory_snapshots
+             WHERE (?1 = '' OR scope = ?1) AND (?2 = '' OR owner_id = ?2)
+             ORDER BY created_at DESC LIMIT 30",
         ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+            if let Ok(rows) = stmt.query_map(params![scope_filter, owner_filter], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1863,12 +1837,6 @@ pub async fn memories_get(
                 ))
             }) {
                 for (id, scope, owner_id, markdown, note, created_at) in rows.flatten() {
-                    if !scope_filter.is_empty() && scope != scope_filter {
-                        continue;
-                    }
-                    if !owner_filter.is_empty() && owner_id != owner_filter {
-                        continue;
-                    }
                     snapshots.push(json!({
                         "id": id, "scope": scope, "ownerId": owner_id,
                         "markdown": markdown, "note": note, "createdAt": created_at,
@@ -2082,9 +2050,42 @@ pub async fn skills_list() -> impl IntoResponse {
     Json(json!({ "skills": [], "installed": [] }))
 }
 
+fn load_compute_nodes(conn: &rusqlite::Connection) -> Vec<Value> {
+    conn.prepare("SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, host_fingerprint, env_init_cmd, last_hardware_json, last_probed_at, created_at, updated_at FROM researchbot_compute_nodes")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "kind": r.get::<_, String>(2)?,
+                    "host": r.get::<_, String>(3)?,
+                    "port": r.get::<_, i64>(4)?,
+                    "sshUser": r.get::<_, String>(5)?,
+                    "proxyJump": r.get::<_, String>(6)?,
+                    "authKind": r.get::<_, String>(7)?,
+                    "authRef": r.get::<_, String>(8)?,
+                    "hostFingerprint": r.get::<_, String>(9)?,
+                    "envInitCmd": r.get::<_, String>(10)?,
+                    "lastHardware": parse_json_or(&r.get::<_, String>(11)?, Value::Null),
+                    "lastProbedAt": r.get::<_, String>(12)?,
+                    "createdAt": r.get::<_, String>(13)?,
+                    "updatedAt": r.get::<_, String>(14)?,
+                }))
+            })
+            .ok()
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
 pub async fn compute_nodes_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let snap = build_roster_snapshot(&state);
-    Json(json!({ "nodes": snap["computeNodes"], "computeNodes": snap["computeNodes"] }))
+    let nodes = state
+        .db_lock()
+        .ok()
+        .map(|conn| load_compute_nodes(&conn))
+        .unwrap_or_default();
+    Json(json!({ "nodes": nodes, "computeNodes": nodes }))
 }
 
 pub async fn autoresearch_hardware() -> impl IntoResponse {

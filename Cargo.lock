@@ -2472,6 +2472,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openskydive-core"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3180,6 +3190,7 @@ dependencies = [
  "image",
  "lopdf",
  "mime_guess",
+ "openskydive-core",
  "readx-ai",
  "readx-core",
  "readx-lab",
@@ -3201,6 +3212,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "webpki-roots",
+ "windows",
  "zip",
 ]
 

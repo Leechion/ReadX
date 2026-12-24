@@ -156,7 +156,7 @@ mod imp {
         true
     }
 
-    /// 将 Skydive 桌面悬浮控制条固定在屏幕正下方中央，跨桌面空间置顶且透明圆角。
+    /// 将 openSkydive 桌面悬浮伴侣控制条固定在屏幕正上方中央，跨桌面空间置顶且透明圆角。
     pub fn position_skydive_hud_window(win: &tao::window::Window, logical_w: f64, logical_h: f64) -> bool {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
@@ -170,7 +170,7 @@ mod imp {
         };
         let visible = screen.visibleFrame();
         let x = visible.origin.x + (visible.size.width - logical_w) / 2.0;
-        let y = visible.origin.y + 24.0;
+        let y = visible.origin.y + visible.size.height - logical_h - 10.0;
 
         unsafe {
             let ns_win = &*ptr;

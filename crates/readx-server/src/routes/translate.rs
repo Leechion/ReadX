@@ -3109,7 +3109,10 @@ pub async fn translated_pdf_post(
 
     let fallback_upgradeable = output_path.is_file()
         && is_rust_fallback_pdf(&output_path)
-        && RprEngine::probe(&state.cfg.data_root).ready();
+        && (!crate::lee_pipeline::probe_lee_runtime(&state.cfg.data_root)
+            .typst
+            .is_empty()
+            || RprEngine::probe(&state.cfg.data_root).ready());
 
     // 若后台 LeePDF 已生成整本译文 PDF 且非强制重排（且非待升级的纯 Rust 兜底文件），直接交付
     if !force && !fallback_upgradeable && output_path.is_file() {
@@ -3164,7 +3167,7 @@ pub async fn translated_pdf_post(
                     "failedMath": 0,
                     "bytes": bytes,
                     "download": format!("/v1/documents/{key}/translated-pdf"),
-                    "engine": ENGINE_NAME,
+                    "engine": "typst",
                     "mode": "lee-render-only",
                     "cached": false,
                 }))
@@ -3383,17 +3386,22 @@ pub async fn render_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
     let probe = RprEngine::probe(&state.cfg.data_root);
     let rpr_ready = probe.ready();
     let lee_rt = crate::lee_pipeline::probe_lee_runtime(&state.cfg.data_root);
-    let any_ready = rpr_ready || rust_ready;
+    let typst_ready = !lee_rt.typst.is_empty();
+    let any_ready = typst_ready || rpr_ready || rust_ready;
     let (ocr_configured, ocr_error) = crate::routes::meta::ocr_configured_status(&state);
-    let rendering_engine = if rpr_ready {
+    let rendering_engine = if typst_ready {
+        "Typst（Source Han Serif SC + 原文清理）".to_string()
+    } else if rpr_ready {
         match probe.engine.as_ref() {
-            Some(engine) => format!("{}（Node.js + fontkit + MathJax）", engine.id()),
+            Some(engine) => format!("{}（Node.js + fontkit）", engine.id()),
             None => ENGINE_NAME.to_string(),
         }
     } else {
         "lopdf + TrueType Identity-H Box-Overlay".to_string()
     };
-    let font_display = if rpr_ready {
+    let font_display = if !lee_rt.fonts.is_empty() {
+        lee_rt.fonts.clone()
+    } else if rpr_ready {
         probe.font_dir.clone()
     } else {
         font.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
@@ -3402,16 +3410,16 @@ pub async fn render_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
         String::new()
     } else {
         format!(
-            "未找到可用的排版引擎；LeePDF: {}；纯 Rust 兜底: 未找到系统中文 TrueType 字体",
-            probe.error
+            "未找到可用的排版引擎；Typst: {}；纯 Rust 兜底: 未找到系统中文 TrueType 字体",
+            lee_rt.typst_error
         )
     };
     Json(json!({
         "available": any_ready,
         "ready": lee_rt.ready || any_ready,
-        "engine": if rpr_ready { ENGINE_NAME } else { "readx-rust-box-overlay" },
-        "mode": if rpr_ready { "rpr-pdf" } else if rust_ready { "box-overlay" } else { "font-missing" },
-        "backend": if rpr_ready { "rpr" } else { "rust" },
+        "engine": if typst_ready { "typst" } else if rpr_ready { ENGINE_NAME } else { "readx-rust-box-overlay" },
+        "mode": if typst_ready { "typst" } else if rpr_ready { "rpr-pdf" } else if rust_ready { "box-overlay" } else { "font-missing" },
+        "backend": if typst_ready { "typst" } else if rpr_ready { "rpr" } else { "rust" },
         "ocrConfigured": ocr_configured,
         "ocrError": ocr_error,
         "python": lee_rt.python,
@@ -3422,7 +3430,7 @@ pub async fn render_status(State(state): State<Arc<AppState>>) -> impl IntoRespo
         "message": message,
         "renderingEngine": rendering_engine,
         "render": {
-            "ready": rpr_ready,
+            "ready": typst_ready || rpr_ready,
             "engineDir": probe.engine_dir,
             "fontDir": probe.font_dir,
             "script": probe.script,

@@ -208,10 +208,53 @@ pub fn resolve_lee_typst(data_root: &Path) -> Result<PathBuf> {
         bail!("TYPST_BIN 指向的 typst 不存在: {configured}");
     }
     let bin_name = if cfg!(windows) { "typst.exe" } else { "typst" };
+    if !data_root.as_os_str().is_empty() {
+        let managed = data_root.join("runtime").join("typst").join(bin_name);
+        if managed.is_file() {
+            return Ok(managed);
+        }
+    }
     for res in candidate_resource_roots(data_root) {
         let candidate = res.join("typst").join(bin_name);
         if candidate.is_file() {
             return Ok(candidate);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = env_nonempty("LOCALAPPDATA") {
+            let winget_link = PathBuf::from(&local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join(bin_name);
+            if winget_link.is_file() {
+                return Ok(winget_link);
+            }
+        }
+        if let Some(profile) = env_nonempty("USERPROFILE") {
+            let cargo_bin = PathBuf::from(&profile).join(".cargo").join("bin").join(bin_name);
+            if cargo_bin.is_file() {
+                return Ok(cargo_bin);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for abs in ["/opt/homebrew/bin/typst", "/usr/local/bin/typst"] {
+            let p = PathBuf::from(abs);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        if let Some(home) = env_nonempty("HOME") {
+            let h = PathBuf::from(home);
+            for sub in [".cargo/bin/typst", ".local/bin/typst"] {
+                let p = h.join(sub);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -222,7 +265,7 @@ pub fn resolve_lee_typst(data_root: &Path) -> Result<PathBuf> {
             }
         }
     }
-    bail!("未找到 typst（请安装翻译排版引擎包，或设置 TYPST_BIN）")
+    bail!("未找到 typst（请安装 Typst 排版引擎，或设置 TYPST_BIN）")
 }
 
 fn resources_site_packages(resources_root: &Path) -> Option<PathBuf> {
@@ -537,8 +580,8 @@ pub fn probe_lee_runtime(data_root: &Path) -> LeeRuntimeStatus {
     st.render_script = rpr.script.clone();
     st.node_modules = rpr.node_modules_dir.clone();
     st.node_bin = rpr.node_bin.clone();
-    // 主排版引擎使用 RPR（Node + fontkit + MathJax + pdf-lib），typst 仅为可选回退渲染器。
-    st.ready = st.python_ready && !st.backend_root.is_empty() && st.render_ready;
+    // 主排版引擎使用 Typst（不再依赖 mathjax-full / Node.js）。
+    st.ready = st.python_ready && !st.backend_root.is_empty() && !st.typst.is_empty();
     st
 }
 
@@ -2378,6 +2421,8 @@ async fn run_lee_stage_command(
     if let Some(typst) = typst_path {
         cmd.env("TYPST_BIN", typst);
     }
+    // 使用 Typst 主排版（direct_typst），关闭依赖 mathjax-full 的 Node 公式预检
+    cmd.env("LEE_MATH_RENDER_CHECK", "0");
     #[cfg(windows)]
     {
         cmd.creation_flags(0x0800_0000);
@@ -2566,7 +2611,7 @@ pub async fn run_lee_pdf_import(
             "resume_policy": "reuse_completed",
         },
         "render": {
-            "render_mode": "auto", "engine": "rpr_fit", "translated_pdf_name": "readx-translated.pdf",
+            "render_mode": "auto", "engine": "typst", "translated_pdf_name": "readx-translated.pdf",
             "font_unify_mode": "role_min", "source_cleanup_strategy": "pikepdf_text_strip",
         }
     });
@@ -4012,7 +4057,7 @@ async fn run_lee_render_stage(
         "params": {
             "start_page": 0, "end_page": -1, "render_mode": "auto", "compile_workers": 0,
             "translated_pdf_name": "readx-translated.pdf", "font_unify_mode": "role_min",
-            "source_cleanup_strategy": "pikepdf_text_strip", "engine": "rpr_fit",
+            "source_cleanup_strategy": "pikepdf_text_strip", "engine": "typst",
             "model": ai_cfg.model.trim(), "base_url": base_url,
             "credential_ref": "env:READX_LEE_TRANSLATION_API_KEY",
             "api_protocol": "openai", "thinking": ai_cfg.reasoning_effort.trim(),

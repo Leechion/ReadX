@@ -419,9 +419,9 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
                   <GlassSwap>
                     {stage === 'passed'
                       ? snapshot?.mappedLegacyLibraries.length
-                        ? `翻译、排版与 Python 已就绪 · 已映射 ${snapshot.mappedLegacyLibraries.length} 个旧版书库`
-                        : '翻译管线、mathjax-full 与 Python 环境均已就绪'
-                      : '正在逐项校验翻译包、mathjax-full、Python 与旧版书库映射…'}
+                        ? `Typst 排版与 Python 环境已就绪 · 已映射 ${snapshot.mappedLegacyLibraries.length} 个旧版书库`
+                        : 'Typst 排版引擎与 Python 翻译环境均已就绪'
+                      : '正在逐项校验 Typst 排版引擎、Python 翻译环境与旧版书库映射…'}
                   </GlassSwap>
                 </div>
 
@@ -450,11 +450,9 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
                             ? '书库映射'
                             : item.id === 'resources'
                               ? '内置资源'
-                              : item.id === 'node_runtime'
-                                ? 'Node.js'
-                                : item.id === 'rpr_node_deps'
-                                  ? 'MathJax'
-                                  : 'Python'}
+                              : item.id === 'typst'
+                                ? 'Typst'
+                                : 'Python'}
                         </span>
                       );
                     })}
@@ -518,7 +516,7 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
                   </h2>
                   <p className="m-0 mt-0.5 truncate text-xs text-ink-muted">
                     <GlassSwap>
-                      {snapshot?.currentStep || '检测翻译管线、Python 环境与 RPR PDF 排版依赖'}
+                      {snapshot?.currentStep || '检测 Typst 排版引擎、Python 翻译环境与内置字体资源'}
                     </GlassSwap>
                   </p>
                 </div>

@@ -100,65 +100,20 @@ jobs:
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "__pycache__" -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "*.pyc" -File | Remove-Item -Force -ErrorAction SilentlyContinue
 
-          # Bundle RPR PDF rendering Node runtime deps (fontkit, mathjax-full, pdf-lib) into resources\node_modules
-          $webPkg = Get-Content "web\package.json" -Raw | ConvertFrom-Json
-          $rprDeps = "$env:RUNNER_TEMP\readx-rpr-deps"
-          if (Test-Path $rprDeps) { Remove-Item $rprDeps -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $rprDeps | Out-Null
-          $rprPkg = @{
-            name = "readx-rpr-runtime"
-            private = $true
-            dependencies = @{
-              fontkit = if ($webPkg.dependencies.fontkit) { $webPkg.dependencies.fontkit } else { "2.0.4" }
-              "mathjax-full" = if ($webPkg.dependencies."mathjax-full") { $webPkg.dependencies."mathjax-full" } else { "3.2.1" }
-              "pdf-lib" = if ($webPkg.dependencies."pdf-lib") { $webPkg.dependencies."pdf-lib" } else { "1.17.1" }
-            }
-          } | ConvertTo-Json -Depth 4
-          [System.IO.File]::WriteAllText("$rprDeps\package.json", $rprPkg, (New-Object System.Text.UTF8Encoding($false)))
-          Push-Location $rprDeps
-          try {
-            npm install --omit=dev --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
+          # Bundle official Typst binary (primary PDF typesetting engine) into resources\typst\typst.exe
+          $typstDir = "$stage\resources\typst"
+          New-Item -ItemType Directory -Force -Path $typstDir | Out-Null
+          $typstZip = "$env:RUNNER_TEMP\typst-x86_64-pc-windows-msvc.zip"
+          $typstExtract = "$env:RUNNER_TEMP\typst-extract"
+          if (Test-Path $typstExtract) { Remove-Item $typstExtract -Recurse -Force }
+          Invoke-WebRequest -Uri "https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-pc-windows-msvc.zip" -OutFile $typstZip
+          Expand-Archive -Path $typstZip -DestinationPath $typstExtract -Force
+          $typstExe = Get-ChildItem -Path $typstExtract -Recurse -Filter "typst.exe" | Select-Object -First 1
+          if (-not $typstExe) {
+            throw "Failed to locate typst.exe in downloaded Typst archive"
           }
-
-          # Prune browser-only & TS source directories in mathjax-full (rendering engine only loads mathjax-full/js/*)
-          foreach ($pruneDir in @("es5", "ts", "components")) {
-            $prunePath = Join-Path "$rprDeps\node_modules\mathjax-full" $pruneDir
-            if (Test-Path $prunePath) {
-              Remove-Item $prunePath -Recurse -Force
-            }
-          }
-          if (Test-Path "$stage\resources\node_modules") {
-            Remove-Item "$stage\resources\node_modules" -Recurse -Force
-          }
-          Copy-Item "$rprDeps\node_modules" "$stage\resources\node_modules" -Recurse -Force
-
-          # Fail loudly if any RPR runtime dependency is missing or unresolvable in staged resources
-          foreach ($reqFile in @(
-            "$stage\resources\node_modules\fontkit\package.json",
-            "$stage\resources\node_modules\mathjax-full\package.json",
-            "$stage\resources\node_modules\mathjax-full\js\mathjax.js",
-            "$stage\resources\node_modules\pdf-lib\package.json"
-          )) {
-            if (-not (Test-Path $reqFile)) {
-              throw "Staged Windows release is missing required RPR runtime file: $reqFile"
-            }
-          }
-          $env:NODE_PATH = "$stage\resources\node_modules"
-          $env:READX_SMOKE_STAGE = $stage
-          $smokeJs = @'
-          const path = require("node:path");
-          require("fontkit");
-          require("pdf-lib");
-          require("mathjax-full/js/mathjax.js");
-          const { createMathRenderer } = require(path.resolve(process.env.READX_SMOKE_STAGE, "resources/rendering-engine/engine/src/text/mathjax-node.js"));
-          const res = createMathRenderer().texToSVG("\\frac{a}{b}", false);
-          if (!res || !res.ok) throw new Error("MathJax smoke failed: " + JSON.stringify(res));
-          console.log("Verified bundled RPR runtime deps (fontkit, pdf-lib, mathjax-full)");
-          '@
-          $smokeJs | node
+          Copy-Item $typstExe.FullName "$typstDir\typst.exe" -Force
+          & "$typstDir\typst.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $zipPath = "$out\ReadX-$ver-windows-x64.zip"

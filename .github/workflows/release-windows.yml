@@ -147,17 +147,18 @@ jobs:
             }
           }
           $env:NODE_PATH = "$stage\resources\node_modules"
+          $env:READX_SMOKE_STAGE = $stage
           $smokeJs = @'
           const path = require("node:path");
           require("fontkit");
           require("pdf-lib");
           require("mathjax-full/js/mathjax.js");
-          const { createMathRenderer } = require(path.resolve(process.argv[1], "resources/rendering-engine/engine/src/text/mathjax-node.js"));
+          const { createMathRenderer } = require(path.resolve(process.env.READX_SMOKE_STAGE, "resources/rendering-engine/engine/src/text/mathjax-node.js"));
           const res = createMathRenderer().texToSVG("\\frac{a}{b}", false);
           if (!res || !res.ok) throw new Error("MathJax smoke failed: " + JSON.stringify(res));
           console.log("Verified bundled RPR runtime deps (fontkit, pdf-lib, mathjax-full)");
           '@
-          $smokeJs | node - $stage
+          $smokeJs | node
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $zipPath = "$out\ReadX-$ver-windows-x64.zip"

@@ -115,8 +115,13 @@ jobs:
             }
           } | ConvertTo-Json -Depth 4
           [System.IO.File]::WriteAllText("$rprDeps\package.json", $rprPkg, (New-Object System.Text.UTF8Encoding($false)))
-          npm --prefix $rprDeps install --omit=dev --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $rprDeps
+          try {
+            npm install --omit=dev --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
 
           # Prune browser-only & TS source directories in mathjax-full (rendering engine only loads mathjax-full/js/*)
           foreach ($pruneDir in @("es5", "ts", "components")) {

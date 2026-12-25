@@ -273,7 +273,7 @@ fn select_release_asset_for_platform(
 ) -> (Option<(String, String, u64)>, Option<String>) {
     let manifest_name = platform_manifest_asset_name(target_os);
     let mut latest_yml_url: Option<String> = None;
-    let mut best: Option<(i32, String, String, u64)> = None;
+    let mut best: Option<((bool, i32, i32), String, String, u64)> = None;
 
     for a in assets {
         let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -324,9 +324,11 @@ fn select_release_asset_for_platform(
             }
             _ => 0,
         };
-        let total_score = arch_score * 10 + format_score;
-        if best.as_ref().is_none_or(|b| total_score > b.0) {
-            best = Some((total_score, name.to_string(), url.to_string(), size));
+        // Prefer native/arch-compatible assets first, then installer format (e.g. Setup .exe over portable .zip),
+        // then exact arch match within the same format tier.
+        let score = (arch_score > 0, format_score, arch_score);
+        if best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, name.to_string(), url.to_string(), size));
         }
     }
 

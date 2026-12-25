@@ -83,6 +83,11 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
   const [requestError, setRequestError] = useState('');
 
   const autoRepairTriggeredRef = useRef(false);
+  const repairedRef = useRef(false);
+  const visibleRef = useRef(true);
+  visibleRef.current = visible;
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
   const dismissTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
   const revealIntervalRef = useRef<number | null>(null);
@@ -107,11 +112,15 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
 
   const finishAndClose = useCallback(
     (useSweep = false) => {
+      if (!visibleRef.current) return;
       clearTimers();
+      const shouldReload = repairedRef.current;
+      repairedRef.current = false;
       const closeNow = () => {
+        visibleRef.current = false;
         setVisible(false);
         setLeaving(false);
-        onReady?.();
+        if (shouldReload) onReadyRef.current?.();
       };
       if (useSweep && enterBtnRef.current) {
         const played = sweepPage({
@@ -120,11 +129,12 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
           colors: SWEEP_GREEN,
           work: Promise.resolve(),
           change: () => {
+            visibleRef.current = false;
             flushSync(() => {
               setVisible(false);
               setLeaving(false);
             });
-            onReady?.();
+            if (shouldReload) onReadyRef.current?.();
           },
         });
         if (played) return;
@@ -132,7 +142,7 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
       setLeaving(true);
       leaveTimerRef.current = window.setTimeout(closeNow, 520);
     },
-    [clearTimers, onReady],
+    [clearTimers],
   );
 
   const schedulePassDismiss = useCallback(
@@ -171,6 +181,7 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
   );
 
   const triggerRepair = useCallback(async () => {
+    repairedRef.current = true;
     setRequestError('');
     setShowLogs(true);
     setStage('panel');
@@ -275,7 +286,9 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
       cancelled = true;
       clearTimers();
     };
-  }, [clearTimers, playPassSequence, triggerRepair]);
+    // 仅在首次挂载时执行一次启动自检，避免父组件重渲染重复触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!visible || snapshot?.phase === 'installing') return;

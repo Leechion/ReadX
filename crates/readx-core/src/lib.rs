@@ -299,6 +299,10 @@ pub fn validate_rel_path(rel: &str) -> Result<PathBuf> {
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("路径不能为空"));
     }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(anyhow::anyhow!("拒绝包含盘符的绝对路径: {}", rel));
+    }
     let path = Path::new(&trimmed);
     let mut clean = PathBuf::new();
     for comp in path.components() {

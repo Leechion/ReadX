@@ -83,6 +83,8 @@ export {
 
 export { LiquidAmbientBackdrop } from './LiquidAmbientBackdrop';
 export { AiImageGeneration };
+export { ThinkingOrb as DissolveThinkingOrb } from './thinking-orb/ThinkingOrb';
+export type { ThinkingOrbOptions as DissolveThinkingOrbOptions } from './thinking-orb/ThinkingOrbEngine.d.ts';
 export {
   SailingToc,
   ReaderSailingOutline,

@@ -567,7 +567,7 @@ pub async fn dispatch_webhooks(state: &AppState, title: &str, body: &str) -> usi
     if hooks.is_empty() {
         return 0;
     }
-    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.3");
+    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.4");
     let futs = hooks
         .iter()
         .map(|h| send_single_webhook(&client, h, title, body));
@@ -650,7 +650,7 @@ pub async fn webhooks_test(
     if hook.url.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "Webhook URL 不能为空").into_response();
     }
-    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.3");
+    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.4");
     match send_single_webhook(
         &client,
         &hook,

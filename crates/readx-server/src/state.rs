@@ -46,7 +46,7 @@ pub struct RealtimeLatexSession {
     pub edit_tx: mpsc::Sender<Value>,
 }
 
-pub const APP_VERSION: &str = "2.5.3-rust";
+pub const APP_VERSION: &str = "2.5.4-rust";
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -68,6 +68,58 @@ impl ServerConfig {
 
     pub fn library_dir(&self) -> PathBuf {
         self.data_root.join("library")
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.data_root.join("runtime")
+    }
+
+    /// 兼容旧版 Go / Electron ReadX 的书库目录映射列表（按优先级去重，排除当前 `library_dir()`）。
+    pub fn legacy_library_dirs(&self) -> Vec<PathBuf> {
+        let primary = self.library_dir();
+        let primary_canon = std::fs::canonicalize(&primary).unwrap_or_else(|_| primary.clone());
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        if let Ok(custom) = std::env::var("READX_LEGACY_LIBRARY_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        candidates.push(self.data_root.join("app").join("data").join("v2").join("library"));
+        candidates.push(self.data_root.join("papers"));
+
+        for root in legacy_go_data_root_candidates() {
+            candidates.push(root.join("library"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("library"));
+                candidates.push(dir.join("readx-data").join("library"));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join("library"));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            if looks_like_data_root(&cwd) {
+                candidates.push(cwd.join("library"));
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(primary_canon);
+        let mut out = Vec::new();
+        for dir in candidates {
+            if !dir.is_dir() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if seen.insert(canon) {
+                out.push(dir);
+            }
+        }
+        out
     }
 
     pub fn latex_projects_dir(&self) -> PathBuf {
@@ -323,6 +375,7 @@ impl AppState {
     }
 
     pub fn find_pdf_file(&self, key: &str) -> Option<PathBuf> {
+        let mut stored_file_name: Option<std::ffi::OsString> = None;
         // 1. 先查 documents.pdf_path 精确路径
         if let Ok(conn) = self.db_lock() {
             if let Ok(Some(p)) = conn
@@ -342,11 +395,33 @@ impl AppState {
                     if rel.is_file() {
                         return Some(rel);
                     }
+                    if let Some(name) = candidate.file_name() {
+                        let in_lib = self.cfg.library_dir().join(name);
+                        if in_lib.is_file() {
+                            return Some(in_lib);
+                        }
+                        stored_file_name = Some(name.to_os_string());
+                    }
                 }
             }
         }
-        // 2. 与 Go legacy.Paths.PDFFile 一致：扫描 library/ 目录
-        find_file_in_library(&self.cfg.library_dir(), key, "pdf")
+        // 2. 与 Go legacy.Paths.PDFFile 一致：扫描当前 library/ 目录
+        if let Some(found) = find_file_in_library(&self.cfg.library_dir(), key, "pdf") {
+            return Some(found);
+        }
+        // 3. 回退映射旧版 Go / Electron ReadX 的 library/ 目录
+        for legacy_dir in self.cfg.legacy_library_dirs() {
+            if let Some(name) = stored_file_name.as_ref() {
+                let by_name = legacy_dir.join(name);
+                if by_name.is_file() {
+                    return Some(by_name);
+                }
+            }
+            if let Some(found) = find_file_in_library(&legacy_dir, key, "pdf") {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub fn find_publication_file(&self, key: &str, format: &str) -> Option<PathBuf> {
@@ -358,7 +433,19 @@ impl AppState {
         if exact.is_file() {
             return Some(exact);
         }
-        find_file_in_library(&self.cfg.library_dir(), key, fmt)
+        if let Some(found) = find_file_in_library(&self.cfg.library_dir(), key, fmt) {
+            return Some(found);
+        }
+        for legacy_dir in self.cfg.legacy_library_dirs() {
+            let legacy_exact = legacy_dir.join(format!("{key}.{fmt}"));
+            if legacy_exact.is_file() {
+                return Some(legacy_exact);
+            }
+            if let Some(found) = find_file_in_library(&legacy_dir, key, fmt) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub fn library_pdf_names(&self) -> Vec<String> {
@@ -371,20 +458,27 @@ impl AppState {
                 }
             }
         }
-        let Ok(rd) = std::fs::read_dir(&lib_dir) else {
-            return Vec::new();
-        };
+        let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false)
-            {
-                if let Some(name) = entry.file_name().to_str() {
-                    out.push(name.to_string());
+        let mut dirs = vec![lib_dir.clone()];
+        dirs.extend(self.cfg.legacy_library_dirs());
+        for dir in dirs {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("pdf"))
+                        .unwrap_or(false)
+                {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if seen.insert(name.to_lowercase()) {
+                            out.push(name.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -468,13 +562,21 @@ pub fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
         }
     }
     // 3. 当前工作目录本身就是数据根，或已有 cwd/readx-data
-    if let Ok(cwd) = std::env::current_dir() {
-        if looks_like_data_root(&cwd) {
-            return cwd;
-        }
-        let local = cwd.join("readx-data");
-        if local.exists() {
-            return local;
+    //    注意：macOS `.app` 打包应用（位于 `*.app/Contents/MacOS/`）忽略当前终端工作目录，
+    //    避免从源码仓库目录拉起已安装的 ReadX.app 时误读仓库里的空开发库。
+    let running_as_mac_app_bundle = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().contains(".app/Contents/MacOS")))
+        .unwrap_or(false);
+    if !running_as_mac_app_bundle {
+        if let Ok(cwd) = std::env::current_dir() {
+            if looks_like_data_root(&cwd) {
+                return cwd;
+            }
+            let local = cwd.join("readx-data");
+            if local.exists() {
+                return local;
+            }
         }
     }
     // 4. 便携发行版：可执行文件同级 readx-data/
@@ -486,7 +588,22 @@ pub fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
             }
         }
     }
-    // 5. 最后兜底：macOS 优先复用 ~/Library/Application Support/ReadX（如已存在），否则使用用户本地数据目录
+    // 5. 优先复用旧版 Go / Electron ReadX 数据根目录（macOS ~/Library/Application Support/ReadX，
+    //    Windows %APPDATA%\ReadX 或 %LOCALAPPDATA%\ReadX）；若 Rust 默认目录尚未建库则直接复用旧目录。
+    let rust_default = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ReadX-Rust");
+
+    let rust_has_data = looks_like_data_root(&rust_default);
+    if !rust_has_data {
+        for legacy in legacy_go_data_root_candidates() {
+            if looks_like_data_root(&legacy) {
+                return legacy;
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
         let app_support = PathBuf::from(home).join("Library").join("Application Support").join("ReadX");
@@ -494,15 +611,50 @@ pub fn resolve_data_root(explicit: Option<&Path>) -> PathBuf {
             return app_support;
         }
     }
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ReadX-Rust")
+    rust_default
+}
+
+pub fn legacy_go_data_root_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            out.push(PathBuf::from(appdata).join("ReadX"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            out.push(PathBuf::from(local).join("ReadX"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            out.push(p.join("ReadX"));
+            out.push(p.join("Documents").join("ReadX"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            out.push(h.join("Library").join("Application Support").join("ReadX"));
+            out.push(h.join("Documents").join("ReadX"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            out.push(PathBuf::from(xdg).join("ReadX"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            out.push(h.join(".local").join("share").join("ReadX"));
+            out.push(h.join(".config").join("ReadX"));
+        }
+    }
+    out
 }
 
 fn looks_like_data_root(root: &Path) -> bool {
     root.join("app").join("data").join("v2").join("reader.db").is_file()
+        || root.join("app").join("data").join("readx.db").is_file()
         || root.join("app").join("config.json").is_file()
 }
 

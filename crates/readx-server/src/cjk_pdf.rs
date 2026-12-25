@@ -241,6 +241,8 @@ pub fn find_system_cjk_ttf() -> Option<PathBuf> {
         r"C:\Windows\Fonts\simkai.ttf",
         r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
     ];
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())

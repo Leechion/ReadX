@@ -24,6 +24,7 @@ pub mod themes;
 pub mod tool_idempotency;
 pub mod routes;
 pub mod rpr_engine;
+pub mod runtime_selfcheck;
 pub mod state;
 
 use crate::auth::{require_bearer, security_headers_and_cors};
@@ -466,6 +467,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/latex/toolchains", get(latex::toolchains))
         .route("/lee/runtime", get(translate::lee_runtime_status))
+        .route("/runtime/selfcheck", get(runtime_selfcheck::selfcheck_get))
+        .route(
+            "/runtime/selfcheck/recheck",
+            post(runtime_selfcheck::selfcheck_recheck),
+        )
+        .route(
+            "/runtime/selfcheck/repair",
+            post(runtime_selfcheck::selfcheck_repair),
+        )
         .route(
             "/latex/realtime/runtime",
             get(latex_ext::realtime_runtime).post(latex_ext::realtime_runtime),

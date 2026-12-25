@@ -130,13 +130,21 @@ function loadEngine(engineDir) {
   const root = path.join(engineDir, "engine");
   const entry = path.join(root, "src", "lee", "run.js");
   if (!fs.existsSync(entry)) throw new Error(`找不到渲染引擎入口 ${entry}`);
+  const searchPaths = [
+    engineDir,
+    path.dirname(root),
+    path.join(engineDir, "node_modules"),
+    path.join(path.dirname(engineDir), "node_modules"),
+    process.env.LEE_RPR_NODE_MODULES_DIR || "",
+    ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(path.delimiter) : []),
+  ].filter(Boolean);
   // mathjax-full 在发布包里被裁剪过（components/ 被移除），包内 package.json 的
   // main 指向不存在的文件；引擎实际只加载 js/ 子路径，预检也必须按子路径解析。
   for (const dependency of ["fontkit", "mathjax-full/js/mathjax.js"]) {
     try {
-      require.resolve(dependency, { paths: [engineDir, path.dirname(root)] });
+      require.resolve(dependency, { paths: searchPaths });
     } catch {
-      throw new Error(`渲染引擎缺少依赖 ${dependency}，请在 windows 目录运行 npm install`);
+      throw new Error(`渲染引擎缺少依赖 ${dependency}，请确认 resources/node_modules 完整或设置 LEE_RPR_NODE_MODULES_DIR / NODE_PATH`);
     }
   }
   return { root, runLee: require(entry).runLee };

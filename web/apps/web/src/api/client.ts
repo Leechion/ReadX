@@ -170,6 +170,31 @@ function citationQuery(params: {
   });
 }
 
+export interface RuntimeSelfCheckItem {
+  id: string;
+  label: string;
+  required: boolean;
+  status: 'ok' | 'missing' | 'installing' | 'error' | 'optional_missing';
+  detail: string;
+  path: string;
+  canAutoInstall: boolean;
+}
+
+export interface RuntimeSelfCheckSnapshot {
+  phase: 'idle' | 'checking' | 'installing' | 'ready' | 'error';
+  ready: boolean;
+  autoInstallable: boolean;
+  progress: number;
+  currentStep: string;
+  checkedAt: string;
+  dataRoot: string;
+  libraryDir: string;
+  mappedLegacyLibraries: string[];
+  items: RuntimeSelfCheckItem[];
+  logs: string[];
+  error: string;
+}
+
 export interface AIStatus {
   provider?: string;
   configured: boolean;
@@ -2930,6 +2955,12 @@ export const api = {
     ),
   offlineModePut: (cfg: { enabled: boolean; engine: string; baseUrl: string; model: string; allowCloudFallback: boolean }) =>
     request<{ ok: boolean; config: typeof cfg }>('/v1/ai/offline-mode', { method: 'PUT', body: cfg }),
+  getRuntimeSelfCheck: (signal?: AbortSignal) =>
+    request<RuntimeSelfCheckSnapshot>('/v1/runtime/selfcheck', { signal }),
+  recheckRuntimeSelfCheck: () =>
+    request<RuntimeSelfCheckSnapshot>('/v1/runtime/selfcheck/recheck', { method: 'POST' }),
+  repairRuntimeSelfCheck: () =>
+    request<RuntimeSelfCheckSnapshot>('/v1/runtime/selfcheck/repair', { method: 'POST' }),
   researchbotSubscribe: async (
     onEvent: (event: DSSSEEvent) => void,
     signal: AbortSignal,

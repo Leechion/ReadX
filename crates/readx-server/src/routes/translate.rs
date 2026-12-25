@@ -3334,6 +3334,12 @@ pub async fn translated_pdf_get(
     if legacy.is_file() {
         return serve_file_with_range_async(&legacy, "application/pdf", &headers).await;
     }
+    for legacy_lib in state.cfg.legacy_library_dirs() {
+        let candidate = legacy_lib.join(format!("{key}-translated.pdf"));
+        if candidate.is_file() {
+            return serve_file_with_range_async(&candidate, "application/pdf", &headers).await;
+        }
+    }
     api_err(StatusCode::NOT_FOUND, "尚未导出整本译文 PDF").into_response()
 }
 

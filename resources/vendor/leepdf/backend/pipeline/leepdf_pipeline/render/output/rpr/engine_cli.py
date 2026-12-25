@@ -78,12 +78,13 @@ class RprEngineRuntime:
     node_version: str
     electron_as_node: bool
     engine_version: str = ""
+    node_modules: Path | None = None
 
     def env(self) -> dict[str, str]:
         env = dict(os.environ)
         if self.electron_as_node:
             env.setdefault("ELECTRON_RUN_AS_NODE", "1")
-        modules = env.get(ENGINE_NODE_MODULES_ENV_VAR, "").strip()
+        modules = env.get(ENGINE_NODE_MODULES_ENV_VAR, "").strip() or (str(self.node_modules) if self.node_modules else "")
         if modules:
             prior = env.get("NODE_PATH", "").strip()
             env["NODE_PATH"] = modules if not prior else modules + os.pathsep + prior
@@ -174,7 +175,19 @@ def resolve_engine_runtime(entry_script: str = "rpr-lee.js") -> RprEngineRuntime
             "engine_not_installed",
             f"找不到 rpr 引擎入口 {entry}（{ENGINE_DIR_ENV_VAR} 未设置时用仓库里的 backend/rendering-engine）",
         )
-    node_modules = Path(os.environ.get(ENGINE_NODE_MODULES_ENV_VAR, "").strip() or (engine_dir / "node_modules"))
+    nm_candidates: list[Path] = []
+    configured_nm = os.environ.get(ENGINE_NODE_MODULES_ENV_VAR, "").strip()
+    if configured_nm:
+        nm_candidates.append(Path(configured_nm).expanduser())
+    for entry_path in os.environ.get("NODE_PATH", "").split(os.pathsep):
+        if entry_path.strip():
+            nm_candidates.append(Path(entry_path.strip()).expanduser())
+    nm_candidates.append(engine_dir / "node_modules")
+    nm_candidates.append(engine_dir.parent / "node_modules")
+    node_modules = next(
+        (c for c in nm_candidates if all((c / name / "package.json").is_file() for name in RUNTIME_PACKAGES)),
+        nm_candidates[0],
+    )
     missing = [name for name in RUNTIME_PACKAGES if not (node_modules / name / "package.json").is_file()]
     if missing:
         raise RprEngineUnavailable(
@@ -198,6 +211,7 @@ def resolve_engine_runtime(entry_script: str = "rpr-lee.js") -> RprEngineRuntime
         node_version=version_text,
         electron_as_node=electron_as_node,
         engine_version=_engine_version(engine_dir),
+        node_modules=node_modules,
     )
 
 

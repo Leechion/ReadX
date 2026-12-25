@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach Windows assets to (e.g. v2.5.3)"
+        description: "Release tag to attach Windows assets to (e.g. v2.5.4)"
         required: true
-        default: "v2.5.3"
+        default: "v2.5.4"
         type: string
   push:
     tags:
@@ -99,6 +99,61 @@ jobs:
           Copy-Item "resources" "$stage\resources" -Recurse -Force
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "__pycache__" -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "*.pyc" -File | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          # Bundle RPR PDF rendering Node runtime deps (fontkit, mathjax-full, pdf-lib) into resources\node_modules
+          $webPkg = Get-Content "web\package.json" -Raw | ConvertFrom-Json
+          $rprDeps = "$env:RUNNER_TEMP\readx-rpr-deps"
+          if (Test-Path $rprDeps) { Remove-Item $rprDeps -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $rprDeps | Out-Null
+          $rprPkg = @{
+            name = "readx-rpr-runtime"
+            private = $true
+            dependencies = @{
+              fontkit = if ($webPkg.dependencies.fontkit) { $webPkg.dependencies.fontkit } else { "2.0.4" }
+              "mathjax-full" = if ($webPkg.dependencies."mathjax-full") { $webPkg.dependencies."mathjax-full" } else { "3.2.1" }
+              "pdf-lib" = if ($webPkg.dependencies."pdf-lib") { $webPkg.dependencies."pdf-lib" } else { "1.17.1" }
+            }
+          } | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText("$rprDeps\package.json", $rprPkg, (New-Object System.Text.UTF8Encoding($false)))
+          npm --prefix $rprDeps install --omit=dev --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Prune browser-only & TS source directories in mathjax-full (rendering engine only loads mathjax-full/js/*)
+          foreach ($pruneDir in @("es5", "ts", "components")) {
+            $prunePath = Join-Path "$rprDeps\node_modules\mathjax-full" $pruneDir
+            if (Test-Path $prunePath) {
+              Remove-Item $prunePath -Recurse -Force
+            }
+          }
+          if (Test-Path "$stage\resources\node_modules") {
+            Remove-Item "$stage\resources\node_modules" -Recurse -Force
+          }
+          Copy-Item "$rprDeps\node_modules" "$stage\resources\node_modules" -Recurse -Force
+
+          # Fail loudly if any RPR runtime dependency is missing or unresolvable in staged resources
+          foreach ($reqFile in @(
+            "$stage\resources\node_modules\fontkit\package.json",
+            "$stage\resources\node_modules\mathjax-full\package.json",
+            "$stage\resources\node_modules\mathjax-full\js\mathjax.js",
+            "$stage\resources\node_modules\pdf-lib\package.json"
+          )) {
+            if (-not (Test-Path $reqFile)) {
+              throw "Staged Windows release is missing required RPR runtime file: $reqFile"
+            }
+          }
+          $env:NODE_PATH = "$stage\resources\node_modules"
+          $smokeJs = @'
+          const path = require("node:path");
+          require("fontkit");
+          require("pdf-lib");
+          require("mathjax-full/js/mathjax.js");
+          const { createMathRenderer } = require(path.resolve(process.argv[1], "resources/rendering-engine/engine/src/text/mathjax-node.js"));
+          const res = createMathRenderer().texToSVG("\\frac{a}{b}", false);
+          if (!res || !res.ok) throw new Error("MathJax smoke failed: " + JSON.stringify(res));
+          console.log("Verified bundled RPR runtime deps (fontkit, pdf-lib, mathjax-full)");
+          '@
+          $smokeJs | node - $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $zipPath = "$out\ReadX-$ver-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force

@@ -282,6 +282,12 @@ fn probe_cache() -> &'static Mutex<HashMap<(String, String), bool>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn invalidate_probe_cache() {
+    if let Ok(mut map) = probe_cache().lock() {
+        map.clear();
+    }
+}
+
 pub fn probe_lee_python(python: &str, site_packages: &str) -> (bool, String) {
     if python.trim().is_empty() {
         return (false, "未找到 Python 解释器".to_string());
@@ -366,6 +372,28 @@ pub fn resolve_lee_python(data_root: &Path) -> Result<(String, String)> {
         candidates.push((configured, res_site_packages.clone()));
     }
 
+    // 1.5 ReadX 自管运行环境 `<data_root>/runtime/python`（启动自检自动安装落盘位置）
+    if !data_root.as_os_str().is_empty() {
+        let managed_venv = data_root.join("runtime").join("python");
+        if managed_venv.is_dir() {
+            let direct = if cfg!(windows) {
+                managed_venv.join("Scripts").join("python.exe")
+            } else {
+                managed_venv.join("bin").join("python3")
+            };
+            if direct.is_file() {
+                candidates.push((direct.display().to_string(), String::new()));
+            }
+            let (base, site) = venv_base_python(&managed_venv);
+            if let Some(base_py) = base {
+                candidates.push((
+                    base_py.display().to_string(),
+                    site.map(|x| x.display().to_string()).unwrap_or_default(),
+                ));
+            }
+        }
+    }
+
     // 2. 资源目录内嵌 python/pyvenv.cfg 或 .lee-runtime
     for res in &res_roots {
         let py_dir = res.join("python");
@@ -439,6 +467,24 @@ pub fn resolve_lee_python(data_root: &Path) -> Result<(String, String)> {
         }
         candidates.push((name.to_string(), String::new()));
     }
+    #[cfg(not(windows))]
+    {
+        for abs_py in [
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3.11",
+            "/usr/local/bin/python3.12",
+            "/usr/local/bin/python3.11",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+        ] {
+            if Path::new(abs_py).is_file() {
+                if !res_site_packages.is_empty() {
+                    candidates.push((abs_py.to_string(), res_site_packages.clone()));
+                }
+                candidates.push((abs_py.to_string(), String::new()));
+            }
+        }
+    }
 
     let mut seen = HashSet::new();
     for (py, site) in candidates {
@@ -491,7 +537,8 @@ pub fn probe_lee_runtime(data_root: &Path) -> LeeRuntimeStatus {
     st.render_script = rpr.script.clone();
     st.node_modules = rpr.node_modules_dir.clone();
     st.node_bin = rpr.node_bin.clone();
-    st.ready = st.python_ready && !st.backend_root.is_empty() && !st.typst.is_empty() && st.render_ready;
+    // 主排版引擎使用 RPR（Node + fontkit + MathJax + pdf-lib），typst 仅为可选回退渲染器。
+    st.ready = st.python_ready && !st.backend_root.is_empty() && st.render_ready;
     st
 }
 

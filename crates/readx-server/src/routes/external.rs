@@ -63,7 +63,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
     crate::http_client::public_client(
         Duration::from_secs(timeout_secs),
-        "ReadX-Rust/2.5.3 (mailto:readx@local)",
+        "ReadX-Rust/2.5.4 (mailto:readx@local)",
     )
 }
 

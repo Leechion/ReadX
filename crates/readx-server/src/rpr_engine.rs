@@ -308,6 +308,7 @@ impl RprEngine {
                 .arg("--assemble")
                 .arg("1")
                 .env("NODE_PATH", &self.node_modules_dir)
+                .env("LEE_RPR_NODE_MODULES_DIR", &self.node_modules_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr));
@@ -394,6 +395,7 @@ impl RprEngine {
                 .arg("--report")
                 .arg(&report_path)
                 .env("NODE_PATH", &self.node_modules_dir)
+                .env("LEE_RPR_NODE_MODULES_DIR", &self.node_modules_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr));
@@ -710,7 +712,47 @@ fn resolve_engine(data_root: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBu
         })?;
 
     // 运行时依赖：fontkit / mathjax-full / pdf-lib
+    let node_modules_dir = resolve_node_modules_dir(
+        &engine_dir,
+        &script,
+        data_root,
+        data_parent.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    )?;
+
+    let node_bin = resolve_node()?;
+    Ok((engine_dir, font_dir, script, node_modules_dir, node_bin))
+}
+
+fn rpr_dep_present(root: &Path, dep: &str) -> bool {
+    if dep == "mathjax-full" {
+        return root.join("mathjax-full").join("js").join("mathjax.js").is_file();
+    }
+    root.join(dep).is_dir()
+}
+
+fn resolve_node_modules_dir(
+    engine_dir: &Path,
+    script: &Path,
+    data_root: &Path,
+    data_parent: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf> {
     let mut node_module_roots: Vec<PathBuf> = Vec::new();
+    if let Some(configured) = env_path("LEE_RPR_NODE_MODULES_DIR") {
+        node_module_roots.push(configured);
+    }
+    if let Some(node_path) = std::env::var_os("NODE_PATH") {
+        for p in std::env::split_paths(&node_path) {
+            if !p.as_os_str().is_empty() {
+                node_module_roots.push(p);
+            }
+        }
+    }
+    node_module_roots.push(engine_dir.join("node_modules"));
+    node_module_roots.push(engine_dir.join("engine").join("node_modules"));
     if let Some(parent) = engine_dir.parent() {
         node_module_roots.push(parent.join("node_modules"));
     }
@@ -719,57 +761,63 @@ fn resolve_engine(data_root: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBu
             node_module_roots.push(parent.join("node_modules"));
         }
     }
-    if !data_root.as_os_str().is_empty() {
-        node_module_roots.push(data_root.join("windows").join("node_modules"));
-        node_module_roots.push(data_root.join("resources").join("node_modules"));
-        node_module_roots.push(data_root.join("node_modules"));
-    }
-    if let Some(parent) = data_parent.as_ref() {
-        node_module_roots.push(parent.join("resources").join("node_modules"));
-        node_module_roots.push(parent.join("node_modules"));
-    }
     if let Some(resources) = env_path("READX_RESOURCES_DIR") {
         node_module_roots.push(resources.join("node_modules"));
     }
+    if let Some(base) = exe_dir {
+        node_module_roots.push(base.join("resources").join("node_modules"));
+        node_module_roots.push(base.join("node_modules"));
+        node_module_roots.push(base.join("..").join("resources").join("node_modules"));
+        node_module_roots.push(base.join("..").join("node_modules"));
+        node_module_roots.push(base.join("..").join("..").join("resources").join("node_modules"));
+        node_module_roots.push(base.join("..").join("..").join("web").join("node_modules"));
+    }
+    if !data_root.as_os_str().is_empty() {
+        node_module_roots.push(data_root.join("runtime").join("node_modules"));
+        node_module_roots.push(data_root.join("resources").join("node_modules"));
+        node_module_roots.push(data_root.join("windows").join("node_modules"));
+        node_module_roots.push(data_root.join("node_modules"));
+        node_module_roots.push(data_root.join("web").join("node_modules"));
+    }
+    if let Some(parent) = data_parent {
+        node_module_roots.push(parent.join("resources").join("node_modules"));
+        node_module_roots.push(parent.join("node_modules"));
+        node_module_roots.push(parent.join("web").join("node_modules"));
+    }
     if let Some(workspace) = env_path("READX_WORKSPACE_DIR") {
         node_module_roots.push(workspace.join("resources").join("node_modules"));
+        node_module_roots.push(workspace.join("web").join("node_modules"));
         node_module_roots.push(workspace.join("node_modules"));
         node_module_roots.push(workspace.join("windows").join("node_modules"));
     }
-    if let Some(base) = exe_dir.as_ref() {
-        node_module_roots.push(base.join("resources").join("node_modules"));
-        node_module_roots.push(base.join("node_modules"));
-        node_module_roots.push(base.join("..").join("node_modules"));
-        node_module_roots.push(base.join("..").join("..").join("resources").join("node_modules"));
-    }
-    if let Some(cwd) = cwd.as_ref() {
+    if let Some(cwd) = cwd {
         node_module_roots.push(cwd.join("resources").join("node_modules"));
+        node_module_roots.push(cwd.join("web").join("node_modules"));
         node_module_roots.push(cwd.join("node_modules"));
     }
+
     let deps = ["fontkit", "mathjax-full", "pdf-lib"];
-    let resolved_nm = node_module_roots
+    if let Some(resolved_nm) = node_module_roots
         .iter()
-        .find(|root| deps.iter().all(|dep| root.join(dep).is_dir()))
-        .cloned();
+        .find(|root| deps.iter().all(|dep| rpr_dep_present(root, dep)))
+        .cloned()
+    {
+        return Ok(resolved_nm);
+    }
+
     let missing: Vec<&str> = deps
         .into_iter()
-        .filter(|dep| !node_module_roots.iter().any(|root| root.join(dep).is_dir()))
+        .filter(|dep| !node_module_roots.iter().any(|root| rpr_dep_present(root, dep)))
         .collect();
     if !missing.is_empty() {
         bail!(
-            "渲染引擎缺少依赖 {}：请在对应平台工程目录运行 npm install",
+            "渲染引擎缺少依赖 {}：请确认安装包内 resources/node_modules 完整，或在 web 目录运行 npm install",
             missing.join("、")
         );
     }
-    let node_modules_dir = resolved_nm.unwrap_or_else(|| {
-        node_module_roots
-            .into_iter()
-            .find(|r| r.is_dir())
-            .unwrap_or_else(|| engine_dir.parent().unwrap_or(&engine_dir).join("node_modules"))
-    });
-
-    let node_bin = resolve_node()?;
-    Ok((engine_dir, font_dir, script, node_modules_dir, node_bin))
+    bail!(
+        "渲染引擎依赖（fontkit、mathjax-full、pdf-lib）分散在不同目录中，未能找到包含全部依赖的 node_modules"
+    )
 }
 
 fn resolve_node() -> Result<String> {
@@ -790,21 +838,52 @@ fn resolve_node() -> Result<String> {
     }
 
     let mut known: Vec<PathBuf> = Vec::new();
-    if let Some(pf) = env_nonempty("ProgramFiles") {
-        known.push(PathBuf::from(pf).join("nodejs").join("node.exe"));
+    #[cfg(windows)]
+    {
+        if let Some(pf) = env_nonempty("ProgramFiles") {
+            known.push(PathBuf::from(pf).join("nodejs").join("node.exe"));
+        }
+        known.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
+        known.push(PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"));
+        if let Some(local) = env_nonempty("LOCALAPPDATA") {
+            known.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("nodejs")
+                    .join("node.exe"),
+            );
+        }
     }
-    known.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
-    known.push(PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"));
-    if let Some(local) = env_nonempty("LOCALAPPDATA") {
-        known.push(
-            PathBuf::from(local)
-                .join("Programs")
-                .join("nodejs")
-                .join("node.exe"),
-        );
+    #[cfg(not(windows))]
+    {
+        known.push(PathBuf::from("/opt/homebrew/bin/node"));
+        known.push(PathBuf::from("/usr/local/bin/node"));
+        if let Some(home) = env_nonempty("HOME") {
+            let h = PathBuf::from(home);
+            known.push(h.join(".volta").join("bin").join("node"));
+            known.push(h.join(".fnm").join("current").join("bin").join("node"));
+            known.push(h.join(".asdf").join("shims").join("node"));
+            if let Ok(rd) = fs::read_dir(h.join(".nvm").join("versions").join("node")) {
+                let mut nvm_bins: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path().join("bin").join("node"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                nvm_bins.sort();
+                nvm_bins.reverse();
+                known.extend(nvm_bins);
+            }
+        }
     }
-    if let Some(path) = known.into_iter().find(|p| p.is_file()) {
-        return Ok(path.display().to_string());
+    for path in known {
+        if path.is_file() {
+            let s = path.display().to_string();
+            if let Some((major, minor)) = node_version(&s) {
+                if major > 22 || (major == 22 && minor >= 8) {
+                    return Ok(s);
+                }
+            }
+        }
     }
 
     match node_version("node") {
@@ -1137,5 +1216,52 @@ mod tests {
         assert_eq!(engine_error("", "last plain line\n", Some(2)), "last plain line");
         assert_eq!(engine_error("", "", Some(3)), "引擎异常退出（退出码 3）");
         assert_eq!(engine_error("", "", None), "引擎被信号终止");
+    }
+
+    #[test]
+    fn resolve_node_modules_dir_finds_resources_and_web_node_modules() {
+        let tmp = std::env::temp_dir().join(format!(
+            "readx-rpr-nm-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let engine_dir = tmp.join("resources").join("rendering-engine");
+        let script = tmp.join("resources").join("scripts").join("render-translated-pdf.cjs");
+        let web_nm = tmp.join("web").join("node_modules");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(web_nm.join("fontkit")).unwrap();
+        fs::create_dir_all(web_nm.join("pdf-lib")).unwrap();
+        fs::create_dir_all(web_nm.join("mathjax-full").join("js")).unwrap();
+        fs::write(web_nm.join("mathjax-full").join("js").join("mathjax.js"), "").unwrap();
+
+        let resolved = resolve_node_modules_dir(
+            &engine_dir,
+            &script,
+            &tmp,
+            None,
+            None,
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(resolved, web_nm);
+
+        // If resources/node_modules also has all deps, it takes precedence over web/node_modules.
+        let res_nm = tmp.join("resources").join("node_modules");
+        fs::create_dir_all(res_nm.join("fontkit")).unwrap();
+        fs::create_dir_all(res_nm.join("pdf-lib")).unwrap();
+        fs::create_dir_all(res_nm.join("mathjax-full").join("js")).unwrap();
+        fs::write(res_nm.join("mathjax-full").join("js").join("mathjax.js"), "").unwrap();
+
+        let resolved2 = resolve_node_modules_dir(
+            &engine_dir,
+            &script,
+            &tmp,
+            None,
+            None,
+            Some(&tmp),
+        )
+        .unwrap();
+        assert_eq!(resolved2, res_nm);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

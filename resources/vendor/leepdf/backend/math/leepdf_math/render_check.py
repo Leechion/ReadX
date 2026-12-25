@@ -31,6 +31,7 @@ LOGGER = logging.getLogger(__name__)
 
 ENABLE_ENV_VAR = "LEE_MATH_RENDER_CHECK"
 ENGINE_DIR_ENV_VAR = "LEE_RPR_ENGINE_DIR"  # 和流水线的 rpr 引擎用同一个变量
+ENGINE_NODE_MODULES_ENV_VAR = "LEE_RPR_NODE_MODULES_DIR"
 NODE_ENV_VAR = "LEEPDF_NODE_BIN"  # 桌面端指向 Electron 本体（配 ELECTRON_RUN_AS_NODE=1）
 CHECK_SCRIPT = Path("engine") / "bin" / "rpr-math-check.js"
 RUNTIME_PACKAGES = ("mathjax-full",)
@@ -56,16 +57,37 @@ def resolve_engine_dir() -> Path:
     return Path(configured).expanduser() if configured else _REPO_ENGINE_DIR
 
 
+def _resolve_node_modules_dir(engine_dir: Path) -> Path | None:
+    candidates: list[Path] = []
+    configured = os.environ.get(ENGINE_NODE_MODULES_ENV_VAR, "").strip()
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    for entry in os.environ.get("NODE_PATH", "").split(os.pathsep):
+        if entry.strip():
+            candidates.append(Path(entry.strip()).expanduser())
+    candidates.append(engine_dir / "node_modules")
+    candidates.append(engine_dir.parent / "node_modules")
+    for candidate in candidates:
+        if all((candidate / name / "package.json").is_file() for name in RUNTIME_PACKAGES):
+            return candidate
+    return None
+
+
 def default_command() -> tuple[list[str], dict[str, str]]:
     """启动检查服务的命令和环境；缺东西时抛 RenderCheckUnavailable（说明缺什么）。"""
     engine_dir = resolve_engine_dir()
     script = engine_dir / CHECK_SCRIPT
     if not script.is_file():
         raise RenderCheckUnavailable(f"找不到公式检查服务 {script}")
-    missing = [name for name in RUNTIME_PACKAGES if not (engine_dir / "node_modules" / name / "package.json").is_file()]
-    if missing:
-        raise RenderCheckUnavailable(f"引擎缺运行时依赖 {', '.join(missing)}：在 {engine_dir} 下运行 npm ci --omit=dev")
+    node_modules = _resolve_node_modules_dir(engine_dir)
+    if node_modules is None:
+        raise RenderCheckUnavailable(
+            f"引擎缺运行时依赖 {', '.join(RUNTIME_PACKAGES)}：请确认 {engine_dir.parent / 'node_modules'} 存在或设置 {ENGINE_NODE_MODULES_ENV_VAR}"
+        )
     env = dict(os.environ)
+    prior_node_path = env.get("NODE_PATH", "").strip()
+    nm_str = str(node_modules)
+    env["NODE_PATH"] = nm_str if not prior_node_path else nm_str + os.pathsep + prior_node_path
     configured = os.environ.get(NODE_ENV_VAR, "").strip()
     if configured:
         if not Path(configured).is_file():

@@ -1229,6 +1229,51 @@ fn main() -> Result<()> {
     let mut prepared_backup_path: Option<(String, PathBuf)> = None;
     let updater_state = std::sync::Arc::new(updater::UpdaterState::default());
 
+    // 启动后台自动更新巡检线程：启动后 15 秒首检，随后每 2 小时自动静默检查一次；
+    // 检测到新版本后自动向主窗口推送 `upd:status`（弹出更新公告）并发送系统通知。
+    {
+        let auto_updater_state = updater_state.clone();
+        let auto_updater_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let interval = updater::auto_check_interval();
+            let mut last_notified_version = String::new();
+            std::thread::sleep(std::time::Duration::from_secs(
+                updater::AUTO_CHECK_INITIAL_DELAY_SECS,
+            ));
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(res) = rt.block_on(updater::check_for_updates_silent(&auto_updater_state)) {
+                    let state_str = res.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    if state_str == "available" || state_str == "current" {
+                        let _ = auto_updater_proxy
+                            .send_event(UserEvent::EvalMain(emit_js("upd:status", &res)));
+                    }
+                    if state_str == "available" {
+                        let ver = res
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !ver.is_empty() && ver != last_notified_version {
+                            last_notified_version = ver.clone();
+                            send_native_os_notification(
+                                &format!("ReadX 发现新版本 v{ver}"),
+                                "已自动检测到新版本，打开 ReadX 查看更新公告并一键升级。",
+                            );
+                        }
+                    }
+                }
+                std::thread::sleep(interval);
+            }
+        });
+    }
+
     event_loop.run(move |event, window_target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {

@@ -1015,10 +1015,70 @@ pub(crate) fn normalize_document_job_value(mut v: Value, fallback_key: &str) -> 
     v
 }
 
+#[derive(Clone, Debug)]
+struct LibraryDocLookupEntry {
+    key: String,
+    has_translated_pdf: bool,
+}
+
+fn translated_pdf_exists_and_nonempty(library_dirs: &[std::path::PathBuf], key: &str) -> bool {
+    if key.trim().is_empty() || key.contains('/') || key.contains('\\') {
+        return false;
+    }
+    let fname = format!("{key}-translated.pdf");
+    library_dirs.iter().any(|dir| {
+        std::fs::metadata(dir.join(&fname))
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
+fn job_is_effectively_done(v: &Value) -> bool {
+    let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+    if status != "done" {
+        return false;
+    }
+    let stages = v
+        .get("stages")
+        .and_then(|x| x.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    !stages.iter().any(|st| {
+        matches!(
+            st.get("status").and_then(|x| x.as_str()).unwrap_or(""),
+            "running" | "failed" | "interrupted"
+        )
+    })
+}
+
+fn job_is_effectively_running(v: &Value) -> bool {
+    let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+    if status == "running" {
+        return true;
+    }
+    v.get("stages")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .any(|st| st.get("status").and_then(|x| x.as_str()) == Some("running"))
+        })
+        .unwrap_or(false)
+}
+
 pub async fn document_jobs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // 单次 B-tree 范围查询一次取回 (key, value_json)，彻底消除 N+1 查询与 LIKE 全表扫描
-    let raw_rows: Vec<(String, String)> = {
-        let mut out = Vec::new();
+    // 单次读取：import-job:*、import-job-document:* 反向映射与在库文档列表
+    let (raw_rows, job_to_doc, doc_by_key, doc_by_title): (
+        Vec<(String, String)>,
+        HashMap<String, String>,
+        HashMap<String, LibraryDocLookupEntry>,
+        HashMap<String, LibraryDocLookupEntry>,
+    ) = {
+        let mut raw_rows = Vec::new();
+        let mut job_to_doc = HashMap::new();
+        let mut doc_by_key = HashMap::new();
+        let mut doc_by_title = HashMap::new();
+        let mut library_dirs = vec![state.cfg.library_dir()];
+        library_dirs.extend(state.cfg.legacy_library_dirs());
         if let Ok(conn) = state.db_lock() {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT key, value_json FROM app_state WHERE key >= 'import-job:' AND key < 'import-job;'",
@@ -1027,12 +1087,77 @@ pub async fn document_jobs(State(state): State<Arc<AppState>>) -> impl IntoRespo
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 }) {
                     for pair in rows.flatten() {
-                        out.push(pair);
+                        raw_rows.push(pair);
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT key, value_json FROM app_state WHERE key >= 'import-job-document:' AND key < 'import-job-document;'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (k, v_json) in rows.flatten() {
+                        if let Some(dk) = k.strip_prefix("import-job-document:") {
+                            if let Ok(Value::String(jk)) = serde_json::from_str::<Value>(&v_json) {
+                                if !jk.trim().is_empty() {
+                                    job_to_doc.insert(jk, dk.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, key, title, COALESCE(translated_title, ''), COALESCE(pdf_path, '') FROM documents",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                }) {
+                    for (id, key, title, tr_title, pdf_path) in rows.flatten() {
+                        let has_tr = translated_pdf_exists_and_nonempty(&library_dirs, &key)
+                            || (id != key && translated_pdf_exists_and_nonempty(&library_dirs, &id));
+                        let entry = LibraryDocLookupEntry {
+                            key: key.clone(),
+                            has_translated_pdf: has_tr,
+                        };
+                        doc_by_key.insert(key.clone(), entry.clone());
+                        if !id.is_empty() && id != key {
+                            doc_by_key.insert(id, entry.clone());
+                        }
+                        let mut register_title = |raw: &str| {
+                            let norm = crate::lee_pipeline::normalize_job_title_key(raw);
+                            if norm.is_empty() {
+                                return;
+                            }
+                            doc_by_title
+                                .entry(norm)
+                                .and_modify(|e: &mut LibraryDocLookupEntry| {
+                                    if entry.has_translated_pdf && !e.has_translated_pdf {
+                                        *e = entry.clone();
+                                    }
+                                })
+                                .or_insert_with(|| entry.clone());
+                        };
+                        register_title(&title);
+                        register_title(&tr_title);
+                        if let Some(stem) = std::path::Path::new(&pdf_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                        {
+                            register_title(stem);
+                        }
                     }
                 }
             }
         }
-        out
+        (raw_rows, job_to_doc, doc_by_key, doc_by_title)
     };
     let live_keys: HashSet<String> = state
         .job_cancels
@@ -1040,12 +1165,15 @@ pub async fn document_jobs(State(state): State<Arc<AppState>>) -> impl IntoRespo
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
 
-    let mut jobs = Vec::with_capacity(raw_rows.len());
+    let mut normalized: Vec<(String, Value, Option<LibraryDocLookupEntry>)> =
+        Vec::with_capacity(raw_rows.len());
     for (k, raw_json) in raw_rows {
         let Some(jk) = k.strip_prefix("import-job:") else {
             continue;
         };
-        if let Ok(mut job) = serde_json::from_str::<crate::lee_pipeline::DocumentJob>(&raw_json) {
+        let mut val = if let Ok(mut job) =
+            serde_json::from_str::<crate::lee_pipeline::DocumentJob>(&raw_json)
+        {
             let is_live = live_keys.contains(jk);
             if job.status == "running" && !is_live {
                 job.status = "interrupted".to_string();
@@ -1058,13 +1186,146 @@ pub async fn document_jobs(State(state): State<Arc<AppState>>) -> impl IntoRespo
                 crate::lee_pipeline::save_document_job(&state, &job);
             }
             crate::lee_pipeline::populate_job_resumable(&state.cfg.data_root, &mut job);
-            if let Ok(v) = serde_json::to_value(job) {
-                jobs.push(normalize_document_job_value(v, jk));
-            }
+            let Ok(v) = serde_json::to_value(job) else {
+                continue;
+            };
+            normalize_document_job_value(v, jk)
         } else if let Ok(v) = serde_json::from_str::<Value>(&raw_json) {
-            jobs.push(normalize_document_job_value(v, jk));
+            normalize_document_job_value(v, jk)
+        } else {
+            continue;
+        };
+
+        // 解析该任务对应的在库文档（兼容历史未写 documentKey 的 retranslate-* 孤儿任务）
+        let raw_doc_key = val
+            .get("documentKey")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = val
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let matched = doc_by_key
+            .get(&raw_doc_key)
+            .or_else(|| job_to_doc.get(jk).and_then(|dk| doc_by_key.get(dk)))
+            .or_else(|| doc_by_key.get(jk))
+            .or_else(|| {
+                let norm = crate::lee_pipeline::normalize_job_title_key(&name);
+                if norm.is_empty() {
+                    None
+                } else {
+                    doc_by_title.get(&norm)
+                }
+            })
+            .cloned();
+
+        if let Some(ref m) = matched {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("documentKey".into(), json!(m.key));
+            }
+        }
+        normalized.push((jk.to_string(), val, matched));
+    }
+
+    // 1) 记录哪些文档当前有正在运行的任务
+    let mut running_identities: HashSet<String> = HashSet::new();
+    for (jk, val, matched) in &normalized {
+        if job_is_effectively_running(val) {
+            let ident = matched
+                .as_ref()
+                .map(|m| m.key.clone())
+                .unwrap_or_else(|| jk.clone());
+            running_identities.insert(ident);
+            let norm = crate::lee_pipeline::normalize_job_title_key(
+                val.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+            );
+            if !norm.is_empty() {
+                running_identities.insert(format!("title:{norm}"));
+            }
         }
     }
+
+    // 2) 移除「已在库且译文翻译排版完成」的非运行态残留任务；其余未完成任务按文档去重，仅保留最新一条
+    let mut prune_keys: Vec<String> = Vec::new();
+    let mut keep_passthrough: Vec<Value> = Vec::new();
+    let mut best_stopped_by_ident: HashMap<String, (String, String, Value)> = HashMap::new();
+
+    for (jk, val, matched) in normalized {
+        let is_running = job_is_effectively_running(&val);
+        let is_done = job_is_effectively_done(&val);
+
+        if is_running || is_done {
+            keep_passthrough.push(val);
+            continue;
+        }
+
+        // 已在库中且译文 PDF 已完整生成 → 从处理面板移除并清理残留记录
+        if let Some(ref doc) = matched {
+            if doc.has_translated_pdf {
+                prune_keys.push(format!("import-job:{jk}"));
+                continue;
+            }
+        }
+
+        let name_norm = crate::lee_pipeline::normalize_job_title_key(
+            val.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+        );
+        let ident = matched
+            .as_ref()
+            .map(|m| m.key.clone())
+            .unwrap_or_else(|| {
+                if !name_norm.is_empty() {
+                    format!("title:{name_norm}")
+                } else {
+                    jk.clone()
+                }
+            });
+
+        // 同文档已有正在运行的任务时，旧的失败/中断记录直接清理
+        if running_identities.contains(&ident)
+            || (!name_norm.is_empty() && running_identities.contains(&format!("title:{name_norm}")))
+        {
+            prune_keys.push(format!("import-job:{jk}"));
+            continue;
+        }
+
+        let updated = val
+            .get("updatedAt")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some((prev_jk, prev_updated, _)) = best_stopped_by_ident.get(&ident) {
+            if updated > *prev_updated {
+                prune_keys.push(format!("import-job:{prev_jk}"));
+                best_stopped_by_ident.insert(ident, (jk, updated, val));
+            } else {
+                prune_keys.push(format!("import-job:{jk}"));
+            }
+        } else {
+            best_stopped_by_ident.insert(ident, (jk, updated, val));
+        }
+    }
+
+    if !prune_keys.is_empty() {
+        if let Ok(conn) = state.db_lock() {
+            for k in &prune_keys {
+                let _ = conn.execute("DELETE FROM app_state WHERE key = ?1", params![k]);
+            }
+        }
+    }
+
+    let mut jobs = keep_passthrough;
+    for (_, (_, _, val)) in best_stopped_by_ident {
+        jobs.push(val);
+    }
+    jobs.sort_by(|a, b| {
+        let ua = a.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("");
+        let ub = b.get("updatedAt").and_then(|x| x.as_str()).unwrap_or("");
+        ub.cmp(ua)
+    });
+
     Json(json!({ "jobs": jobs }))
 }
 
@@ -2538,4 +2799,95 @@ pub async fn document_citations(
         "total": 0,
         "disclosure": ["该论文尚未拉取外部引文网络数据，可点击刷新后按 DOI / 标题向 OpenAlex 查询。"],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ServerConfig;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn document_jobs_removes_completed_library_docs_and_dedupes_stopped_retries() {
+        let tmp = std::env::temp_dir().join(format!("readx-jobs-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(tmp.join("library")).unwrap();
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            data_root: tmp.clone(),
+            static_dir: None,
+            token: "test-token".to_string(),
+        };
+        let state = AppState::open(cfg).unwrap();
+
+        // 1) 在库且已完成译文排版的文档（library/srom-net-translated.pdf 存在且非空）
+        {
+            let conn = state.db_lock().unwrap();
+            conn.execute(
+                "INSERT INTO documents(id, key, title, authors, venue, doi, url, status, pdf_path, added_at, updated_at, format)
+                 VALUES('srom-net', 'srom-net', 'SROM-Net: A Spatially Modulated Imaging Paradigm', '[]', '', '', '', 'unread', 'srom-net.pdf', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z', 'pdf')",
+                [],
+            )
+            .unwrap();
+            // 2) 在库但尚未完成译文排版的文档
+            conn.execute(
+                "INSERT INTO documents(id, key, title, authors, venue, doi, url, status, pdf_path, added_at, updated_at, format)
+                 VALUES('unfinished-doc', 'unfinished-doc', 'Unfinished CBCT Paper', '[]', '', '', '', 'unread', 'unfinished-doc.pdf', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z', 'pdf')",
+                [],
+            )
+            .unwrap();
+        }
+        std::fs::write(tmp.join("library").join("srom-net-translated.pdf"), b"%PDF-1.4 ok").unwrap();
+
+        // 写入 2 条已译完文档的历史失败 retranslate 孤儿任务（无 documentKey，仅靠标题匹配）
+        for (jk, ts) in [
+            ("retranslate-readx-old1", "2026-12-25T08:00:00Z"),
+            ("retranslate-readx-old2", "2026-12-25T08:05:00Z"),
+        ] {
+            let _ = state.save_app_state_value(
+                &format!("import-job:{jk}"),
+                &json!({
+                    "key": jk,
+                    "name": "SROM-Net: A Spatially Modulated Imaging Paradigm（重新翻译）",
+                    "status": "failed",
+                    "updatedAt": ts,
+                    "stages": [{"key": "translate", "status": "failed"}]
+                }),
+            );
+        }
+
+        // 写入 2 条未完成文档的重复失败任务，应只保留最新一条
+        for (jk, ts) in [
+            ("retranslate-readx-u1", "2026-12-25T08:10:00Z"),
+            ("retranslate-readx-u2", "2026-12-25T08:20:00Z"),
+        ] {
+            let _ = state.save_app_state_value(
+                &format!("import-job:{jk}"),
+                &json!({
+                    "key": jk,
+                    "name": "Unfinished CBCT Paper（重新翻译）",
+                    "status": "failed",
+                    "updatedAt": ts,
+                    "stages": [{"key": "translate", "status": "failed"}]
+                }),
+            );
+        }
+
+        let resp = document_jobs(State(state.clone())).await.into_response();
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        let jobs = payload["jobs"].as_array().unwrap();
+
+        // 已在库且有译文 PDF 的 srom-net 任务应全部被移除；未完成的 unfinished-doc 仅保留最新 1 条
+        assert_eq!(jobs.len(), 1, "unexpected jobs: {jobs:?}");
+        assert_eq!(jobs[0]["key"], "retranslate-readx-u2");
+        assert_eq!(jobs[0]["documentKey"], "unfinished-doc");
+
+        // 确认旧的失败残留行已从 app_state 清理
+        assert!(state.load_app_state_value("import-job:retranslate-readx-old1").unwrap().is_none());
+        assert!(state.load_app_state_value("import-job:retranslate-readx-old2").unwrap().is_none());
+        assert!(state.load_app_state_value("import-job:retranslate-readx-u1").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

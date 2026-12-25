@@ -1,10 +1,10 @@
-import { createElement, memo, useEffect, useRef, useState } from 'react';
+import { createElement, memo, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { DesktopUpdateStatus } from '@cbct/shared';
 import type { useLibraryMeta } from '../../hooks/useLibraryMeta';
 import type { SkinChoice } from '../../hooks/useTheme';
 import { CATEGORY_COLORS, categoryDot, categoryLabel } from '../../categories';
-import { AppDialog } from '../AppDialog';
+import { OPEN_UPDATE_ANNOUNCEMENT_EVENT } from '../GlobalUpdateAnnouncement';
 import { ResizeHandle } from '../ResizeHandle';
 import { SkinMascot } from '../skin/SkinMascot';
 import { Icon } from '../ui/Icon';
@@ -68,8 +68,6 @@ export function UpdateControl() {
       ? { state: 'idle' }
       : { state: 'unsupported', message: '应用内更新仅在桌面安装版中提供。' }
   ));
-  const [confirmingUpdate, setConfirmingUpdate] = useState(false);
-  const dismissedVersion = useRef<string | null>(null);
   const bridge = window.__READX_DESKTOP_UPDATES__;
 
   useEffect(() => {
@@ -88,33 +86,23 @@ export function UpdateControl() {
     return () => { active = false; unsubscribe(); };
   }, [bridge]);
 
-  useEffect(() => {
-    if (status.state !== 'available') {
-      setConfirmingUpdate(false);
-      return;
-    }
-    if (status.state === 'available' && status.version && dismissedVersion.current !== status.version) {
-      setConfirmingUpdate(true);
-    }
-  }, [status.state, status.version]);
-
-  const postpone = () => {
-    if (status.version) dismissedVersion.current = status.version;
-    setConfirmingUpdate(false);
-  };
-
   const run = async () => {
     if (!bridge) return;
     try {
-      if (status.state === 'available' || (status.state === 'error' && status.operation === 'download')) {
-        setConfirmingUpdate(false);
+      if (status.state === 'available') {
+        window.dispatchEvent(new Event(OPEN_UPDATE_ANNOUNCEMENT_EVENT));
+      } else if (status.state === 'error' && status.operation === 'download') {
         setStatus({ ...status, state: 'downloading', percent: 0 });
         setStatus(await bridge.download());
       } else if (status.state === 'downloaded' || (status.state === 'error' && status.operation === 'install')) {
         setStatus(await bridge.install());
       } else {
         setStatus({ ...status, state: 'checking' });
-        setStatus(await bridge.check());
+        const next = await bridge.check();
+        setStatus(next);
+        if (next.state === 'available') {
+          window.dispatchEvent(new Event(OPEN_UPDATE_ANNOUNCEMENT_EVENT));
+        }
       }
     } catch {
       setStatus({ ...status, state: 'error', operation: 'check', message: '无法完成更新操作，请重试或重新启动 ReadX。' });
@@ -126,7 +114,7 @@ export function UpdateControl() {
   const label = status.state === 'checking' ? '正在检查更新…'
     : status.state === 'current'
       ? (isNewerLocal ? `更新源 · v${status.version}` : `已是最新 · v${status.version ?? status.currentVersion}`)
-      : status.state === 'available' ? `下载更新 · v${status.version}`
+      : status.state === 'available' ? `发现新版本 · v${status.version}`
         : status.state === 'downloading' ? `正在下载 · ${Math.round(status.percent ?? 0)}%`
           : status.state === 'downloaded' ? `${status.installMode === 'manual-dmg' ? '打开安装包' : '重启并安装'}`
             : status.state === 'error' ? '更新失败 · 重试'
@@ -144,43 +132,23 @@ export function UpdateControl() {
   const disabled = !bridge || busy;
 
   return (
-    <>
-      <div className={`sidebar-update${busy ? ' is-busy' : ''}`}>
-        <button
-          type="button"
-          className="rx-ctx-item sidebar-update-button"
-          onClick={() => void run()}
-          disabled={disabled}
-          title={detail ?? label}
-        >
-          <Icon name="sync" size={15} />
-          <span>{label}</span>
-        </button>
-        {status.state === 'downloading' ? (
-          <div className="sidebar-update-progress" role="progressbar" aria-valuenow={Math.round(status.percent ?? 0)} aria-valuemin={0} aria-valuemax={100}>
-            <span style={{ width: `${Math.round(status.percent ?? 0)}%` }} />
-          </div>
-        ) : null}
-      </div>
-      <AppDialog open={confirmingUpdate} onClose={postpone} className="update-confirm-dialog" aria-labelledby="update-confirm-title">
-        <header>
-          <div>
-            <p className="section-eyebrow">READX UPDATE</p>
-            <h2 id="update-confirm-title">发现新版本</h2>
-          </div>
-          {status.version ? <span className="update-version-chip">v{status.version}</span> : null}
-        </header>
-        <section className="update-release-notes" aria-label="本次更新功能说明">
-          <h3>本次更新</h3>
-          <ReleaseNotesContent value={status.releaseNotes || '此版本暂未附更新说明。'} />
-        </section>
-        {status.installMode === 'manual-dmg' ? <p role="note">下载并校验安装包后，退出 ReadX，将 DMG 中的新版 ReadX 拖入 Applications 覆盖，再重新打开。</p> : null}
-        <footer>
-          <button type="button" className="update-later-button" onClick={postpone}>暂不更新</button>
-          <button type="button" className="update-primary-button" onClick={() => void run()}>{status.installMode === 'manual-dmg' ? '下载安装包' : '立即更新'}</button>
-        </footer>
-      </AppDialog>
-    </>
+    <div className={`sidebar-update${busy ? ' is-busy' : ''}`}>
+      <button
+        type="button"
+        className="rx-ctx-item sidebar-update-button"
+        onClick={() => void run()}
+        disabled={disabled}
+        title={detail ?? label}
+      >
+        <Icon name="sync" size={15} />
+        <span>{label}</span>
+      </button>
+      {status.state === 'downloading' ? (
+        <div className="sidebar-update-progress" role="progressbar" aria-valuenow={Math.round(status.percent ?? 0)} aria-valuemin={0} aria-valuemax={100}>
+          <span style={{ width: `${Math.round(status.percent ?? 0)}%` }} />
+        </div>
+      ) : null}
+    </div>
   );
 }
 

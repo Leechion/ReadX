@@ -21,7 +21,7 @@ pub struct TranslatedPageInput {
     pub paragraphs: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OverlayBlock {
     /// 左上角原点坐标 [x0, y0, x1, y1]（与 ocr-layout 一致）
     pub box_rect: [f64; 4],
@@ -32,6 +32,18 @@ pub struct OverlayBlock {
     pub cover_fill: [f64; 3],
     /// left | center | justify
     pub align: String,
+    /// 可选：源块 OCR 行数（0 表示未知）
+    pub source_line_count: usize,
+    /// 可选：源块 OCR 中位行高（pt，<=0 表示未知）
+    pub source_line_height: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PdfFontSpan {
+    /// 左上角原点布局坐标 [x0, y0, x1, y1]
+    pub bbox: [f64; 4],
+    /// 实际有效字号（pt，已乘 CTM 与文本矩阵缩放）
+    pub font_size: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1483,6 +1495,47 @@ pub fn extract_pdf_paragraph_boxes(source_pdf_path: &Path) -> Result<Vec<(u32, f
     Ok(result)
 }
 
+/// 从源 PDF 内容流提取每页文本片断的真实有效字号与布局坐标，供 RPR 引擎估算准确字号。
+/// 当 `target_page_num` 为 `Some(p)`（1 起）时仅解析该页，显著降低单页渲染耗时。
+pub fn extract_pdf_page_font_spans(
+    source_pdf_path: &Path,
+    target_page_num: Option<u32>,
+) -> Result<HashMap<u32, (f64, f64, Vec<PdfFontSpan>)>> {
+    let doc = Document::load(source_pdf_path)?;
+    let pages = doc.get_pages();
+    let mut out = HashMap::new();
+    for (page_num, page_id) in pages {
+        if let Some(want) = target_page_num {
+            if page_num != want {
+                continue;
+            }
+        }
+        let geom = PageLayoutGeom::new(
+            resolve_page_box(&doc, page_id),
+            resolve_page_rotation(&doc, page_id),
+        );
+        let pw = geom.width;
+        let ph = geom.height;
+        let resources = resolve_inherited_resources(&doc, page_id);
+        let mut state = ExtractState {
+            doc: &doc,
+            geom,
+            lines: Vec::new(),
+        };
+        if let Ok(raw_content) = doc.get_page_content(page_id) {
+            state.collect_content(&raw_content, &resources, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0);
+        }
+        let spans = state
+            .lines
+            .into_iter()
+            .filter(|(b, fs)| b.iter().all(|v| v.is_finite()) && fs.is_finite() && *fs >= 4.0)
+            .map(|(bbox, font_size)| PdfFontSpan { bbox, font_size })
+            .collect();
+        out.insert(page_num, (pw, ph, spans));
+    }
+    Ok(out)
+}
+
 /// 递归 XY-Cut：按几何位置把文本框排成自然阅读顺序
 /// （双栏：先左栏自上而下，再右栏自上而下；通栏标题先于下文；单栏：自上而下）。
 pub fn order_boxes_reading_order(boxes: Vec<[f64; 4]>, _page_width: f64, _page_height: f64) -> Vec<[f64; 4]> {
@@ -2043,6 +2096,7 @@ mod tests {
                     role: "title".into(),
                     cover_fill: [1.0, 1.0, 1.0],
                     align: "center".into(),
+                    ..Default::default()
                 },
                 OverlayBlock {
                     box_rect: [50.0, 138.0, 290.0, 210.0],
@@ -2050,6 +2104,7 @@ mod tests {
                     role: "body".into(),
                     cover_fill: [1.0, 1.0, 1.0],
                     align: "justify".into(),
+                    ..Default::default()
                 },
             ],
         }];
@@ -2209,6 +2264,7 @@ mod tests {
                 role: "body".into(),
                 cover_fill: [1.0, 1.0, 1.0],
                 align: "left".into(),
+                ..Default::default()
             }],
             obstacles: Vec::new(),
         };

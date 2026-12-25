@@ -208,34 +208,52 @@ pub fn resolve_lee_typst(data_root: &Path) -> Result<PathBuf> {
         bail!("TYPST_BIN 指向的 typst 不存在: {configured}");
     }
     let bin_name = if cfg!(windows) { "typst.exe" } else { "typst" };
+    // 1. ReadX 自管运行环境 `<data_root>/runtime/typst`（启动自检自动安装位置）
     if !data_root.as_os_str().is_empty() {
         let managed = data_root.join("runtime").join("typst").join(bin_name);
         if managed.is_file() {
             return Ok(managed);
         }
     }
+    // 2. 安装包 / 资源目录内嵌 `resources/typst/typst(.exe)`
     for res in candidate_resource_roots(data_root) {
         let candidate = res.join("typst").join(bin_name);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
+    // 3. 系统 PATH
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    // 4. 常见用户 / 包管理器安装目录
     #[cfg(windows)]
     {
         if let Some(local) = env_nonempty("LOCALAPPDATA") {
-            let winget_link = PathBuf::from(&local)
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Links")
-                .join(bin_name);
-            if winget_link.is_file() {
-                return Ok(winget_link);
+            let local_p = PathBuf::from(&local);
+            for candidate in [
+                local_p.join("Microsoft").join("WinGet").join("Links").join(bin_name),
+                local_p.join("Programs").join("typst").join(bin_name),
+            ] {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
             }
         }
         if let Some(profile) = env_nonempty("USERPROFILE") {
-            let cargo_bin = PathBuf::from(&profile).join(".cargo").join("bin").join(bin_name);
-            if cargo_bin.is_file() {
-                return Ok(cargo_bin);
+            let p = PathBuf::from(&profile);
+            for candidate in [
+                p.join(".cargo").join("bin").join(bin_name),
+                p.join(".local").join("bin").join(bin_name),
+            ] {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
             }
         }
     }
@@ -254,14 +272,6 @@ pub fn resolve_lee_typst(data_root: &Path) -> Result<PathBuf> {
                 if p.is_file() {
                     return Ok(p);
                 }
-            }
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(bin_name);
-            if candidate.is_file() {
-                return Ok(candidate);
             }
         }
     }
@@ -1782,6 +1792,8 @@ pub struct JobResumeInfo {
 #[serde(rename_all = "camelCase")]
 pub struct DocumentJob {
     pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub document_key: String,
     #[serde(default)]
     pub name: String,
     pub status: String,
@@ -1806,6 +1818,7 @@ impl DocumentJob {
         let stamp = now_iso();
         Self {
             key: key.to_string(),
+            document_key: String::new(),
             name: name.to_string(),
             status: "running".to_string(),
             started_at: stamp.clone(),
@@ -1952,6 +1965,112 @@ pub fn link_import_job_document(state: &AppState, job_key: &str, document_key: &
         return;
     }
     let _ = state.save_app_state_value(&format!("import-job-document:{document_key}"), &json!(job_key));
+    update_import_job(state, job_key, |job| {
+        job.document_key = document_key.to_string();
+    });
+}
+
+/// 标准化文档/任务标题用于匹配历史遗留的 `retranslate-*` 孤儿任务（去除「（重新翻译）」等后缀）。
+pub fn normalize_job_title_key(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let trimmed = s.trim_end();
+        let next = if let Some(x) = trimmed.strip_suffix("（重新识别并翻译）") {
+            x
+        } else if let Some(x) = trimmed.strip_suffix("(重新识别并翻译)") {
+            x
+        } else if let Some(x) = trimmed.strip_suffix("（重新翻译）") {
+            x
+        } else if let Some(x) = trimmed.strip_suffix("(重新翻译)") {
+            x
+        } else if let Some(x) = trimmed.strip_suffix(".pdf") {
+            x
+        } else if let Some(x) = trimmed.strip_suffix(".PDF") {
+            x
+        } else {
+            break;
+        };
+        s = next.trim_end().to_string();
+    }
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 当某篇文档已入库且译文 PDF 排版完成时，清理该文档此前残留的非运行态失败/中断/取消任务。
+pub fn prune_stale_jobs_for_document(state: &AppState, doc_key: &str, keep_job_key: &str) {
+    if doc_key.trim().is_empty() {
+        return;
+    }
+    let live_keys: std::collections::HashSet<String> = state
+        .job_cancels
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let Ok(conn) = state.db_lock() else {
+        return;
+    };
+    let doc_titles: std::collections::HashSet<String> = conn
+        .query_row(
+            "SELECT title, COALESCE(translated_title, '') FROM documents WHERE key = ?1 OR id = ?1 LIMIT 1",
+            params![doc_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok()
+        .map(|(t, tt)| {
+            [normalize_job_title_key(&t), normalize_job_title_key(&tt)]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT key, value_json FROM app_state WHERE key >= 'import-job:' AND key < 'import-job;'")
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+
+    let mut to_delete = Vec::new();
+    for (full_key, raw) in rows {
+        let Some(jk) = full_key.strip_prefix("import-job:") else {
+            continue;
+        };
+        if jk == keep_job_key || live_keys.contains(jk) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
+        if status == "running" || status == "done" {
+            continue;
+        }
+        let dkey = v
+            .get("documentKey")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let name = v
+            .get("name")
+            .or_else(|| v.get("title"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let name_norm = normalize_job_title_key(name);
+        let matched = dkey == doc_key
+            || jk == doc_key
+            || (!name_norm.is_empty() && doc_titles.contains(&name_norm));
+        if matched {
+            to_delete.push(full_key);
+        }
+    }
+    for k in to_delete {
+        let _ = conn.execute("DELETE FROM app_state WHERE key = ?1", params![k]);
+    }
 }
 
 pub fn resolve_job_key_for_document(state: &AppState, doc_key: &str) -> String {
@@ -2420,6 +2539,12 @@ async fn run_lee_stage_command(
     }
     if let Some(typst) = typst_path {
         cmd.env("TYPST_BIN", typst);
+        if std::env::var("LEE_RPR_ENGINE_OUTPUT")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            cmd.env("LEE_RPR_ENGINE_OUTPUT", "typst");
+        }
     }
     // 使用 Typst 主排版（direct_typst），关闭依赖 mathjax-full 的 Node 公式预检
     cmd.env("LEE_MATH_RENDER_CHECK", "0");
@@ -2611,7 +2736,7 @@ pub async fn run_lee_pdf_import(
             "resume_policy": "reuse_completed",
         },
         "render": {
-            "render_mode": "auto", "engine": "typst", "translated_pdf_name": "readx-translated.pdf",
+            "render_mode": "auto", "engine": std::env::var("READX_RENDER_ENGINE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "typst".to_string()), "translated_pdf_name": "readx-translated.pdf",
             "font_unify_mode": "role_min", "source_cleanup_strategy": "pikepdf_text_strip",
         }
     });
@@ -3089,6 +3214,7 @@ fn page_render_cache_path(
         })
         .collect();
     let sig = serde_json::to_vec(&json!({
+        "renderVersion": 3,
         "documentKey": doc_key,
         "sourceSHA256": source_sha256,
         "page": page_number,
@@ -3149,12 +3275,28 @@ fn render_lee_single_page_sync(
         } else {
             "left".to_string()
         };
+        let mut line_heights: Vec<f64> = blk
+            .lines
+            .iter()
+            .filter_map(|l| parse_box_from_val(l.get("box").or_else(|| l.get("bbox"))))
+            .map(|b| b[3] - b[1])
+            .filter(|h| h.is_finite() && *h > 2.0)
+            .collect();
+        line_heights.sort_by(|a, b| a.total_cmp(b));
+        let source_line_height = if line_heights.is_empty() {
+            0.0
+        } else {
+            line_heights[line_heights.len() / 2]
+        };
+        let source_line_count = line_heights.len().max(blk.line_texts.len());
         blocks.push(OverlayBlock {
             box_rect: blk.box_rect,
             text: tgt.to_string(),
             role,
             cover_fill: [1.0, 1.0, 1.0],
             align,
+            source_line_count,
+            source_line_height,
         });
     }
 
@@ -3303,6 +3445,9 @@ pub fn adopt_lee_translated_pdf(
         .with_context(|| format!("读取 Lee 译文 PDF 失败: {}", source_pdf.display()))?;
     write_atomic_pdf(&target, &data)?;
     update_import_job(state, job_key, |job| {
+        if job.document_key.is_empty() {
+            job.document_key = doc_key.to_string();
+        }
         job.set_stage(
             "render",
             "done",
@@ -3315,6 +3460,7 @@ pub fn adopt_lee_translated_pdf(
             st.substage.clear();
         }
     });
+    prune_stale_jobs_for_document(state, doc_key, job_key);
     Ok(())
 }
 
@@ -4057,7 +4203,7 @@ async fn run_lee_render_stage(
         "params": {
             "start_page": 0, "end_page": -1, "render_mode": "auto", "compile_workers": 0,
             "translated_pdf_name": "readx-translated.pdf", "font_unify_mode": "role_min",
-            "source_cleanup_strategy": "pikepdf_text_strip", "engine": "typst",
+            "source_cleanup_strategy": "pikepdf_text_strip", "engine": std::env::var("READX_RENDER_ENGINE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "typst".to_string()),
             "model": ai_cfg.model.trim(), "base_url": base_url,
             "credential_ref": "env:READX_LEE_TRANSLATION_API_KEY",
             "api_protocol": "openai", "thinking": ai_cfg.reasoning_effort.trim(),

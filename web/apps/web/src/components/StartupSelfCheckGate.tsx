@@ -82,6 +82,7 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
   const [showLogs, setShowLogs] = useState(false);
   const [requestError, setRequestError] = useState('');
 
+  const bootedRef = useRef(false);
   const autoRepairTriggeredRef = useRef(false);
   const repairedRef = useRef(false);
   const visibleRef = useRef(true);
@@ -243,6 +244,8 @@ export function StartupSelfCheckGate({ onReady }: StartupSelfCheckGateProps) {
   );
 
   useEffect(() => {
+    if (bootedRef.current) return;
+    bootedRef.current = true;
     let cancelled = false;
     const boot = async () => {
       scanStartedAtRef.current = Date.now();

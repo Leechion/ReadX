@@ -36,6 +36,7 @@ import type { SettingsTab } from './components/AISettingsDialog';
 const ImportDialog = lazy(() => import('./components/ImportDialog').then((module) => ({ default: module.ImportDialog })));
 const TranslatePackGate = lazy(() => import('./components/TranslatePackGate').then((module) => ({ default: module.TranslatePackGate })));
 import { StartupSelfCheckGate } from './components/StartupSelfCheckGate';
+import { GlobalUpdateAnnouncement } from './components/GlobalUpdateAnnouncement';
 const RetranslateDialog = lazy(() => import('./components/RetranslateDialog').then((module) => ({ default: module.RetranslateDialog })));
 const DocumentJobDialog = lazy(() => import('./components/DocumentJobDialog').then((module) => ({ default: module.DocumentJobDialog })));
 const AISettingsDialog = lazy(() => import('./components/AISettingsDialog').then((module) => ({ default: module.AISettingsDialog })));
@@ -1442,7 +1443,8 @@ export default function App() {
       <Suspense fallback={null}>
         <TranslatePackGate />
       </Suspense>
-      {!anyPopup ? <StartupSelfCheckGate onReady={() => void reload()} /> : null}
+      {!anyPopup ? <StartupSelfCheckGate onReady={reload} /> : null}
+      {!anyPopup ? <GlobalUpdateAnnouncement /> : null}
       {!anyPopup && showSetupGate ? (
         <Suspense fallback={null}>
           <ReadXSetupGate

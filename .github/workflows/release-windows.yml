@@ -116,6 +116,19 @@ jobs:
           & "$typstDir\typst.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Bundle official Typst binary into resources\typst\typst.exe so Typst typesetting works out of the box
+          $typstTmp = "$env:RUNNER_TEMP\readx-typst-download"
+          if (Test-Path $typstTmp) { Remove-Item $typstTmp -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $typstTmp, "$stage\resources\typst" | Out-Null
+          $typstZip = "$typstTmp\typst.zip"
+          Invoke-WebRequest -Uri "https://github.com/typst/typst/releases/latest/download/typst-x86_64-pc-windows-msvc.zip" -OutFile $typstZip -UseBasicParsing
+          Expand-Archive -Path $typstZip -DestinationPath "$typstTmp\extracted" -Force
+          $typstExe = Get-ChildItem -Path "$typstTmp\extracted" -Recurse -Filter "typst.exe" -File | Select-Object -First 1
+          if (-not $typstExe) { throw "Failed to locate typst.exe in downloaded Typst release archive" }
+          Copy-Item $typstExe.FullName "$stage\resources\typst\typst.exe" -Force
+          & "$stage\resources\typst\typst.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $zipPath = "$out\ReadX-$ver-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
 

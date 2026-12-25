@@ -279,6 +279,8 @@ pub async fn translated_page_post(
         translated: String,
         kind: String,
         not_translatable: bool,
+        source_line_count: usize,
+        source_line_height: f64,
     }
 
     let mut layout_w = width;
@@ -329,6 +331,7 @@ pub async fn translated_page_post(
                 if rect[2] <= rect[0] + 2.0 || rect[3] <= rect[1] + 2.0 {
                     continue;
                 }
+                let (source_line_count, source_line_height) = json_block_line_metrics(blk);
                 slots.push(PageSlot {
                     rect,
                     source: blk.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -338,6 +341,8 @@ pub async fn translated_page_post(
                         .get("notTranslatable")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    source_line_count,
+                    source_line_height,
                 });
             }
         }
@@ -362,6 +367,8 @@ pub async fn translated_page_post(
                             translated: String::new(),
                             kind: kind.to_string(),
                             not_translatable: false,
+                            source_line_count: 0,
+                            source_line_height: 0.0,
                         });
                     }
                 }
@@ -500,6 +507,8 @@ pub async fn translated_page_post(
             role,
             cover_fill: [1.0, 1.0, 1.0],
             align,
+            source_line_count: slot.source_line_count,
+            source_line_height: slot.source_line_height,
         });
     }
 
@@ -916,6 +925,39 @@ fn resolve_block_translation(
     None
 }
 
+/// 从 `ocr-layout` 块 JSON 中提取行几何信息 `(source_line_count, median_line_height)`。
+fn json_block_line_metrics(blk: &Value) -> (usize, f64) {
+    let mut heights = Vec::new();
+    if let Some(lines) = blk.get("lines").and_then(|v| v.as_array()) {
+        for l in lines {
+            let box_arr = l.get("box").or_else(|| l.get("bbox")).and_then(|v| v.as_array());
+            if let Some(arr) = box_arr {
+                if arr.len() >= 4 {
+                    if let (Some(y0), Some(y1)) = (arr[1].as_f64(), arr[3].as_f64()) {
+                        let h = y1 - y0;
+                        if h.is_finite() && h > 2.0 {
+                            heights.push(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    heights.sort_by(|a, b| a.total_cmp(b));
+    let med_h = if heights.is_empty() {
+        0.0
+    } else {
+        heights[heights.len() / 2]
+    };
+    let line_texts_len = blk
+        .get("lineTexts")
+        .or_else(|| blk.get("line_texts"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    (heights.len().max(line_texts_len), med_h)
+}
+
 /// 从 `app_state` 的 `ocr-layout:<key>` 与 `translations` 表组装逐框覆盖页列表。
 fn build_overlay_pages_from_layout(state: &AppState, key: &str) -> Vec<OverlayPage> {
     let Ok(Some(layout_val)) = state.load_app_state_value(&format!("ocr-layout:{key}")) else {
@@ -1005,12 +1047,15 @@ fn build_overlay_pages_from_layout(state: &AppState, key: &str) -> Vec<OverlayPa
             }
             .to_string();
 
+            let (source_line_count, source_line_height) = json_block_line_metrics(blk);
             blocks.push(OverlayBlock {
                 box_rect: rect,
                 text: tr_text,
                 role,
                 cover_fill: [1.0, 1.0, 1.0],
                 align,
+                source_line_count,
+                source_line_height,
             });
         }
         if !blocks.is_empty() {
@@ -1092,6 +1137,7 @@ fn render_document_pdf_sync(
                             role,
                             cover_fill: [1.0, 1.0, 1.0],
                             align: "justify".to_string(),
+                            ..Default::default()
                         });
                     }
                     if !blocks.is_empty() {
@@ -1297,7 +1343,7 @@ async fn upgrade_fallback_translated_pdf_if_ready(
 fn overlay_signature(key: &str, page: i64, src_sig: &str, ov: &OverlayPage, backend: &str) -> String {
     use std::fmt::Write as _;
     let mut s = format!(
-        "v2|{backend}|overlay|{key}|{page}|{src_sig}|{:.2}x{:.2}",
+        "v3|{backend}|overlay|{key}|{page}|{src_sig}|{:.2}x{:.2}",
         ov.layout_width, ov.layout_height
     );
     for b in &ov.blocks {

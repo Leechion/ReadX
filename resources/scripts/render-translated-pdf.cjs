@@ -20,7 +20,7 @@ const path = require("node:path");
 class UsageError extends Error {}
 
 function parseArgs(argv) {
-  const options = { engine: "", input: "", source: "", output: "", fonts: "", report: "", page: "", extract: "", assemble: "", pagesManifest: "" };
+  const options = { engine: "", input: "", source: "", output: "", fonts: "", report: "", page: "", extract: "", assemble: "", pagesManifest: "", typst: "" };
   for (let index = 0; index < argv.length; index += 1) {
     const name = argv[index];
     if (!name.startsWith("--")) throw new UsageError(`unknown argument ${name}`);
@@ -28,11 +28,15 @@ function parseArgs(argv) {
     if (!(key in options)) throw new UsageError(`unknown option --${key}`);
     if (index + 1 >= argv.length) throw new UsageError(`${name} needs a value`);
     const value = argv[++index];
-    // --page 是页码（1 起），--extract 是开关：两者保留原值，其余按路径解析。
-    options[key] = key === "page" || key === "extract" || key === "assemble" ? value : path.resolve(value);
+    // --page 是页码（1 起），--extract 是开关，--typst 允许传命令名或路径：保留原值或按路径解析。
+    options[key] = key === "page" || key === "extract" || key === "assemble"
+      ? value
+      : key === "typst"
+        ? (value.includes("/") || value.includes("\\") ? path.resolve(value) : value)
+        : path.resolve(value);
   }
   for (const [key, value] of Object.entries(options)) {
-    if (["page", "extract", "assemble"].includes(key)) continue;
+    if (["page", "extract", "assemble", "typst"].includes(key)) continue;
     if (key === "pagesManifest" && options.assemble !== "1") continue;
     if (options.assemble === "1" && ["engine", "input", "fonts", "report"].includes(key)) continue;
     if (!value) throw new UsageError(`missing --${key}`);
@@ -176,12 +180,97 @@ async function main() {
   const input = JSON.parse(fs.readFileSync(options.input, "utf8"));
   const { runLee } = loadEngine(options.engine);
   const workDir = fs.mkdtempSync(path.join(path.dirname(options.output), ".render-"));
+  const typstBin = options.typst || process.env.TYPST_BIN || "";
+  const preferTypst = Boolean(typstBin) && String(process.env.READX_RPR_OUTPUT || "").trim().toLowerCase() !== "pdf";
   try {
-    const result = runLee(input, {
-      outDir: workDir,
-      output: "pdf",
-      typst: { fontPaths: [options.fonts] },
-    });
+    const runPass = (payload, dir) => {
+      if (preferTypst) {
+        try {
+          return runLee(payload, {
+            outDir: dir,
+            output: "typst",
+            typst: { bin: typstBin, fontPaths: [options.fonts] },
+          });
+        } catch (typstErr) {
+          process.stderr.write(
+            JSON.stringify({ warn: `typst 编译失败，回退内置 PDF 输出: ${String(typstErr && typstErr.message ? typstErr.message : typstErr)}` }) + "\n",
+          );
+        }
+      }
+      return runLee(payload, {
+        outDir: dir,
+        output: "pdf",
+        typst: { fontPaths: [options.fonts] },
+      });
+    };
+
+    let bestPayload = input;
+    let bestDir = path.join(workDir, "pass-0");
+    let result = runPass(bestPayload, bestDir);
+
+    // 碰撞兜底修复：当 runLee 报告文字与文字重叠时，温和收缩碰撞上方块的最大高度/字号并重排（最多 3 轮）
+    const textCollisions = (rep) =>
+      (rep.collisions || []).filter(
+        (c) => c && c.kind === "text" && Number(c.overlap?.x || 0) > 0.5 && Number(c.overlap?.y || 0) > 0.3,
+      );
+
+    let bestCollisions = textCollisions(result.report).length;
+    if (bestCollisions > 0) {
+      let working = JSON.parse(JSON.stringify(bestPayload));
+      for (let round = 1; round <= 3 && bestCollisions > 0; round += 1) {
+        const hits = textCollisions(result.report);
+        let mutated = false;
+        const blockById = new Map();
+        for (const pg of working.pages || []) {
+          for (const blk of pg.blocks || []) blockById.set(String(blk.id), blk);
+        }
+        const touched = new Set();
+        for (const hit of hits) {
+          const ba = blockById.get(String(hit.a));
+          const bb = blockById.get(String(hit.b));
+          if (!ba || !bb) continue;
+          const upper = ba.content_box[1] <= bb.content_box[1] ? ba : bb;
+          const lower = upper === ba ? bb : ba;
+          if (touched.has(upper.id)) continue;
+          touched.add(upper.id);
+          const overlapY = Math.max(0.5, Number(hit.overlap?.y || 0.5));
+          const curMaxH = Number(upper.fit?.max_height_pt ?? (upper.content_box[3] - upper.content_box[1]));
+          const nextMaxH = Math.max(6.0, curMaxH - overlapY - 0.6);
+          if (upper.fit) {
+            if (nextMaxH < curMaxH - 0.1) {
+              upper.fit.max_height_pt = Math.round(nextMaxH * 1000) / 1000;
+              mutated = true;
+            }
+            const curFont = Number(upper.font_size_pt || 9.0);
+            if (curFont > 5.2) {
+              const nextFont = Math.max(4.8, Math.round((curFont - Math.min(1.0, overlapY * 0.45 + 0.3)) * 100) / 100);
+              if (nextFont < curFont) {
+                upper.font_size_pt = nextFont;
+                upper.fit.max_font_size_pt = nextFont;
+                upper.fit.min_font_size_pt = Math.min(Number(upper.fit.min_font_size_pt || 4.8), Math.max(4.2, Math.round(nextFont * 0.65 * 100) / 100));
+                mutated = true;
+              }
+            }
+          }
+          // 若上方块内容底边伸入下方块顶边，同步收紧上方 content_box 底边（cover_box 保持不变）
+          if (upper.content_box[3] > lower.content_box[1] - 0.8 && lower.content_box[1] - upper.content_box[1] >= 7.0) {
+            upper.content_box[3] = Math.round((lower.content_box[1] - 0.8) * 1000) / 1000;
+            mutated = true;
+          }
+        }
+        if (!mutated) break;
+        const passDir = path.join(workDir, `pass-${round}`);
+        const candidate = runPass(working, passDir);
+        const candCollisions = textCollisions(candidate.report).length;
+        if (candCollisions < bestCollisions) {
+          result = candidate;
+          bestCollisions = candCollisions;
+          bestPayload = working;
+        } else {
+          break;
+        }
+      }
+    }
     await mergeOverlay(options.source, result.overlayPdf, options.output, Number(options.page || 0));
     const report = {
       engine: result.report.engine,

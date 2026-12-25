@@ -47,7 +47,8 @@ export function useWorkspace(): {
 
   useEffect(() => {
     const controller = new AbortController();
-    setPhase({ kind: 'loading' });
+    // 仅在首次加载或错误恢复时展示 loading；已就绪后的后台刷新静默更新数据，避免整页闪屏/重置状态
+    setPhase((current) => (current.kind === 'ready' ? current : { kind: 'loading' }));
 
     void (async () => {
       try {

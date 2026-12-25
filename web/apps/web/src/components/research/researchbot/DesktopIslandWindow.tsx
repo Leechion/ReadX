@@ -1,8 +1,19 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import type { ResearchBot } from '@cbct/shared';
+import { api } from '../../../api/client';
 import { BotMark } from './CharacterMark';
 import { Icon } from '../../ui/Icon';
 import './desktop-island.css';
+
+const LINGSHU_FALLBACK_BOT: Partial<ResearchBot> = {
+  id: 'butler',
+  name: '灵枢',
+  role: '个人全域助理',
+  shape: 'kitty',
+  color: 'aurora',
+  isMain: true,
+  presenceStatus: 'online',
+};
 
 export interface IslandTaskItem {
   id: string;
@@ -83,6 +94,24 @@ export function DesktopIslandWindow() {
   });
   const [expanded, setExpanded] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [butlerBot, setButlerBot] = useState<Partial<ResearchBot>>(LINGSHU_FALLBACK_BOT);
+
+  useEffect(() => {
+    let active = true;
+    void api
+      .researchbotState()
+      .then((snap) => {
+        if (!active || !snap?.bots?.length) return;
+        const found = snap.bots.find((b) => b.id === 'butler' || b.name === '灵枢');
+        if (found) setButlerBot(found);
+      })
+      .catch(() => {
+        /* fallback to default Lingshu character */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.add('readx-island-window');
@@ -144,6 +173,9 @@ export function DesktopIslandWindow() {
   }, [expanded]);
 
   const bridge = getIslandBridge();
+  const isLingshuContext =
+    Boolean(state.alert) || state.chatId === 'butler' || state.primaryBotName === '灵枢';
+  const resolvedBot = state.primaryBot ?? (isLingshuContext ? butlerBot : null);
   const initial = (state.primaryBotName || state.primaryBot?.name || 'R').slice(0, 1).toUpperCase();
   const clipLabel = (s: string | undefined, max: number) => {
     const clean = (s || '').replace(/\s+/g, ' ').trim();
@@ -205,17 +237,14 @@ export function DesktopIslandWindow() {
         >
           <span
             className={`rx-os-island-avatar${state.working ? ' is-working' : ''}`}
-            style={state.alert ? { background: '#059669' } : undefined}
           >
-            {state.primaryBot ? (
+            {resolvedBot ? (
               <BotMark
-                bot={state.primaryBot}
+                bot={resolvedBot}
                 size={notch.hasNotch ? 20 : 22}
                 badge={false}
                 state={state.working ? 'work' : 'idle'}
               />
-            ) : state.alert ? (
-              '灵'
             ) : (
               initial
             )}

@@ -15,7 +15,23 @@ const WIN_LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/lat
 const MAC_LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest-mac.yml";
 const LINUX_LATEST_YML_URL: &str = "https://github.com/Leechion/ReadX/releases/latest/download/latest-linux.yml";
 const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Leechion/ReadX/releases/latest";
+const RELEASE_TAG_WEB_BASE: &str = "https://github.com/Leechion/ReadX/releases/tag";
 const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/Leechion/ReadX/releases/download";
+
+/// 启动后首次静默检测延迟（秒），避开首屏初始化竞争。
+pub const AUTO_CHECK_INITIAL_DELAY_SECS: u64 = 15;
+/// 后台自动检查更新周期：每 2 小时（7200 秒）检测一次。
+pub const AUTO_CHECK_INTERVAL_SECS: u64 = 2 * 60 * 60;
+
+/// 读取自动检测间隔（默认 2 小时；支持 `READX_UPDATE_CHECK_INTERVAL_SECS` 覆盖，最小 60 秒）。
+pub fn auto_check_interval() -> Duration {
+    let secs = std::env::var("READX_UPDATE_CHECK_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.max(60))
+        .unwrap_or(AUTO_CHECK_INTERVAL_SECS);
+    Duration::from_secs(secs)
+}
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -343,6 +359,236 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
 }
 
+/// 从 GitHub Release HTML 页面提取 `<div ... class="markdown-body ...">...</div>` 正文，
+/// 作为 REST API 触发 403 速率限制时的更新公告兜底来源。
+fn extract_release_notes_from_html(html: &str) -> String {
+    let Some(marker_pos) = html.find("markdown-body") else {
+        return String::new();
+    };
+    let after_marker = &html[marker_pos..];
+    let Some(open_end) = after_marker.find('>') else {
+        return String::new();
+    };
+    let rest = &after_marker[(open_end + 1)..];
+    let bytes = rest.as_bytes();
+    let mut depth: i32 = 1;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let tail = &bytes[i..];
+            if tail
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"<div"))
+                && tail
+                    .get(4)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
+            {
+                depth += 1;
+                i += 4;
+                continue;
+            }
+            if tail
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"</div>"))
+            {
+                depth -= 1;
+                if depth == 0 {
+                    return rest[..i].trim().to_string();
+                }
+                i += 6;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+/// 尽力拉取指定版本的更新公告（优先 REST API，被 403 限流时回退公开 Release 页面 HTML）。
+async fn fetch_release_notes(client: &reqwest::Client, version: &str) -> String {
+    if let Ok(r) = client
+        .get(LATEST_RELEASE_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(v) = r.json::<Value>().await {
+                let body = v
+                    .get("body")
+                    .and_then(|b| b.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !body.is_empty() {
+                    return body;
+                }
+            }
+        }
+    }
+    let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+    if !clean_ver.is_empty() {
+        let web_url = format!("{RELEASE_TAG_WEB_BASE}/v{clean_ver}");
+        if let Ok(r) = client.get(&web_url).timeout(Duration::from_secs(10)).send().await {
+            if r.status().is_success() {
+                if let Ok(html) = r.text().await {
+                    let extracted = extract_release_notes_from_html(&html);
+                    if !extracted.is_empty() {
+                        return extracted;
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 后台静默自动检查更新（每 2 小时调用一次）：
+/// - 若当前正在检查/下载/已下载待安装，直接跳过不打断；
+/// - 离线或网络异常时不覆盖现有状态、不弹报错打扰用户；
+/// - 检测到新版本（`available`）或确认已是最新（`current`）时更新状态并返回，由主循环推送给前端弹窗公告。
+pub async fn check_for_updates_silent(state: &Arc<UpdaterState>) -> Option<Value> {
+    let cur_state = state
+        .get_status()
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("idle")
+        .to_string();
+    if matches!(cur_state.as_str(), "checking" | "downloading" | "downloaded") {
+        return None;
+    }
+
+    let cur = current_version().to_string();
+    let target_os = std::env::consts::OS;
+    let target_arch = std::env::consts::ARCH;
+    let client = build_http_client(20).ok()?;
+
+    // 1. 优先平台专属 GitHub Releases CDN 清单（无 API 速率限制）
+    if let Some(manifest_url) = platform_manifest_url(target_os) {
+        if let Ok(yml_resp) = client.get(manifest_url).send().await {
+            if yml_resp.status().is_success() {
+                if let Ok(yml_text) = yml_resp.text().await {
+                    if let Some(manifest) =
+                        parse_latest_yml_manifest_for(&yml_text, target_os, target_arch)
+                    {
+                        if !is_newer_version(&cur, &manifest.version) {
+                            if let Ok(mut p) = state.pending.lock() {
+                                *p = None;
+                            }
+                            let st = json!({
+                                "state": "current",
+                                "currentVersion": cur,
+                                "version": manifest.version,
+                                "message": "当前已是最新版本",
+                            });
+                            state.set_status(st.clone());
+                            return Some(st);
+                        }
+
+                        let release_notes = fetch_release_notes(&client, &manifest.version).await;
+                        let dl_url = if manifest.file.starts_with("http://")
+                            || manifest.file.starts_with("https://")
+                        {
+                            manifest.file.clone()
+                        } else {
+                            format!("{RELEASE_DOWNLOAD_BASE}/v{}/{}", manifest.version, manifest.file)
+                        };
+                        if let Ok(mut p) = state.pending.lock() {
+                            *p = Some(PendingAsset {
+                                version: manifest.version.clone(),
+                                name: manifest.file,
+                                url: dl_url,
+                                size: manifest.size,
+                                expected_sha512: manifest.sha512,
+                                latest_yml_url: Some(manifest_url.to_string()),
+                                downloaded_path: None,
+                                release_notes: release_notes.clone(),
+                            });
+                        }
+                        let st = json!({
+                            "state": "available",
+                            "currentVersion": cur,
+                            "version": manifest.version,
+                            "releaseNotes": release_notes,
+                            "autoDetected": true,
+                        });
+                        state.set_status(st.clone());
+                        return Some(st);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 回退 GitHub REST API（失败则静默忽略，等待下一个 2 小时周期重试）
+    let resp = client
+        .get(LATEST_RELEASE_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let tag = body.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    if version.is_empty() {
+        return None;
+    }
+    if !is_newer_version(&cur, &version) {
+        if let Ok(mut p) = state.pending.lock() {
+            *p = None;
+        }
+        let st = json!({
+            "state": "current",
+            "currentVersion": cur,
+            "version": version,
+            "message": "当前已是最新版本",
+        });
+        state.set_status(st.clone());
+        return Some(st);
+    }
+
+    let assets = body
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let (picked, latest_yml_url) = select_release_asset_for_platform(&assets, target_os, target_arch);
+    let (asset_name, asset_url, asset_size) = picked?;
+    let mut release_notes = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if release_notes.is_empty() {
+        release_notes = fetch_release_notes(&client, &version).await;
+    }
+    if let Ok(mut p) = state.pending.lock() {
+        *p = Some(PendingAsset {
+            version: version.clone(),
+            name: asset_name,
+            url: asset_url,
+            size: asset_size,
+            expected_sha512: None,
+            latest_yml_url,
+            downloaded_path: None,
+            release_notes: release_notes.clone(),
+        });
+    }
+    let st = json!({
+        "state": "available",
+        "currentVersion": cur,
+        "version": version,
+        "releaseNotes": release_notes,
+        "autoDetected": true,
+    });
+    state.set_status(st.clone());
+    Some(st)
+}
+
 pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
     let cur = current_version().to_string();
     let target_os = std::env::consts::OS;
@@ -388,23 +634,8 @@ pub async fn check_for_updates(state: &Arc<UpdaterState>) -> Value {
                             return st;
                         }
 
-                        // 有新版本：尽力拉取 Release notes（API 被限流也不影响正常更新）
-                        let release_notes = match client
-                            .get(LATEST_RELEASE_URL)
-                            .header("Accept", "application/vnd.github+json")
-                            .send()
-                            .await
-                        {
-                            Ok(r) if r.status().is_success() => r
-                                .json::<Value>()
-                                .await
-                                .ok()
-                                .and_then(|v| v.get("body").and_then(|b| b.as_str()).map(str::to_string))
-                                .unwrap_or_default()
-                                .trim()
-                                .to_string(),
-                            _ => String::new(),
-                        };
+                        // 有新版本：尽力拉取 Release notes（优先 API，被限流时回退公开 Release 页面 HTML）
+                        let release_notes = fetch_release_notes(&client, &manifest.version).await;
 
                         let dl_url = if manifest.file.starts_with("http://") || manifest.file.starts_with("https://") {
                             manifest.file.clone()
@@ -892,5 +1123,28 @@ mod tests {
         ];
         let (arm_pick, _) = select_release_asset_for_platform(&mac_assets, "macos", "aarch64");
         assert_eq!(arm_pick.unwrap().0, "ReadX-2.5.2-macos-arm64.dmg");
+    }
+
+    #[test]
+    fn extract_release_notes_from_html_parses_nested_markdown_body() {
+        let html = r#"<html><body><div class="markdown-body my-3"><h3>新特性</h3><div><ul><li>自动每 2 小时检查更新</li></ul></div></div><div>tail</div></body></html>"#;
+        let notes = extract_release_notes_from_html(html);
+        assert!(notes.contains("<h3>新特性</h3>"));
+        assert!(notes.contains("自动每 2 小时检查更新"));
+        assert!(!notes.contains("tail"));
+    }
+
+    #[test]
+    fn silent_check_skips_when_download_or_install_in_progress() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let st = Arc::new(UpdaterState::default());
+        st.set_status(json!({ "state": "downloading", "percent": 42 }));
+        assert!(rt.block_on(check_for_updates_silent(&st)).is_none());
+        st.set_status(json!({ "state": "downloaded", "version": "2.6.0" }));
+        assert!(rt.block_on(check_for_updates_silent(&st)).is_none());
+        assert_eq!(AUTO_CHECK_INTERVAL_SECS, 7200);
     }
 }

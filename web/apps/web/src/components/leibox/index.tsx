@@ -81,6 +81,22 @@ export {
   type GlassLensProps,
 } from '../research/researchbot/leibox/liquid-glass';
 
+export {
+  GlassDialog,
+  GlassDialogTrigger,
+  GlassDialogContent,
+  GlassDialogTitle,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogClose,
+  type GlassDialogProps,
+  type GlassDialogContentProps,
+  type GlassDialogCloseProps,
+} from '../research/researchbot/leibox/liquid-glass/glass-dialog';
+export { ImageCompare } from './image-compare/ImageCompare';
+export type { ImageCompareOptions } from './image-compare/ImageCompareEngine.d.ts';
+export { ImageAccordion } from './image-accordion/ImageAccordion';
+export type { ImageAccordionOptions } from './image-accordion/ImageAccordionEngine.d.ts';
 export { LiquidAmbientBackdrop } from './LiquidAmbientBackdrop';
 export { AiImageGeneration };
 export { ThinkingOrb as DissolveThinkingOrb } from './thinking-orb/ThinkingOrb';

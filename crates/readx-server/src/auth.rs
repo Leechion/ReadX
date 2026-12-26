@@ -83,6 +83,9 @@ fn allows_query_token(req: &Request<Body>) -> bool {
         || path.ends_with("/stream")
         || path.contains("/events/")
         || path.contains("/stream/")
+        || (req.method() == Method::GET
+            && (path.starts_with("/workbench/experiment-logs/assets/")
+                || path.starts_with("/v1/workbench/experiment-logs/assets/")))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -244,5 +247,27 @@ mod tests {
         assert!(!is_allowed_origin(&mk("http", "localhost:18765/path")));
         assert!(!is_allowed_origin(&mk("http", "localhost@invalid")));
         assert!(!is_allowed_origin(&mk("https", "invalid")));
+    }
+
+    #[test]
+    fn query_token_allowed_for_experiment_assets_with_or_without_v1_prefix() {
+        let r1 = Request::builder()
+            .method(Method::GET)
+            .uri("/workbench/experiment-logs/assets/srv24_ttt5.webp?token=abc")
+            .body(Body::empty())
+            .unwrap();
+        let r2 = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/workbench/experiment-logs/assets/srv24_ttt5.webp?token=abc")
+            .body(Body::empty())
+            .unwrap();
+        let r3 = Request::builder()
+            .method(Method::POST)
+            .uri("/workbench/experiment-logs/assets/srv24_ttt5.webp?token=abc")
+            .body(Body::empty())
+            .unwrap();
+        assert!(allows_query_token(&r1));
+        assert!(allows_query_token(&r2));
+        assert!(!allows_query_token(&r3));
     }
 }

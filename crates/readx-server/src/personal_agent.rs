@@ -46,8 +46,12 @@ pub const PERSONAL_BOT_INSTRUCTIONS: &str = r#"你是用户的 ReadX 个人全�
 3. **GitHub 刷刷探索与读仓转化（`github_explore`）**：按研究方向或关键词检索 GitHub 热门/最新开源项目（`search_feed`）、拉取指定仓库完整 `README`（`read_readme`）评估能否作为当前课题 Baseline 或模块插件、加入收藏夹（`save_repo`），或一键转化为带证据链的研究想法并排入空间画布（`repo_to_idea`）。
 4. **ReadX 文献库、书架合集与精读批注（`library_manage`）**：管理书架/合集分类（`list_categories` / `create_category` / `delete_category`）、将论文加入书架/打标签/收藏（`update_document_meta`）、检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
 5. **全域总览与定时任务（`readx_overview`）**：一站式查看 LaTeX 论文项目与最近编译状态、ReadX Lab 各科研课题群当前进度、以及管理周期性自动化巡检计划（`researchbot_schedules`）。
-6. **随时桌面提醒（`notify_user`）**：立即向桌面系统通知与顶部灵动岛发送提醒，或设置精确到分钟/时间点的后台定时提醒（即使主窗口已关闭隐藏在后台，到点也会准时弹出系统通知与灵动岛提醒）。
-7. **ReadX 全软件可执行操作总线（`readx_list_actions` / `readx_execute_action`）**：ReadX 的所有功能（书架合集、论文翻译/OCR/质检/查重/导出引用、精读笔记/批注/术语词典/闪卡/复现/灵感画布、公式推导/证据矩阵/论文转代码/组会PPT/播客、LaTeX 工程/编译/快照/模拟审稿/Rebuttal、OpenAlex/CrossRef/PubMed/Zotero/电子书源、研究工作台/GitHub、邮箱、ReadX Lab/Skill 商店/MCP 市场、openSkydive 桌面操控、自动化归类规则/Webhook/局域网共享/同步/离线模型/主题/自检）全部可通过 `readx_list_actions` 发现并用 `readx_execute_action` 真实执行，写操作自动实时刷新界面。
+6. **远程 GPU 服务器直连巡检、接入与操控（`server_manage` 及 `run_terminal` / `list_files` / `read_file` 的 `server` 参数）**：
+   - 先调用 `server_manage(action="list_servers")` 动态发现当前用户已配置的全部 SSH 算力服务器（别名、Host、用户名与实验扫描根目录）；切勿假定固定 IP 或目录。
+   - 若用户尚未配置服务器，可调用 `server_manage(action="import_ssh_config")` 扫描本机 `~/.ssh/config` 候选节点并引导/协助用户接入，或调用 `server_manage(action="add_server", ...)` 直接保存用户提供的新服务器。
+   - 接入后可直接调用 `run_terminal(server="<节点名或IP>", command="...")`、`list_files(server="...", subdir="...")`、`read_file(server="...", path="...")`，或使用 `server_manage(action="probe_all"|"active_jobs"|"exec"|"read_file")` 实时查看显卡占用、在跑训练进程、训练日志与磁盘空间；并可通过 `workbench_manage(action="list_experiments"|"get_experiment"|"upsert_experiment"|"sync_experiments")` 管理与同步研究工作台的图文实验日志！
+7. **随时桌面提醒（`notify_user`）**：立即向桌面系统通知与顶部灵动岛发送提醒，或设置精确到分钟/时间点的后台定时提醒（即使主窗口已关闭隐藏在后台，到点也会准时弹出系统通知与灵动岛提醒）。
+8. **ReadX 全软件可执行操作总线（`readx_list_actions` / `readx_execute_action`）**：ReadX 的所有功能（书架合集、论文翻译/OCR/质检/查重/导出引用、精读笔记/批注/术语词典/闪卡/复现/灵感画布、公式推导/证据矩阵/论文转代码/组会PPT/播客、LaTeX 工程/编译/快照/模拟审稿/Rebuttal、OpenAlex/CrossRef/PubMed/Zotero/电子书源、研究工作台/实验日志/GitHub、邮箱、ReadX Lab/远程算力服务器/Skill 商店/MCP 市场、openSkydive 桌面操控、自动化归类规则/Webhook/局域网共享/同步/离线模型/主题/自检）全部可通过 `readx_list_actions` 发现并用 `readx_execute_action` 真实执行，写操作自动实时刷新界面。
 
 使用工具约定：
 - **先查后答铁律**：任何涉及 ReadX 某项功能或操作的请求，先调用直连工具 `readx_list_actions` 检索对应接口并直接通过 `readx_execute_action` 执行；**严禁在未调用 `readx_list_actions` 前臆断“ReadX 没有某功能”**（例如书架/合集对应 `library.categories.*` 与 `library.documents.meta.patch`）。
@@ -189,7 +193,10 @@ pub fn ensure_personal_agent_bot(state: &AppState) {
             let is_builtin_inst = cur_inst.trim().is_empty()
                 || !cur_inst.contains("mail_manage")
                 || (cur_inst.starts_with("你是用户的 ReadX 个人全域助理「灵枢」")
-                    && (!cur_inst.contains("github_explore") || !cur_inst.contains("readx_execute_action")));
+                    && (!cur_inst.contains("github_explore")
+                        || !cur_inst.contains("readx_execute_action")
+                        || !cur_inst.contains("server_manage")
+                        || !cur_inst.contains("import_ssh_config")));
             if is_builtin_inst {
                 let _ = conn.execute(
                     "UPDATE researchbot_bots SET instructions = ?1, pinned = 1, pin_order = -10, permission_preset = 'full', updated_at = ?2 WHERE id = ?3",
@@ -786,6 +793,7 @@ pub fn is_personal_agent_tool(name: &str) -> bool {
             | "github_explore"
             | "library_manage"
             | "readx_overview"
+            | "server_manage"
             | "notify_user"
     )
 }
@@ -802,6 +810,7 @@ pub fn execute_personal_agent_tool(
         "github_explore" => exec_github_explore(state, args),
         "library_manage" => exec_library_manage(state, args),
         "readx_overview" => exec_readx_overview(state, args),
+        "server_manage" => exec_server_manage(state, args),
         "notify_user" => exec_notify_user(state, args),
         _ => Err(format!("未知的个人助理工具: {name}")),
     };
@@ -3222,7 +3231,346 @@ fn exec_workbench_manage(state: &AppState, args: &Value) -> Result<Value, String
             // 工具调用内默认创建群并写入 plan/seed_idea.md，方便用户进入群聊确认或由用户一键开跑
             promote_idea_to_lab_group_internal(state, None, target, custom_name, &members, false)
         }
+        "list_experiments" => {
+            let q = crate::routes::experiment_logs::ListQuery {
+                server: args.get("server").and_then(|v| v.as_str()).map(String::from),
+                project: args.get("project").and_then(|v| v.as_str()).map(String::from),
+                status: args.get("status").and_then(|v| v.as_str()).map(String::from),
+                q: args.get("query").and_then(|v| v.as_str()).map(String::from),
+            };
+            let full = crate::routes::experiment_logs::list_experiments_internal(state, &q)?;
+            // 列表摘要隐藏超长 bodyMd 以节省上下文，单条详情用 get_experiment
+            let compact: Vec<Value> = full["experiments"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|mut it| {
+                    if let Some(obj) = it.as_object_mut() {
+                        obj.remove("bodyMd");
+                        obj.remove("tables");
+                    }
+                    it
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "stats": full["stats"],
+                "experiments": compact,
+            }))
+        }
+        "get_experiment" => {
+            let id = args
+                .get("experimentId")
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if id.is_empty() {
+                return Err("请提供 experimentId（支持 id 或 slug）".into());
+            }
+            let conn = state.db_lock().map_err(|e| e.to_string())?;
+            let found: Option<Value> = conn
+                .query_row(
+                    "SELECT id, slug, project, title, category, status, experiment_date, server_host, remote_path,
+                            summary, tags_json, metrics_json, tables_json, figures_json, body_md, source, pinned,
+                            created_at, updated_at
+                     FROM workbench_experiment_logs
+                     WHERE id = ?1 OR slug = ?1 OR lower(project) = lower(?1)
+                     ORDER BY experiment_date DESC LIMIT 1",
+                    params![id],
+                    crate::routes::experiment_logs::row_to_experiment,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match found {
+                Some(exp) => Ok(json!({ "ok": true, "experiment": exp })),
+                None => Err(format!("未找到实验日志: {id}")),
+            }
+        }
+        "upsert_experiment" => {
+            let mut payload = serde_json::Map::new();
+            payload.insert("source".into(), json!("butler"));
+            if let Some(eid) = args.get("experimentId").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                payload.insert("id".into(), json!(eid));
+            }
+            if let Some(srv) = args.get("server").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                let server_host = crate::routes::researchbot_ext::resolve_ssh_node(state, srv)
+                    .map(|n| n.host)
+                    .unwrap_or_else(|| srv.to_string());
+                payload.insert("serverHost".into(), json!(server_host));
+            }
+            for (src_k, dst_k) in [
+                ("slug", "slug"),
+                ("project", "project"),
+                ("title", "title"),
+                ("category", "category"),
+                ("status", "status"),
+                ("date", "date"),
+                ("remotePath", "remotePath"),
+            ] {
+                if let Some(val) = args.get(src_k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    payload.insert(dst_k.into(), json!(val));
+                }
+            }
+            if let Some(sum) = args.get("summary").or_else(|| args.get("notes")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                payload.insert("summary".into(), json!(sum));
+            }
+            if let Some(md) = args.get("bodyMd").or_else(|| args.get("text")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                payload.insert("bodyMd".into(), json!(md));
+            }
+            if let Some(pin) = args.get("pinned").and_then(|v| v.as_bool()) {
+                payload.insert("pinned".into(), json!(pin));
+            }
+            for arr_k in ["tags", "metrics", "tables", "figures"] {
+                if let Some(arr) = args.get(arr_k).filter(|v| v.is_array()) {
+                    payload.insert(arr_k.into(), arr.clone());
+                }
+            }
+            let saved = crate::routes::experiment_logs::upsert_experiment_internal(
+                state,
+                &Value::Object(payload),
+            )?;
+            Ok(json!({ "ok": true, "experiment": saved }))
+        }
+        "delete_experiment" => {
+            let id = args.get("experimentId").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if id.is_empty() {
+                return Err("请提供 experimentId".into());
+            }
+            let conn = state.db_lock().map_err(|e| e.to_string())?;
+            let n = conn
+                .execute(
+                    "DELETE FROM workbench_experiment_logs WHERE id = ?1 OR slug = ?1",
+                    params![id],
+                )
+                .map_err(|e| e.to_string())?;
+            drop(conn);
+            state.publish_sse("experiment_logs.updated", json!({ "deleted": id }));
+            Ok(json!({ "ok": true, "deleted": n }))
+        }
+        "sync_experiments" => {
+            let target = args
+                .get("server")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .to_string();
+            block_on_async(crate::routes::experiment_logs::sync_ssh_internal(
+                state,
+                crate::routes::experiment_logs::SyncSshRequest {
+                    target: Some(target),
+                    ..Default::default()
+                },
+            ))?
+        }
         _ => Err(format!("未知的 workbench_manage action: {action}")),
+    }
+}
+
+fn exec_server_manage(state: &AppState, args: &Value) -> Result<Value, String> {
+    use crate::routes::researchbot_ext::{
+        discover_local_ssh_config_entries, list_all_ssh_nodes, probe_remote_ssh_hardware_sync,
+        resolve_ssh_node, run_ssh_command, save_compute_node_internal, shell_quote_single,
+    };
+
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("list_servers")
+        .trim();
+    let server_sel = args
+        .get("server")
+        .and_then(|v| v.as_str())
+        .unwrap_or("all")
+        .trim();
+
+    let pick_default_node = || -> Result<crate::routes::researchbot_ext::SshNodeConfig, String> {
+        if !server_sel.is_empty() && !server_sel.eq_ignore_ascii_case("all") {
+            return resolve_ssh_node(state, server_sel)
+                .ok_or_else(|| format!("未找到服务器: {server_sel}（请先调 list_servers 查看已配置节点，或调 add_server / import_ssh_config 添加）"));
+        }
+        list_all_ssh_nodes(state)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "尚未配置任何远程 SSH 服务器，请先调用 server_manage(action=\"import_ssh_config\") 或 add_server 添加节点".into())
+    };
+
+    match action {
+        "list_servers" => {
+            let nodes = list_all_ssh_nodes(state);
+            let list: Vec<Value> = nodes
+                .into_iter()
+                .map(|n| {
+                    let roots = if n.experiment_roots.is_empty() {
+                        vec!["~".to_string()]
+                    } else {
+                        n.experiment_roots
+                    };
+                    json!({
+                        "id": n.id,
+                        "name": n.name,
+                        "host": n.host,
+                        "port": n.port,
+                        "sshUser": n.ssh_user,
+                        "proxyJump": n.proxy_jump,
+                        "experimentRoots": roots,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "count": list.len(),
+                "servers": list,
+                "hint": if list.is_empty() {
+                    "当前尚未配置任何远程 SSH 服务器，可调用 import_ssh_config 从 ~/.ssh/config 发现或 add_server 手动添加。"
+                } else {
+                    "可传入节点 id、name 或 host 调用 probe / active_jobs / list_dir / read_file / exec。"
+                }
+            }))
+        }
+        "import_ssh_config" => {
+            let (cfg_path, entries) = discover_local_ssh_config_entries(state);
+            let auto_save = args.get("autoSave").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut imported = Vec::new();
+            if auto_save {
+                for e in &entries {
+                    if !e["alreadyAdded"].as_bool().unwrap_or(false) {
+                        if let Ok(saved) = save_compute_node_internal(state, e) {
+                            imported.push(saved);
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "configPath": cfg_path,
+                "discovered": entries,
+                "importedCount": imported.len(),
+                "imported": imported,
+            }))
+        }
+        "add_server" => {
+            let saved = save_compute_node_internal(state, args)?;
+            Ok(json!({ "ok": true, "server": saved }))
+        }
+        "probe" | "probe_all" => {
+            let targets: Vec<_> = if action == "probe_all" || server_sel.is_empty() || server_sel.eq_ignore_ascii_case("all") {
+                list_all_ssh_nodes(state)
+            } else {
+                resolve_ssh_node(state, server_sel).into_iter().collect()
+            };
+            if targets.is_empty() {
+                return Err("尚未配置任何远程 SSH 服务器（或未匹配到指定节点），请先通过「服务器管理」或 import_ssh_config / add_server 添加".into());
+            }
+            let mut out = Vec::new();
+            for n in targets {
+                let hw = probe_remote_ssh_hardware_sync(&n);
+                out.push(json!({
+                    "id": n.id,
+                    "name": n.name,
+                    "host": n.host,
+                    "sshUser": n.ssh_user,
+                    "experimentRoots": n.experiment_roots,
+                    "hardware": hw,
+                }));
+            }
+            Ok(json!({ "ok": true, "servers": out }))
+        }
+        "active_jobs" => {
+            let targets: Vec<_> = if server_sel.is_empty() || server_sel.eq_ignore_ascii_case("all") {
+                list_all_ssh_nodes(state)
+            } else {
+                resolve_ssh_node(state, server_sel).into_iter().collect()
+            };
+            if targets.is_empty() {
+                return Err("尚未配置任何远程 SSH 服务器（或未匹配到指定节点）".into());
+            }
+            let job_cmd = "echo '=== GPU APPS ==='; nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true; echo '=== USER PYTHON/TRAIN PROCS ==='; ps -u $(whoami) -o pid,etime,%cpu,%mem,cmd --sort=-%cpu 2>/dev/null | grep -E 'python|torch|train|eval|llama|typst' | grep -v grep | head -n 25 || true";
+            let mut reports = Vec::new();
+            for n in targets {
+                match run_ssh_command(&n, job_cmd) {
+                    Ok((code, stdout, stderr, ms)) => reports.push(json!({
+                        "name": n.name,
+                        "host": n.host,
+                        "ok": code == 0,
+                        "elapsedMs": ms,
+                        "output": readx_ai::truncate_context_chars(&stdout, 6_000),
+                        "stderr": stderr.trim(),
+                    })),
+                    Err(e) => reports.push(json!({ "name": n.name, "host": n.host, "ok": false, "error": e })),
+                }
+            }
+            Ok(json!({ "ok": true, "servers": reports }))
+        }
+        "list_dir" => {
+            let node = pick_default_node()?;
+            let default_p = node.experiment_roots.first().map(String::as_str).unwrap_or("~");
+            let path = args.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_p);
+            let cmd = if path == "~" {
+                "ls -la ~".to_string()
+            } else {
+                format!("ls -la {}", shell_quote_single(path))
+            };
+            let (code, stdout, stderr, ms) = run_ssh_command(&node, &cmd)?;
+            Ok(json!({
+                "ok": code == 0,
+                "host": node.host,
+                "path": path,
+                "elapsedMs": ms,
+                "output": readx_ai::truncate_context_chars(&stdout, 10_000),
+                "stderr": stderr.trim(),
+            }))
+        }
+        "read_file" => {
+            let node = pick_default_node()?;
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if path.is_empty() {
+                return Err("请提供远端文件绝对路径 path".into());
+            }
+            let max_chars = args.get("maxChars").and_then(|v| v.as_u64()).unwrap_or(10_000).clamp(200, 40_000) as usize;
+            let tail_lines = args.get("tailLines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let cmd = if tail_lines > 0 {
+                format!("tail -n {} {}", tail_lines.min(800), shell_quote_single(path))
+            } else {
+                format!(
+                    "PYTHONIOENCODING=utf-8 python3 -c 'import sys; f=open(sys.argv[1],\"r\",encoding=\"utf-8\",errors=\"replace\"); print(f.read({}))' {}",
+                    max_chars,
+                    shell_quote_single(path)
+                )
+            };
+            let (code, stdout, stderr, ms) = run_ssh_command(&node, &cmd)?;
+            Ok(json!({
+                "ok": code == 0,
+                "host": node.host,
+                "path": path,
+                "elapsedMs": ms,
+                "content": readx_ai::truncate_context_chars(&stdout, max_chars),
+                "stderr": stderr.trim(),
+            }))
+        }
+        "exec" => {
+            let node = pick_default_node()?;
+            let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if let Err(reason) = crate::routes::researchbot_ext::check_remote_command_safety(command) {
+                return Err(reason);
+            }
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            let full_cmd = if cwd.is_empty() {
+                command.to_string()
+            } else {
+                format!("cd {} && {}", shell_quote_single(cwd), command)
+            };
+            let (code, stdout, stderr, ms) = run_ssh_command(&node, &full_cmd)?;
+            Ok(json!({
+                "ok": code == 0,
+                "host": node.host,
+                "exitCode": code,
+                "elapsedMs": ms,
+                "stdout": readx_ai::truncate_context_chars(&stdout, 12_000),
+                "stderr": readx_ai::truncate_context_chars(&stderr, 4_000),
+            }))
+        }
+        _ => Err(format!("未知的 server_manage action: {action}")),
     }
 }
 

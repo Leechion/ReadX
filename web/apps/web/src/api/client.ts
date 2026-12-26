@@ -170,6 +170,59 @@ function citationQuery(params: {
   });
 }
 
+export type ExperimentStatus = 'completed' | 'running' | 'planned' | 'archived' | 'failed';
+
+export interface ExperimentMetric {
+  label: string;
+  value: string;
+  unit?: string;
+  delta?: string;
+  highlight?: boolean;
+}
+
+export interface ExperimentTable {
+  title: string;
+  headers: string[];
+  rows: string[][];
+  highlightRows?: number[];
+}
+
+export interface ExperimentFigure {
+  id: string;
+  file: string;
+  caption: string;
+  category?: string;
+  remotePath?: string;
+}
+
+export interface ExperimentLogItem {
+  id: string;
+  slug: string;
+  project: string;
+  title: string;
+  category: string;
+  status: ExperimentStatus;
+  date: string;
+  serverHost: string;
+  remotePath: string;
+  summary: string;
+  tags: string[];
+  metrics: ExperimentMetric[];
+  tables: ExperimentTable[];
+  figures: ExperimentFigure[];
+  bodyMd: string;
+  source: string;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function experimentLogAssetUrl(file: string): string {
+  const { apiBase, token } = bootstrap();
+  const base = `${apiBase}/v1/workbench/experiment-logs/assets/${encodeURIComponent(file)}`;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+}
+
 export interface RuntimeSelfCheckItem {
   id: string;
   label: string;
@@ -2577,6 +2630,79 @@ export const api = {
     request<{ ok: boolean }>(`/v1/researchbot/compute-nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   researchbotProbeComputeNode: (id: string) =>
     request<{ node: DSComputeNode }>(`/v1/researchbot/compute-nodes/${encodeURIComponent(id)}/probe`, { method: 'POST', body: {} }),
+  researchbotSshConfig: () =>
+    request<{
+      ok: boolean;
+      configPath: string;
+      entries: Array<{
+        alias: string;
+        name: string;
+        host: string;
+        port: number;
+        sshUser: string;
+        authKind: string;
+        authRef: string;
+        proxyJump: string;
+        alreadyAdded: boolean;
+      }>;
+    }>('/v1/researchbot/compute-nodes/ssh-config'),
+  researchbotProbeAllComputeNodes: () =>
+    request<{
+      ok: boolean;
+      probedAt: string;
+      servers: Array<{
+        id: string;
+        name: string;
+        host: string;
+        port?: number;
+        sshUser: string;
+        experimentRoots?: string[];
+        probedAt: string;
+        ok: boolean;
+        hardware: {
+          ok?: boolean;
+          hostname?: string;
+          summary?: string;
+          cpuCores?: number;
+          ramMb?: number;
+          ramTotalMb?: number;
+          ramGb?: number;
+          ramAvailMb?: number;
+          ramAvailableMb?: number;
+          disks?: unknown[];
+          error?: string;
+          gpus?: Array<{
+            index: number;
+            name: string;
+            memoryTotalMb: number;
+            memoryFreeMb: number;
+            utilizationPct: number;
+          }>;
+        };
+      }>;
+    }>('/v1/researchbot/compute-nodes/probe-all', { method: 'POST', body: {} }),
+  researchbotExecComputeNode: (id: string, body: { command: string; cwd?: string }) =>
+    request<{
+      ok: boolean;
+      nodeId: string;
+      name: string;
+      host: string;
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+      elapsedMs: number;
+    }>(`/v1/researchbot/compute-nodes/${encodeURIComponent(id)}/exec`, { method: 'POST', body }),
+  researchbotListComputeNodeFiles: (id: string, path?: string) =>
+    request<{
+      ok: boolean;
+      host: string;
+      name: string;
+      data: { path: string; entries?: Array<{ name: string; kind: string; size: number; mtime: string }> };
+    }>(`/v1/researchbot/compute-nodes/${encodeURIComponent(id)}/files${query({ path })}`),
+  researchbotReadComputeNodeFile: (id: string, path: string, tailLines?: number) =>
+    request<{ ok: boolean; host: string; path: string; content: string }>(
+      `/v1/researchbot/compute-nodes/${encodeURIComponent(id)}/file${query({ path, tailLines: tailLines ? String(tailLines) : undefined })}`,
+    ),
   researchbotGroupPreflight: (body: DSGroupPreflightRequest) =>
     request<DSGroupPreflightResult>('/v1/researchbot/groups/preflight', { method: 'POST', body }),
   researchbotCreateGroup: (body: {
@@ -3163,6 +3289,73 @@ export const api = {
       aiEnhanced: boolean;
       generatedAt: string;
     }>('/v1/workbench/weekly-report', { method: 'POST', body }),
+  experimentLogsList: (params?: { project?: string; status?: string; server?: string; q?: string }) =>
+    request<{
+      ok: boolean;
+      experiments: ExperimentLogItem[];
+      stats: {
+        total: number;
+        completed: number;
+        running: number;
+        figures: number;
+        projects: string[];
+        servers?: Array<{ host: string; count: number }>;
+      };
+    }>(
+      `/v1/workbench/experiment-logs${query({
+        project: params?.project,
+        status: params?.status,
+        server: params?.server,
+        q: params?.q,
+      })}`,
+    ),
+  experimentLogsGet: (id: string) =>
+    request<{ ok: boolean; experiment: ExperimentLogItem }>(
+      `/v1/workbench/experiment-logs/${encodeURIComponent(id)}`,
+    ),
+  experimentLogsCreate: (body: Partial<ExperimentLogItem> & { title: string }) =>
+    request<{ ok: boolean; experiment: ExperimentLogItem }>('/v1/workbench/experiment-logs', {
+      method: 'POST',
+      body,
+    }),
+  experimentLogsUpdate: (id: string, body: Partial<ExperimentLogItem>) =>
+    request<{ ok: boolean; experiment: ExperimentLogItem }>(
+      `/v1/workbench/experiment-logs/${encodeURIComponent(id)}`,
+      { method: 'PUT', body },
+    ),
+  experimentLogsDelete: (id: string) =>
+    request<{ ok: boolean; deleted: number }>(
+      `/v1/workbench/experiment-logs/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  experimentLogsUploadAsset: (
+    id: string,
+    body: { fileName: string; dataUrl: string; caption?: string; category?: string },
+  ) =>
+    request<{ ok: boolean; figure: ExperimentFigure }>(
+      `/v1/workbench/experiment-logs/${encodeURIComponent(id)}/assets`,
+      { method: 'POST', body },
+    ),
+  experimentLogsSyncSsh: (body?: {
+    target?: string;
+    host?: string;
+    user?: string;
+    port?: number;
+    remoteDir?: string;
+    remoteDirs?: string[];
+    keyPath?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      host: string;
+      remoteDir: string;
+      scannedProjects: number;
+      created: number;
+      updated: number;
+      syncedImages: number;
+      warnings?: string[];
+      syncedAt: string;
+    }>('/v1/workbench/experiment-logs/sync-ssh', { method: 'POST', body: body ?? {} }),
   automationRulesGet: (signal?: AbortSignal) =>
     request<{
       rules: Array<{

@@ -2210,7 +2210,106 @@ pub async fn group_terminal(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    let cmd = body.get("command").or_else(|| body.get("cmd")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let cmd = body
+        .get("command")
+        .or_else(|| body.get("cmd"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if cmd.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "command 不能为空").into_response();
+    }
+
+    let explicit_server = body
+        .get("server")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let group_remote: Option<(String, String, String)> = state.db_lock().ok().and_then(|conn| {
+        conn.query_row(
+            "SELECT COALESCE(compute_node_id, 'local'), COALESCE(remote_repo_path, ''), COALESCE(assigned_gpu_ids, '')
+             FROM researchbot_groups WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    });
+
+    let target_selector = explicit_server
+        .map(str::to_string)
+        .or_else(|| {
+            group_remote
+                .as_ref()
+                .map(|(nid, _, _)| nid.trim().to_string())
+                .filter(|nid| !nid.is_empty() && nid != "local")
+        });
+
+    if let Some(sel) = target_selector.filter(|s| !s.eq_ignore_ascii_case("local")) {
+        if let Err(reason) = crate::routes::researchbot_ext::check_remote_command_safety(&cmd) {
+            return api_err(StatusCode::BAD_REQUEST, reason).into_response();
+        }
+        if let Some(node) = crate::routes::researchbot_ext::resolve_ssh_node(&state, &sel) {
+            let remote_cwd = body
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    group_remote
+                        .as_ref()
+                        .map(|(_, rp, _)| rp.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
+            let gpus = group_remote
+                .as_ref()
+                .map(|(_, _, g)| g.trim().to_string())
+                .unwrap_or_default();
+            let mut full_cmd = cmd.clone();
+            if !gpus.is_empty() && !full_cmd.contains("CUDA_VISIBLE_DEVICES") {
+                full_cmd = format!(
+                    "export CUDA_VISIBLE_DEVICES={} && {}",
+                    crate::routes::researchbot_ext::shell_quote_single(&gpus),
+                    full_cmd
+                );
+            }
+            if !remote_cwd.is_empty() {
+                full_cmd = format!(
+                    "cd {} && {}",
+                    crate::routes::researchbot_ext::shell_quote_single(&remote_cwd),
+                    full_cmd
+                );
+            }
+            let host = node.host.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::routes::researchbot_ext::run_ssh_command_with_timeout(
+                    &node,
+                    &full_cmd,
+                    std::time::Duration::from_secs(60),
+                )
+            })
+            .await;
+            return match res {
+                Ok(Ok((code, stdout, stderr, ms))) => Json(json!({
+                    "command": cmd,
+                    "remoteHost": host,
+                    "exitCode": code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "durationMs": ms,
+                }))
+                .into_response(),
+                Ok(Err(e)) => api_err(StatusCode::BAD_GATEWAY, e).into_response(),
+                Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            };
+        }
+    }
+
     let wd = group_work_dir(&state, &id);
     let res = tokio::task::spawn_blocking(move || readx_lab::run_workspace_terminal(&wd, &cmd)).await;
     match res {
@@ -2286,7 +2385,7 @@ pub async fn skills_list() -> impl IntoResponse {
 }
 
 fn load_compute_nodes(conn: &rusqlite::Connection) -> Vec<Value> {
-    conn.prepare("SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, host_fingerprint, env_init_cmd, last_hardware_json, last_probed_at, created_at, updated_at FROM researchbot_compute_nodes")
+    conn.prepare("SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, host_fingerprint, env_init_cmd, COALESCE(experiment_roots_json, '[]'), last_hardware_json, last_probed_at, created_at, updated_at FROM researchbot_compute_nodes ORDER BY CASE WHEN id = 'local' THEN 0 ELSE 1 END, created_at ASC")
         .ok()
         .and_then(|mut s| {
             s.query_map([], |r| {
@@ -2302,10 +2401,11 @@ fn load_compute_nodes(conn: &rusqlite::Connection) -> Vec<Value> {
                     "authRef": r.get::<_, String>(8)?,
                     "hostFingerprint": r.get::<_, String>(9)?,
                     "envInitCmd": r.get::<_, String>(10)?,
-                    "lastHardware": parse_json_or(&r.get::<_, String>(11)?, Value::Null),
-                    "lastProbedAt": r.get::<_, String>(12)?,
-                    "createdAt": r.get::<_, String>(13)?,
-                    "updatedAt": r.get::<_, String>(14)?,
+                    "experimentRoots": parse_json_or(&r.get::<_, String>(11)?, json!([])),
+                    "lastHardware": parse_json_or(&r.get::<_, String>(12)?, Value::Null),
+                    "lastProbedAt": r.get::<_, String>(13)?,
+                    "createdAt": r.get::<_, String>(14)?,
+                    "updatedAt": r.get::<_, String>(15)?,
                 }))
             })
             .ok()

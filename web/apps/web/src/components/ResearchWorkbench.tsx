@@ -11,6 +11,7 @@ import {
 } from '../lib/researchWorkbench';
 import { useFocusClock, type ResearchWorkbenchController } from '../hooks/useResearchWorkbench';
 import { ResearchDaily } from './research/ResearchDaily';
+import { ResearchExperimentLogs } from './research/ResearchExperimentLogs';
 import { ResearchIdeas } from './research/ResearchIdeas';
 import { ResearchDeadlines } from './research/ResearchDeadlines';
 import { GitHubFeedView } from './research/GitHubFeedView';
@@ -25,6 +26,7 @@ const WORKBENCH_NAV_ITEMS: ReadonlyArray<{
   icon: IconName;
 }> = [
   { value: 'daily', label: '科研日常与学业', icon: 'clipboard' },
+  { value: 'experiments', label: '实验日志', icon: 'flask' },
   { value: 'ideas', label: '研究想法', icon: 'lightbulb' },
   { value: 'deadlines', label: '截稿倒计时', icon: 'clock' },
   { value: 'news', label: 'GitHub 刷刷', icon: 'compass' },
@@ -62,7 +64,13 @@ export function ResearchWorkbench({
   const pageRef = useRef<HTMLElement>(null);
   const rawTab = data.activeTab as string;
   const tab: WorkbenchTab =
-    rawTab === 'ideas' || rawTab === 'deadlines' || rawTab === 'news' || rawTab === 'automation' ? rawTab : 'daily';
+    rawTab === 'experiments' ||
+    rawTab === 'ideas' ||
+    rawTab === 'deadlines' ||
+    rawTab === 'news' ||
+    rawTab === 'automation'
+      ? rawTab
+      : 'daily';
   const session = data.focusSession;
   const day = localDay(new Date(now));
   const todayMinutes = totalFocusMinutes(data.logs.filter(log => log.day === day));
@@ -203,6 +211,8 @@ export function ResearchWorkbench({
             settingsOpen={settingsOpen}
             onCloseSettings={() => setSettingsOpen(false)}
           />
+        ) : tab === 'experiments' ? (
+          <ResearchExperimentLogs />
         ) : tab === 'ideas' ? (
           <ResearchIdeas
             documents={documents}

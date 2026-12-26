@@ -35,17 +35,17 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "list_files",
             category: "workspace",
             direct: true,
-            summary: "列出课题工作区目录文件",
-            guidance: "传入可选 subdir 查看子目录。",
-            schema: json!({ "type": "function", "function": { "name": "list_files", "description": "列出课题工作区目录文件", "parameters": { "type": "object", "properties": { "subdir": { "type": "string" } } } } }),
+            summary: "列出课题工作区或远端 SSH 服务器目录文件",
+            guidance: "传入可选 subdir；若传入 server（用户已配置的节点名、IP 或 ID）则直接通过 SSH 列出远端服务器目录。",
+            schema: json!({ "type": "function", "function": { "name": "list_files", "description": "列出本地课题工作区或远端 SSH 服务器目录文件", "parameters": { "type": "object", "properties": { "subdir": { "type": "string", "description": "本地相对子目录或远端绝对路径" }, "server": { "type": "string", "description": "可选远端服务器节点名、IP 或 ID" } } } } }),
         },
         ToolSpec {
             name: "read_file",
             category: "workspace",
             direct: true,
-            summary: "读取课题工作区内文本文件",
-            guidance: "传入相对路径 path 读取文本内容（自动截断至 10,000 字符）。",
-            schema: json!({ "type": "function", "function": { "name": "read_file", "description": "读取课题工作区内文本文件", "parameters": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" } } } } }),
+            summary: "读取本地工作区或远端 SSH 服务器文本文件",
+            guidance: "传入 path；若附带 server（已配置的节点名、IP 或 ID）则直接通过 SSH 读取远端文件或训练日志。",
+            schema: json!({ "type": "function", "function": { "name": "read_file", "description": "读取本地工作区或远端 SSH 服务器文本/日志文件", "parameters": { "type": "object", "required": ["path"], "properties": { "path": { "type": "string" }, "server": { "type": "string", "description": "可选远端服务器节点名、IP 或 ID" } } } } }),
         },
         ToolSpec {
             name: "write_file",
@@ -59,9 +59,9 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "run_terminal",
             category: "workspace",
             direct: true,
-            summary: "在本地工作区或绑定的 SSH 算力节点执行命令",
-            guidance: "用于构建、测试、脚本运行。",
-            schema: json!({ "type": "function", "function": { "name": "run_terminal", "description": "在本地工作区或绑定的 SSH 算力节点执行命令", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" } } } } }),
+            summary: "在本地工作区或指定远端 SSH 服务器执行命令",
+            guidance: "传 server（已配置的节点名、IP 或 ID）可直接在对应 GPU 服务器上执行命令（如 nvidia-smi、ps、tail 日志等）。",
+            schema: json!({ "type": "function", "function": { "name": "run_terminal", "description": "在本地工作区或指定远端 SSH 服务器执行命令", "parameters": { "type": "object", "required": ["command"], "properties": { "command": { "type": "string" }, "server": { "type": "string", "description": "可选远端服务器节点名、IP 或 ID" }, "cwd": { "type": "string", "description": "可选远端工作目录" } } } } }),
         },
         ToolSpec {
             name: "search_library",
@@ -322,7 +322,8 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
                                     "list_requirements", "upsert_requirement", "complete_requirement", "delete_requirement", "update_degree_settings",
                                     "list_deadlines", "add_deadline", "pin_deadline", "delete_deadline", "plan_for_deadline",
                                     "list_ideas", "add_idea", "update_idea", "delete_idea", "canvas_add_note", "promote_idea_to_lab_group",
-                                    "list_saved_github"
+                                    "list_saved_github",
+                                    "list_experiments", "get_experiment", "upsert_experiment", "delete_experiment", "sync_experiments"
                                 ]
                             },
                             "query": { "type": "string" },
@@ -371,7 +372,13 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
                             "targetNodeId": { "type": "string" },
                             "edgeLabel": { "type": "string" },
                             "members": { "type": "array", "items": { "type": "string" } },
-                            "autoStart": { "type": "boolean" }
+                            "autoStart": { "type": "boolean" },
+                            "experimentId": { "type": "string" },
+                            "project": { "type": "string" },
+                            "server": { "type": "string", "description": "服务器筛选或同步目标：节点名 / IP / all" },
+                            "remotePath": { "type": "string" },
+                            "summary": { "type": "string" },
+                            "bodyMd": { "type": "string" }
                         }
                     }
                 }
@@ -433,6 +440,44 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             summary: "全域总览与定时任务管理（汇总文献/未读邮件/待办/LaTeX项目/科研课题群进度，增删周期性巡检计划）",
             guidance: "action 支持 dashboard / latex_projects / lab_groups / list_schedules / create_schedule / delete_schedule。",
             schema: json!({ "type": "function", "function": { "name": "readx_overview", "description": "获取 ReadX 全域仪表盘、LaTeX 论文编译状态、ReadX Lab 课题群进度，以及创建或删除周期性后台巡检任务", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["dashboard", "latex_projects", "lab_groups", "list_schedules", "create_schedule", "delete_schedule"] }, "title": { "type": "string" }, "prompt": { "type": "string" }, "intervalSec": { "type": "integer" }, "targetKind": { "type": "string" }, "targetId": { "type": "string" }, "scheduleId": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "server_manage",
+            category: "personal",
+            direct: false,
+            summary: "管理并访问用户配置的远程 SSH GPU 服务器（查看/添加/从 ssh config 导入节点、探测 GPU、查进程、读日志、执行命令）",
+            guidance: "先调 list_servers 发现用户已配置节点；未配置时可调 import_ssh_config 或 add_server；随后用 probe_all / active_jobs / list_dir / read_file / exec 操控。",
+            schema: json!({
+                "type": "function",
+                "function": {
+                    "name": "server_manage",
+                    "description": "管理与巡检用户配置的远程 SSH GPU 服务器：列举/添加服务器、从本机 ~/.ssh/config 发现并导入节点、实时采集 GPU/CPU/内存/磁盘状态、查看训练进程、浏览目录、读取日志或执行命令。",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list_servers", "import_ssh_config", "add_server", "probe", "probe_all", "active_jobs", "list_dir", "read_file", "exec"]
+                            },
+                            "server": { "type": "string", "description": "节点 ID、名称、IP 或 'all'" },
+                            "name": { "type": "string", "description": "add_server 时的节点别名" },
+                            "host": { "type": "string", "description": "add_server 时的服务器 IP 或域名" },
+                            "port": { "type": "integer", "description": "SSH 端口（默认 22）" },
+                            "sshUser": { "type": "string", "description": "SSH 登录用户名" },
+                            "authRef": { "type": "string", "description": "可选 SSH 私钥路径（如 ~/.ssh/id_ed25519）" },
+                            "proxyJump": { "type": "string", "description": "可选跳板机地址" },
+                            "experimentRoots": { "type": "array", "items": { "type": "string" }, "description": "实验扫描根目录列表" },
+                            "autoSave": { "type": "boolean", "description": "import_ssh_config 时是否直接导入所有未添加主机" },
+                            "path": { "type": "string", "description": "远端目录或文件绝对路径" },
+                            "command": { "type": "string", "description": "action=exec 时要执行的 Shell 命令" },
+                            "cwd": { "type": "string", "description": "可选工作目录" },
+                            "tailLines": { "type": "integer", "description": "读取日志末尾行数" },
+                            "maxChars": { "type": "integer" }
+                        }
+                    }
+                }
+            }),
         },
         ToolSpec {
             name: "notify_user",
@@ -647,4 +692,23 @@ pub fn check_agent_context_budget() -> Value {
 
 pub async fn context_budget_get(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(check_agent_context_budget())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_context_budget_and_server_tools_present() {
+        let budget = check_agent_context_budget();
+        assert_eq!(
+            budget["withinBudget"],
+            Value::Bool(true),
+            "agent context budget exceeded: {}",
+            budget
+        );
+        let catalog = full_tool_catalog();
+        assert!(catalog.iter().any(|t| t.name == "server_manage"));
+        assert!(catalog.iter().any(|t| t.name == "workbench_manage"));
+    }
 }

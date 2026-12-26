@@ -44,15 +44,173 @@ pub struct SshNodeConfig {
     pub auth_kind: String,
     pub auth_ref: String,
     pub env_init_cmd: String,
+    pub experiment_roots: Vec<String>,
+}
+
+pub fn parse_experiment_roots_value(raw: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    match raw {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() && !out.iter().any(|x| x == t) {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+        Some(Value::String(s)) => {
+            for part in s.split(|c| c == ',' || c == '\n' || c == ';' || c == '，') {
+                let t = part.trim();
+                if !t.is_empty() && !out.iter().any(|x| x == t) {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_experiment_roots_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn expand_tilde_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            return PathBuf::from(home).join(rest).display().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn default_local_ssh_key() -> Option<String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    for name in ["id_ed25519", "id_rsa"] {
+        let p = PathBuf::from(&home).join(".ssh").join(name);
+        if p.is_file() {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
+pub fn list_all_ssh_nodes(state: &AppState) -> Vec<SshNodeConfig> {
+    let Ok(conn) = state.db_lock() else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, COALESCE(experiment_roots_json, '[]')
+         FROM researchbot_compute_nodes
+         WHERE kind = 'remote_ssh' AND trim(host) != ''
+         ORDER BY created_at ASC",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| {
+        let roots_raw: String = r.get(10)?;
+        Ok(SshNodeConfig {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            kind: r.get(2)?,
+            host: r.get(3)?,
+            port: r.get(4)?,
+            ssh_user: r.get(5)?,
+            proxy_jump: r.get(6)?,
+            auth_kind: r.get(7)?,
+            auth_ref: r.get(8)?,
+            env_init_cmd: r.get(9)?,
+            experiment_roots: parse_experiment_roots_json(&roots_raw),
+        })
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
+/// 完全基于用户已配置节点（researchbot_compute_nodes）动态解析 SSH 服务器，支持节点 ID、别名、Host/IP、IP 尾号或显式 user@host。
+pub fn resolve_ssh_node(state: &AppState, selector: &str) -> Option<SshNodeConfig> {
+    let sel = selector.trim();
+    if sel.is_empty() || sel.eq_ignore_ascii_case("local") {
+        return None;
+    }
+    if let Some(exact) = load_compute_node(state, sel) {
+        if exact.kind == "remote_ssh" && !exact.host.trim().is_empty() {
+            return Some(exact);
+        }
+    }
+    let all = list_all_ssh_nodes(state);
+    let low = sel
+        .to_lowercase()
+        .replace("服务器", "")
+        .replace("server", "")
+        .trim()
+        .to_string();
+
+    if let Some(found) = all.iter().find(|n| {
+        n.id.eq_ignore_ascii_case(sel)
+            || n.name.eq_ignore_ascii_case(sel)
+            || n.name.eq_ignore_ascii_case(&low)
+            || n.host.eq_ignore_ascii_case(sel)
+            || n.host.eq_ignore_ascii_case(&low)
+            || (!low.is_empty()
+                && low.chars().all(|c| c.is_ascii_digit())
+                && n.host.ends_with(&format!(".{low}")))
+    }) {
+        return Some(found.clone());
+    }
+    if let Some(found) = all.iter().find(|n| {
+        (!low.is_empty() && n.name.to_lowercase().contains(&low))
+            || (!low.is_empty() && n.host.to_lowercase().contains(&low))
+    }) {
+        return Some(found.clone());
+    }
+
+    // 允许显式传 user@host 或 IP/域名临时直连（不写死任何私有 IP 或用户名）
+    let (fallback_user, fallback_host, fallback_name) = if let Some((u, h)) = sel.split_once('@') {
+        let host_clean = h.trim();
+        if host_clean.is_empty() {
+            return None;
+        }
+        (u.trim().to_string(), host_clean.to_string(), sel.to_string())
+    } else if sel.contains('.') && !sel.contains(' ') {
+        (String::new(), sel.to_string(), sel.to_string())
+    } else {
+        return None;
+    };
+
+    Some(SshNodeConfig {
+        id: format!("adhoc-{fallback_host}"),
+        name: fallback_name,
+        kind: "remote_ssh".into(),
+        host: fallback_host,
+        port: 22,
+        ssh_user: fallback_user,
+        proxy_jump: String::new(),
+        auth_kind: "key_path".into(),
+        auth_ref: default_local_ssh_key().unwrap_or_default(),
+        env_init_cmd: String::new(),
+        experiment_roots: Vec::new(),
+    })
 }
 
 pub(crate) fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeConfig> {
     let conn = state.db_lock().ok()?;
     conn.query_row(
-        "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd
+        "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, COALESCE(experiment_roots_json, '[]')
          FROM researchbot_compute_nodes WHERE id = ?1",
         params![id],
         |r| {
+            let roots_raw: String = r.get(10)?;
             Ok(SshNodeConfig {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -64,6 +222,7 @@ pub(crate) fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeCon
                 auth_kind: r.get(7)?,
                 auth_ref: r.get(8)?,
                 env_init_cmd: r.get(9)?,
+                experiment_roots: parse_experiment_roots_json(&roots_raw),
             })
         },
     )
@@ -72,24 +231,115 @@ pub(crate) fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeCon
     .flatten()
 }
 
+pub fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// 拦截可能破坏远端服务器的灾难性指令（如递归删除根/家/数据盘目录、磁盘格式化、关机重启、fork 炸弹）。
+pub fn check_remote_command_safety(cmd: &str) -> Result<(), String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("远端命令不能为空".into());
+    }
+    let compact: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if compact.contains(":(){") {
+        return Err("安全护栏拦截：禁止执行疑似 fork 炸弹指令".into());
+    }
+    let forbidden_substrings = [
+        "mkfs.",
+        "mkfs ",
+        "dd if=/dev/",
+        "> /dev/sd",
+        "> /dev/nvme",
+        "chmod -r 777 /",
+        "chown -r ",
+    ];
+    for pat in forbidden_substrings {
+        if compact.contains(pat) {
+            return Err(format!("安全护栏拦截：禁止在远端服务器执行高危系统命令 (`{pat}`)"));
+        }
+    }
+    for seg in compact.split(|c| c == ';' || c == '&' || c == '|' || c == '\n') {
+        let s = seg.trim().trim_start_matches("sudo ").trim();
+        if matches!(s, "shutdown" | "reboot" | "poweroff" | "halt" | "init 0" | "init 6")
+            || s.starts_with("shutdown ")
+            || s.starts_with("reboot ")
+            || s.starts_with("poweroff ")
+        {
+            return Err("安全护栏拦截：禁止在远端服务器执行关机或重启命令".into());
+        }
+        if s.starts_with("rm ") {
+            let tokens: Vec<&str> = s.split_whitespace().collect();
+            let has_rf = tokens.iter().skip(1).any(|t| {
+                t.starts_with('-') && (t.contains('r') || *t == "--recursive")
+            });
+            if has_rf {
+                for tok in tokens.iter().skip(1) {
+                    if tok.starts_with('-') {
+                        continue;
+                    }
+                    let clean = tok.trim_matches(|c| c == '\'' || c == '"').trim_end_matches('/');
+                    let is_user_home_root = clean.starts_with("/home/") && clean.matches('/').count() == 2;
+                    let is_top_data_root = (clean.starts_with("/data/") || clean.starts_with("/data2/"))
+                        && clean.matches('/').count() == 2;
+                    if is_user_home_root
+                        || is_top_data_root
+                        || matches!(
+                            clean,
+                            "" | "*" | "/*" | "~" | "$home" | "${home}" | "/home" | "/data" | "/data2" | "/root" | "/usr" | "/etc" | "/var" | "/mnt" | "/opt"
+                        )
+                    {
+                        return Err(format!("安全护栏拦截：禁止递归删除远端根级或主工作区目录 (`{tok}`)"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_ssh_command(node: &SshNodeConfig, remote_cmd: &str) -> Result<(i32, String, String, u128), String> {
+    run_ssh_command_with_timeout(node, remote_cmd, Duration::from_secs(45))
+}
+
+pub fn run_ssh_command_with_timeout(
+    node: &SshNodeConfig,
+    remote_cmd: &str,
+    timeout: Duration,
+) -> Result<(i32, String, String, u128), String> {
     if node.kind == "local" || node.host.trim().is_empty() {
         return Err("本地节点无需 SSH 执行".into());
     }
     let started = Instant::now();
     let mut cmd = Command::new("ssh");
     hide_console(&mut cmd);
+    // RemoteCommand=none 与 RequestTTY=no 防止 ~/.ssh/config 中针对 VSCode 配置的 RemoteCommand bash 导致远程命令被拒
     cmd.args([
         "-o", "BatchMode=yes",
-        "-o", "ConnectTimeout=8",
+        "-o", "ConnectTimeout=10",
         "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "RemoteCommand=none",
+        "-o", "RequestTTY=no",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+        "-n",
         "-p", &node.port.max(1).to_string(),
     ]);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
     if !node.proxy_jump.trim().is_empty() {
         cmd.args(["-J", node.proxy_jump.trim()]);
     }
-    if node.auth_kind == "key_path" && !node.auth_ref.trim().is_empty() {
-        cmd.args(["-i", node.auth_ref.trim()]);
+    let expanded_key = if node.auth_kind == "key_path" && !node.auth_ref.trim().is_empty() {
+        Some(expand_tilde_path(&node.auth_ref))
+    } else {
+        default_local_ssh_key()
+    };
+    if let Some(ref kp) = expanded_key {
+        if StdPath::new(kp).is_file() {
+            cmd.args(["-i", kp]);
+        }
     }
     let target = if node.ssh_user.trim().is_empty() {
         node.host.trim().to_string()
@@ -102,19 +352,65 @@ pub fn run_ssh_command(node: &SshNodeConfig, remote_cmd: &str) -> Result<(i32, S
         format!("{} && {}", node.env_init_cmd.trim(), remote_cmd)
     };
     cmd.arg(&target).arg(&wrapped);
-    let out = cmd.output().map_err(|e| format!("启动 ssh 失败（请确认已安装 OpenSSH 客户端）: {e}"))?;
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 ssh 失败（请确认已安装 OpenSSH 客户端）: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "SSH 远端命令执行超时（>{}s，已自动终止进程）：{}",
+                        timeout.as_secs(),
+                        node.host
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待 SSH 子进程失败: {e}"));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
     Ok((
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&stdout_bytes).to_string(),
+        String::from_utf8_lossy(&stderr_bytes).to_string(),
         started.elapsed().as_millis(),
     ))
 }
 
-pub async fn compute_nodes_save(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
+pub fn save_compute_node_internal(state: &AppState, body: &Value) -> Result<Value, String> {
     let id = body
         .get("id")
         .and_then(|v| v.as_str())
@@ -122,33 +418,201 @@ pub async fn compute_nodes_save(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("node-{}", Uuid::new_v4().simple()));
-    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("SSH 算力节点").trim();
     let kind = if body.get("kind").and_then(|v| v.as_str()) == Some("local") { "local" } else { "remote_ssh" };
     let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if kind == "remote_ssh" && host.is_empty() {
+        return Err("远端服务器 host 不能为空".into());
+    }
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if host.is_empty() { "SSH 算力节点" } else { host });
     let port = body.get("port").and_then(|v| v.as_i64()).unwrap_or(22).clamp(1, 65535);
     let ssh_user = body.get("sshUser").or_else(|| body.get("ssh_user")).and_then(|v| v.as_str()).unwrap_or("").trim();
     let proxy_jump = body.get("proxyJump").or_else(|| body.get("proxy_jump")).and_then(|v| v.as_str()).unwrap_or("").trim();
     let auth_kind = body.get("authKind").or_else(|| body.get("auth_kind")).and_then(|v| v.as_str()).unwrap_or("key_path");
     let auth_ref = body.get("authRef").or_else(|| body.get("auth_ref")).and_then(|v| v.as_str()).unwrap_or("").trim();
     let env_init = body.get("envInitCmd").or_else(|| body.get("env_init_cmd")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let has_roots_field = body.get("experimentRoots").is_some() || body.get("experiment_roots").is_some();
+    let mut experiment_roots = parse_experiment_roots_value(
+        body.get("experimentRoots").or_else(|| body.get("experiment_roots")),
+    );
+    if !has_roots_field {
+        if let Some(existing) = load_compute_node(state, &id) {
+            experiment_roots = existing.experiment_roots;
+        }
+    }
+    let roots_json = serde_json::to_string(&experiment_roots).unwrap_or_else(|_| "[]".into());
     let now = now_iso();
 
-    if let Ok(conn) = state.db_lock() {
-        let _ = conn.execute(
-            "INSERT INTO researchbot_compute_nodes(id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, host=excluded.host, port=excluded.port,
-               ssh_user=excluded.ssh_user, proxy_jump=excluded.proxy_jump, auth_kind=excluded.auth_kind,
-               auth_ref=excluded.auth_ref, env_init_cmd=excluded.env_init_cmd, updated_at=excluded.updated_at",
-            params![id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init, now],
-        );
+    let conn = state.db_lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO researchbot_compute_nodes(id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, experiment_roots_json, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind, host=excluded.host, port=excluded.port,
+           ssh_user=excluded.ssh_user, proxy_jump=excluded.proxy_jump, auth_kind=excluded.auth_kind,
+           auth_ref=excluded.auth_ref, env_init_cmd=excluded.env_init_cmd,
+           experiment_roots_json=excluded.experiment_roots_json, updated_at=excluded.updated_at",
+        params![id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init, roots_json, now],
+    )
+    .map_err(|e| format!("保存服务器节点失败: {e}"))?;
+
+    Ok(json!({
+        "id": id, "name": name, "kind": kind, "host": host, "port": port,
+        "sshUser": ssh_user, "proxyJump": proxy_jump, "authKind": auth_kind,
+        "authRef": auth_ref, "envInitCmd": env_init, "experimentRoots": experiment_roots,
+        "updatedAt": now,
+    }))
+}
+
+pub async fn compute_nodes_save(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match save_compute_node_internal(&state, &body) {
+        Ok(node) => Json(json!({ "ok": true, "node": node })).into_response(),
+        Err(msg) => api_err(StatusCode::BAD_REQUEST, msg).into_response(),
     }
-    Json(json!({
-        "node": {
-            "id": id, "name": name, "kind": kind, "host": host, "port": port,
-            "sshUser": ssh_user, "proxyJump": proxy_jump, "authKind": auth_kind,
-            "authRef": auth_ref, "envInitCmd": env_init, "updatedAt": now,
+}
+
+/// 解析 OpenSSH 配置文件文本，返回所有具体主机条目（跳过 * / ? 通配符与注释）。
+pub fn parse_ssh_config_text(text: &str) -> Vec<Value> {
+    #[derive(Default)]
+    struct Entry {
+        aliases: Vec<String>,
+        hostname: String,
+        user: String,
+        port: i64,
+        identity_file: String,
+        proxy_jump: String,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut cur: Option<Entry> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
         }
+        let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts.next().unwrap_or("").trim().trim_start_matches('=').trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "host" => {
+                if let Some(e) = cur.take() {
+                    entries.push(e);
+                }
+                let aliases: Vec<String> = val
+                    .split_whitespace()
+                    .filter(|a| !a.contains('*') && !a.contains('?') && !a.starts_with('!'))
+                    .map(str::to_string)
+                    .collect();
+                if !aliases.is_empty() {
+                    cur = Some(Entry { aliases, port: 22, ..Default::default() });
+                }
+            }
+            "hostname" => {
+                if let Some(ref mut e) = cur {
+                    if e.hostname.is_empty() {
+                        e.hostname = val.to_string();
+                    }
+                }
+            }
+            "user" => {
+                if let Some(ref mut e) = cur {
+                    if e.user.is_empty() {
+                        e.user = val.to_string();
+                    }
+                }
+            }
+            "port" => {
+                if let Some(ref mut e) = cur {
+                    if let Ok(p) = val.parse::<i64>() {
+                        e.port = p.clamp(1, 65535);
+                    }
+                }
+            }
+            "identityfile" => {
+                if let Some(ref mut e) = cur {
+                    if e.identity_file.is_empty() {
+                        e.identity_file = val.trim_matches('"').to_string();
+                    }
+                }
+            }
+            "proxyjump" => {
+                if let Some(ref mut e) = cur {
+                    if e.proxy_jump.is_empty() {
+                        e.proxy_jump = val.to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(e) = cur {
+        entries.push(e);
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in entries {
+        for alias in e.aliases {
+            let host = if e.hostname.is_empty() { alias.clone() } else { e.hostname.clone() };
+            let key = format!("{}@{}:{}", e.user, host, e.port);
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(json!({
+                "alias": alias,
+                "name": alias,
+                "host": host,
+                "port": if e.port > 0 { e.port } else { 22 },
+                "sshUser": e.user,
+                "authKind": if e.identity_file.is_empty() { "key_path" } else { "key_path" },
+                "authRef": e.identity_file,
+                "proxyJump": e.proxy_jump,
+            }));
+        }
+    }
+    out
+}
+
+pub fn discover_local_ssh_config_entries(state: &AppState) -> (String, Vec<Value>) {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    let cfg_path = PathBuf::from(&home).join(".ssh").join("config");
+    let cfg_display = cfg_path.display().to_string();
+    let Ok(text) = std::fs::read_to_string(&cfg_path) else {
+        return (cfg_display, Vec::new());
+    };
+    let existing = list_all_ssh_nodes(state);
+    let mut items = parse_ssh_config_text(&text);
+    for item in &mut items {
+        let host = item["host"].as_str().unwrap_or("");
+        let user = item["sshUser"].as_str().unwrap_or("");
+        let port = item["port"].as_i64().unwrap_or(22);
+        let already = existing.iter().any(|n| {
+            n.host.eq_ignore_ascii_case(host)
+                && n.port == port
+                && (user.is_empty() || n.ssh_user.is_empty() || n.ssh_user.eq_ignore_ascii_case(user))
+        });
+        item["alreadyAdded"] = json!(already);
+    }
+    (cfg_display, items)
+}
+
+pub async fn compute_nodes_ssh_config(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let (config_path, entries) = discover_local_ssh_config_entries(&state);
+    Json(json!({
+        "ok": true,
+        "configPath": config_path,
+        "entries": entries,
     }))
 }
 
@@ -165,68 +629,293 @@ pub async fn compute_nodes_delete(
     Json(json!({ "ok": true, "deleted": id })).into_response()
 }
 
+pub fn probe_remote_ssh_hardware_sync(n: &SshNodeConfig) -> Value {
+    let probe_script = "echo HOST=$(hostname); echo OS=$(uname -srm); echo CPU=$(nproc 2>/dev/null || echo 1); free -m 2>/dev/null | awk '/Mem:/{print \"MEM=\" $2 \"/\" $7}'; nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU=/'; df -hP / /home /data /data2 2>/dev/null | awk 'NR>1 && !seen[$6]++ {print \"DISK=\" $6 \"|\" $2 \"|\" $3 \"|\" $4 \"|\" $5}'";
+    match run_ssh_command(n, probe_script) {
+        Ok((code, stdout, _, elapsed_ms)) if code == 0 => {
+            let mut gpus = Vec::new();
+            let mut disks = Vec::new();
+            let mut cpus = 1u64;
+            let mut hostname = String::new();
+            let mut os_name = String::new();
+            let mut mem_mb = 0u64;
+            let mut mem_avail_mb = 0u64;
+            for line in stdout.lines() {
+                if let Some(rest) = line.strip_prefix("GPU=") {
+                    let p: Vec<&str> = rest.split(',').map(str::trim).collect();
+                    if p.len() >= 5 {
+                        let total = p[2].parse::<i64>().unwrap_or(0);
+                        let free = p[3].parse::<i64>().unwrap_or(0);
+                        gpus.push(json!({
+                            "index": p[0].parse::<i64>().unwrap_or(0),
+                            "name": p[1],
+                            "memoryTotalMb": total,
+                            "memoryFreeMb": free,
+                            "memoryUsedMb": (total - free).max(0),
+                            "utilizationPct": p[4].parse::<i64>().unwrap_or(0),
+                        }));
+                    }
+                } else if let Some(rest) = line.strip_prefix("DISK=") {
+                    let p: Vec<&str> = rest.split('|').map(str::trim).collect();
+                    if p.len() >= 5 {
+                        disks.push(json!({
+                            "mount": p[0], "size": p[1], "used": p[2], "avail": p[3], "usePct": p[4],
+                        }));
+                    }
+                } else if let Some(rest) = line.strip_prefix("HOST=") {
+                    hostname = rest.trim().to_string();
+                } else if let Some(rest) = line.strip_prefix("CPU=") {
+                    cpus = rest.trim().parse().unwrap_or(1);
+                } else if let Some(rest) = line.strip_prefix("OS=") {
+                    os_name = rest.trim().to_string();
+                } else if let Some(rest) = line.strip_prefix("MEM=") {
+                    let mut sp = rest.split('/');
+                    mem_mb = sp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    mem_avail_mb = sp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+            }
+            let ram_gb = (mem_mb as f64 / 1024.0).round() as u64;
+            let gpu_summary = if let Some(first_gpu) = gpus.first() {
+                let gname = first_gpu["name"]
+                    .as_str()
+                    .unwrap_or("GPU")
+                    .trim_start_matches("NVIDIA ")
+                    .trim_start_matches("GeForce ");
+                let vram_gb = (first_gpu["memoryTotalMb"].as_i64().unwrap_or(0) as f64 / 1024.0).round() as i64;
+                format!("{}× {} ({}GB)", gpus.len(), gname, vram_gb)
+            } else {
+                "无独立 GPU".to_string()
+            };
+            let summary = if ram_gb > 0 {
+                format!("{gpu_summary} · {cpus} 核 · {ram_gb} GB RAM")
+            } else {
+                format!("{gpu_summary} · {cpus} 核")
+            };
+            json!({
+                "ok": true,
+                "hostname": hostname,
+                "tier": if !gpus.is_empty() { "ssh-remote-cuda" } else { "ssh-remote-cpu" },
+                "accelerator": if !gpus.is_empty() { "cuda" } else { "cpu" },
+                "torchCuda": !gpus.is_empty(),
+                "os": os_name,
+                "cpuCores": cpus,
+                "ramMb": mem_mb,
+                "ramTotalMb": mem_mb,
+                "ramGb": ram_gb,
+                "ramAvailMb": mem_avail_mb,
+                "ramAvailableMb": mem_avail_mb,
+                "gpus": gpus,
+                "gpuCount": gpus.len(),
+                "disks": disks,
+                "summary": summary,
+                "latencyMs": elapsed_ms,
+            })
+        }
+        Ok((code, _, stderr, elapsed_ms)) => json!({ "ok": false, "exitCode": code, "error": stderr.trim(), "latencyMs": elapsed_ms }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
 pub async fn compute_node_probe(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let Some(node) = load_compute_node(&state, &id) else {
+    let node_opt = load_compute_node(&state, &id).or_else(|| resolve_ssh_node(&state, &id));
+    let Some(node) = node_opt else {
         return api_err(StatusCode::NOT_FOUND, "算力节点不存在").into_response();
     };
+    let real_id = node.id.clone();
+    let host = node.host.clone();
+    let name = node.name.clone();
     let hw = if node.kind == "local" {
         tokio::task::spawn_blocking(probe_local_hardware).await.unwrap_or_else(|_| json!({ "ok": false }))
     } else {
         let n = node.clone();
-        tokio::task::spawn_blocking(move || {
-            let probe_script = "echo HOST=$(hostname); echo OS=$(uname -srm); echo CPU=$(nproc 2>/dev/null || echo 1); free -m 2>/dev/null | awk '/Mem:/{print \"MEM=\" $2 \"/\" $7}'; nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/GPU=/'";
-            match run_ssh_command(&n, probe_script) {
-                Ok((code, stdout, _, elapsed_ms)) if code == 0 => {
-                    let mut gpus = Vec::new();
-                    let mut cpus = 1u64;
-                    let mut os_name = String::new();
-                    let mut mem_mb = 0u64;
-                    for line in stdout.lines() {
-                        if let Some(rest) = line.strip_prefix("GPU=") {
-                            let p: Vec<&str> = rest.split(',').map(str::trim).collect();
-                            if p.len() >= 5 {
-                                gpus.push(json!({
-                                    "index": p[0].parse::<i64>().unwrap_or(0),
-                                    "name": p[1],
-                                    "memoryTotalMb": p[2].parse::<i64>().unwrap_or(0),
-                                    "memoryFreeMb": p[3].parse::<i64>().unwrap_or(0),
-                                    "utilizationPct": p[4].parse::<i64>().unwrap_or(0),
-                                }));
-                            }
-                        } else if let Some(rest) = line.strip_prefix("CPU=") {
-                            cpus = rest.trim().parse().unwrap_or(1);
-                        } else if let Some(rest) = line.strip_prefix("OS=") {
-                            os_name = rest.trim().to_string();
-                        } else if let Some(rest) = line.strip_prefix("MEM=") {
-                            mem_mb = rest.split('/').next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                        }
-                    }
-                    json!({
-                        "ok": true,
-                        "tier": if !gpus.is_empty() { "ssh-remote-cuda" } else { "ssh-remote-cpu" },
-                        "os": os_name, "cpuCores": cpus, "ramMb": mem_mb,
-                        "gpus": gpus, "gpuCount": gpus.len(), "latencyMs": elapsed_ms,
-                    })
-                }
-                Ok((code, _, stderr, elapsed_ms)) => json!({ "ok": false, "exitCode": code, "error": stderr.trim(), "latencyMs": elapsed_ms }),
-                Err(e) => json!({ "ok": false, "error": e }),
-            }
-        })
-        .await
-        .unwrap_or_else(|_| json!({ "ok": false }))
+        tokio::task::spawn_blocking(move || probe_remote_ssh_hardware_sync(&n))
+            .await
+            .unwrap_or_else(|_| json!({ "ok": false }))
     };
 
     let now = now_iso();
     if let Ok(conn) = state.db_lock() {
         let _ = conn.execute(
             "UPDATE researchbot_compute_nodes SET last_hardware_json = ?1, last_probed_at = ?2, updated_at = ?2 WHERE id = ?3",
-            params![serde_json::to_string(&hw).unwrap_or_else(|_| "{}".into()), now, id],
+            params![serde_json::to_string(&hw).unwrap_or_else(|_| "{}".into()), now, real_id],
         );
     }
-    Json(json!({ "id": id, "probedAt": now, "hardware": hw, "ok": hw["ok"] })).into_response()
+    let node_json = json!({
+        "id": real_id,
+        "name": name,
+        "kind": node.kind,
+        "host": host,
+        "port": node.port,
+        "sshUser": node.ssh_user,
+        "proxyJump": node.proxy_jump,
+        "authKind": node.auth_kind,
+        "authRef": node.auth_ref,
+        "envInitCmd": node.env_init_cmd,
+        "experimentRoots": node.experiment_roots,
+        "lastHardware": hw,
+        "lastProbedAt": now,
+        "updatedAt": now,
+    });
+    Json(json!({
+        "ok": hw["ok"],
+        "id": real_id,
+        "name": name,
+        "host": host,
+        "probedAt": now,
+        "hardware": hw,
+        "node": node_json,
+    }))
+    .into_response()
+}
+
+pub async fn compute_nodes_probe_all(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let nodes = list_all_ssh_nodes(&state);
+    let mut handles = Vec::new();
+    for node in nodes {
+        handles.push(tokio::task::spawn_blocking(move || {
+            let hw = probe_remote_ssh_hardware_sync(&node);
+            (node, hw)
+        }));
+    }
+    let now = now_iso();
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok((node, hw)) = h.await {
+            if let Ok(conn) = state.db_lock() {
+                let _ = conn.execute(
+                    "UPDATE researchbot_compute_nodes SET last_hardware_json = ?1, last_probed_at = ?2, updated_at = ?2 WHERE id = ?3",
+                    params![serde_json::to_string(&hw).unwrap_or_else(|_| "{}".into()), now, node.id],
+                );
+            }
+            results.push(json!({
+                "id": node.id,
+                "name": node.name,
+                "host": node.host,
+                "port": node.port,
+                "sshUser": node.ssh_user,
+                "experimentRoots": node.experiment_roots,
+                "probedAt": now,
+                "ok": hw["ok"],
+                "hardware": hw,
+            }));
+        }
+    }
+    Json(json!({ "ok": true, "probedAt": now, "servers": results })).into_response()
+}
+
+pub async fn compute_node_exec(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let Some(node) = resolve_ssh_node(&state, &id) else {
+        return api_err(StatusCode::NOT_FOUND, format!("未找到服务器节点: {id}")).into_response();
+    };
+    let command = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if let Err(reason) = check_remote_command_safety(&command) {
+        return api_err(StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    let cwd = body.get("cwd").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+    let timeout_secs = body.get("timeoutSecs").and_then(|v| v.as_u64()).unwrap_or(45).clamp(5, 180);
+    let full_cmd = if cwd.is_empty() {
+        command
+    } else {
+        format!("cd {} && {}", shell_quote_single(&cwd), command)
+    };
+    let n = node.clone();
+    match tokio::task::spawn_blocking(move || {
+        run_ssh_command_with_timeout(&n, &full_cmd, Duration::from_secs(timeout_secs))
+    })
+    .await
+    {
+        Ok(Ok((code, stdout, stderr, ms))) => Json(json!({
+            "ok": code == 0,
+            "nodeId": node.id,
+            "name": node.name,
+            "host": node.host,
+            "exitCode": code,
+            "stdout": readx_ai::truncate_context_chars(&stdout, 16_000),
+            "stderr": readx_ai::truncate_context_chars(&stderr, 8_000),
+            "elapsedMs": ms,
+        }))
+        .into_response(),
+        Ok(Err(e)) => api_err(StatusCode::BAD_GATEWAY, e).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+pub async fn compute_node_files(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(node) = resolve_ssh_node(&state, &id) else {
+        return api_err(StatusCode::NOT_FOUND, format!("未找到服务器节点: {id}")).into_response();
+    };
+    let default_dir = node
+        .experiment_roots
+        .first()
+        .map(String::as_str)
+        .unwrap_or("~");
+    let path = q.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or(default_dir).to_string();
+    let py = format!(
+        "PYTHONIOENCODING=utf-8 python3 -c 'import os,sys,json,datetime; p=os.path.expanduser(sys.argv[1]); entries=[]; \
+        [entries.append({{\"name\":n,\"kind\":\"dir\" if os.path.isdir(os.path.join(p,n)) else \"file\",\"size\":os.path.getsize(os.path.join(p,n)) if os.path.isfile(os.path.join(p,n)) else 0,\"mtime\":datetime.datetime.fromtimestamp(os.path.getmtime(os.path.join(p,n))).strftime(\"%Y-%m-%d %H:%M\")}}) for n in sorted(os.listdir(p))[:200]]; \
+        print(json.dumps({{\"path\":p,\"entries\":entries}},ensure_ascii=False))' {}",
+        shell_quote_single(&path)
+    );
+    let n = node.clone();
+    match tokio::task::spawn_blocking(move || run_ssh_command(&n, &py)).await {
+        Ok(Ok((0, stdout, _, _))) => {
+            let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or_else(|_| json!({ "path": path, "raw": stdout }));
+            Json(json!({ "ok": true, "host": node.host, "name": node.name, "data": parsed })).into_response()
+        }
+        Ok(Ok((_, _, stderr, _))) => api_err(StatusCode::BAD_GATEWAY, format!("读取远端目录失败: {}", stderr.trim())).into_response(),
+        Ok(Err(e)) => api_err(StatusCode::BAD_GATEWAY, e).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+pub async fn compute_node_read_file(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(node) = resolve_ssh_node(&state, &id) else {
+        return api_err(StatusCode::NOT_FOUND, format!("未找到服务器节点: {id}")).into_response();
+    };
+    let Some(path) = q.get("path").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string) else {
+        return api_err(StatusCode::BAD_REQUEST, "缺少 path 参数").into_response();
+    };
+    let max_chars = q.get("maxChars").and_then(|s| s.parse::<usize>().ok()).unwrap_or(12_000).clamp(200, 60_000);
+    let tail_lines = q.get("tailLines").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let remote_cmd = if tail_lines > 0 {
+        format!("tail -n {} {}", tail_lines.min(1000), shell_quote_single(&path))
+    } else {
+        format!(
+            "PYTHONIOENCODING=utf-8 python3 -c 'import sys; f=open(sys.argv[1],\"r\",encoding=\"utf-8\",errors=\"replace\"); print(f.read({}))' {}",
+            max_chars,
+            shell_quote_single(&path)
+        )
+    };
+    let n = node.clone();
+    match tokio::task::spawn_blocking(move || run_ssh_command(&n, &remote_cmd)).await {
+        Ok(Ok((0, stdout, _, _))) => Json(json!({
+            "ok": true,
+            "host": node.host,
+            "path": path,
+            "content": readx_ai::truncate_context_chars(&stdout, max_chars),
+        }))
+        .into_response(),
+        Ok(Ok((_, _, stderr, _))) => api_err(StatusCode::BAD_GATEWAY, format!("读取远端文件失败: {}", stderr.trim())).into_response(),
+        Ok(Err(e)) => api_err(StatusCode::BAD_GATEWAY, e).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 pub(crate) fn probe_local_hardware() -> Value {
@@ -251,11 +940,20 @@ pub(crate) fn probe_local_hardware() -> Value {
             }
         }
     }
+    let summary = if !gpus.is_empty() {
+        let gname = gpus[0]["name"].as_str().unwrap_or("GPU");
+        format!("{}× {} · {} 核 CPU", gpus.len(), gname, cpus)
+    } else {
+        format!("本机 {} ({} 核 CPU)", std::env::consts::OS, cpus)
+    };
     json!({
         "ok": true,
         "tier": if !gpus.is_empty() { "cuda-local" } else { "cpu-only" },
+        "accelerator": if !gpus.is_empty() { "cuda" } else { "cpu" },
+        "torchCuda": !gpus.is_empty(),
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
         "cpuCores": cpus, "gpus": gpus, "gpuCount": gpus.len(),
+        "summary": summary,
     })
 }
 
@@ -494,7 +1192,29 @@ fn execute_agent_tool(
 
     match name {
         "list_files" => {
-            let sub = args.get("subdir").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let sub = args.get("subdir").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            if let Some(srv) = args.get("server").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local")) {
+                let Some(node) = resolve_ssh_node(state, srv) else {
+                    return (false, format!("未找到远端服务器: {srv}"));
+                };
+                let target_dir = if sub.is_empty() {
+                    node.experiment_roots.first().map(String::as_str).unwrap_or("~")
+                } else {
+                    sub
+                };
+                let cmd = if target_dir == "~" {
+                    "ls -la ~".to_string()
+                } else {
+                    format!("ls -la {}", shell_quote_single(target_dir))
+                };
+                return match run_ssh_command(&node, &cmd) {
+                    Ok((code, stdout, stderr, ms)) => (
+                        code == 0,
+                        format!("[SSH {} ({}) {}ms]\n{}{}", node.name, node.host, ms, readx_ai::truncate_context_chars(&stdout, 10_000), stderr),
+                    ),
+                    Err(e) => (false, e),
+                };
+            }
             let dir = if sub.is_empty() {
                 work_dir.to_path_buf()
             } else {
@@ -506,7 +1226,27 @@ fn execute_agent_tool(
             (true, readx_lab::list_workspace_files(&dir, 120).join("\n"))
         }
         "read_file" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if let Some(srv) = args.get("server").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local")) {
+                let Some(node) = resolve_ssh_node(state, srv) else {
+                    return (false, format!("未找到远端服务器: {srv}"));
+                };
+                let cmd = format!(
+                    "PYTHONIOENCODING=utf-8 python3 -c 'import sys; f=open(sys.argv[1],\"r\",encoding=\"utf-8\",errors=\"replace\"); print(f.read(12000))' {}",
+                    shell_quote_single(path)
+                );
+                return match run_ssh_command(&node, &cmd) {
+                    Ok((code, stdout, stderr, _)) => (
+                        code == 0,
+                        if code == 0 {
+                            readx_ai::truncate_context_chars(&stdout, 10_000)
+                        } else {
+                            format!("读取远端文件失败: {}", stderr.trim())
+                        },
+                    ),
+                    Err(e) => (false, e),
+                };
+            }
             match readx_lab::read_workspace_file_safe(work_dir, path) {
                 Ok(txt) => (true, readx_ai::truncate_context_chars(&txt, 10_000)),
                 Err(e) => (false, e.to_string()),
@@ -645,8 +1385,50 @@ fn execute_agent_tool(
             if cmd.is_empty() {
                 return (false, "命令不能为空".into());
             }
-            if let Some(node) = compute_node.filter(|n| n.kind == "remote_ssh" && !n.host.is_empty()) {
-                match run_ssh_command(node, cmd) {
+            let explicit_srv = args
+                .get("server")
+                .or_else(|| args.get("nodeId"))
+                .or_else(|| args.get("host"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_cwd = args.get("cwd").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            let full_remote_cmd = if explicit_cwd.is_empty() {
+                cmd.to_string()
+            } else {
+                format!("cd {} && {}", shell_quote_single(explicit_cwd), cmd)
+            };
+
+            if let Some(srv) = explicit_srv.filter(|s| !s.eq_ignore_ascii_case("local")) {
+                if let Err(reason) = check_remote_command_safety(cmd) {
+                    return (false, reason);
+                }
+                let Some(target_node) = resolve_ssh_node(state, srv) else {
+                    return (false, format!("未找到指定的远端服务器: {srv}"));
+                };
+                match run_ssh_command(&target_node, &full_remote_cmd) {
+                    Ok((code, stdout, stderr, ms)) => (
+                        code == 0,
+                        format!(
+                            "[SSH {} ({}) exit={} {}ms]\n{}\n{}",
+                            target_node.name,
+                            target_node.host,
+                            code,
+                            ms,
+                            readx_ai::truncate_context_chars(&stdout, 12_000),
+                            readx_ai::truncate_context_chars(&stderr, 4_000)
+                        ),
+                    ),
+                    Err(e) => (false, e),
+                }
+            } else if explicit_srv.is_none()
+                && compute_node.is_some_and(|n| n.kind == "remote_ssh" && !n.host.is_empty())
+            {
+                if let Err(reason) = check_remote_command_safety(cmd) {
+                    return (false, reason);
+                }
+                let node = compute_node.unwrap();
+                match run_ssh_command(node, &full_remote_cmd) {
                     Ok((code, stdout, stderr, ms)) => (code == 0, format!("[SSH {} exit={} {}ms]\n{}\n{}", node.name, code, ms, stdout, stderr)),
                     Err(e) => (false, e),
                 }
@@ -2083,17 +2865,222 @@ pub async fn schedules_delete(State(state): State<Arc<AppState>>, Path(id): Path
 }
 
 pub async fn group_preflight(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
-    let work_dir = body.get("workDir").or_else(|| body.get("repoPath")).and_then(|v| v.as_str()).unwrap_or("").trim();
-    let dir_ok = !work_dir.is_empty() && StdPath::new(work_dir).is_dir();
-    let is_git = dir_ok && readx_lab::inspect_git_diff_stats(StdPath::new(work_dir)).is_repo;
-    let node_id = body.get("computeNodeId").and_then(|v| v.as_str()).unwrap_or("local");
-    let node_ok = node_id == "local" || load_compute_node(&state, node_id).is_some();
+    let node_id = body
+        .get("computeNodeId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+    let path_mode = body
+        .get("pathMode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("local_only")
+        .to_string();
+    let local_dir = body
+        .get("workDir")
+        .or_else(|| body.get("repoPath"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let remote_dir = body
+        .get("remoteRepoPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if node_id != "local" {
+        let Some(node) = load_compute_node(&state, &node_id).or_else(|| resolve_ssh_node(&state, &node_id)) else {
+            return Json(json!({
+                "ok": false,
+                "isGitRepo": false,
+                "error": format!("未找到算力节点: {node_id}"),
+                "checks": [
+                    { "key": "node", "label": "算力节点", "status": "error", "message": format!("节点 `{node_id}` 不存在") }
+                ]
+            }));
+        };
+        if node.kind == "remote_ssh" && !node.host.trim().is_empty() {
+            let n_clone = node.clone();
+            let rdir = remote_dir.clone();
+            let pmode = path_mode.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let hw = probe_remote_ssh_hardware_sync(&n_clone);
+                let ssh_ok = hw["ok"].as_bool().unwrap_or(false);
+                let mut checks = Vec::new();
+                checks.push(json!({
+                    "key": "ssh",
+                    "label": "SSH 算力连通",
+                    "status": if ssh_ok { "ok" } else { "error" },
+                    "message": if ssh_ok {
+                        format!("{} ({}) · {}", n_clone.name, n_clone.host, hw["summary"].as_str().unwrap_or("已连接"))
+                    } else {
+                        hw["error"].as_str().unwrap_or("SSH 连接失败").to_string()
+                    }
+                }));
+
+                let mut is_git = false;
+                let mut dir_ok = true;
+                let mut inferred_train = String::new();
+                if pmode == "remote_direct" || pmode == "local_sync_remote" {
+                    if rdir.is_empty() {
+                        dir_ok = false;
+                        checks.push(json!({
+                            "key": "remote_dir",
+                            "label": "远端项目路径",
+                            "status": "error",
+                            "message": "请填写远端服务器项目绝对路径（如 /home/user/project 或 /data/experiments）"
+                        }));
+                    } else if ssh_ok {
+                        let qdir = shell_quote_single(&rdir);
+                        let check_cmd = format!(
+                            "if [ -d {qdir} ]; then echo DIR_OK=1; \
+                             if git -C {qdir} rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo GIT_OK=1; fi; \
+                             for f in train.py main.py run.py training/train_val_best.py; do if [ -f {qdir}/\"$f\" ]; then echo ENTRY=\"$f\"; break; fi; done; \
+                             else echo DIR_OK=0; fi"
+                        );
+                        if let Ok((0, out, _, _)) = run_ssh_command(&n_clone, &check_cmd) {
+                            let exists = out.lines().any(|l| l.trim() == "DIR_OK=1");
+                            is_git = out.lines().any(|l| l.trim() == "GIT_OK=1");
+                            for l in out.lines() {
+                                if let Some(ent) = l.trim().strip_prefix("ENTRY=") {
+                                    inferred_train = format!("python3 {ent}");
+                                }
+                            }
+                            if exists {
+                                checks.push(json!({
+                                    "key": "remote_dir",
+                                    "label": "远端项目路径",
+                                    "status": "ok",
+                                    "message": rdir
+                                }));
+                                checks.push(json!({
+                                    "key": "git",
+                                    "label": "Git 仓库状态",
+                                    "status": if is_git { "ok" } else { "warn" },
+                                    "message": if is_git { "远端有效 Git 仓库" } else { "非 Git 仓库（仍可直接运行实验）" }
+                                }));
+                            } else if pmode == "local_sync_remote" {
+                                checks.push(json!({
+                                    "key": "remote_dir",
+                                    "label": "远端同步目录",
+                                    "status": "warn",
+                                    "message": format!("{rdir}（尚未创建，同步时将自动初始化）")
+                                }));
+                            } else {
+                                dir_ok = false;
+                                checks.push(json!({
+                                    "key": "remote_dir",
+                                    "label": "远端项目路径",
+                                    "status": "error",
+                                    "message": format!("远端目录不存在：{rdir}")
+                                }));
+                            }
+                        }
+                    }
+                }
+                (ssh_ok && dir_ok, is_git, inferred_train, hw)
+            })
+            .await;
+
+            if let Ok((all_ok, is_git, inferred_train, hw)) = res {
+                let now = now_iso();
+                if hw["ok"].as_bool().unwrap_or(false) {
+                    if let Ok(conn) = state.db_lock() {
+                        let _ = conn.execute(
+                            "UPDATE researchbot_compute_nodes SET last_hardware_json = ?1, last_probed_at = ?2, updated_at = ?2 WHERE id = ?3",
+                            params![serde_json::to_string(&hw).unwrap_or_else(|_| "{}".into()), now, node.id],
+                        );
+                    }
+                }
+                let checks_val = {
+                    let mut list = vec![json!({
+                        "key": "ssh",
+                        "label": "SSH 算力连通",
+                        "status": if hw["ok"].as_bool().unwrap_or(false) { "ok" } else { "error" },
+                        "message": if hw["ok"].as_bool().unwrap_or(false) {
+                            format!("{} ({}) · {}", node.name, node.host, hw["summary"].as_str().unwrap_or("已就绪"))
+                        } else {
+                            hw["error"].as_str().unwrap_or("SSH 连接失败").to_string()
+                        }
+                    })];
+                    if path_mode == "remote_direct" || path_mode == "local_sync_remote" {
+                        list.push(json!({
+                            "key": "remote_dir",
+                            "label": "远端项目路径",
+                            "status": if all_ok { "ok" } else { "error" },
+                            "message": if remote_dir.is_empty() { "未填写远端路径".to_string() } else { remote_dir.clone() }
+                        }));
+                        if all_ok {
+                            list.push(json!({
+                                "key": "git",
+                                "label": "Git 仓库状态",
+                                "status": if is_git { "ok" } else { "warn" },
+                                "message": if is_git { "远端有效 Git 仓库" } else { "非 Git 仓库（可直接执行命令）" }
+                            }));
+                        }
+                    }
+                    list
+                };
+                return Json(json!({
+                    "ok": all_ok,
+                    "isGitRepo": is_git,
+                    "computeTier": hw["tier"].as_str().unwrap_or("ssh-remote-cuda"),
+                    "hardware": hw,
+                    "inferredTrainCmd": if inferred_train.is_empty() { Value::Null } else { json!(inferred_train) },
+                    "checks": checks_val,
+                }));
+            }
+        }
+    }
+
+    // 本机节点或无目录纯调研模式
+    let need_local_dir = path_mode != "none" && !local_dir.is_empty();
+    let dir_ok = if path_mode == "none" || local_dir.is_empty() {
+        true
+    } else {
+        StdPath::new(&local_dir).is_dir()
+    };
+    let is_git = need_local_dir && dir_ok && readx_lab::inspect_git_diff_stats(StdPath::new(&local_dir)).is_repo;
+    let hw = tokio::task::spawn_blocking(probe_local_hardware)
+        .await
+        .unwrap_or_else(|_| json!({ "ok": true, "tier": "cpu-only" }));
+
     Json(json!({
-        "ok": dir_ok && node_ok,
+        "ok": dir_ok,
+        "isGitRepo": is_git,
+        "computeTier": hw["tier"].as_str().unwrap_or("cpu-only"),
+        "hardware": hw,
         "checks": [
-            { "name": "工作区目录", "ok": dir_ok, "detail": if dir_ok { work_dir } else { "目录不存在或未填写" } },
-            { "name": "Git 仓库状态", "ok": is_git, "detail": if is_git { "有效 Git 仓库" } else { "非 Git 仓库" } },
-            { "name": "算力节点", "ok": node_ok, "detail": node_id },
+            {
+                "key": "workdir",
+                "label": "工作区目录",
+                "status": if dir_ok { "ok" } else { "error" },
+                "message": if path_mode == "none" {
+                    "纯文献调研模式（无需绑定代码目录）".to_string()
+                } else if local_dir.is_empty() {
+                    "使用默认课题沙箱目录".to_string()
+                } else if dir_ok {
+                    local_dir
+                } else {
+                    format!("目录不存在：{local_dir}")
+                }
+            },
+            {
+                "key": "git",
+                "label": "Git 仓库状态",
+                "status": if is_git { "ok" } else { "warn" },
+                "message": if is_git { "有效 Git 仓库" } else { "非 Git 仓库或使用默认沙箱" }
+            },
+            {
+                "key": "node",
+                "label": "本机算力",
+                "status": "ok",
+                "message": hw["summary"].as_str().unwrap_or("本机算力就绪")
+            }
         ]
     }))
 }
@@ -3043,6 +4030,50 @@ mod secretbox_tests {
         assert_eq!(final_kinds, vec!["thinking", "text", "tools", "thinking", "text"]);
         assert!(tb.combined_content("").contains("我先帮你检查一下本地文献库和会议截稿日。"));
         assert!(tb.combined_content("").contains("已整理完成：当前共有 13 篇论文。"));
+    }
+
+    #[test]
+    fn remote_command_safety_blocks_catastrophic_commands_and_allows_normal_work() {
+        assert!(check_remote_command_safety("nvidia-smi").is_ok());
+        assert!(check_remote_command_safety("rm -rf ./tmp_cache build/output").is_ok());
+        assert!(check_remote_command_safety("python3 train.py --epochs 50 && ls -la /data2/lee").is_ok());
+
+        assert!(check_remote_command_safety("").is_err());
+        assert!(check_remote_command_safety("rm -rf /").is_err());
+        assert!(check_remote_command_safety("sudo rm -rf /data2/lee/").is_err());
+        assert!(check_remote_command_safety("rm -fr ~").is_err());
+        assert!(check_remote_command_safety("sudo reboot").is_err());
+        assert!(check_remote_command_safety("shutdown -h now").is_err());
+        assert!(check_remote_command_safety(":(){ :|:& };:").is_err());
+    }
+
+    #[test]
+    fn parse_ssh_config_handles_aliases_jump_and_wildcards() {
+        let cfg = r#"
+# global default ignored
+Host *
+    ServerAliveInterval 30
+
+Host gpu-a100
+    HostName 192.168.10.20
+    User alice
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyJump bastion.lab.edu
+
+Host cluster-02
+    HostName 10.0.0.88
+    User bob
+"#;
+        let items = parse_ssh_config_text(cfg);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["alias"], "gpu-a100");
+        assert_eq!(items[0]["host"], "192.168.10.20");
+        assert_eq!(items[0]["sshUser"], "alice");
+        assert_eq!(items[0]["port"], 2222);
+        assert_eq!(items[0]["proxyJump"], "bastion.lab.edu");
+        assert_eq!(items[1]["alias"], "cluster-02");
+        assert_eq!(items[1]["port"], 22);
     }
 }
 

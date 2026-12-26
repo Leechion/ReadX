@@ -629,6 +629,7 @@ export interface DSComputeNode {
   hasSecret?: boolean;
   hostFingerprint?: string;
   envInitCmd?: string;
+  experimentRoots?: string[];
   lastHardware?: DSComputeNodeHardware | null;
   lastProbedAt?: string;
   createdAt?: string;
@@ -648,6 +649,7 @@ export interface DSComputeNodeSaveInput {
   secretValue?: string;
   hostFingerprint?: string;
   envInitCmd?: string;
+  experimentRoots?: string[];
 }
 
 export interface DSGroupPreflightRequest {

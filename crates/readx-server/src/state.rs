@@ -964,6 +964,7 @@ CREATE TABLE IF NOT EXISTS researchbot_compute_nodes (
     port INTEGER NOT NULL DEFAULT 22, ssh_user TEXT NOT NULL DEFAULT '', proxy_jump TEXT NOT NULL DEFAULT '',
     auth_kind TEXT NOT NULL DEFAULT 'key_path', auth_ref TEXT NOT NULL DEFAULT '',
     host_fingerprint TEXT NOT NULL DEFAULT '', env_init_cmd TEXT NOT NULL DEFAULT '',
+    experiment_roots_json TEXT NOT NULL DEFAULT '[]',
     last_hardware_json TEXT NOT NULL DEFAULT '{}', last_probed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -1058,6 +1059,29 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
             timeline_json TEXT NOT NULL DEFAULT '[]',
             updated_at TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS workbench_experiment_logs (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            project TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT '核心实验',
+            status TEXT NOT NULL DEFAULT 'completed',
+            experiment_date TEXT NOT NULL DEFAULT '',
+            server_host TEXT NOT NULL DEFAULT '',
+            remote_path TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            metrics_json TEXT NOT NULL DEFAULT '[]',
+            tables_json TEXT NOT NULL DEFAULT '[]',
+            figures_json TEXT NOT NULL DEFAULT '[]',
+            body_md TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'manual',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_exp_logs_date
+            ON workbench_experiment_logs(pinned DESC, experiment_date DESC, updated_at DESC);
         "#,
     )?;
     let has_oauth_col: bool = conn
@@ -1083,6 +1107,19 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
     if !has_triage_col {
         let _ = conn.execute(
             "ALTER TABLE mail_messages ADD COLUMN triage_state_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+    }
+    let has_exp_roots_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('researchbot_compute_nodes') WHERE name = 'experiment_roots_json'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_exp_roots_col {
+        let _ = conn.execute(
+            "ALTER TABLE researchbot_compute_nodes ADD COLUMN experiment_roots_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
     }

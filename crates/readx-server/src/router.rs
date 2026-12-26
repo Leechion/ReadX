@@ -1,10 +1,10 @@
 //! ReadX `/v1` API 路由按领域拆分注册，供 `lib.rs::build_router` 统一装配与挂接中间件。
 
 use crate::routes::{
-    ai, automation_ecosystem, documents, external, latex, latex_ext, mail as mail_routes, meta,
-    ocr as ocr_routes, reader_intelligence, reading, reproduction, research_workflows, researchbot,
-    researchbot_ext, researchbot_lab, researchbot_market, researchbot_mcp, researchbot_skills,
-    skydive, translate, voice_zotero,
+    ai, automation_ecosystem, documents, experiment_logs, external, latex, latex_ext,
+    mail as mail_routes, meta, ocr as ocr_routes, reader_intelligence, reading, reproduction,
+    research_workflows, researchbot, researchbot_ext, researchbot_lab, researchbot_market,
+    researchbot_mcp, researchbot_skills, skydive, translate, voice_zotero,
 };
 use crate::state::AppState;
 use axum::routing::{delete, get, patch, post, put};
@@ -595,12 +595,32 @@ fn researchbot_routes() -> Router<Arc<AppState>> {
             get(researchbot::compute_nodes_get).post(researchbot_ext::compute_nodes_save),
         )
         .route(
+            "/researchbot/compute-nodes/ssh-config",
+            get(researchbot_ext::compute_nodes_ssh_config),
+        )
+        .route(
+            "/researchbot/compute-nodes/probe-all",
+            post(researchbot_ext::compute_nodes_probe_all),
+        )
+        .route(
             "/researchbot/compute-nodes/{id}",
             delete(researchbot_ext::compute_nodes_delete),
         )
         .route(
             "/researchbot/compute-nodes/{id}/probe",
             post(researchbot_ext::compute_node_probe),
+        )
+        .route(
+            "/researchbot/compute-nodes/{id}/exec",
+            post(researchbot_ext::compute_node_exec),
+        )
+        .route(
+            "/researchbot/compute-nodes/{id}/files",
+            get(researchbot_ext::compute_node_files),
+        )
+        .route(
+            "/researchbot/compute-nodes/{id}/file",
+            get(researchbot_ext::compute_node_read_file),
         )
         .route("/researchbot/sections", post(researchbot_ext::sections_save))
         .route(
@@ -915,6 +935,29 @@ fn mail_and_butler_routes() -> Router<Arc<AppState>> {
         .route(
             "/workbench/promote-idea",
             post(crate::personal_agent::workbench_promote_idea_post),
+        )
+        .route(
+            "/workbench/experiment-logs",
+            get(experiment_logs::experiment_logs_list)
+                .post(experiment_logs::experiment_logs_create),
+        )
+        .route(
+            "/workbench/experiment-logs/sync-ssh",
+            post(experiment_logs::experiment_logs_sync_ssh),
+        )
+        .route(
+            "/workbench/experiment-logs/assets/{file}",
+            get(experiment_logs::experiment_logs_asset_get),
+        )
+        .route(
+            "/workbench/experiment-logs/{id}",
+            get(experiment_logs::experiment_logs_get)
+                .put(experiment_logs::experiment_logs_update)
+                .delete(experiment_logs::experiment_logs_delete),
+        )
+        .route(
+            "/workbench/experiment-logs/{id}/assets",
+            post(experiment_logs::experiment_logs_asset_upload),
         )
         .route(
             "/personal-agent/config",

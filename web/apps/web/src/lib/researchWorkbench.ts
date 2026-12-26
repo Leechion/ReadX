@@ -27,7 +27,7 @@ export type FocusSession = {
   id: string; minutes: number; remaining: number; endsAt: number | null; todoId: string;
   mode?: FocusMode; elapsedMs?: number; startedAt?: number | null;
 };
-export type WorkbenchTab = 'daily' | 'ideas' | 'deadlines' | 'news' | 'automation';
+export type WorkbenchTab = 'daily' | 'experiments' | 'ideas' | 'deadlines' | 'news' | 'automation';
 export type TodoFilter = 'active' | 'today' | 'week' | 'done';
 export type WorkbenchData = {
   todos: Todo[]; logs: LogEntry[]; enrollment: string; programYears: number;
@@ -56,7 +56,13 @@ export function normalizeWorkbench(value: Partial<Omit<WorkbenchData, 'activeTab
   });
   const rawTab = value.activeTab;
   const activeTab: WorkbenchTab =
-    rawTab === 'ideas' || rawTab === 'deadlines' || rawTab === 'news' ? rawTab : 'daily';
+    rawTab === 'experiments' ||
+    rawTab === 'ideas' ||
+    rawTab === 'deadlines' ||
+    rawTab === 'news' ||
+    rawTab === 'automation'
+      ? rawTab
+      : 'daily';
   return {
     ...value,
     todos: value.todos ?? [], logs: value.logs ?? [], enrollment: value.enrollment ?? '',

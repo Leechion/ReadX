@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod automation_ecosystem;
 pub mod documents;
+pub mod experiment_logs;
 pub mod external;
 pub mod github_feed;
 pub mod github_feed_ext;

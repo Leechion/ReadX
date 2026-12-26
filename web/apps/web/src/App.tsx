@@ -593,7 +593,14 @@ export default function App() {
           if (tab === 'auto') {
             commitScreen('lab');
           } else {
-            const nextTab = tab === 'ideas' || tab === 'deadlines' || tab === 'news' ? tab : 'daily';
+            const nextTab =
+              tab === 'experiments' ||
+              tab === 'ideas' ||
+              tab === 'deadlines' ||
+              tab === 'news' ||
+              tab === 'automation'
+                ? tab
+                : 'daily';
             researchWorkbench.setData(current => ({ ...current, activeTab: nextTab }));
             commitScreen('research');
           }
@@ -730,6 +737,8 @@ export default function App() {
               window.dispatchEvent(new CustomEvent('readx:latex-updated', { detail: payload }));
             } else if (ev.type === 'mail.synced') {
               window.dispatchEvent(new CustomEvent('readx:mail-synced', { detail: payload }));
+            } else if (ev.type === 'experiment_logs.updated') {
+              window.dispatchEvent(new CustomEvent('readx:experiment-logs-updated', { detail: payload }));
             } else if (ev.type === 'app.action' && payload) {
               window.dispatchEvent(new CustomEvent('readx:app-action', { detail: payload }));
               const actPath = typeof payload.path === 'string' ? payload.path : '';
@@ -870,7 +879,7 @@ export default function App() {
       });
     };
     const onOpenWbTab = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ tab?: 'daily' | 'ideas' | 'deadlines' | 'news' | 'automation' }>).detail;
+      const detail = (ev as CustomEvent<{ tab?: 'daily' | 'experiments' | 'ideas' | 'deadlines' | 'news' | 'automation' }>).detail;
       if (detail?.tab) {
         researchWorkbench.setData((cur) => ({ ...cur, activeTab: detail.tab! }));
       }

@@ -30,7 +30,7 @@
 
 **ReadX** 是一套面向科研人员的一体化本地桌面工作区，将 **论文双语精读**、**多智能体自动科研（ReadX Lab）**、**3D 跨文献知识图谱**、**LaTeX 实时编译写作** 与 **学术演示稿生成** 整合在同一窗口内。所有论文、笔记、代码仓与实验产物默认保存在本机。
 
-本仓库是 ReadX（当前 workspace 版本 `2.5.4`）的 **Rust 重构版**：用 Rust 重写桌面外壳与后端服务，界面由 React 19 + Vite 前端驱动，由系统 WebView（Windows 为 WebView2）承载。
+本仓库是 ReadX（当前 workspace 版本 `2.5.5`）的 **Rust 重构版**：用 Rust 重写桌面外壳与后端服务，界面由 React 19 + Vite 前端驱动，由系统 WebView（Windows 为 WebView2）承载。
 
 ### 一眼看懂 ReadX
 

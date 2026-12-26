@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "readx-ai"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "readx-app"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "readx-core"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "anyhow",
  "hex",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "readx-lab"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "readx-latex"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "readx-server"
-version = "2.5.4"
+version = "2.5.5"
 dependencies = [
  "anyhow",
  "axum",

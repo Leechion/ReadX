@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach Windows assets to (e.g. v2.5.4)"
+        description: "Release tag to attach Windows assets to (e.g. v2.5.5)"
         required: true
-        default: "v2.5.4"
+        default: "v2.5.5"
         type: string
   push:
     tags:
@@ -99,22 +99,6 @@ jobs:
           Copy-Item "resources" "$stage\resources" -Recurse -Force
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "__pycache__" -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "*.pyc" -File | Remove-Item -Force -ErrorAction SilentlyContinue
-
-          # Bundle official Typst binary (primary PDF typesetting engine) into resources\typst\typst.exe
-          $typstDir = "$stage\resources\typst"
-          New-Item -ItemType Directory -Force -Path $typstDir | Out-Null
-          $typstZip = "$env:RUNNER_TEMP\typst-x86_64-pc-windows-msvc.zip"
-          $typstExtract = "$env:RUNNER_TEMP\typst-extract"
-          if (Test-Path $typstExtract) { Remove-Item $typstExtract -Recurse -Force }
-          Invoke-WebRequest -Uri "https://github.com/typst/typst/releases/download/v0.15.1/typst-x86_64-pc-windows-msvc.zip" -OutFile $typstZip
-          Expand-Archive -Path $typstZip -DestinationPath $typstExtract -Force
-          $typstExe = Get-ChildItem -Path $typstExtract -Recurse -Filter "typst.exe" | Select-Object -First 1
-          if (-not $typstExe) {
-            throw "Failed to locate typst.exe in downloaded Typst archive"
-          }
-          Copy-Item $typstExe.FullName "$typstDir\typst.exe" -Force
-          & "$typstDir\typst.exe" --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Bundle official Typst binary into resources\typst\typst.exe so Typst typesetting works out of the box
           $typstTmp = "$env:RUNNER_TEMP\readx-typst-download"

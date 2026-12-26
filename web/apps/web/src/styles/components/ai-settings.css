@@ -265,6 +265,23 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 16px;
 }
+.rx-field-row--effort-wide {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rx-effort-seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 16px;
+}
+.rx-effort-seg .rx-glass-seg__item {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 0 9px;
+  font-size: 12px;
+}
 .rx-field {
   display: flex;
   flex-direction: column;

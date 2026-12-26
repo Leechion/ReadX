@@ -38,6 +38,7 @@ export type SettingsPageId =
   | 'general'
   | 'appearance'
   | 'skills'
+  | 'mcp'
   | 'models'
   | 'compute'
   | 'bots'
@@ -907,19 +908,35 @@ export function ResearchBotSidebar({
             </svg>
           </button>
           {!railMode && (
-            <button
-              type="button"
-              className="bt-plugins-btn"
-              onClick={() => onOpenSettings('skills')}
-              title="管理科研 Skill"
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" aria-hidden="true">
-                <path d="M6 2.5h4M7 2.5v3.1l-3.4 6a1.3 1.3 0 0 0 1.14 1.9h6.52a1.3 1.3 0 0 0 1.14-1.9L9 5.6V2.5" strokeLinecap="round" strokeLinejoin="round" />
-                <path d="M5.2 9.5h5.6" strokeLinecap="round" />
-              </svg>
-              <span>科研 Skill</span>
-              <span className="dsb-skill-badge">{activeSkillCount}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="bt-plugins-btn"
+                onClick={() => onOpenSettings('skills')}
+                title="科研 Skill 与 GitHub 技能下载"
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" aria-hidden="true">
+                  <path d="M6 2.5h4M7 2.5v3.1l-3.4 6a1.3 1.3 0 0 0 1.14 1.9h6.52a1.3 1.3 0 0 0 1.14-1.9L9 5.6V2.5" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d="M5.2 9.5h5.6" strokeLinecap="round" />
+                </svg>
+                <span>Skill</span>
+                <span className="dsb-skill-badge">{activeSkillCount}</span>
+              </button>
+              <button
+                type="button"
+                className="bt-plugins-btn"
+                onClick={() => onOpenSettings('mcp')}
+                title="MCP 市场与工具服务器"
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" aria-hidden="true">
+                  <rect x="2" y="2.5" width="5" height="5" rx="1.2" />
+                  <rect x="9" y="2.5" width="5" height="5" rx="1.2" />
+                  <rect x="2" y="9" width="5" height="5" rx="1.2" />
+                  <path d="M9.5 11.5h4M11.5 9.5v4" strokeLinecap="round" />
+                </svg>
+                <span>MCP</span>
+              </button>
+            </>
           )}
         </div>
       </div>

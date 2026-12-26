@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   DSChatKind,
   ResearchBot,
@@ -583,33 +583,81 @@ export function MemoryManagerModal({
   );
 }
 
+export interface SideChatQuoteContext {
+  text: string;
+  senderName?: string;
+}
+
 export function SideChatSheet({
   bot,
   chatKind = 'bot',
   chatId,
   partId = 'main',
+  quotedContext,
+  onClearQuote,
+  onInsertToMain,
   onClose,
 }: {
   bot: ResearchBot;
   chatKind?: DSChatKind;
   chatId?: string;
   partId?: string;
+  quotedContext?: SideChatQuoteContext | null;
+  onClearQuote?: () => void;
+  onInsertToMain?: (text: string) => void;
   onClose: () => void;
 }) {
-  const [turns, setTurns] = useState<Array<{ id: string; question: string; answer: string; elapsedMs?: number; error?: string }>>([]);
+  const [turns, setTurns] = useState<
+    Array<{ id: string; question: string; quote?: string; answer: string; elapsedMs?: number; error?: string }>
+  >([]);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    window.setTimeout(() => inputRef.current?.focus(), 40);
+  }, [quotedContext?.text, chatId]);
+
+  useEffect(() => {
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [turns.length, turns[turns.length - 1]?.answer?.length]);
+
+  const copyAnswer = async (id: string, content: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(content);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = content;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);
+    } catch {
+      /* ignore */
+    }
+  };
 
   const send = async () => {
     const q = text.trim();
     if (!q || sending) return;
     const id = `sq_${Date.now()}`;
+    const activeQuote = quotedContext?.text?.trim() || '';
     const earlier = turns
       .filter((t) => t.answer && !t.error)
       .map((t) => ({ question: t.question, answer: t.answer }));
     setText('');
+    onClearQuote?.();
     setSending(true);
-    setTurns((prev) => [...prev, { id, question: q, answer: '' }]);
+    setTurns((prev) => [...prev, { id, question: q, quote: activeQuote || undefined, answer: '' }]);
     try {
       const res = await api.researchbotSideQuestion({
         question: q,
@@ -617,68 +665,130 @@ export function SideChatSheet({
         chatId: chatId || bot.id,
         partId,
         botId: bot.id,
+        quotedText: activeQuote || undefined,
         earlier,
       });
       setTurns((prev) =>
         prev.map((t) => (t.id === id ? { ...t, answer: res.answer, elapsedMs: res.elapsedMs } : t)),
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '旁路快问请求失败';
+      const msg = err instanceof Error ? err.message : '侧边快问请求失败';
       setTurns((prev) => prev.map((t) => (t.id === id ? { ...t, error: msg } : t)));
     } finally {
       setSending(false);
+      window.setTimeout(() => inputRef.current?.focus(), 20);
     }
   };
 
   return (
-    <div className="bt-ui-dialog-mask" onMouseDown={onClose}>
-      <div className="bt-create-dialog" onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
-        <div className="bt-create-head">
-          <BotMark bot={bot} size={24} badge={false} />
-          <span className="bt-create-title">{bot.name} · 旁路快问 (/side)</span>
+    <aside className="dsb-side-drawer" aria-label="侧边辅助聊天">
+      <div className="dsb-side-drawer-head">
+        <div className="dsb-side-drawer-title">
+          <BotMark bot={bot} size={22} badge={false} />
+          <span>{bot.name} · 侧边快问</span>
+        </div>
+        <div className="dsb-side-drawer-head-acts">
+          {turns.length > 0 ? (
+            <button
+              type="button"
+              className="dsb-side-head-btn"
+              onClick={() => setTurns([])}
+              title="清空侧边记录"
+            >
+              清空
+            </button>
+          ) : null}
           <button type="button" className="bt-icon-btn" onClick={onClose} aria-label="关闭">
             ×
           </button>
         </div>
-        <div className="dsb-sidechat-log">
-          {turns.length === 0 ? (
-            <div className="bt-empty">只读快照快问 · 基于当前会话最近 60 条消息，不写入主历史、不破坏缓存</div>
-          ) : (
-            turns.map((t) => (
-              <div key={t.id} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div className="dsb-user-row">
-                  <div className="dsb-user-bubble">{t.question}</div>
-                </div>
-                <div className="dsb-bot-msg-row">
-                  <div className="bt-bubble">
-                    {t.error ? `错误：${t.error}` : t.answer || '思考中…'}
-                    {typeof t.elapsedMs === 'number' && !t.error ? (
-                      <div style={{ marginTop: 4, fontSize: 11, opacity: 0.55 }}>
-                        只读快问 · {(t.elapsedMs / 1000).toFixed(1)}s · 未写入主历史
-                      </div>
-                    ) : null}
+      </div>
+
+      <div className="dsb-side-drawer-log" ref={logRef}>
+        {turns.length === 0 ? (
+          <div className="dsb-side-drawer-empty">
+            划选对话中的任意段落，按 <code>Ctrl+E</code> 或直接在这里提问
+          </div>
+        ) : (
+          turns.map((t) => (
+            <div key={t.id} className="dsb-side-turn">
+              <div className="dsb-user-row">
+                {t.quote ? (
+                  <div className="dsb-side-quote-chip">
+                    <span>{t.quote.replace(/\s+/g, ' ').slice(0, 120)}</span>
                   </div>
+                ) : null}
+                <div className="dsb-user-bubble">{t.question}</div>
+              </div>
+              <div className="dsb-bot-msg-row">
+                <div className="bt-bubble dsb-side-answer">
+                  <div style={{ whiteSpace: 'pre-wrap' }}>
+                    {t.error ? `错误：${t.error}` : t.answer || '思考中…'}
+                  </div>
+                  {t.answer && !t.error ? (
+                    <div className="dsb-side-answer-foot">
+                      <button
+                        type="button"
+                        onClick={() => void copyAnswer(t.id, t.answer)}
+                      >
+                        {copiedId === t.id ? '已复制' : '复制'}
+                      </button>
+                      {onInsertToMain ? (
+                        <button
+                          type="button"
+                          onClick={() => onInsertToMain(t.answer)}
+                        >
+                          带入主对话
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               </div>
-            ))
-          )}
-        </div>
-        <div className="dsb-sidechat-foot">
-          <input
-            className="bt-input"
-            autoFocus
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="dsb-side-drawer-foot">
+        {quotedContext?.text ? (
+          <div className="dsb-side-input-quote">
+            <div className="dsb-side-input-quote-body">
+              <strong>引用{quotedContext.senderName ? ` ${quotedContext.senderName}` : '选段'}</strong>
+              <span>{quotedContext.text.replace(/\s+/g, ' ').slice(0, 120)}</span>
+            </div>
+            <button type="button" onClick={() => onClearQuote?.()} aria-label="取消引用">
+              ×
+            </button>
+          </div>
+        ) : null}
+        <div className="dsb-side-input-row">
+          <textarea
+            ref={inputRef}
+            className="dsb-side-input"
+            rows={2}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') void send();
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void send();
+              } else if (e.key === 'Escape') {
+                onClose();
+              }
             }}
-            placeholder={`基于当前上下文私下问 ${bot.name} 一句…`}
+            placeholder={`私下问 ${bot.name}…`}
           />
-          <button type="button" className="bt-send bt-soft-sm" disabled={!text.trim() || sending} onClick={() => void send()}>
-            发送
+          <button
+            type="button"
+            className="bt-send bt-soft-sm"
+            disabled={!text.trim() || sending}
+            onClick={() => void send()}
+          >
+            {sending ? '…' : '发送'}
           </button>
         </div>
       </div>
-    </div>
+    </aside>
   );
 }

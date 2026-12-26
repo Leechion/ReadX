@@ -357,15 +357,47 @@ pub fn list_workspace_files(work_dir: &Path, max_files: usize) -> Vec<String> {
 }
 
 pub fn is_secret_env_key(key: &str) -> bool {
-    let up = key.to_uppercase();
-    up.ends_with("_API_KEY")
-        || up.ends_with("_SECRET")
-        || up.ends_with("_TOKEN")
-        || up.ends_with("_PASSWORD")
-        || matches!(
-            up.as_str(),
-            "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "DEEPSEEK_API_KEY" | "AWS_SECRET_ACCESS_KEY"
+    let up = key.to_ascii_uppercase();
+    if matches!(
+        up.as_str(),
+        "API_KEY"
+            | "APIKEY"
+            | "SECRET"
+            | "TOKEN"
+            | "PASSWORD"
+            | "PASSWD"
+            | "CREDENTIAL"
+            | "CREDENTIALS"
+    ) {
+        return true;
+    }
+    if up.ends_with("_API_KEY")
+        || up.ends_with("_APIKEY")
+        || up.ends_with("_ACCESS_KEY")
+        || up.ends_with("_PRIVATE_KEY")
+        || up.ends_with("_AUTH_KEY")
+        || up.ends_with("_SIGNING_KEY")
+        || up.ends_with("_ENCRYPTION_KEY")
+        || up.ends_with("_CLIENT_SECRET")
+        || up.ends_with("_PWD")
+    {
+        return true;
+    }
+    // 按 `_` / `-` 分段做整段匹配，避免误杀 SECRETARY / TOKENIZER_MODEL / MAX_TOKENS / PWD
+    up.split(|c: char| c == '_' || c == '-').any(|seg| {
+        matches!(
+            seg,
+            "SECRET"
+                | "SECRETS"
+                | "TOKEN"
+                | "PASSWORD"
+                | "PASSWD"
+                | "CREDENTIAL"
+                | "CREDENTIALS"
+                | "APIKEY"
+                | "PASSKEY"
         )
+    })
 }
 
 fn read_capped(reader: &mut impl Read, cap: usize) -> String {
@@ -421,8 +453,10 @@ pub fn run_workspace_terminal_with_env(
 
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new("sh");
         c.args(["-lc", command_line]);
+        c.process_group(0);
         c
     };
 
@@ -444,20 +478,25 @@ pub fn run_workspace_terminal_with_env(
     }
 
     let mut child = cmd.spawn().context("启动终端进程失败")?;
+    let child_pid = child.id();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
     let out_handle = std::thread::spawn(move || {
-        stdout_pipe
+        let s = stdout_pipe
             .as_mut()
             .map(|r| read_capped(r, MAX_TERM_OUTPUT_BYTES))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = out_tx.send(s);
     });
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
     let err_handle = std::thread::spawn(move || {
-        stderr_pipe
+        let s = stderr_pipe
             .as_mut()
             .map(|r| read_capped(r, MAX_TERM_OUTPUT_BYTES))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = err_tx.send(s);
     });
 
     let mut timed_out = false;
@@ -467,6 +506,23 @@ pub fn run_workspace_terminal_with_env(
             None => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
+                    // 终止整个进程树，防止孙进程继续占用 stdout/stderr 管道导致线程永久阻塞
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = hide_console(&mut Command::new("taskkill"))
+                            .args(["/T", "/F", "/PID", &child_pid.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = Command::new("kill")
+                            .args(["-9", &format!("-{child_pid}")])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break -1;
@@ -476,11 +532,21 @@ pub fn run_workspace_terminal_with_env(
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let mut stderr = err_handle.join().unwrap_or_default();
+    let (stdout, mut stderr) = if timed_out {
+        let out = out_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+        let err = err_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+        (out, err)
+    } else {
+        let _ = out_handle.join();
+        let _ = err_handle.join();
+        (
+            out_rx.try_recv().unwrap_or_default(),
+            err_rx.try_recv().unwrap_or_default(),
+        )
+    };
     if timed_out {
         stderr.push_str(&format!(
-            "\n[命令超时（{}s），进程已被终止]",
+            "\n[命令超时（{}s），进程树已被终止]",
             timeout.as_secs()
         ));
     }
@@ -528,7 +594,15 @@ mod tests {
     fn secret_env_filter_matches_expected_names() {
         assert!(is_secret_env_key("OPENAI_API_KEY"));
         assert!(is_secret_env_key("CUSTOM_TOKEN"));
+        assert!(is_secret_env_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(is_secret_env_key("GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(is_secret_env_key("DB_PASSWORD"));
+        assert!(is_secret_env_key("REDIS_PWD"));
         assert!(!is_secret_env_key("PATH"));
+        assert!(!is_secret_env_key("PWD"));
+        assert!(!is_secret_env_key("SECRETARY"));
+        assert!(!is_secret_env_key("TOKENIZER_MODEL"));
+        assert!(!is_secret_env_key("MAX_TOKENS"));
     }
 
     #[test]

@@ -1,0 +1,416 @@
+/* ==========================================================================
+   ReadX Lab · MCP Market & GitHub Skill Store UI
+   ========================================================================== */
+
+.rxm-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rxm-subtabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rxm-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bt-surface-2, rgba(128, 128, 128, 0.09));
+  border: 1px solid var(--bt-line, rgba(128, 128, 128, 0.16));
+}
+
+.rxm-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--bt-ink-2, inherit);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.rxm-seg-btn:hover {
+  color: var(--bt-ink, inherit);
+}
+
+.rxm-seg-btn[aria-pressed='true'] {
+  background: var(--bt-card, #ffffff);
+  color: var(--bt-ink, #111113);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme='dark'] .rxm-seg-btn[aria-pressed='true'] {
+  background: #26262c;
+  color: #f4f4f5;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.rxm-count-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.rxm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rxm-search {
+  flex: 1;
+  min-width: 220px;
+}
+
+.rxm-cats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rxm-notice {
+  padding: 8px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  color: var(--bt-ink, inherit);
+}
+
+.rxm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.rxm-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--bt-card, #ffffff);
+  border: 1px solid var(--bt-line, rgba(128, 128, 128, 0.16));
+  transition: border-color 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+}
+
+.rxm-card:hover {
+  border-color: rgba(77, 107, 254, 0.38);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.05);
+}
+
+:root[data-theme='dark'] .rxm-card {
+  background: #18181d;
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+:root[data-theme='dark'] .rxm-card:hover {
+  border-color: rgba(106, 132, 255, 0.45);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
+}
+
+.rxm-card.is-installed {
+  border-color: rgba(16, 185, 129, 0.36);
+}
+
+.rxm-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rxm-card-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.rxm-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  object-fit: cover;
+  overflow: hidden;
+  background: rgba(77, 107, 254, 0.12);
+  color: #4d6bfe;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.rxm-avatar--real {
+  background: #ffffff;
+  border: 1px solid var(--bt-line, rgba(128, 128, 128, 0.16));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.rxm-avatar--real img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.rxm-avatar--real.is-brand-svg {
+  padding: 5px;
+}
+
+.rxm-avatar--real.is-brand-svg img {
+  object-fit: contain;
+}
+
+:root[data-theme='dark'] .rxm-avatar--real {
+  background: #f4f4f5;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.rxm-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bt-ink, inherit);
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.rxm-card-author {
+  font-size: 11px;
+  color: var(--bt-ink-2, rgba(128, 128, 128, 0.85));
+  margin-top: 2px;
+}
+
+.rxm-card-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--bt-ink-2, rgba(128, 128, 128, 0.92));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.rxm-card-cmd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.08);
+  color: var(--bt-ink-2, inherit);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rxm-tags {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.rxm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: rgba(128, 128, 128, 0.12);
+  color: var(--bt-ink-2, inherit);
+}
+
+.rxm-badge--official {
+  background: rgba(77, 107, 254, 0.14);
+  color: #4d6bfe;
+}
+
+.rxm-badge--installed {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+}
+
+.rxm-badge--free {
+  background: rgba(34, 197, 94, 0.12);
+  color: #16a34a;
+}
+
+.rxm-badge--http {
+  background: rgba(139, 92, 246, 0.14);
+  color: #8b5cf6;
+}
+
+.rxm-badge--star {
+  background: rgba(245, 158, 11, 0.13);
+  color: #d97706;
+}
+
+.rxm-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--bt-line, rgba(128, 128, 128, 0.12));
+}
+
+.rxm-card-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rxm-link {
+  font-size: 11.5px;
+  color: var(--bt-ink-2, rgba(128, 128, 128, 0.9));
+  text-decoration: none;
+}
+
+.rxm-link:hover {
+  color: #4d6bfe;
+  text-decoration: underline;
+}
+
+/* GitHub Skill 仓库内含 SKILL.md 展开选择器 */
+.rxm-inspect-box {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: 9px;
+  background: rgba(128, 128, 128, 0.06);
+  border: 1px solid var(--bt-line, rgba(128, 128, 128, 0.15));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rxm-inspect-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.rxm-inspect-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bt-card, #ffffff);
+  border: 1px solid var(--bt-line, rgba(128, 128, 128, 0.12));
+  cursor: pointer;
+  font-size: 12px;
+}
+
+:root[data-theme='dark'] .rxm-inspect-row {
+  background: #141418;
+}
+
+.rxm-inspect-row input[type='checkbox'] {
+  margin-top: 2px;
+  accent-color: #4d6bfe;
+}
+
+.rxm-inspect-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.rxm-inspect-name {
+  font-weight: 600;
+  color: var(--bt-ink, inherit);
+}
+
+.rxm-inspect-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: var(--bt-ink-2, rgba(128, 128, 128, 0.8));
+  margin-left: 6px;
+}
+
+.rxm-inspect-desc {
+  font-size: 11px;
+  color: var(--bt-ink-2, rgba(128, 128, 128, 0.88));
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+/* MCP 安装配置弹窗 */
+.rxm-modal {
+  width: min(92vw, 540px);
+  max-height: 86vh;
+  overflow-y: auto;
+  border-radius: 16px;
+  padding: 18px 20px;
+  background: var(--bt-card, #ffffff);
+  border: 1px solid var(--bt-line, rgba(128, 128, 128, 0.2));
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.26);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+:root[data-theme='dark'] .rxm-modal {
+  background: #18181d;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.rxm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rxm-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bt-ink, inherit);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rxm-req {
+  color: #ef4444;
+  font-size: 11px;
+}
+
+.rxm-check-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--bt-ink-2, inherit);
+  cursor: pointer;
+}
+
+.rxm-empty {
+  padding: 26px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--bt-ink-2, rgba(128, 128, 128, 0.85));
+  border-radius: 12px;
+  border: 1px dashed var(--bt-line, rgba(128, 128, 128, 0.22));
+}

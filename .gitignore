@@ -10,6 +10,7 @@ web/apps/web/public/pdfjs/
 
 # Local sample data: private config, credentials, DB and generated LaTeX build files
 readx-data/app/config.json
+readx-data/app/config/*.json
 readx-data/app/workbuddy-auth.json
 readx-data/app/researchbot/secrets.key
 readx-data/app/data/
@@ -24,6 +25,12 @@ readx-data/latex-projects/*/build/
 /resources/whisper-small-quantized/
 /vendor/openskydive/build/
 /runs/
+/Microsoft/
 web/Microsoft/
 **/__pycache__/
 *.py[cod]
+
+# Temporary pip build/cache directories
+/pip-build-tracker-*/
+/pip-ephem-wheel-cache-*/
+/pip-install-*/

@@ -814,22 +814,13 @@ pub async fn start_lee_ai_compat_bridge(
 }
 
 pub fn load_translation_ai_cfg(state: &AppState) -> AiProviderConfig {
-    let mut cfg = readx_core::load_workflow_ai_config(&state.cfg.data_root, "translation")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| crate::routes::ai::load_cfg(state));
-    if cfg.workbuddy_auth_path.trim().is_empty() {
-        cfg.workbuddy_auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root)
-            .display()
-            .to_string();
-    }
-    cfg
+    crate::routes::ai::load_cfg_for_workflow(state, "translation")
 }
 
 fn provider_needs_compat_bridge(cfg: &AiProviderConfig) -> bool {
     matches!(
         cfg.provider.trim().to_lowercase().as_str(),
-        "workbuddy" | "codex" | "claude" | "claude-code" | "gemini-cli" | "opencode"
+        "workbuddy" | "codex" | "claude" | "claude-code" | "kimi" | "gemini-cli" | "opencode"
     )
 }
 
@@ -3805,11 +3796,11 @@ pub async fn run_lee_translation_with_policy(
                                 "第 {page_num} 页后台逐页排版失败，将在收尾阶段重试: {e}"
                             );
                         }
-                        qset_c.lock().unwrap().remove(&page_num);
+                        qset_c.lock().unwrap_or_else(|e| e.into_inner()).remove(&page_num);
                     }
                     Err(e) => {
                         tracing::warn!(target: "readx::lee", "第 {page_num} 页排版线程异常: {e}");
-                        qset_c.lock().unwrap().remove(&page_num);
+                        qset_c.lock().unwrap_or_else(|e| e.into_inner()).remove(&page_num);
                     }
                 }
             }
@@ -3823,8 +3814,8 @@ pub async fn run_lee_translation_with_policy(
             };
             let page_num = p_idx + 1;
             {
-                let rs = rendered_pages.lock().unwrap();
-                let qs = queued_pages.lock().unwrap();
+                let rs = rendered_pages.lock().unwrap_or_else(|e| e.into_inner());
+                let qs = queued_pages.lock().unwrap_or_else(|e| e.into_inner());
                 if rs.contains(&page_num) || qs.contains(&page_num) {
                     continue;
                 }
@@ -3838,8 +3829,8 @@ pub async fn run_lee_translation_with_policy(
                 continue;
             }
             let should_send = {
-                let rs = rendered_pages.lock().unwrap();
-                let mut qs = queued_pages.lock().unwrap();
+                let rs = rendered_pages.lock().unwrap_or_else(|e| e.into_inner());
+                let mut qs = queued_pages.lock().unwrap_or_else(|e| e.into_inner());
                 if !rs.contains(&page_num) && !qs.contains(&page_num) {
                     qs.insert(page_num);
                     true
@@ -3847,8 +3838,11 @@ pub async fn run_lee_translation_with_policy(
                     false
                 }
             };
-            if should_send {
-                let _ = tx.try_send(page_num);
+            if should_send && tx.try_send(page_num).is_err() {
+                queued_pages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&page_num);
             }
         }
     };
@@ -4043,7 +4037,7 @@ pub async fn run_lee_translation_with_policy(
     }
 
     let final_rendered = job_root.join("rendered").join("readx-translated.pdf");
-    let mut rendered_cnt = rendered_pages.lock().unwrap().len();
+    let mut rendered_cnt = rendered_pages.lock().unwrap_or_else(|e| e.into_inner()).len();
 
     job_stage(
         &state,
@@ -4124,8 +4118,9 @@ pub async fn run_lee_translation_with_policy(
                     })
                     .await
                     {
-                        rendered_pages.lock().unwrap().insert(page_num);
-                        rendered_cnt = rendered_pages.lock().unwrap().len();
+                        let mut rp = rendered_pages.lock().unwrap_or_else(|e| e.into_inner());
+                        rp.insert(page_num);
+                        rendered_cnt = rp.len();
                     }
                 }
             }

@@ -9,6 +9,12 @@ import {
 } from '@cbct/shared';
 import { api } from '../../../api/client';
 import { BotMark } from './CharacterMark';
+import { useSmoothStream } from './useSmoothStream';
+import {
+  ThinkingParticleIcon,
+  inferShapeForThinkingText,
+  inferShapeForTraces,
+} from './thinking-particles/ThinkingParticles';
 import {
   COLLAPSED_WINDOW_W,
   EXPANDED_WINDOW_H,
@@ -134,7 +140,30 @@ function isSafeHref(raw: string): boolean {
   return /^(https?:|mailto:|tel:)/i.test(raw.trim());
 }
 
-const DockMarkdown = memo(function DockMarkdown({ text }: { text: string }) {
+const SmoothDockThinking = memo(function SmoothDockThinking({
+  text,
+  active,
+}: {
+  text: string;
+  active: boolean;
+}) {
+  const { text: shown, isAnimating } = useSmoothStream(text, active);
+  return (
+    <div className="rx-dock-think-body">
+      {shown}
+      {isAnimating ? <span className="rx-dock-stream-caret is-subtle" aria-hidden="true" /> : null}
+    </div>
+  );
+});
+
+const DockMarkdown = memo(function DockMarkdown({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  const { text: liveText, isAnimating } = useSmoothStream(text, streaming);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
   const segments = useMemo(() => {
@@ -142,14 +171,14 @@ const DockMarkdown = memo(function DockMarkdown({ text }: { text: string }) {
     const fenceRe = /```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)(?:```|$)/g;
     let last = 0;
     let m: RegExpExecArray | null;
-    while ((m = fenceRe.exec(text)) !== null) {
-      if (m.index > last) out.push({ kind: 'text', body: text.slice(last, m.index) });
+    while ((m = fenceRe.exec(liveText)) !== null) {
+      if (m.index > last) out.push({ kind: 'text', body: liveText.slice(last, m.index) });
       out.push({ kind: 'code', lang: m[1] || '', body: (m[2] ?? '').replace(/\n$/, '') });
       last = m.index + m[0].length;
     }
-    if (last < text.length) out.push({ kind: 'text', body: text.slice(last) });
+    if (last < liveText.length) out.push({ kind: 'text', body: liveText.slice(last) });
     return out;
-  }, [text]);
+  }, [liveText]);
 
   const renderInline = (src: string): ReactNode[] => {
     const re = /(\*\*[^*\n]+\*\*|~~[^~\n]+~~|`[^`\n]+`|\[([^\]\n]+)\]\(([^)\s]+)\)|\*[^*\s](?:[^*\n]*[^*\s])?\*)/g;
@@ -263,9 +292,10 @@ const DockMarkdown = memo(function DockMarkdown({ text }: { text: string }) {
   };
 
   return (
-    <>
-      {segments.map((seg, i) =>
-        seg.kind === 'code' ? (
+    <div className={isAnimating ? 'rx-dock-md-streaming' : undefined}>
+      {segments.map((seg, i) => {
+        const isLast = i === segments.length - 1;
+        return seg.kind === 'code' ? (
           <div key={i} className="rx-dock-code-block">
             <button
               type="button"
@@ -279,13 +309,21 @@ const DockMarkdown = memo(function DockMarkdown({ text }: { text: string }) {
             >
               {copiedIdx === i ? '已复制' : '复制'}
             </button>
-            <pre><code>{seg.body}</code></pre>
+            <pre>
+              <code>
+                {seg.body}
+                {isAnimating && isLast ? <span className="rx-dock-stream-caret" aria-hidden="true" /> : null}
+              </code>
+            </pre>
           </div>
         ) : (
           renderTextBlock(seg.body, i)
-        ),
-      )}
-    </>
+        );
+      })}
+      {isAnimating && segments.length === 0 ? (
+        <span className="rx-dock-stream-caret" aria-hidden="true" />
+      ) : null}
+    </div>
   );
 });
 
@@ -307,6 +345,13 @@ export function LingshuDockWindow() {
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [snipImage, setSnipImage] = useState<string | null>(null);
   const [snipBusy, setSnipBusy] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<{ msgId?: string; senderName: string; excerpt: string } | null>(null);
+  const [dockSelectionPill, setDockSelectionPill] = useState<{ text: string; msgId?: string; senderName?: string; top: number; left: number } | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState('');
+  const [editingBusy, setEditingBusy] = useState(false);
+  const [copyFeedbackId, setCopyFeedbackId] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   // Feature #4: 监听全局 Alt+Shift+S 截屏事件，自动展开灵枢小窗并预览截图
   useEffect(() => {
@@ -673,11 +718,29 @@ export function LingshuDockWindow() {
                     content: (prev?.content ?? '') + p.delta,
                   };
                   if (flushTimerRef.current === null) {
-                    flushTimerRef.current = window.setTimeout(() => {
+                    flushTimerRef.current = window.requestAnimationFrame(() => {
                       flushTimerRef.current = null;
                       setStreams({ ...streamCacheRef.current });
-                    }, 50);
+                    });
                   }
+                }
+                return;
+              }
+              if (ev.type === 'messages.truncated' && ev.payload) {
+                const p = ev.payload as {
+                  chatKind?: string;
+                  chatId?: string;
+                  partId?: string;
+                  afterSeq?: number;
+                };
+                if (p.chatKind === 'bot' && p.chatId && typeof p.afterSeq === 'number') {
+                  const sk = buildSessionKey('bot', p.chatId, p.partId);
+                  const cutoff = p.afterSeq;
+                  setMessagesBySession((prev) => {
+                    const list = prev[sk];
+                    if (!list) return prev;
+                    return { ...prev, [sk]: list.filter((m) => m.seq <= cutoff) };
+                  });
                 }
                 return;
               }
@@ -717,7 +780,7 @@ export function LingshuDockWindow() {
     return () => {
       disposed = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
+      if (flushTimerRef.current !== null) window.cancelAnimationFrame(flushTimerRef.current);
       ac.abort();
     };
   }, [refreshSnapshot, loadMessages]);
@@ -766,7 +829,9 @@ export function LingshuDockWindow() {
   const handleSend = async () => {
     const text = draft.trim();
     if (!text || !activeBot || sending) return;
+    const quoted = replyTarget;
     setDraft('');
+    setReplyTarget(null);
     setErrorText('');
     setSending(true);
     try {
@@ -775,6 +840,11 @@ export function LingshuDockWindow() {
         chatId: activeBot.id,
         partId: activePartId,
         text,
+        replyToMsgId: quoted?.msgId,
+        replyQuote: quoted?.excerpt,
+        attachments: quoted?.excerpt
+          ? [{ name: quoted.senderName, kind: 'quote', refId: quoted.msgId, excerpt: quoted.excerpt }]
+          : undefined,
       });
       if (res?.message) {
         setMessagesBySession((prev) => ({
@@ -788,6 +858,107 @@ export function LingshuDockWindow() {
     } finally {
       setSending(false);
       inputRef.current?.focus();
+    }
+  };
+
+  const handleCopyDockMessage = async (msg: DSMessage) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(msg.content);
+      } else {
+        throw new Error('clipboard unavailable');
+      }
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = msg.content;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch { /* ignore */ }
+      document.body.removeChild(ta);
+    }
+    setCopyFeedbackId(msg.id);
+    window.setTimeout(() => {
+      setCopyFeedbackId((cur) => (cur === msg.id ? null : cur));
+    }, 1600);
+  };
+
+  const handleQuoteDockMessage = (msg: DSMessage, excerpt?: string) => {
+    setReplyTarget({
+      msgId: msg.id,
+      senderName: msg.senderName || (msg.senderKind === 'bot' ? activeBot?.name || '智能体' : '用户'),
+      excerpt: (excerpt ?? msg.content).trim(),
+    });
+    setDockSelectionPill(null);
+    window.getSelection()?.removeAllRanges();
+    window.setTimeout(() => inputRef.current?.focus(), 20);
+  };
+
+  const handleDockSelectionCheck = () => {
+    window.requestAnimationFrame(() => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setDockSelectionPill(null);
+        return;
+      }
+      const selected = sel.toString().trim();
+      if (!selected) {
+        setDockSelectionPill(null);
+        return;
+      }
+      const anchor = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+      if (!anchor || !anchor.closest('.rx-dock-messages') || anchor.closest('textarea, input, .rx-dock-editor')) {
+        setDockSelectionPill(null);
+        return;
+      }
+      const rowEl = anchor.closest('[data-dock-msg-id]') as HTMLElement | null;
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      setDockSelectionPill({
+        text: selected,
+        msgId: rowEl?.dataset.dockMsgId,
+        senderName: rowEl?.dataset.dockSenderName,
+        top: Math.min(window.innerHeight - 48, rect.bottom + 6),
+        left: Math.max(12, Math.min(window.innerWidth - 130, rect.right - 60)),
+      });
+    });
+  };
+
+  const handleJumpDockMessage = (id: string) => {
+    const el = document.getElementById(`rx-dock-msg-${id}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(id);
+    window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === id ? null : cur));
+    }, 1600);
+  };
+
+  const handleSubmitDockEdit = async (msg: DSMessage, regenerate: boolean) => {
+    const nextText = editingDraft.trim();
+    if (!nextText || editingBusy) return;
+    setEditingBusy(true);
+    setErrorText('');
+    try {
+      const res = await api.researchbotEditMessage(msg.id, { text: nextText, regenerate });
+      if (res?.message) {
+        const updated = res.message;
+        const cutoff = typeof res.truncatedAfterSeq === 'number' ? res.truncatedAfterSeq : null;
+        setMessagesBySession((prev) => {
+          const base = prev[activeSessionKey] ?? [];
+          const pruned = cutoff !== null ? base.filter((m) => m.seq <= cutoff) : base;
+          return {
+            ...prev,
+            [activeSessionKey]: mergeMessages(pruned, [updated]),
+          };
+        });
+      }
+      setEditingMsgId(null);
+      setEditingDraft('');
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : '编辑消息失败');
+    } finally {
+      setEditingBusy(false);
     }
   };
 
@@ -1209,7 +1380,11 @@ export function LingshuDockWindow() {
           </header>
 
           {/* Messages */}
-          <div className="rx-dock-messages">
+          <div
+            className="rx-dock-messages"
+            onMouseUp={handleDockSelectionCheck}
+            onScroll={() => { if (dockSelectionPill) setDockSelectionPill(null); }}
+          >
             {activeMessages.length === 0 ? (
               <div className="rx-dock-empty">
                 <BotMark bot={activeBot} size={46} badge={false} />
@@ -1231,33 +1406,114 @@ export function LingshuDockWindow() {
                   );
                 }
                 const isUser = msg.senderKind === 'user';
+                const quoteAtt = (msg.attachments ?? []).find((a) => a.kind === 'quote');
+                const quotedMsg = (quoteAtt?.refId ? activeMessages.find((m) => m.id === quoteAtt.refId) : undefined)
+                  ?? (msg.replyToMsgId ? activeMessages.find((m) => m.id === msg.replyToMsgId) : undefined);
+                const quoteAuthor = quoteAtt?.name || quotedMsg?.senderName || (quotedMsg?.senderKind === 'bot' ? activeBot.name : '用户');
+                const quoteText = quoteAtt?.excerpt || quotedMsg?.content || '';
+                const quoteTargetId = quoteAtt?.refId || quotedMsg?.id;
+                const isEditing = isUser && editingMsgId === msg.id;
                 return (
-                  <div key={msg.id} className={`rx-dock-row ${isUser ? 'is-user' : 'is-bot'}`}>
-                    {isUser ? (
+                  <div
+                    key={msg.id}
+                    id={`rx-dock-msg-${msg.id}`}
+                    data-dock-msg-id={msg.id}
+                    data-dock-sender-name={isUser ? '用户' : activeBot.name}
+                    className={`rx-dock-row ${isUser ? 'is-user' : 'is-bot'}${highlightedMsgId === msg.id ? ' is-highlight' : ''}`}
+                  >
+                    {quoteText ? (
+                      <button
+                        type="button"
+                        className="rx-dock-quote-card"
+                        onClick={() => { if (quoteTargetId) handleJumpDockMessage(quoteTargetId); }}
+                      >
+                        <strong>引用 {quoteAuthor}</strong>
+                        <span>{quoteText.replace(/\s+/g, ' ').slice(0, 72)}</span>
+                      </button>
+                    ) : null}
+                    {isEditing ? (
+                      <div className="rx-dock-editor">
+                        <textarea
+                          className="rx-dock-editor-ta"
+                          rows={Math.min(7, Math.max(2, editingDraft.split('\n').length))}
+                          value={editingDraft}
+                          autoFocus
+                          disabled={editingBusy}
+                          onChange={(e) => setEditingDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditingMsgId(null);
+                              setEditingDraft('');
+                            } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSubmitDockEdit(msg, true);
+                            }
+                          }}
+                        />
+                        <div className="rx-dock-editor-actions">
+                          <button
+                            type="button"
+                            className="rx-dock-ed-btn"
+                            disabled={editingBusy}
+                            onClick={() => { setEditingMsgId(null); setEditingDraft(''); }}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="rx-dock-ed-btn"
+                            disabled={editingBusy || !editingDraft.trim()}
+                            onClick={() => void handleSubmitDockEdit(msg, false)}
+                          >
+                            仅保存
+                          </button>
+                          <button
+                            type="button"
+                            className="rx-dock-ed-btn is-primary"
+                            disabled={editingBusy || !editingDraft.trim()}
+                            onClick={() => void handleSubmitDockEdit(msg, true)}
+                          >
+                            {editingBusy ? '发送中…' : '撤回并重发'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : isUser ? (
                       <div className="rx-dock-bubble-user">{msg.content}</div>
                     ) : (
                       <div className="rx-dock-bubble-bot">
                         {msg.timeline && msg.timeline.length > 0 ? (
                           <div className="rx-dock-timeline">
-                            {msg.timeline.map((seg) => {
+                            {msg.timeline.map((seg, si) => {
                               if (seg.kind === 'thinking') {
                                 if (!seg.text) return null;
                                 const activeThink = msg.status === 'streaming' && Boolean(seg.active);
+                                const tl = msg.timeline ?? [];
+                                const nextSeg = tl[si + 1];
+                                const hasPriorTools = tl.slice(0, si).some((s) => s.kind === 'tools' && Boolean(s.traces?.length));
+                                const hasLaterTools = tl.slice(si + 1).some((s) => s.kind === 'tools' && Boolean(s.traces?.length));
+                                const dockShape =
+                                  nextSeg && nextSeg.kind === 'tools' && nextSeg.traces?.length
+                                    ? inferShapeForTraces(nextSeg.traces)
+                                    : inferShapeForThinkingText(
+                                        seg.text,
+                                        hasPriorTools,
+                                        !hasLaterTools && msg.status !== 'streaming',
+                                      );
                                 return (
                                   <details
                                     key={seg.id}
                                     className="rx-dock-think"
-                                    open={activeThink || undefined}
                                   >
                                     <summary className="rx-dock-think-sum">
-                                      {activeThink && (
-                                        <span className="rx-dock-dots" aria-hidden="true">
-                                          <span /><span /><span />
-                                        </span>
-                                      )}
+                                      <ThinkingParticleIcon
+                                        active={activeThink}
+                                        shapeIndex={dockShape}
+                                        size={18}
+                                      />
                                       <span>{activeThink ? '继续思考中…' : '思考过程'}</span>
                                     </summary>
-                                    <div className="rx-dock-think-body">{seg.text}</div>
+                                    <SmoothDockThinking text={seg.text} active={activeThink} />
                                   </details>
                                 );
                               }
@@ -1278,15 +1534,17 @@ export function LingshuDockWindow() {
                                   </div>
                                 );
                               }
+                              const isLiveSeg =
+                                msg.status === 'streaming' && si === (msg.timeline?.length ?? 0) - 1;
                               return (
                                 <div key={seg.id} className="rx-dock-tl-text">
-                                  <DockMarkdown text={seg.text} />
+                                  <DockMarkdown text={seg.text} streaming={isLiveSeg} />
                                 </div>
                               );
                             })}
                           </div>
                         ) : msg.content ? (
-                          <DockMarkdown text={msg.content} />
+                          <DockMarkdown text={msg.content} streaming={msg.status === 'streaming'} />
                         ) : msg.status === 'streaming' ? (
                           <span className="rx-dock-dots" aria-label="思考中">
                             <span /><span /><span />
@@ -1294,6 +1552,29 @@ export function LingshuDockWindow() {
                         ) : null}
                       </div>
                     )}
+                    {!isEditing && msg.status !== 'streaming' && msg.content ? (
+                      <div className={`rx-dock-msg-actions${copyFeedbackId === msg.id ? ' is-visible' : ''}`}>
+                        <button type="button" onClick={() => void handleCopyDockMessage(msg)} title="复制">
+                          {copyFeedbackId === msg.id ? '已复制' : '复制'}
+                        </button>
+                        {isUser ? (
+                          <button
+                            type="button"
+                            title="撤回并编辑重发"
+                            onClick={() => {
+                              setEditingMsgId(msg.id);
+                              setEditingDraft(msg.content);
+                            }}
+                          >
+                            ↩
+                          </button>
+                        ) : (
+                          <button type="button" onClick={() => handleQuoteDockMessage(msg)} title="引用回复">
+                            引用
+                          </button>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })
@@ -1332,8 +1613,43 @@ export function LingshuDockWindow() {
             </div>
           ) : null}
 
+          {dockSelectionPill ? (
+            <div
+              className="rx-dock-sel-pill"
+              style={{ top: dockSelectionPill.top, left: dockSelectionPill.left }}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setReplyTarget({
+                    msgId: dockSelectionPill.msgId,
+                    senderName: dockSelectionPill.senderName || activeBot.name,
+                    excerpt: dockSelectionPill.text,
+                  });
+                  setDockSelectionPill(null);
+                  window.getSelection()?.removeAllRanges();
+                  window.setTimeout(() => inputRef.current?.focus(), 20);
+                }}
+              >
+                引用选段
+              </button>
+            </div>
+          ) : null}
+
           {/* Pill Composer */}
           <div className="rx-dock-composer-wrap">
+            {replyTarget ? (
+              <div className="rx-dock-reply-bar">
+                <div className="rx-dock-reply-bar-text">
+                  <strong>引用 {replyTarget.senderName}</strong>
+                  <span>{replyTarget.excerpt.replace(/\s+/g, ' ').slice(0, 68)}</span>
+                </div>
+                <button type="button" className="rx-dock-reply-bar-close" onClick={() => setReplyTarget(null)} title="取消引用">
+                  ×
+                </button>
+              </div>
+            ) : null}
             <div className={`rx-dock-composer ${draft.includes('\n') ? 'is-multiline' : ''}`}>
               <button
                 type="button"

@@ -167,46 +167,75 @@
   margin: 8px 0;
 }
 
-/* #2 Math Inspector Floating Bar & Drawer — 100% 不透明实底 */
+/* #2 Paper Tools GlassMenu Dock & Math Inspector Drawer — strictly confined to paper viewport (.translation-panes) */
 .rx-math-dock-bar {
-  position: fixed;
-  right: 22px;
-  bottom: 22px;
-  z-index: 900;
-  display: flex;
+  position: absolute;
+  right: 18px;
+  bottom: var(--rx-math-dock-bottom, 18px);
+  z-index: var(--z-floating, 40);
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  pointer-events: auto;
+  transition: bottom 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.rx-math-dock-bar .rx-sp-card {
-  background: #ffffff !important;
-  color: #111113 !important;
-  border: 1px solid rgba(17, 17, 19, 0.18) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
+.rx-math-dock-bar .rx-math-dock-trigger {
+  height: 40px;
+  padding-inline: 14px;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1;
 }
-.rx-math-dock-bar .rx-sp-card.is-primary {
-  background: #111113 !important;
-  color: #ffffff !important;
-  border-color: #111113 !important;
+.rx-math-dock-bar .rx-math-dock-trigger svg {
+  width: 15px;
+  height: 15px;
 }
-[data-theme='dark'] .rx-math-dock-bar .rx-sp-card {
-  background: #16161a !important;
-  color: #f4f4f6 !important;
-  border-color: rgba(255, 255, 255, 0.18) !important;
+.rx-math-dock-bar .rx-math-dock-trigger[data-active='true'] {
+  border-color: rgba(17, 17, 19, 0.28);
 }
-[data-theme='dark'] .rx-math-dock-bar .rx-sp-card.is-primary {
-  background: #f4f4f6 !important;
-  color: #111113 !important;
-  border-color: #f4f4f6 !important;
+[data-theme='dark'] .rx-math-dock-bar .rx-math-dock-trigger[data-active='true'] {
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+.rx-math-glass-menu {
+  min-width: 196px;
+  font-size: 13.5px;
+}
+.rx-math-glass-menu [role='menuitem'] {
+  height: 36px;
+  padding-inline: 12px;
+  border-radius: 14px;
+}
+.rx-sp-menu-count {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.rx-sp-menu-count[data-active='true'] {
+  background: #111113;
+  color: #ffffff;
+}
+[data-glass-tone='dark'] .rx-sp-menu-count[data-active='true'],
+[data-theme='dark'] .rx-sp-menu-count[data-active='true'] {
+  background: #f4f4f6;
+  color: #111113;
 }
 
 .rx-math-drawer {
-  position: fixed;
-  right: 22px;
-  bottom: 66px;
-  z-index: 950;
-  width: min(460px, calc(100vw - 36px));
-  max-height: min(680px, calc(100vh - 110px));
+  position: absolute;
+  right: 18px;
+  bottom: calc(var(--rx-math-dock-bottom, 18px) + 50px);
+  z-index: var(--z-drawer, 50);
+  width: min(440px, calc(100% - 36px));
+  max-height: min(640px, calc(100% - var(--rx-math-dock-bottom, 18px) - 68px));
   display: flex;
   flex-direction: column;
   overflow: hidden;

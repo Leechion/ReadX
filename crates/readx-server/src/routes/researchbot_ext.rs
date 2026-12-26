@@ -46,7 +46,7 @@ pub struct SshNodeConfig {
     pub env_init_cmd: String,
 }
 
-fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeConfig> {
+pub(crate) fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeConfig> {
     let conn = state.db_lock().ok()?;
     conn.query_row(
         "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd
@@ -333,6 +333,18 @@ fn format_live_doing_label(tool_name: &str, args_str: &str, step: usize) -> Stri
             let target = args.get("name").and_then(|v| v.as_str()).unwrap_or(tool_name);
             format!("调用 {target}")
         }
+        "readx_list_actions" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            if q.is_empty() { "检索 ReadX 功能接口".into() } else { format!("检索 ReadX 接口: {q}") }
+        }
+        "readx_execute_action" => {
+            let aid = args
+                .get("actionId")
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("action");
+            format!("执行 ReadX 操作: {aid}")
+        }
         _ => format!("执行 {tool_name} (第 {} 步)", step + 1),
     };
     clip_island_text(&raw, 36)
@@ -462,7 +474,7 @@ pub(crate) fn upsert_live_message_widget(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_agent_tool(
-    state: &AppState,
+    state: &Arc<AppState>,
     bot_id: &str,
     chat_kind: &str,
     chat_id: &str,
@@ -879,6 +891,8 @@ fn execute_agent_tool(
         }
         "tool_search" => crate::agent_tools::execute_tool_search(&args),
         "tool_describe" => crate::agent_tools::execute_tool_describe(&args),
+        "readx_list_actions" => crate::readx_actions::execute_readx_list_actions_tool(&args),
+        "readx_execute_action" => crate::readx_actions::execute_readx_action_tool(state, &args),
         "tool_call" => {
             let target = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             if target.is_empty() || target == "tool_call" {
@@ -942,6 +956,8 @@ fn execute_agent_tool(
                 Err(e) => (false, format!("无法获取异步运行时执行 ACP CLI: {e}")),
             }
         }
+        "mcp_list_tools" => crate::routes::researchbot_mcp::execute_mcp_list_tools(state, &args),
+        "mcp_call_tool" => crate::routes::researchbot_mcp::execute_mcp_call_tool(state, &args),
         n if crate::personal_agent::is_personal_agent_tool(n) => {
             crate::personal_agent::execute_personal_agent_tool(state, bot_id, n, &args)
         }
@@ -1378,7 +1394,7 @@ pub async fn run_autonomous_bot_turn_live(
                 }
                 let now = Instant::now();
                 let should_sse = last_sse_emit
-                    .map(|t| now.duration_since(t) >= Duration::from_millis(60))
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(24))
                     .unwrap_or(true);
                 if should_sse {
                     let should_db = last_db_emit
@@ -1577,7 +1593,7 @@ pub async fn run_autonomous_bot_turn_live(
                 }
                 let now = Instant::now();
                 let should_sse = last_sse_emit
-                    .map(|t| now.duration_since(t) >= Duration::from_millis(60))
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(24))
                     .unwrap_or(true);
                 if should_sse {
                     let should_db = last_db_emit
@@ -1665,7 +1681,7 @@ pub async fn run_autonomous_bot_turn_live(
                         }
                         let now = Instant::now();
                         let should_sse = last_sse_emit
-                            .map(|t| now.duration_since(t) >= Duration::from_millis(60))
+                            .map(|t| now.duration_since(t) >= Duration::from_millis(24))
                             .unwrap_or(true);
                         if should_sse {
                             let should_db = last_db_emit
@@ -1808,7 +1824,7 @@ pub async fn run_autonomous_bot_turn_live(
                                         return;
                                     }
                                     let now = Instant::now();
-                                    if fin_sse.map(|t| now.duration_since(t) >= Duration::from_millis(60)).unwrap_or(true) {
+                                    if fin_sse.map(|t| now.duration_since(t) >= Duration::from_millis(24)).unwrap_or(true) {
                                         let (live_tl, live_txt) =
                                             timeline.snapshot_live("fc-fin", &fin_thinking, &fin_content);
                                         emit_live(&final_reasoning, &live_txt, &traces, &live_tl, false);
@@ -2865,7 +2881,8 @@ pub async fn memory_snapshot_restore(State(state): State<Arc<AppState>>, Path(id
 
 // ==================== Go 兼容 AES-256-GCM 密钥保险箱 (secretbox.go) ====================
 
-const SECRET_CIPHER_PREFIX: &str = "enc:v1:";
+#[cfg(test)]
+use crate::crypto::CIPHER_PREFIX as SECRET_CIPHER_PREFIX;
 
 fn secret_key_file_path(data_root: &StdPath) -> PathBuf {
     data_root.join("app").join("researchbot").join("secrets.key")
@@ -2897,54 +2914,11 @@ pub(crate) fn load_or_create_secret_key(data_root: &StdPath) -> Result<[u8; 32],
 }
 
 pub(crate) fn seal_secret(key: &[u8; 32], name: &str, plain: &str) -> Result<String, String> {
-    use base64::Engine;
-    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
-    let aead = LessSafeKey::new(unbound);
-    let rng = ring::rand::SystemRandom::new();
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    ring::rand::SecureRandom::fill(&rng, &mut nonce_bytes).map_err(|_| "生成随机数失败".to_string())?;
-    let mut in_out = plain.as_bytes().to_vec();
-    aead.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce_bytes),
-        Aad::from(name.as_bytes()),
-        &mut in_out,
-    )
-    .map_err(|_| "密钥加密失败".to_string())?;
-    let mut blob = Vec::with_capacity(NONCE_LEN + in_out.len());
-    blob.extend_from_slice(&nonce_bytes);
-    blob.extend_from_slice(&in_out);
-    Ok(format!(
-        "{SECRET_CIPHER_PREFIX}{}",
-        base64::engine::general_purpose::STANDARD.encode(blob)
-    ))
+    crate::crypto::seal_aes_gcm(key, name.as_bytes(), plain)
 }
 
 pub(crate) fn open_secret(key: &[u8; 32], name: &str, stored: &str) -> Result<String, String> {
-    use base64::Engine;
-    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-    let Some(b64) = stored.strip_prefix(SECRET_CIPHER_PREFIX) else {
-        return Ok(stored.to_string());
-    };
-    let mut raw = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|_| "密文格式无效".to_string())?;
-    if raw.len() < NONCE_LEN {
-        return Err("密文长度无效".into());
-    }
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    nonce_bytes.copy_from_slice(&raw[..NONCE_LEN]);
-    let ct = &mut raw[NONCE_LEN..];
-    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
-    let aead = LessSafeKey::new(unbound);
-    let plain = aead
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce_bytes),
-            Aad::from(name.as_bytes()),
-            ct,
-        )
-        .map_err(|_| "密钥解密失败（secrets.key 不匹配或密文被篡改）".to_string())?;
-    String::from_utf8(plain.to_vec()).map_err(|_| "解密结果非有效 UTF-8".to_string())
+    crate::crypto::open_aes_gcm(key, name.as_bytes(), stored)
 }
 
 pub(crate) fn resolve_secret_env(state: &AppState) -> Vec<(String, String)> {

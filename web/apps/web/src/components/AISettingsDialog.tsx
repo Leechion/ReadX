@@ -84,8 +84,6 @@ function presetOf(provider: string, baseURL: string): ProviderPreset | undefined
 
 const WORKFLOW_ROWS: ReadonlyArray<{ kind: WorkflowKind; label: string }> = [
   { kind: 'translation', label: '翻译' },
-  { kind: 'qa', label: '论文问答' },
-  { kind: 'reading', label: '精读五重奏' },
 ];
 
 function capEffort(effort: string): string {
@@ -312,10 +310,12 @@ export function AISettingsDialog({
         setReasoningEffort(value.reasoningEffort ?? '');
         setTranslationPreparation(value.translationPreparation === 'editorial' ? 'editorial' : value.translationPreparation === 'terms+style' ? 'terms+style' : value.translationPreparation === 'terms' ? 'terms' : value.translationPreparation === 'artifacts_only' ? 'artifacts_only' : 'off');
         if (value.workflows) {
+          const wfMap = value.workflows as Partial<Record<WorkflowKind | 'translate', AISettings['workflows'] extends Record<WorkflowKind, infer T> | undefined ? T : never>>;
+          const tr = wfMap.translation ?? wfMap.translate;
           setWorkflows({
-            translation: value.workflows.translation?.followGlobal === false ? { followGlobal: false, provider: value.workflows.translation.provider, baseURL: value.workflows.translation.baseURL, model: value.workflows.translation.model, reasoningEffort: value.workflows.translation.reasoningEffort ?? '' } : { followGlobal: true },
-            qa: value.workflows.qa?.followGlobal === false ? { followGlobal: false, provider: value.workflows.qa.provider, baseURL: value.workflows.qa.baseURL, model: value.workflows.qa.model, reasoningEffort: value.workflows.qa.reasoningEffort ?? '' } : { followGlobal: true },
-            reading: value.workflows.reading?.followGlobal === false ? { followGlobal: false, provider: value.workflows.reading.provider, baseURL: value.workflows.reading.baseURL, model: value.workflows.reading.model, reasoningEffort: value.workflows.reading.reasoningEffort ?? '' } : { followGlobal: true },
+            translation: tr?.followGlobal === false ? { followGlobal: false, provider: tr.provider, baseURL: tr.baseURL, model: tr.model, reasoningEffort: tr.reasoningEffort ?? '' } : { followGlobal: true },
+            qa: wfMap.qa?.followGlobal === false ? { followGlobal: false, provider: wfMap.qa.provider, baseURL: wfMap.qa.baseURL, model: wfMap.qa.model, reasoningEffort: wfMap.qa.reasoningEffort ?? '' } : { followGlobal: true },
+            reading: wfMap.reading?.followGlobal === false ? { followGlobal: false, provider: wfMap.reading.provider, baseURL: wfMap.reading.baseURL, model: wfMap.reading.model, reasoningEffort: wfMap.reading.reasoningEffort ?? '' } : { followGlobal: true },
           });
         }
         /*
@@ -430,10 +430,12 @@ export function AISettingsDialog({
       });
       setSettings(value);
       if (value.workflows) {
+        const wfMap = value.workflows as Partial<Record<WorkflowKind | 'translate', AISettings['workflows'] extends Record<WorkflowKind, infer T> | undefined ? T : never>>;
+        const tr = wfMap.translation ?? wfMap.translate;
         setWorkflows({
-          translation: value.workflows.translation?.followGlobal === false ? { followGlobal: false, provider: value.workflows.translation.provider, baseURL: value.workflows.translation.baseURL, model: value.workflows.translation.model, reasoningEffort: value.workflows.translation.reasoningEffort ?? '' } : { followGlobal: true },
-          qa: value.workflows.qa?.followGlobal === false ? { followGlobal: false, provider: value.workflows.qa.provider, baseURL: value.workflows.qa.baseURL, model: value.workflows.qa.model, reasoningEffort: value.workflows.qa.reasoningEffort ?? '' } : { followGlobal: true },
-          reading: value.workflows.reading?.followGlobal === false ? { followGlobal: false, provider: value.workflows.reading.provider, baseURL: value.workflows.reading.baseURL, model: value.workflows.reading.model, reasoningEffort: value.workflows.reading.reasoningEffort ?? '' } : { followGlobal: true },
+          translation: tr?.followGlobal === false ? { followGlobal: false, provider: tr.provider, baseURL: tr.baseURL, model: tr.model, reasoningEffort: tr.reasoningEffort ?? '' } : { followGlobal: true },
+          qa: wfMap.qa?.followGlobal === false ? { followGlobal: false, provider: wfMap.qa.provider, baseURL: wfMap.qa.baseURL, model: wfMap.qa.model, reasoningEffort: wfMap.qa.reasoningEffort ?? '' } : { followGlobal: true },
+          reading: wfMap.reading?.followGlobal === false ? { followGlobal: false, provider: wfMap.reading.provider, baseURL: wfMap.reading.baseURL, model: wfMap.reading.model, reasoningEffort: wfMap.reading.reasoningEffort ?? '' } : { followGlobal: true },
         });
       }
       setKey('');
@@ -803,7 +805,7 @@ export function AISettingsDialog({
                 </div>
               )}
 
-              <div className="rx-field-row">
+              <div className={effortOptions.length >= 5 ? 'rx-field-row rx-field-row--effort-wide' : 'rx-field-row'}>
                 <div className="rx-field">
                   <label htmlFor="rx-ai-model">模型</label>
                   <div className="ai-model-row" ref={modelBox}>
@@ -950,6 +952,7 @@ export function AISettingsDialog({
                   ) : effortOptions.length > 0 ? (
                     <Segmented<string>
                       ariaLabel="推理强度"
+                      className="rx-effort-seg"
                       value={reasoningEffort}
                       onChange={(next) => {
                         if (busy) return;
@@ -1006,7 +1009,7 @@ export function AISettingsDialog({
                 {test.state === 'fail' && test.detail ? <span className="text-[12px] text-bad">{test.detail}</span> : null}
               </div>
 
-              {/* 按流程指定（翻译 / 论文问答 / 精读五重奏） */}
+              {/* 按流程指定（翻译） */}
               <div className="pt-4 border-t border-line">
                 <div className="text-[13px] font-medium text-ink-soft mb-1">按流程指定</div>
                 <table className="rx-flow" aria-label="按流程指定模型">
@@ -1078,7 +1081,11 @@ export function AISettingsDialog({
                         const matchedSaved = savedOptions.find((item) => item.key === val);
                         if (matchedSaved) {
                           setWorkflows((prev) => ({ ...prev, [kind]: matchedSaved.input }));
-                          if (editingWorkflow === kind) setEditingWorkflow(null);
+                          if (!matchedSaved.modelId) {
+                            setEditingWorkflow(kind);
+                          } else if (editingWorkflow === kind) {
+                            setEditingWorkflow(null);
+                          }
                           return;
                         }
                         const [p = '', b = '', m = '', e = ''] = val.split('|');
@@ -1117,19 +1124,29 @@ export function AISettingsDialog({
                                       disabled={busy}
                                       onChange={(ev) => {
                                         const nextProv = ev.target.value;
-                                        setWorkflows((prev) => ({
-                                          ...prev,
-                                          [kind]: {
-                                            ...prev[kind],
-                                            followGlobal: false,
-                                            provider: nextProv,
-                                            baseURL: nextProv === 'openai' || nextProv === 'anthropic'
-                                              ? (prev[kind].baseURL || baseURL || 'https://api.openai.com/v1')
-                                              : nextProv === 'magpie'
-                                                ? (prev[kind].baseURL || DEFAULT_MAGPIE_URL)
-                                                : '',
-                                          },
-                                        }));
+                                        setWorkflows((prev) => {
+                                          const cur = prev[kind];
+                                          const changed = (cur.provider || 'openai') !== nextProv;
+                                          const savedMatch = savedChannels.find((ch) => ch.provider === nextProv);
+                                          const nextBase = nextProv === 'anthropic'
+                                            ? (changed ? (savedMatch?.baseURL || 'https://api.anthropic.com/v1') : (cur.baseURL || 'https://api.anthropic.com/v1'))
+                                            : nextProv === 'magpie'
+                                              ? (changed ? DEFAULT_MAGPIE_URL : (cur.baseURL || DEFAULT_MAGPIE_URL))
+                                              : nextProv === 'openai'
+                                                ? (changed ? (savedMatch?.baseURL || (provider === 'openai' ? baseURL : '') || 'https://api.openai.com/v1') : (cur.baseURL || 'https://api.openai.com/v1'))
+                                                : '';
+                                          return {
+                                            ...prev,
+                                            [kind]: {
+                                              ...cur,
+                                              followGlobal: false,
+                                              provider: nextProv,
+                                              baseURL: nextBase,
+                                              model: changed ? '' : (cur.model ?? ''),
+                                              reasoningEffort: changed ? '' : (cur.reasoningEffort ?? ''),
+                                            },
+                                          };
+                                        });
                                       }}
                                     >
                                       <option value="openai">OpenAI 兼容</option>

@@ -7,28 +7,6 @@ use models::AiProviderConfig;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-/// 默认数据根目录解析：
-/// 1. 优先读取 `READX_DATA_ROOT` 环境变量；
-/// 2. 否则检测当前目录是否符合原版 ReadX 数据布局（`app/data/v2/reader.db`、`queue.json`、`papers/` 或 `app/`）；
-/// 3. 否则落在当前目录的 `readx-data/` 下。
-pub fn resolve_data_root() -> PathBuf {
-    if let Ok(env_root) = std::env::var("READX_DATA_ROOT") {
-        let trimmed = env_root.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if looks_like_data_root(&cwd) {
-            return cwd;
-        }
-        return cwd.join("readx-data");
-    }
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ReadX")
-}
-
 pub fn looks_like_data_root(root: &Path) -> bool {
     root.join("app").join("data").join("v2").join("reader.db").exists()
         || root.join("app").join("data").join("readx.db").exists()

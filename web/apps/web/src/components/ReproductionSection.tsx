@@ -1,116 +1,56 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { DocumentSummary } from '@cbct/shared';
-import type { ReproductionChecklist, ReproductionItem, RepoCheck } from '../api/client';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { DocumentSummary, DSComputeNode } from '@cbct/shared';
+import type {
+  DemoSpec,
+  MetricComparison,
+  PaperMetricClaim,
+  ReproductionPipelineState,
+} from '../api/client';
 import { api } from '../api/client';
 import { downloadBlob } from '../lib/download';
 import { AppDialog } from './AppDialog';
-import { Icon, type IconName } from './ui/Icon';
-import { Button, CiteBadge, DropdownPresence, EmptyState, IconButton, Tabs } from './ui/Primitives';
+import { Icon } from './ui/Icon';
+import { Button, CiteBadge, EmptyState, IconButton } from './ui/Primitives';
 
-const GROUPS: { id: keyof ReproductionAnalysis; short: string; label: string; hint: string; icon: IconName }[] = [
-  { id: 'resources', short: '资源', label: '资源', hint: '数据 / 代码 / 权重', icon: 'folder' },
-  { id: 'environment', short: '环境', label: '环境', hint: '依赖 / 特殊算子', icon: 'code' },
-  { id: 'cost', short: '资源成本', label: '资源成本', hint: '时间 / 设备 / 材料', icon: 'timer' },
-  { id: 'missing', short: '关键缺失', label: '关键缺失', hint: '几何 / 预处理 / 参数', icon: 'help' },
-  { id: 'risks', short: '风险', label: '风险', hint: '实现 / 评测协议', icon: 'alert' },
-];
-
-type ReproductionAnalysis = {
-  resources: ReproductionItem[];
-  environment: ReproductionItem[];
-  cost: ReproductionItem[];
-  missing: ReproductionItem[];
-  risks: ReproductionItem[];
+const VERDICT_META: Record<string, { label: string; tone: string }> = {
+  matched: { label: '一致', tone: 'bg-good/15 text-good border-good/30' },
+  close: { label: '轻微偏差', tone: 'bg-warn/15 text-warn border-warn/30' },
+  mismatch: { label: '不符', tone: 'bg-bad/15 text-bad border-bad/30' },
+  pending: { label: '待实测', tone: 'bg-surface-sunk text-ink-faint border-line' },
+  extra: { label: '实测项', tone: 'bg-accent-soft text-accent border-accent/25' },
 };
 
-const TASK_STATUSES = [
-  { id: 'todo', label: '待核对', icon: 'queue' as const },
-  { id: 'verified', label: '已核对', icon: 'check' as const },
-  { id: 'blocked', label: '受阻', icon: 'alert' as const },
-] as const;
-
-/** 核对项 id 与 v1 一致：`字段标题|页码或 unknown`——同一分析里字段+页码唯一。 */
-function itemID(item: ReproductionItem): string {
-  return `${item.finding.k}|${item.finding.page ?? 'unknown'}`;
+function fmtNum(v: number | null, unit = ''): string {
+  if (v === null || Number.isNaN(v)) return '—';
+  const rounded = Math.abs(v) >= 100 ? v.toFixed(2) : Math.abs(v) >= 1 ? v.toFixed(3).replace(/\.?0+$/, '') : v.toFixed(4).replace(/\.?0+$/, '');
+  return unit ? `${rounded} ${unit}` : rounded;
 }
 
-function StatusSelector({
-  value,
-  onChange,
-}: {
-  value: string;
-  onChange: (next: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const current = TASK_STATUSES.find((s) => s.id === value) ?? TASK_STATUSES[0];
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
-
-  return (
-    <div className="rx-stsel-wrap" ref={wrapRef}>
-      <button
-        type="button"
-        className={`rx-stsel ${current.id}`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <Icon name={current.icon} size={13} />
-        <span>{current.label}</span>
-        <Icon name="down" size={12} />
-      </button>
-      <DropdownPresence open={open}>
-        {(menuState) => (
-          <div
-            className="rx-menu absolute left-0 top-[calc(100%+4px)] z-30 min-w-[126px]"
-            role="menu"
-            data-align="start"
-            data-dropdown-state={menuState}
-          >
-            {TASK_STATUSES.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={s.id === current.id}
-                className="rx-menu-item"
-                onClick={() => {
-                  setOpen(false);
-                  if (s.id !== current.id) onChange(s.id);
-                }}
-              >
-                <Icon name={s.icon} size={14} />
-                <span className="flex-1 text-left">{s.label}</span>
-                {s.id === current.id ? <Icon name="check" size={13} /> : null}
-              </button>
-            ))}
-          </div>
-        )}
-      </DropdownPresence>
-    </div>
-  );
+function fmtDelta(delta: number | null, pct: number | null): string {
+  if (delta === null) return '—';
+  const sign = delta > 0 ? '+' : '';
+  const dStr = `${sign}${Math.abs(delta) >= 1 ? delta.toFixed(3).replace(/\.?0+$/, '') : delta.toFixed(4).replace(/\.?0+$/, '')}`;
+  if (pct === null) return dStr;
+  const pSign = pct > 0 ? '+' : '';
+  return `${dStr} (${pSign}${pct.toFixed(1)}%)`;
 }
 
-/**
- * 复现任务板（ui-mockup.html #s-repro）。
- *   - 独立工作区（传 onBack）呈 3 栏结构（左侧核对分组/筛选 + 中间 48px 顶栏/堆叠进度/平铺清单 + 右侧检查器：仓库依赖核对 / 分析版本）；
- *   - 内嵌在精读五重奏折叠面板内（无 onBack）时保持紧凑平面列表与规则扫描器。
- */
+function fmtDuration(ms?: number | null): string {
+  if (!ms || ms <= 0) return '—';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function gpuSummary(node: DSComputeNode): string {
+  const hw = node.lastHardware as { gpus?: Array<{ name?: string; memoryTotalMb?: number }>; gpuCount?: number } | undefined;
+  const gpus = hw?.gpus ?? [];
+  if (gpus.length > 0) {
+    const first = gpus[0]?.name || 'GPU';
+    return gpus.length > 1 ? `${gpus.length}× ${first}` : first;
+  }
+  return node.kind === 'local' ? '本机' : node.host || 'SSH';
+}
+
 export function ReproductionSection({
   document,
   documents,
@@ -125,150 +65,354 @@ export function ReproductionSection({
   refreshToken?: number;
 }) {
   const key = document?.key ?? null;
-  const [checklist, setChecklist] = useState<ReproductionChecklist | null>(null);
-  const [revision, setRevision] = useState<string | null>(null);
-  const [raw, setRaw] = useState('');
-  const [pasteOpen, setPasteOpen] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pipeline, setPipeline] = useState<ReproductionPipelineState | null>(null);
+  const [nodes, setNodes] = useState<DSComputeNode[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [deploying, setDeploying] = useState(false);
+  const [runningDemoId, setRunningDemoId] = useState<string | null>(null);
+  const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState('');
-  const [repoChecks, setRepoChecks] = useState<RepoCheck[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
 
-  const [ctxOpen, setCtxOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<'repo' | 'versions'>('repo');
-  const [activeGroup, setActiveGroup] = useState<keyof ReproductionAnalysis | 'all'>('all');
-  const [itemFilter, setItemFilter] = useState<'all' | 'unknown' | 'blocked'>('all');
+  const [customRepoUrl, setCustomRepoUrl] = useState('');
+  const [nodeId, setNodeId] = useState('local');
+  const [workDir, setWorkDir] = useState('~/readx-repro');
+  const [setupCmd, setSetupCmd] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  useEffect(() => {
-    if (!onBack) return;
-    const onToggleSidebar = () => setCtxOpen((v) => !v);
-    const onToggleInspector = () => setInspectorOpen((v) => !v);
-    window.addEventListener('readx-toggle-sidebar', onToggleSidebar);
-    window.addEventListener('readx-toggle-inspector', onToggleInspector);
-    return () => {
-      window.removeEventListener('readx-toggle-sidebar', onToggleSidebar);
-      window.removeEventListener('readx-toggle-inspector', onToggleInspector);
-    };
-  }, [onBack]);
+  // Add SSH Server modal
+  const [addServerOpen, setAddServerOpen] = useState(false);
+  const [srvName, setSrvName] = useState('');
+  const [srvHost, setSrvHost] = useState('');
+  const [srvPort, setSrvPort] = useState('22');
+  const [srvUser, setSrvUser] = useState('root');
+  const [srvKeyPath, setSrvKeyPath] = useState('');
+  const [srvEnvCmd, setSrvEnvCmd] = useState('');
+  const [savingSrv, setSavingSrv] = useState(false);
 
-  const load = useCallback(async () => {
+  // Add Demo / Metric inline forms
+  const [newDemoName, setNewDemoName] = useState('');
+  const [newDemoCmd, setNewDemoCmd] = useState('');
+  const [newMetricName, setNewMetricName] = useState('');
+  const [newMetricDataset, setNewMetricDataset] = useState('');
+  const [newMetricVal, setNewMetricVal] = useState('');
+  const [newMetricUnit, setNewMetricUnit] = useState('');
+  const [newMetricPage, setNewMetricPage] = useState('');
+
+  const loadNodes = useCallback(async () => {
+    try {
+      const res = await api.researchbotComputeNodes();
+      setNodes(res.nodes ?? []);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const loadPipeline = useCallback(async () => {
     if (!key) {
-      setChecklist(null);
+      setPipeline(null);
       return;
     }
+    setLoading(true);
     try {
-      const response = await api.reproduction(key);
-      setChecklist(response.checklist);
-      const revisions = Object.keys(response.checklist.revisions);
-      setRevision(revisions.length ? (revisions[revisions.length - 1] ?? null) : null);
+      const res = await api.reproductionPipeline(key);
+      const p = res.pipeline;
+      setPipeline(p);
+      setNodeId(p.deploy.nodeId || 'local');
+      setWorkDir(p.deploy.workDir || '~/readx-repro');
+      setSetupCmd(p.deploy.setupCmd || '');
       setError(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setLoading(false);
     }
   }, [key]);
 
   useEffect(() => {
-    setRepoChecks([]);
-    setSnapshot('');
-    setMessage(null);
-    setActiveGroup('all');
-    setItemFilter('all');
-    void load();
-  }, [load]);
-  useEffect(() => { if (refreshToken > 0) void load(); }, [refreshToken, load]);
+    void loadNodes();
+  }, [loadNodes]);
 
-  const analyze = async () => {
-    if (!key || !raw.trim()) {
-      setMessage('请先粘贴复现分析 JSON');
-      return;
-    }
-    setBusy(true);
-    setMessage('校验中…');
+  useEffect(() => {
+    setNotice(null);
+    setError(null);
+    setCustomRepoUrl('');
+    void loadPipeline();
+  }, [loadPipeline]);
+
+  useEffect(() => {
+    if (refreshToken > 0) void loadPipeline();
+  }, [refreshToken, loadPipeline]);
+
+  const handleScan = async (overrideUrl?: string) => {
+    if (!key || scanning) return;
+    setScanning(true);
+    setError(null);
+    setNotice(null);
     try {
-      const result = await api.analyzeReproduction(key, raw.trim());
-      setMessage(`已保存 · 分析版本 ${result.revision.slice(0, 12)} · 共 ${result.groups.reduce((sum, group) => sum + group.count, 0)} 项，其中 ${result.unknownCount} 项未知`);
-      setRaw('');
-      setPasteOpen(false);
-      await load();
+      const url = (overrideUrl ?? customRepoUrl).trim() || undefined;
+      const res = await api.scanReproductionPipeline(key, url);
+      const p = res.pipeline;
+      setPipeline(p);
+      setSetupCmd(p.deploy.setupCmd || '');
+      if (url) setCustomRepoUrl('');
+      setNotice(
+        p.repos.length
+          ? `发现 ${p.repos.length} 个 GitHub 仓库，提取 ${p.demos.length} 个 Demo 与 ${p.paperMetrics.length} 项论文指标`
+          : `正文未发现 GitHub 链接，已提取 ${p.paperMetrics.length} 项论文指标，可手动填入仓库 URL`,
+      );
     } catch (cause) {
-      setMessage(`未保存：${cause instanceof Error ? cause.message : String(cause)}`);
+      setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      setScanning(false);
     }
   };
 
-  const setTask = async (itemId: string, patch: { status?: string; note?: string }) => {
-    if (!key || !revision) return;
+  const handleSelectRepo = async (repoUrl: string) => {
+    if (!key || !pipeline) return;
+    const next = { ...pipeline, selectedRepoUrl: repoUrl };
+    setPipeline(next);
     try {
-      const { task } = await api.setReproductionTask(key, { revision, itemId, ...patch });
-      setChecklist((current) => {
-        if (!current) return current;
-        const tasks = { ...(current.revisions[revision] ?? {}), [itemId]: task };
-        return {
-          ...current,
-          revisions: { ...current.revisions, [revision]: tasks },
-        };
-      });
-      setError(null);
+      const res = await api.saveReproductionPipeline(key, { selectedRepoUrl: repoUrl });
+      setPipeline(res.pipeline);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
-  const scanRepo = async () => {
-    setMessage(null);
+  const handleDeploy = async () => {
+    if (!key || !pipeline || deploying) return;
+    const targetUrl = pipeline.selectedRepoUrl || customRepoUrl.trim();
+    if (!targetUrl) {
+      setError('请先扫描论文或输入 GitHub 仓库链接');
+      return;
+    }
+    setDeploying(true);
+    setError(null);
+    setNotice(null);
     try {
-      const files = parseSnapshot(snapshot);
-      if (!files.length) {
-        setMessage('代码快照格式不正确：顶格非空行是文件路径，紧接的缩进行是该文件内容。');
-        return;
+      const res = await api.deployReproductionRepo(key, {
+        repoUrl: targetUrl,
+        nodeId,
+        workDir,
+        setupCmd,
+      });
+      setPipeline(res.pipeline);
+      if (res.ok) {
+        setNotice(`部署完成：${res.pipeline.deploy.deployedPath}`);
+      } else {
+        setError(res.error || `部署退出码 ${res.pipeline.deploy.exitCode ?? -1}，请展开下方日志排查`);
       }
-      const result = await api.repoChecks(files);
-      setRepoChecks(result.checks);
-      setMessage(`识别出 ${result.checks.length} 项仓库核对项。`);
     } catch (cause) {
-      setMessage(`扫描失败：${cause instanceof Error ? cause.message : String(cause)}`);
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setDeploying(false);
     }
   };
 
-  const revisions = checklist ? Object.keys(checklist.revisions) : [];
-  const analysis = revision && checklist?.analyses[revision] ? checklist.analyses[revision] : null;
-  const tasks = revision ? (checklist?.revisions[revision] ?? {}) : {};
-  const allItems = analysis ? GROUPS.flatMap((group) => (analysis[group.id] ?? [])) : [];
-  const unknownCount = allItems.filter((item) => item.finding.page == null).length;
-  const verifiedCount = allItems.filter((item) => (tasks[itemID(item)]?.status ?? 'todo') === 'verified').length;
-  const blockedCount = allItems.filter((item) => (tasks[itemID(item)]?.status ?? 'todo') === 'blocked').length;
-  const todoCount = Math.max(0, allItems.length - verifiedCount - blockedCount);
+  const handleRunDemo = async (demo: DemoSpec) => {
+    if (!key || !pipeline || runningDemoId) return;
+    if (!pipeline.deploy.deployedPath) {
+      setError('请先将仓库部署到服务器');
+      return;
+    }
+    setRunningDemoId(demo.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.runReproductionDemo(key, {
+        demoId: demo.id,
+        demoName: demo.name,
+        command: demo.command,
+        nodeId: pipeline.deploy.nodeId || nodeId,
+        deployedPath: pipeline.deploy.deployedPath,
+      });
+      setPipeline(res.pipeline);
+      const matched = res.run.comparisons.filter((c) => c.verdict === 'matched').length;
+      const compared = res.run.comparisons.filter((c) => c.paperValue !== null && c.measuredValue !== null).length;
+      if (res.ok) {
+        setNotice(
+          compared > 0
+            ? `「${demo.name}」运行完成 · 数值核对 ${matched}/${compared} 项一致`
+            : `「${demo.name}」运行完成 · 捕获 ${res.run.measuredMetrics.length} 项输出指标`,
+        );
+      } else {
+        setError(`「${demo.name}」执行失败 (exit ${res.run.exitCode})，请查看日志`);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setRunningDemoId(null);
+    }
+  };
+
+  const handleRunAllDemos = async () => {
+    if (!pipeline || !pipeline.demos.length || runningDemoId) return;
+    for (const demo of pipeline.demos) {
+      if (!demo.command.trim()) continue;
+      await handleRunDemo(demo);
+    }
+  };
+
+  const persistDemos = async (nextDemos: DemoSpec[]) => {
+    if (!key || !pipeline) return;
+    setPipeline({ ...pipeline, demos: nextDemos });
+    try {
+      const res = await api.saveReproductionPipeline(key, { demos: nextDemos });
+      setPipeline(res.pipeline);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const persistPaperMetrics = async (nextMetrics: PaperMetricClaim[]) => {
+    if (!key || !pipeline) return;
+    setPipeline({ ...pipeline, paperMetrics: nextMetrics });
+    try {
+      const res = await api.saveReproductionPipeline(key, { paperMetrics: nextMetrics });
+      setPipeline(res.pipeline);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+  };
+
+  const handleAddDemo = () => {
+    if (!pipeline || !newDemoCmd.trim()) return;
+    const next: DemoSpec = {
+      id: `demo-${Date.now().toString(36)}`,
+      name: newDemoName.trim() || `Demo #${pipeline.demos.length + 1}`,
+      command: newDemoCmd.trim(),
+      note: '自定义',
+    };
+    setNewDemoName('');
+    setNewDemoCmd('');
+    void persistDemos([...pipeline.demos, next]);
+  };
+
+  const handleAddMetric = () => {
+    if (!pipeline || !newMetricName.trim()) return;
+    const val = Number(newMetricVal.trim());
+    if (!Number.isFinite(val)) {
+      setError('请输入有效的数值');
+      return;
+    }
+    const pageNum = newMetricPage.trim() ? Number(newMetricPage.trim()) : null;
+    const next: PaperMetricClaim = {
+      id: `pm-${Date.now().toString(36)}`,
+      metric: newMetricName.trim(),
+      dataset: newMetricDataset.trim() || '主实验',
+      value: val,
+      unit: newMetricUnit.trim(),
+      page: pageNum && Number.isFinite(pageNum) ? pageNum : null,
+      higherIsBetter: !/^(fid|lpips|rmse|mae|mse|ppl|loss)$/i.test(newMetricName.trim()),
+    };
+    setNewMetricName('');
+    setNewMetricDataset('');
+    setNewMetricVal('');
+    setNewMetricUnit('');
+    setNewMetricPage('');
+    void persistPaperMetrics([...pipeline.paperMetrics, next]);
+  };
+
+  const handleProbeNode = async (id: string) => {
+    setProbingNodeId(id);
+    try {
+      await api.researchbotProbeComputeNode(id);
+      await loadNodes();
+      setNotice('服务器硬件探测已更新');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setProbingNodeId(null);
+    }
+  };
+
+  const handleSaveServer = async () => {
+    if (!srvHost.trim() || savingSrv) return;
+    setSavingSrv(true);
+    try {
+      const res = await api.researchbotSaveComputeNode({
+        name: srvName.trim() || `${srvUser.trim() || 'ssh'}@${srvHost.trim()}`,
+        kind: 'remote_ssh',
+        host: srvHost.trim(),
+        port: Number(srvPort) || 22,
+        sshUser: srvUser.trim(),
+        authKind: srvKeyPath.trim() ? 'key_path' : 'ssh_agent',
+        authRef: srvKeyPath.trim(),
+        envInitCmd: srvEnvCmd.trim(),
+      });
+      await loadNodes();
+      setNodeId(res.node.id);
+      setAddServerOpen(false);
+      setSrvName('');
+      setSrvHost('');
+      setSrvKeyPath('');
+      setSrvEnvCmd('');
+      setNotice(`已添加服务器 ${res.node.name}`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSavingSrv(false);
+    }
+  };
+
+  const latestRun = pipeline?.runs[0] ?? null;
+  const comparisons = useMemo<MetricComparison[]>(() => {
+    if (!pipeline) return [];
+    if (latestRun && latestRun.comparisons.length > 0) return latestRun.comparisons;
+    return pipeline.paperMetrics.map((pm) => ({
+      metric: pm.metric,
+      dataset: pm.dataset,
+      paperValue: pm.value,
+      measuredValue: null,
+      unit: pm.unit,
+      page: pm.page,
+      delta: null,
+      relDeltaPct: null,
+      verdict: 'pending',
+    }));
+  }, [pipeline, latestRun]);
+
+  const matchStats = useMemo(() => {
+    let matched = 0;
+    let close = 0;
+    let mismatch = 0;
+    for (const c of comparisons) {
+      if (c.verdict === 'matched') matched++;
+      else if (c.verdict === 'close') close++;
+      else if (c.verdict === 'mismatch') mismatch++;
+    }
+    return { matched, close, mismatch, totalPaper: pipeline?.paperMetrics.length ?? 0 };
+  }, [comparisons, pipeline]);
 
   const exportMarkdown = () => {
-    if (!document || !analysis) return;
+    if (!document || !pipeline) return;
     const lines = [
-      `# ${document.title} · 代码复现核对清单`,
-      revision ? `分析版本：${revision}` : '',
-      `整体进度：${verifiedCount} / ${allItems.length} 已核对 · ${blockedCount} 受阻 · ${unknownCount} 未知`,
+      `# ${document.title || document.key} · 代码复现验证报告`,
+      `仓库：${pipeline.selectedRepoUrl || '未指定'}`,
+      `服务器：${pipeline.deploy.nodeName}（${pipeline.deploy.deployedPath || '未部署'}）`,
       '',
+      '## 论文数值 vs 实测数值',
+      '| 指标 | 数据集 | 论文数值 | 实测数值 | 差值 Δ | 判定 |',
+      '| :--- | :--- | ---: | ---: | ---: | :--- |',
+      ...comparisons.map(
+        (c) =>
+          `| ${c.metric} | ${c.dataset || '—'} | ${fmtNum(c.paperValue, c.unit)} | ${fmtNum(c.measuredValue, c.unit)} | ${fmtDelta(c.delta, c.relDeltaPct)} | ${VERDICT_META[c.verdict]?.label ?? c.verdict} |`,
+      ),
+      '',
+      '## Demo 运行记录',
+      ...pipeline.runs.slice(0, 5).flatMap((r) => [
+        `### ${r.demoName}（exit ${r.exitCode} · ${fmtDuration(r.elapsedMs)}）`,
+        '```bash',
+        r.command,
+        '```',
+        r.stdout ? `\`\`\`\n${r.stdout.slice(0, 1500)}\n\`\`\`` : '',
+      ]),
     ];
-    for (const g of GROUPS) {
-      const items = analysis[g.id] ?? [];
-      if (!items.length) continue;
-      lines.push(`## ${g.label}（${g.hint}）`);
-      for (const item of items) {
-        const id = itemID(item);
-        const t = tasks[id] ?? { status: 'todo', note: '' };
-        const st = TASK_STATUSES.find((s) => s.id === t.status)?.label ?? '待核对';
-        lines.push(`- [${t.status === 'verified' ? 'x' : ' '}] **${item.finding.k}**（${st}）`);
-        lines.push(`  - 核对行动：${item.action}`);
-        lines.push(`  - 原文依据：${item.finding.page != null ? `Page ${item.finding.page}` : '未知（论文未说明）'}`);
-        if (t.note) lines.push(`  - 备注：${t.note}`);
-      }
-      lines.push('');
-    }
     downloadBlob(
       new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }),
-      `${(document.title || 'reproduction').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)}-reproduction.md`,
+      `${(document.title || 'reproduction').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)}-repro-report.md`,
     );
   };
 
@@ -278,8 +422,7 @@ export function ReproductionSection({
         <div className="max-w-lg w-full border border-line rounded-[12px] bg-surface p-6">
           <EmptyState
             icon="flask"
-            title="选择一篇论文开始复现核对"
-            description="把「能不能复现」拆成资源、环境、成本、关键缺失与风险五组核对清单。"
+            title="选择一篇论文开始代码复现"
           />
           <div className="mt-4 flex max-h-64 flex-col gap-1.5 overflow-y-auto">
             {documents.map((doc) => (
@@ -299,440 +442,549 @@ export function ReproductionSection({
     );
   }
 
-  const filterItem = (item: ReproductionItem) => {
-    const id = itemID(item);
-    const task = tasks[id] ?? { status: 'todo', note: '', updatedAt: '' };
-    if (itemFilter === 'unknown') return item.finding.page == null;
-    if (itemFilter === 'blocked') return task.status === 'blocked';
-    return true;
-  };
+  const remoteNodes = nodes.filter((n) => n.kind !== 'local');
+  const selectedNodeObj = nodes.find((n) => n.id === nodeId);
 
-  const renderChecklistContent = () => (
-    <>
+  const renderPipelineBody = (compact = false) => (
+    <div className={compact ? 'flex flex-col gap-3' : 'mx-auto flex w-full max-w-[1040px] flex-col gap-4 p-5 pb-12'}>
       {error ? (
-        <div className="rx-banner bad m-4 mb-0" role="alert">
+        <div className="rx-banner bad" role="alert">
           <Icon name="alert" size={14} />
-          <span>{error}</span>
+          <span className="flex-1 break-all">{error}</span>
+          <button type="button" className="text-[12px] underline" onClick={() => setError(null)}>关闭</button>
         </div>
       ) : null}
-      {message ? (
-        <div className="rx-banner info m-4 mb-0" role="status">
-          <span>{message}</span>
-          <button type="button" className="ml-auto text-[12px] underline" onClick={() => setMessage(null)}>知道了</button>
+      {notice ? (
+        <div className="rx-banner info" role="status">
+          <span className="flex-1">{notice}</span>
+          <button type="button" className="text-[12px] underline" onClick={() => setNotice(null)}>知道了</button>
         </div>
       ) : null}
 
-      {analysis ? (
-        <>
-          <div className="rx-repro-head">
-            <span className="text-[13px] text-ink">
-              <b className="font-semibold tabular-nums">{verifiedCount}</b> / <span className="tabular-nums">{allItems.length}</span> 项已核对
-            </span>
-            <span className="rx-repro-stack" aria-hidden="true">
-              <i style={{ width: `${allItems.length ? (verifiedCount / allItems.length) * 100 : 0}%`, background: 'var(--color-good)' }} />
-              <i style={{ width: `${allItems.length ? (blockedCount / allItems.length) * 100 : 0}%`, background: 'var(--color-bad)' }} />
-            </span>
-            <span className="rx-repro-lgd">
-              <span><i style={{ background: 'var(--color-good)' }} />已核对 {verifiedCount}</span>
-              <span><i style={{ background: 'var(--color-bad)' }} />受阻 {blockedCount}</span>
-              <span><i style={{ background: 'var(--color-surface-sunk)', boxShadow: 'inset 0 0 0 1px var(--color-line-strong)' }} />待核对 {todoCount}</span>
-              <span><i style={{ border: '1px dashed var(--color-warn)' }} />未知 {unknownCount}</span>
-            </span>
+      {/* ① 扫描论文 GitHub 仓库 */}
+      <section className="rounded-[12px] border border-line bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent">1</span>
+            <h3 className="text-[14px] font-semibold text-ink">论文 GitHub 仓库</h3>
+            {pipeline?.scannedAt ? (
+              <span className="text-[11.5px] text-ink-faint">
+                已扫描 {pipeline.repos.length} 个仓库
+              </span>
+            ) : null}
           </div>
+          <Button variant="primary" size="sm" disabled={scanning || loading} onClick={() => void handleScan()}>
+            <Icon name="search" size={13} />
+            <span>{scanning ? '扫描中…' : pipeline?.scannedAt ? '重新扫描论文' : '扫描论文仓库'}</span>
+          </Button>
+        </div>
 
-          <div className="rx-repro-list">
-            {GROUPS.filter((g) => activeGroup === 'all' || activeGroup === g.id).map((group) => {
-              const items = (analysis[group.id] ?? []).filter(filterItem);
-              if (!items.length) return null;
+        {pipeline && pipeline.repos.length > 0 ? (
+          <div className="mt-3 grid gap-2">
+            {pipeline.repos.map((repo) => {
+              const selected = repo.url.toLowerCase() === pipeline.selectedRepoUrl.toLowerCase();
               return (
-                <section key={group.id} className="rx-repro-grp">
-                  <div className="rx-repro-grp-h">
-                    <h4>{group.label}</h4>
-                    <small>{group.hint} · <span className="tabular-nums">{items.length}</span> 项</small>
+                <div
+                  key={repo.url}
+                  onClick={() => void handleSelectRepo(repo.url)}
+                  className={`flex flex-wrap items-start justify-between gap-2 rounded-[10px] border p-3 cursor-pointer transition-colors ${
+                    selected ? 'border-accent bg-accent-soft/40' : 'border-line bg-canvas hover:border-line-strong'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-semibold text-ink">{repo.owner}/{repo.repo}</span>
+                      {repo.language ? <span className="rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-ink-soft">{repo.language}</span> : null}
+                      {repo.stars > 0 ? <span className="text-[11.5px] text-ink-faint tabular-nums">★ {repo.stars.toLocaleString()}</span> : null}
+                      {repo.page != null ? <CiteBadge label={`Page ${repo.page}`} /> : null}
+                      {repo.hasRequirements ? <span className="rounded bg-surface-sunk px-1.5 py-0.5 text-[10.5px] text-ink-soft">requirements</span> : null}
+                      {repo.hasEnvYml ? <span className="rounded bg-surface-sunk px-1.5 py-0.5 text-[10.5px] text-ink-soft">conda</span> : null}
+                      {repo.hasDockerfile ? <span className="rounded bg-surface-sunk px-1.5 py-0.5 text-[10.5px] text-ink-soft">Docker</span> : null}
+                    </div>
+                    {repo.description ? (
+                      <p className="mt-1 text-[12px] text-ink-soft line-clamp-2">{repo.description}</p>
+                    ) : null}
                   </div>
-                  {items.map((item) => {
-                    const id = itemID(item);
-                    const task = tasks[id] ?? { status: 'todo', note: '', updatedAt: '' };
-                    const unknown = item.finding.page == null;
-                    return (
-                      <article key={id} className="rx-repro-chk">
-                        <StatusSelector
-                          value={task.status}
-                          onChange={(next) => void setTask(id, { status: next })}
-                        />
-                        <b>{item.finding.k}{item.assessment ? ` — ${item.assessment}` : ''}</b>
-                        <div className="rx-repro-act">
-                          <em>核对行动</em>
-                          {item.action}
-                        </div>
-                        <div>
-                          <p className="rx-repro-src">
-                            {unknown ? (
-                              <>
-                                <span className="rx-repro-unknown">
-                                  <Icon name="help" size={12} />
-                                  未知
-                                </span>
-                                <span className="text-ink-faint">论文未说明，保持未知，不补造</span>
-                              </>
-                            ) : (
-                              <>
-                                <span className="text-ink-faint">原文</span>
-                                <CiteBadge label={`Page ${item.finding.page}`} />
-                                {item.finding.excerpt ? (
-                                  <span className="text-ink-faint truncate max-w-[460px]" title={item.finding.excerpt}>
-                                    {item.finding.excerpt}
-                                  </span>
-                                ) : null}
-                              </>
-                            )}
-                          </p>
-                          <div className={`rx-note-in${task.note ? ' has' : ''}`}>
-                            <Icon name="pen" size={12} />
-                            <input
-                              defaultValue={task.note}
-                              placeholder="添加备注"
-                              aria-label={`${item.finding.k} 核对备注`}
-                              onBlur={(event) => {
-                                if (event.target.value !== task.note) {
-                                  void setTask(id, { note: event.target.value });
-                                }
-                              }}
-                            />
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </section>
+                  <a
+                    href={repo.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="text-[12px] text-accent hover:underline shrink-0"
+                  >
+                    GitHub ↗
+                  </a>
+                </div>
               );
             })}
           </div>
-        </>
-      ) : (
-        <div className="p-8">
-          <EmptyState
-            icon="flask"
-            title="暂无复现清单"
-            description="在阅读页「精读五重奏 · 代码复现」生成后可一键保存，或点击右上角粘贴 AI 产出的复现分析 JSON。"
-            action={
-              <Button variant="primary" size="sm" onClick={() => setPasteOpen(true)}>
-                <Icon name="import" size={14} />
-                <span>粘贴分析 JSON</span>
-              </Button>
-            }
-          />
-        </div>
-      )}
-    </>
-  );
-
-  // Embedded mode inside PrecisionReading <details>
-  if (!onBack) {
-    return (
-      <div className="flex flex-col gap-3">
-        {renderChecklistContent()}
-        <div className="border-t border-line pt-3">
-          <div className="text-[12px] font-semibold mb-1.5">仓库依赖核对（R-11）</div>
-          <textarea
-            value={snapshot}
-            onChange={(event) => setSnapshot(event.target.value)}
-            rows={4}
-            placeholder={'requirements.txt\n  torch==2.1.0\n  tinycudann\ntrain.py\n  from tigre import Ax'}
-            className="rx-code-in"
-          />
-          <div className="mt-2 flex items-center gap-2">
-            <Button variant="secondary" size="sm" onClick={() => void scanRepo()}>
-              <Icon name="search" size={13} />
-              <span>扫描核对项</span>
-            </Button>
-            <span className="text-[12px] text-ink-faint">只做规则匹配，不执行仓库代码。</span>
+        ) : (
+          <div className="mt-3 text-[12.5px] text-ink-faint">
+            点击「扫描论文仓库」自动从正文提取 GitHub 链接与论文指标，或在下方直接输入仓库地址。
           </div>
-          {repoChecks.length ? (
-            <div className="mt-2">
-              {repoChecks.map((check) => (
-                <div key={check.id} className="rx-repro-scan">
-                  <span className="rx-chip info">{check.kind}</span>
-                  <span className="grow">{check.detail}</span>
-                  <code>{check.path}{check.line != null ? `:${check.line}` : ''}</code>
-                </div>
-              ))}
-            </div>
-          ) : null}
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input
+            type="url"
+            value={customRepoUrl}
+            onChange={(e) => setCustomRepoUrl(e.target.value)}
+            placeholder="手动补充或切换 GitHub 链接，如 https://github.com/owner/repo"
+            className="min-w-[240px] flex-1 rounded-[8px] border border-line bg-canvas px-3 py-1.5 text-[12.5px] text-ink outline-none focus:border-accent"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && customRepoUrl.trim()) void handleScan(customRepoUrl);
+            }}
+          />
+          <Button variant="secondary" size="sm" disabled={scanning || !customRepoUrl.trim()} onClick={() => void handleScan(customRepoUrl)}>
+            拉取仓库
+          </Button>
         </div>
-      </div>
-    );
-  }
+      </section>
 
-  // Standalone 3-column workspace (4 columns total with ActivityRail)
-  return (
-    <div className="rx-repro-shell">
-      <aside className={`rx-ctx${ctxOpen ? '' : ' collapsed'}`} aria-label="核对分组与筛选">
-        <div className="rx-ctx-head">复现准备</div>
-        <div className="rx-ctx-sub" title={document.title}>{document.title || document.key}</div>
-
-        <div className="rx-ctx-group">
-          <div className="rx-ctx-label">核对分组</div>
-          <button
-            type="button"
-            className="rx-ctx-item"
-            aria-current={activeGroup === 'all' && itemFilter === 'all' ? 'page' : undefined}
-            onClick={() => { setActiveGroup('all'); setItemFilter('all'); }}
-          >
-            <Icon name="list" size={15} />
-            <span>全部分组</span>
-            <span className="rx-ctx-count">{verifiedCount}/{allItems.length}</span>
-          </button>
-          {GROUPS.map((g) => {
-            const list = analysis?.[g.id] ?? [];
-            const done = list.filter((item) => (tasks[itemID(item)]?.status ?? 'todo') === 'verified').length;
-            return (
-              <button
-                key={g.id}
-                type="button"
-                className="rx-ctx-item"
-                aria-current={activeGroup === g.id ? 'page' : undefined}
-                onClick={() => { setActiveGroup(g.id); setItemFilter('all'); }}
+      {/* ② 部署到服务器 */}
+      <section className="rounded-[12px] border border-line bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent">2</span>
+            <h3 className="text-[14px] font-semibold text-ink">服务器部署</h3>
+            {pipeline?.deploy.status === 'deployed' ? (
+              <span className="rounded-full border border-good/30 bg-good/15 px-2 py-0.5 text-[11px] font-medium text-good">
+                已部署 · {fmtDuration(pipeline.deploy.elapsedMs)}
+              </span>
+            ) : pipeline?.deploy.status === 'failed' ? (
+              <span className="rounded-full border border-bad/30 bg-bad/15 px-2 py-0.5 text-[11px] font-medium text-bad">
+                部署失败
+              </span>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {selectedNodeObj && selectedNodeObj.kind !== 'local' ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={probingNodeId === selectedNodeObj.id}
+                onClick={() => void handleProbeNode(selectedNodeObj.id)}
               >
-                <Icon name={g.icon} size={15} />
-                <span>{g.short}</span>
-                <span className="rx-ctx-count">{done}/{list.length}</span>
-              </button>
-            );
-          })}
+                {probingNodeId === selectedNodeObj.id ? '探测中…' : '探测 GPU'}
+              </Button>
+            ) : null}
+            <Button variant="secondary" size="sm" onClick={() => setAddServerOpen(true)}>
+              <Icon name="plus" size={13} />
+              <span>添加 SSH 服务器</span>
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={deploying || !(pipeline?.selectedRepoUrl || customRepoUrl.trim())}
+              onClick={() => void handleDeploy()}
+            >
+              <span>{deploying ? '部署中…' : pipeline?.deploy.status === 'deployed' ? '更新并重新部署' : '部署到服务器'}</span>
+            </Button>
+          </div>
         </div>
 
-        <div className="rx-ctx-group">
-          <div className="rx-ctx-label">筛选</div>
-          <button
-            type="button"
-            className="rx-ctx-item"
-            aria-current={itemFilter === 'unknown' ? 'page' : undefined}
-            onClick={() => { setActiveGroup('all'); setItemFilter((v) => (v === 'unknown' ? 'all' : 'unknown')); }}
-          >
-            <span className="inline-block w-2 h-2 rounded-full bg-warn shrink-0" />
-            <span>只看未知项</span>
-            <span className="rx-ctx-count">{unknownCount}</span>
-          </button>
-          <button
-            type="button"
-            className="rx-ctx-item"
-            aria-current={itemFilter === 'blocked' ? 'page' : undefined}
-            onClick={() => { setActiveGroup('all'); setItemFilter((v) => (v === 'blocked' ? 'all' : 'blocked')); }}
-          >
-            <span className="inline-block w-2 h-2 rounded-full bg-bad shrink-0" />
-            <span>只看受阻</span>
-            <span className="rx-ctx-count">{blockedCount}</span>
-          </button>
+        <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-3">
+          <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+            <span>目标服务器</span>
+            <select
+              value={nodeId}
+              onChange={(e) => setNodeId(e.target.value)}
+              className="rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12.5px] text-ink outline-none focus:border-accent"
+            >
+              <option value="local">本机工作区</option>
+              {remoteNodes.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.name} ({gpuSummary(n)})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+            <span>服务器工作目录</span>
+            <input
+              type="text"
+              value={nodeId === 'local' ? '自动分配至 repro-workspaces' : workDir}
+              disabled={nodeId === 'local'}
+              onChange={(e) => setWorkDir(e.target.value)}
+              placeholder="~/readx-repro"
+              className="rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-accent disabled:opacity-55"
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+            <span>环境安装命令</span>
+            <input
+              type="text"
+              value={setupCmd}
+              onChange={(e) => setSetupCmd(e.target.value)}
+              placeholder="pip install -r requirements.txt"
+              className="rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-accent"
+            />
+          </label>
         </div>
 
-        <div className="rx-ctx-foot">
-          <button type="button" className="rx-ctx-item" onClick={() => setPickerOpen(true)}>
-            <Icon name="left" size={15} />
-            <span>换一篇论文</span>
-          </button>
-        </div>
-      </aside>
+        {pipeline?.deploy.deployedPath ? (
+          <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[12px] text-ink-faint">
+            <span>部署路径：</span>
+            <code className="rounded bg-canvas px-2 py-0.5 text-[11.5px] text-ink">{pipeline.deploy.deployedPath}</code>
+            <span>· {pipeline.deploy.nodeName}</span>
+          </div>
+        ) : null}
 
-      <main className="rx-main">
-        <header className="rx-topbar">
-          <IconButton
-            size="sm"
-            icon="sidebar"
-            label="开关左侧分组栏 (Ctrl+\)"
-            active={ctxOpen}
-            onClick={() => setCtxOpen((v) => !v)}
-          />
-          <h1 className="rx-topbar-title">复现清单</h1>
-          {revision ? (
-            <span className="rx-chip tabular-nums">分析版本 {revision.slice(0, 8)}</span>
+        {pipeline && (pipeline.deploy.stdout || pipeline.deploy.stderr) ? (
+          <details className="mt-2.5 rounded-[8px] border border-line bg-canvas p-2.5" open={pipeline.deploy.status === 'failed'}>
+            <summary className="cursor-pointer text-[12px] text-ink-soft">
+              部署终端日志（exit {pipeline.deploy.exitCode ?? '—'}）
+            </summary>
+            <pre className="mt-2 max-h-44 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-ink">
+              {[pipeline.deploy.stdout, pipeline.deploy.stderr].filter(Boolean).join('\n--- stderr ---\n')}
+            </pre>
+          </details>
+        ) : null}
+      </section>
+
+      {/* ③ 运行 Demo 验证 */}
+      <section className="rounded-[12px] border border-line bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent">3</span>
+            <h3 className="text-[14px] font-semibold text-ink">Demo 运行</h3>
+            <span className="text-[11.5px] text-ink-faint tabular-nums">{pipeline?.demos.length ?? 0} 个脚本</span>
+          </div>
+          {pipeline && pipeline.demos.length > 1 ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={Boolean(runningDemoId) || !pipeline.deploy.deployedPath}
+              onClick={() => void handleRunAllDemos()}
+            >
+              {runningDemoId ? '运行中…' : '依次运行全部 Demo'}
+            </Button>
           ) : null}
-          <span className="rx-spacer" />
-          <Button variant="secondary" size="sm" onClick={() => setPasteOpen(true)}>
-            <Icon name="import" size={14} />
-            <span>粘贴分析 JSON</span>
-          </Button>
-          <Button variant="ghost" size="sm" disabled={!analysis} onClick={exportMarkdown}>
-            <Icon name="export" size={14} />
-            <span>导出清单</span>
-          </Button>
-          <IconButton
-            size="sm"
-            icon="panel"
-            label="开关右侧核对检查器 (Ctrl+.)"
-            active={inspectorOpen}
-            onClick={() => setInspectorOpen((v) => !v)}
-          />
-        </header>
+        </div>
 
-        {renderChecklistContent()}
-      </main>
-
-      <aside className={`rx-inspector${inspectorOpen ? '' : ' collapsed'}`} aria-label="仓库依赖与版本检查器">
-        <Tabs
-          value={inspectorTab}
-          onChange={setInspectorTab}
-          items={[
-            { value: 'repo', label: '仓库依赖核对' },
-            { value: 'versions', label: '分析版本', badge: revisions.length || undefined },
-          ]}
-        />
-        <div className="rx-inspector-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {inspectorTab === 'repo' ? (
-            <>
-              <div className="rx-field">
-                <label htmlFor="rx-repo-snapshot">粘贴代码快照</label>
-                <small>顶格的非空行是文件路径，下面缩进的行是这个文件的内容。</small>
-                <textarea
-                  id="rx-repo-snapshot"
-                  value={snapshot}
-                  onChange={(event) => setSnapshot(event.target.value)}
-                  rows={6}
-                  placeholder={'requirements.txt\n  torch==2.1.0\n  tinycudann\n  tigre>=2.4\ntrain.py\n  from tigre import Ax\n  ckpt = "weights/naf_init.pth"'}
-                  className="rx-code-in"
+        <div className="mt-3 flex flex-col gap-2">
+          {(pipeline?.demos ?? []).map((demo, idx) => {
+            const isRunning = runningDemoId === demo.id;
+            return (
+              <div key={demo.id} className="flex flex-wrap items-center gap-2 rounded-[9px] border border-line bg-canvas p-2.5">
+                <input
+                  type="text"
+                  value={demo.name}
+                  onChange={(e) => {
+                    if (!pipeline) return;
+                    const next = pipeline.demos.map((d, i) => (i === idx ? { ...d, name: e.target.value } : d));
+                    setPipeline({ ...pipeline, demos: next });
+                  }}
+                  onBlur={() => { if (pipeline) void persistDemos(pipeline.demos); }}
+                  className="w-36 rounded border border-transparent bg-transparent px-1.5 py-1 text-[12.5px] font-medium text-ink focus:border-line focus:bg-surface outline-none"
+                />
+                <input
+                  type="text"
+                  value={demo.command}
+                  onChange={(e) => {
+                    if (!pipeline) return;
+                    const next = pipeline.demos.map((d, i) => (i === idx ? { ...d, command: e.target.value } : d));
+                    setPipeline({ ...pipeline, demos: next });
+                  }}
+                  onBlur={() => { if (pipeline) void persistDemos(pipeline.demos); }}
+                  className="min-w-[200px] flex-1 rounded border border-line bg-surface px-2.5 py-1 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={Boolean(runningDemoId) || !pipeline?.deploy.deployedPath || !demo.command.trim()}
+                  onClick={() => void handleRunDemo(demo)}
+                >
+                  {isRunning ? '运行中…' : '运行'}
+                </Button>
+                <IconButton
+                  icon="x"
+                  label="删除 Demo"
+                  onClick={() => {
+                    if (!pipeline) return;
+                    void persistDemos(pipeline.demos.filter((d) => d.id !== demo.id));
+                  }}
                 />
               </div>
+            );
+          })}
 
-              <Button variant="primary" onClick={() => void scanRepo()} style={{ justifyContent: 'center' }}>
-                <Icon name="search" size={14} />
-                <span>扫描核对项</span>
-              </Button>
-
-              <p className="text-[12px] text-ink-faint m-0 leading-relaxed">
-                只做规则匹配，不执行仓库代码，也不发网络请求。
-              </p>
-
-              {repoChecks.length > 0 ? (
-                <div>
-                  <div className="rx-ctx-label" style={{ padding: '4px 0 6px' }}>识别出 {repoChecks.length} 项</div>
-                  {repoChecks.map((check) => (
-                    <div key={check.id} className="rx-repro-scan">
-                      <span className={`rx-chip ${check.kind === 'weight' || check.kind === 'data' ? 'warn' : 'info'}`}>
-                        {check.kind}
-                      </span>
-                      <span className="grow" title={check.detail}>{check.detail}</span>
-                      <code>{check.path}{check.line != null ? `:${check.line}` : ''}</code>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              <div className="rx-repro-ver mt-auto">
-                <Icon name="file" size={15} />
-                <span>
-                  <b>新分析不继承旧的核对结果。</b>按内容指纹归档，历史分析版本仍可切换查看。
-                </span>
-              </div>
-            </>
-          ) : (
-            <div className="flex flex-col gap-2">
-              <div className="rx-ctx-label" style={{ padding: '2px 0' }}>已归档版本</div>
-              {revisions.length > 0 ? (
-                revisions.slice().reverse().map((rev) => {
-                  const revTasks = checklist?.revisions[rev] ?? {};
-                  const revVerified = Object.values(revTasks).filter((t) => t.status === 'verified').length;
-                  return (
-                    <button
-                      key={rev}
-                      type="button"
-                      className="rx-ctx-item"
-                      aria-current={revision === rev ? 'page' : undefined}
-                      onClick={() => setRevision(rev)}
-                    >
-                      <Icon name="file" size={14} />
-                      <span className="font-mono text-[12px]">{rev.slice(0, 12)}</span>
-                      <span className="rx-ctx-count">{revVerified} 已核对</span>
-                    </button>
-                  );
-                })
-              ) : (
-                <p className="text-[12px] text-ink-faint m-0">还没有归档的分析版本。</p>
-              )}
-              <div className="rx-repro-ver mt-2">
-                <Icon name="file" size={15} />
-                <span>
-                  <b>新分析不继承旧的核对结果。</b>按内容指纹归档，避免错把旧版本的核对勾到新分析上。
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      </aside>
-
-      {pasteOpen ? (
-        <AppDialog open onClose={() => setPasteOpen(false)} className="app-dialog" aria-labelledby="rx-paste-json-title">
-          <header>
-            <h2 id="rx-paste-json-title">粘贴复现分析 JSON</h2>
-            <IconButton size="sm" icon="x" label="关闭" onClick={() => setPasteOpen(false)} />
-          </header>
-          <div className="rx-field">
-            <label htmlFor="rx-repro-json">JSON 内容（由 AI 产出，服务端会校验页码与原文证据）</label>
-            <textarea
-              id="rx-repro-json"
-              autoFocus
-              rows={8}
-              value={raw}
-              onChange={(event) => setRaw(event.target.value)}
-              placeholder='{"resources":[...],"environment":[...],"cost":[...],"missing":[...],"risks":[...]}'
-              className="rx-code-in"
-              style={{ minHeight: 180 }}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <input
+              type="text"
+              value={newDemoName}
+              onChange={(e) => setNewDemoName(e.target.value)}
+              placeholder="Demo 名称"
+              className="w-36 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
             />
-          </div>
-          {message ? <p className="text-[12px] text-ink-soft mt-2 mb-0">{message}</p> : null}
-          <footer>
-            <Button variant="ghost" onClick={() => setPasteOpen(false)}>取消</Button>
-            <Button variant="primary" disabled={busy || !raw.trim()} onClick={() => void analyze()}>
-              {busy ? '校验中…' : '校验并保存'}
+            <input
+              type="text"
+              value={newDemoCmd}
+              onChange={(e) => setNewDemoCmd(e.target.value)}
+              placeholder="命令，如 python eval.py --config configs/demo.yaml"
+              className="min-w-[220px] flex-1 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-accent"
+              onKeyDown={(e) => { if (e.key === 'Enter') handleAddDemo(); }}
+            />
+            <Button variant="secondary" size="sm" disabled={!newDemoCmd.trim()} onClick={handleAddDemo}>
+              <Icon name="plus" size={13} />
+              <span>添加 Demo</span>
             </Button>
-          </footer>
-        </AppDialog>
-      ) : null}
+          </div>
+        </div>
 
-      {pickerOpen ? (
-        <AppDialog open onClose={() => setPickerOpen(false)} className="app-dialog" aria-labelledby="rx-pick-doc-title">
-          <header>
-            <h2 id="rx-pick-doc-title">切换复现论文</h2>
-            <IconButton size="sm" icon="x" label="关闭" onClick={() => setPickerOpen(false)} />
-          </header>
-          <div className="flex max-h-80 flex-col gap-1.5 overflow-y-auto">
-            {documents.map((doc) => (
-              <button
-                key={doc.id}
-                type="button"
-                onClick={() => { onPick(doc.key); setPickerOpen(false); }}
-                className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-[13px] ${
-                  doc.key === key
-                    ? 'border-accent bg-accent-soft text-accent font-medium'
-                    : 'border-line bg-surface text-ink hover:border-line-strong'
-                }`}
-              >
-                <span className="truncate">{doc.title || doc.key}</span>
-                {doc.key === key ? <Icon name="check" size={14} /> : <Icon name="right" size={14} />}
-              </button>
+        {pipeline && pipeline.runs.length > 0 ? (
+          <div className="mt-3 flex flex-col gap-2">
+            {pipeline.runs.slice(0, 5).map((run, idx) => (
+              <details key={run.id} className="rounded-[9px] border border-line bg-canvas p-2.5" open={idx === 0 && run.exitCode !== 0}>
+                <summary className="flex flex-wrap items-center gap-2 cursor-pointer text-[12px]">
+                  <span className={`h-2 w-2 rounded-full ${run.exitCode === 0 ? 'bg-good' : 'bg-bad'}`} />
+                  <strong className="text-ink">{run.demoName}</strong>
+                  <code className="text-[11px] text-ink-faint truncate max-w-[320px]">{run.command}</code>
+                  <span className="ml-auto text-ink-faint tabular-nums">
+                    exit {run.exitCode} · {fmtDuration(run.elapsedMs)} · {run.nodeName}
+                  </span>
+                </summary>
+                {run.measuredMetrics.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {run.measuredMetrics.map((m, mi) => (
+                      <span key={mi} className="rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-ink tabular-nums">
+                        {m.metric}: <b>{fmtNum(m.value, m.unit)}</b>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-surface p-2 font-mono text-[11px] leading-relaxed text-ink">
+                  {[run.stdout, run.stderr].filter(Boolean).join('\n--- stderr ---\n') || '(无输出)'}
+                </pre>
+              </details>
             ))}
           </div>
-        </AppDialog>
-      ) : null}
+        ) : null}
+      </section>
+
+      {/* ④ 论文数值 vs 实测数值对照 */}
+      <section className="rounded-[12px] border border-line bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent">4</span>
+            <h3 className="text-[14px] font-semibold text-ink">论文 vs 实测数值对照</h3>
+            {matchStats.totalPaper > 0 ? (
+              <span className="text-[12px] text-ink-faint tabular-nums">
+                一致 {matchStats.matched} · 偏差 {matchStats.close} · 不符 {matchStats.mismatch}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        {comparisons.length > 0 ? (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full border-collapse text-[12.5px]">
+              <thead>
+                <tr className="border-b border-line text-left text-[11.5px] text-ink-faint">
+                  <th className="py-2 pr-3 font-medium">指标</th>
+                  <th className="py-2 pr-3 font-medium">数据集 / 场景</th>
+                  <th className="py-2 pr-3 text-right font-medium">论文数值</th>
+                  <th className="py-2 pr-3 text-right font-medium">实测数值</th>
+                  <th className="py-2 pr-3 text-right font-medium">差值 Δ</th>
+                  <th className="py-2 text-right font-medium">判定</th>
+                </tr>
+              </thead>
+              <tbody>
+                {comparisons.map((c, idx) => {
+                  const vm = VERDICT_META[c.verdict] ?? VERDICT_META.pending!;
+                  return (
+                    <tr key={`${c.metric}-${idx}`} className="border-b border-line/70 last:border-0">
+                      <td className="py-2 pr-3 font-semibold text-ink">
+                        <span>{c.metric}</span>
+                        {c.page != null ? <span className="ml-1.5"><CiteBadge label={`P.${c.page}`} /></span> : null}
+                      </td>
+                      <td className="py-2 pr-3 text-ink-soft">{c.dataset || '—'}</td>
+                      <td className="py-2 pr-3 text-right tabular-nums text-ink">{fmtNum(c.paperValue, c.unit)}</td>
+                      <td className="py-2 pr-3 text-right tabular-nums font-medium text-ink">{fmtNum(c.measuredValue, c.unit)}</td>
+                      <td className="py-2 pr-3 text-right tabular-nums text-ink-soft">{fmtDelta(c.delta, c.relDeltaPct)}</td>
+                      <td className="py-2 text-right">
+                        <span className={`inline-block rounded-full border px-2 py-0.5 text-[11px] font-medium ${vm.tone}`}>
+                          {vm.label}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="mt-3 text-[12.5px] text-ink-faint">
+            扫描论文后自动提取基准指标，或在下方手动添加待对照的论文指标。
+          </div>
+        )}
+
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
+          <input
+            type="text"
+            value={newMetricName}
+            onChange={(e) => setNewMetricName(e.target.value)}
+            placeholder="指标名（如 PSNR）"
+            className="w-32 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+          />
+          <input
+            type="text"
+            value={newMetricDataset}
+            onChange={(e) => setNewMetricDataset(e.target.value)}
+            placeholder="数据集"
+            className="w-28 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+          />
+          <input
+            type="number"
+            step="any"
+            value={newMetricVal}
+            onChange={(e) => setNewMetricVal(e.target.value)}
+            placeholder="论文数值"
+            className="w-24 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+          />
+          <input
+            type="text"
+            value={newMetricUnit}
+            onChange={(e) => setNewMetricUnit(e.target.value)}
+            placeholder="单位"
+            className="w-16 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+          />
+          <input
+            type="number"
+            value={newMetricPage}
+            onChange={(e) => setNewMetricPage(e.target.value)}
+            placeholder="页码"
+            className="w-16 rounded-[8px] border border-line bg-canvas px-2.5 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+          />
+          <Button variant="secondary" size="sm" disabled={!newMetricName.trim() || !newMetricVal.trim()} onClick={handleAddMetric}>
+            <Icon name="plus" size={13} />
+            <span>添加基准</span>
+          </Button>
+          {pipeline && pipeline.paperMetrics.length > 0 ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void persistPaperMetrics(pipeline.paperMetrics.slice(0, -1))}
+            >
+              删末项
+            </Button>
+          ) : null}
+        </div>
+      </section>
+
+      <AppDialog
+        open={addServerOpen}
+        onClose={() => setAddServerOpen(false)}
+        closeOnBackdrop
+        className="max-w-[480px]"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-[15px] font-semibold text-ink">添加 SSH 算力服务器</h3>
+            <IconButton icon="x" label="关闭" onClick={() => setAddServerOpen(false)} />
+          </div>
+          <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+            <span>名称</span>
+            <input type="text" value={srvName} onChange={(e) => setSrvName(e.target.value)} placeholder="如 A100-Server" className="rounded-[8px] border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent" />
+          </label>
+          <div className="grid grid-cols-3 gap-2">
+            <label className="col-span-2 flex flex-col gap-1 text-[12px] text-ink-soft">
+              <span>主机地址</span>
+              <input type="text" value={srvHost} onChange={(e) => setSrvHost(e.target.value)} placeholder="192.168.1.100 或 gpu.lab.edu" className="rounded-[8px] border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] text-ink outline-none focus:border-accent" />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+              <span>端口</span>
+              <input type="number" value={srvPort} onChange={(e) => setSrvPort(e.target.value)} className="rounded-[8px] border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] text-ink outline-none focus:border-accent" />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+              <span>SSH 用户名</span>
+              <input type="text" value={srvUser} onChange={(e) => setSrvUser(e.target.value)} placeholder="root / ubuntu" className="rounded-[8px] border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] text-ink outline-none focus:border-accent" />
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+              <span>私钥路径（可选）</span>
+              <input type="text" value={srvKeyPath} onChange={(e) => setSrvKeyPath(e.target.value)} placeholder="~/.ssh/id_ed25519" className="rounded-[8px] border border-line bg-canvas px-3 py-1.5 font-mono text-[12.5px] text-ink outline-none focus:border-accent" />
+            </label>
+          </div>
+          <label className="flex flex-col gap-1 text-[12px] text-ink-soft">
+            <span>环境初始化命令（可选）</span>
+            <input type="text" value={srvEnvCmd} onChange={(e) => setSrvEnvCmd(e.target.value)} placeholder="source ~/miniconda3/etc/profile.d/conda.sh && conda activate base" className="rounded-[8px] border border-line bg-canvas px-3 py-1.5 font-mono text-[12px] text-ink outline-none focus:border-accent" />
+          </label>
+          <div className="mt-1 flex justify-end gap-2">
+            <Button variant="secondary" size="sm" onClick={() => setAddServerOpen(false)}>取消</Button>
+            <Button variant="primary" size="sm" disabled={savingSrv || !srvHost.trim()} onClick={() => void handleSaveServer()}>
+              {savingSrv ? '保存中…' : '保存服务器'}
+            </Button>
+          </div>
+        </div>
+      </AppDialog>
     </div>
   );
-}
 
-/**
- * 解析代码快照文本：不缩进的非空行是文件路径，紧接的缩进行是它的内容。
- * 这让用户能直接把 `tree`/`cat` 的输出粘进来，而不必手写 JSON。
- */
-function parseSnapshot(text: string): { path: string; lines: string[] }[] {
-  const files: { path: string; lines: string[] }[] = [];
-  let current: { path: string; lines: string[] } | null = null;
-  for (const rawLine of text.split('\n')) {
-    if (!rawLine.trim()) continue;
-    const indented = /^\s/.test(rawLine);
-    if (!indented) {
-      current = { path: rawLine.trim(), lines: [] };
-      files.push(current);
-    } else if (current) {
-      current.lines.push(rawLine.replace(/^\s+/, ''));
-    }
+  // Embedded inside PrecisionReading
+  if (!onBack) {
+    return renderPipelineBody(true);
   }
-  return files;
+
+  return (
+    <main className="rx-main flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <IconButton icon="left" label="返回书库" onClick={onBack} />
+          <span className="text-[13.5px] font-semibold text-ink shrink-0">代码复现</span>
+          <button
+            type="button"
+            onClick={() => setPickerOpen(true)}
+            className="flex min-w-0 max-w-[420px] items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1 text-[12.5px] text-ink-soft hover:border-accent hover:text-ink"
+          >
+            <span className="truncate">{document.title || document.key}</span>
+            <Icon name="down" size={12} />
+          </button>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button variant="secondary" size="sm" disabled={!pipeline} onClick={exportMarkdown}>
+            <Icon name="export" size={13} />
+            <span>导出报告</span>
+          </Button>
+        </div>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {renderPipelineBody(false)}
+      </div>
+
+      <AppDialog
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        closeOnBackdrop
+        className="max-w-[520px]"
+      >
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="text-[15px] font-semibold text-ink">切换复现论文</h3>
+          <IconButton icon="x" label="关闭" onClick={() => setPickerOpen(false)} />
+        </div>
+        <div className="flex max-h-[55vh] flex-col gap-1.5 overflow-y-auto">
+          {documents.map((doc) => (
+            <button
+              key={doc.id}
+              type="button"
+              onClick={() => {
+                setPickerOpen(false);
+                onPick(doc.key);
+              }}
+              className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-[13px] ${
+                doc.key === key
+                  ? 'border-accent bg-accent-soft text-accent font-medium'
+                  : 'border-line bg-surface text-ink hover:border-line-strong'
+              }`}
+            >
+              <span className="truncate">{doc.title || doc.key}</span>
+              {doc.key === key ? <Icon name="check" size={14} /> : null}
+            </button>
+          ))}
+        </div>
+      </AppDialog>
+    </main>
+  );
 }

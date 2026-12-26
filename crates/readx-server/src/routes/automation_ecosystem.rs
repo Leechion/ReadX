@@ -252,7 +252,7 @@ async fn execute_document_automation(
                                 }
                                 // 同时确保书架目录里存在该分类
                                 let mut cats: Vec<String> = state
-                                    .load_app_state_value("library-categories")
+                                    .load_app_state_value("library.categories")
                                     .ok()
                                     .flatten()
                                     .and_then(|v| serde_json::from_value(v).ok())
@@ -260,7 +260,7 @@ async fn execute_document_automation(
                                 if !cats.contains(&shelf) {
                                     cats.push(shelf.clone());
                                     if let Ok(cv) = serde_json::to_value(&cats) {
-                                        let _ = state.save_app_state_value("library-categories", &cv);
+                                        let _ = state.save_app_state_value("library.categories", &cv);
                                     }
                                 }
                                 actions_done.push(format!("归类至书架「{shelf}」"));

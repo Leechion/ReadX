@@ -79,18 +79,10 @@ fn percent_decode_token(raw: &str) -> String {
 
 fn allows_query_token(req: &Request<Body>) -> bool {
     let path = req.uri().path();
-    if path.ends_with("/events")
+    path.ends_with("/events")
         || path.ends_with("/stream")
         || path.contains("/events/")
         || path.contains("/stream/")
-    {
-        return true;
-    }
-    req.headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
-        .unwrap_or(false)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

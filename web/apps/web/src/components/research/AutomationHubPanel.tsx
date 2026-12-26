@@ -156,14 +156,26 @@ export function AutomationHubPanel({
   const [hookStatus, setHookStatus] = useState('');
 
   useEffect(() => {
-    void api.automationRulesGet().then((r) => {
-      setRules(r.rules || []);
-      setLogs(r.logs || []);
-    }).catch(() => {});
-    void api.webhooksGet().then((r) => {
-      setWebhooks(r.webhooks || []);
-      setIcsUrl(r.icsUrl || '');
-    }).catch(() => {});
+    const loadAutomation = () => {
+      void api.automationRulesGet().then((r) => {
+        setRules(r.rules || []);
+        setLogs(r.logs || []);
+      }).catch(() => {});
+      void api.webhooksGet().then((r) => {
+        setWebhooks(r.webhooks || []);
+        setIcsUrl(r.icsUrl || '');
+      }).catch(() => {});
+    };
+    loadAutomation();
+    const onAppAction = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ path?: string }>).detail;
+      const p = detail?.path || '';
+      if (p.startsWith('/automation') || p.startsWith('/notifications/webhooks')) {
+        loadAutomation();
+      }
+    };
+    window.addEventListener('readx:app-action', onAppAction);
+    return () => window.removeEventListener('readx:app-action', onAppAction);
   }, []);
 
   const generateWeekly = async () => {

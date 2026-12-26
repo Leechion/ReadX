@@ -255,6 +255,11 @@ pub async fn side_question_post(
     let chat_id = body.get("chatId").and_then(|v| v.as_str()).unwrap_or("chief");
     let part_id = body.get("partId").and_then(|v| v.as_str()).unwrap_or("main");
     let bot_id = body.get("botId").and_then(|v| v.as_str()).unwrap_or(chat_id);
+    let quoted_text = body
+        .get("quotedText")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
 
     let transcript = {
         let Ok(conn) = state.db_lock() else {
@@ -326,6 +331,11 @@ pub async fn side_question_post(
         prompt.push_str("\n<earlier_side_questions>\n");
         prompt.push_str(&earlier_turns.join("\n---\n"));
         prompt.push_str("\n</earlier_side_questions>\n");
+    }
+    if !quoted_text.is_empty() {
+        prompt.push_str("\n<quoted_excerpt>\n");
+        prompt.push_str(&clip_chars(quoted_text, 2000));
+        prompt.push_str("\n</quoted_excerpt>\n");
     }
     prompt.push_str(&format!("\n<side_question>\n{question}\n</side_question>"));
 

@@ -67,7 +67,14 @@ export function useReadings(key: string | null) {
     setState({ entries: {}, loading: true, error: null });
     setGenerating({}); setProgress({}); setJobErrors({}); setNotices({});
     void reload();
-    return () => { ++epoch.current; for (const controller of request.current.values()) controller.abort(); request.current.clear(); };
+    const onSyncComplete = () => { void reload(); };
+    window.addEventListener('readx-sync-complete', onSyncComplete);
+    return () => {
+      window.removeEventListener('readx-sync-complete', onSyncComplete);
+      ++epoch.current;
+      for (const controller of request.current.values()) controller.abort();
+      request.current.clear();
+    };
   }, [reload]);
 
   const generate = useCallback(

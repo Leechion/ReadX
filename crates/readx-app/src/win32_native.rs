@@ -109,7 +109,11 @@ mod win_impl {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
     use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
@@ -169,6 +173,43 @@ mod win_impl {
             rects.push(DisplayRect { x: 0, y: 0, width: 1920, height: 1040 });
         }
         rects
+    }
+
+    /// 为无边框主窗口启用 Windows 11 原生圆角、深浅色边框及沉浸式暗色模式。
+    /// 在不支持 DWM 新属性的 Windows 10 上会自动忽略并返回，无副作用。
+    pub fn apply_window_appearance(hwnd_raw: isize, dark: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            let corner_pref = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const _ as *const _,
+                std::mem::size_of_val(&corner_pref) as u32,
+            );
+            let dark_flag: i32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_flag as *const _ as *const _,
+                std::mem::size_of_val(&dark_flag) as u32,
+            );
+            // COLORREF 为 0x00BBGGRR：浅色 #E2E5E9 / 深色 #27272A
+            let border = if dark {
+                COLORREF(0x002A2727)
+            } else {
+                COLORREF(0x00E9E5E2)
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const _ as *const _,
+                std::mem::size_of_val(&border) as u32,
+            );
+        }
     }
 
     pub fn set_click_through(hwnd_raw: isize, enabled: bool) {
@@ -798,6 +839,7 @@ mod win_impl {
     use super::*;
     pub fn get_cursor_pos() -> (i32, i32) { (640, 400) }
     pub fn enumerate_monitors() -> Vec<DisplayRect> { vec![DisplayRect { x: 0, y: 0, width: 1920, height: 1040 }] }
+    pub fn apply_window_appearance(_hwnd: isize, _dark: bool) {}
     pub fn set_click_through(_hwnd: isize, _enabled: bool) {}
     pub fn show_window_no_activate(_hwnd: isize) {}
     pub fn read_clipboard_text() -> String {
@@ -834,8 +876,9 @@ mod win_impl {
 }
 
 pub use win_impl::{
-    capture_screen_png_base64, enumerate_monitors, get_cursor_pos, read_clipboard_text,
-    set_click_through, show_window_no_activate, start_global_hooks, start_system_tray,
+    apply_window_appearance, capture_screen_png_base64, enumerate_monitors, get_cursor_pos,
+    read_clipboard_text, set_click_through, show_window_no_activate, start_global_hooks,
+    start_system_tray,
 };
 
 pub fn start_tray_into_proxy<T: Send + 'static>(

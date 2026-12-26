@@ -27,9 +27,11 @@ export function HeaderPillIsland({
   activeBot,
   activeGroup,
   drawerOpen,
+  sideChatOpen,
   connectionState,
   memoryBannerBotId,
   onToggleDrawer,
+  onToggleSideChat,
   onOpenDrawerTab,
   onOpenWorkbenchTab,
   onOpenSettings,
@@ -42,9 +44,11 @@ export function HeaderPillIsland({
   activeBot: ResearchBot | null;
   activeGroup: DSGroup | null;
   drawerOpen: boolean;
+  sideChatOpen?: boolean;
   connectionState: string;
   memoryBannerBotId: string;
   onToggleDrawer: () => void;
+  onToggleSideChat?: () => void;
   onOpenDrawerTab?: (tab: DrawerTabId) => void;
   onOpenWorkbenchTab?: (tab: WorkbenchTabId) => void;
   onOpenSettings?: (page: SettingsPageId, targetId?: string) => void;
@@ -440,6 +444,21 @@ export function HeaderPillIsland({
               </GlassDropdownMenuItem>
             </GlassDropdownMenuContent>
           </GlassDropdownMenu>
+
+          {onToggleSideChat ? (
+            <button
+              type="button"
+              className={`dsb-overview-trigger${sideChatOpen ? ' is-open' : ''}`}
+              title="侧边辅助聊天 (Ctrl+E)"
+              onClick={onToggleSideChat}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                <path d="M9.5 2.5v11" />
+              </svg>
+              <span>侧边快问</span>
+            </button>
+          ) : null}
         </div>
       </div>
 

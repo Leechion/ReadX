@@ -21,6 +21,8 @@ import { useWorkspace } from './hooks/useWorkspace';
 import { ActivityRail, RAIL_ITEMS, type ScreenId } from './components/ActivityRail';
 import { CommandPalette } from './components/CommandPalette';
 import { OnboardingGuide } from './components/OnboardingGuide';
+import { WindowTitlebar } from './components/WindowTitlebar';
+import { DsBotOpeningIntro } from './components/DsBotOpeningIntro';
 import { Icon } from './components/ui/Icon';
 import {
   GlassStyles,
@@ -201,6 +203,7 @@ export default function App() {
     slides: Array<{ id: string; kind: string; title: string; subtitle?: string; bullets: string[] }>;
   } | null>(null);
   const [captureToast, setCaptureToast] = useState('');
+  const [openingIntroOpen, setOpeningIntroOpen] = useState(false);
   const [activeJobCount, setActiveJobCount] = useState(0);
   const [launcherRequest, setLauncherRequest] = useState<LauncherOpenRequest | null>(null);
   const [launcherError, setLauncherError] = useState('');
@@ -645,7 +648,11 @@ export default function App() {
       if (!disposed) setPetSettings(loaded);
     }).catch(() => {});
     const offSettings = petBridge.onSettingsChanged((next) => setPetSettings(next));
-    const offLibrary = petBridge.onLibraryUpdated(() => reload());
+    const offLibrary = petBridge.onLibraryUpdated(() => {
+      reload();
+      void libraryMeta.reload();
+      window.dispatchEvent(new Event('readx-sync-complete'));
+    });
     const offNavigate = petBridge.onNavigateMain((target) => {
       if (target.kind === 'focus') {
         const now = Date.now();
@@ -695,14 +702,21 @@ export default function App() {
       offLibrary();
       offNavigate();
     };
-  }, [openDocument, openDocumentByKey, popupTarget, reload, researchWorkbench.setData]);
+  }, [libraryMeta.reload, openDocument, openDocumentByKey, popupTarget, reload, researchWorkbench.setData]);
 
-  // 全局监听后端 SSE（无论是否处于 ReadX Lab 页面，都能实时同步邮件/灵枢写入的工作台待办与新入库文献）
+  // 全局监听后端 SSE（无论是否处于 ReadX Lab 页面，都能实时同步邮件/灵枢/Agent 执行的书架、论文、工作台、LaTeX 与配置变更）
   useEffect(() => {
     if (popupTarget) return;
     const ctrl = new AbortController();
     let stopped = false;
     let retryTimer: number | null = null;
+
+    const refreshLibraryAll = (payload?: Record<string, unknown>) => {
+      reload();
+      void libraryMeta.reload();
+      window.dispatchEvent(new Event('readx-sync-complete'));
+      window.dispatchEvent(new CustomEvent('readx:library-updated', { detail: payload }));
+    };
 
     const connectLoop = async () => {
       while (!stopped && !ctrl.signal.aborted) {
@@ -716,9 +730,17 @@ export default function App() {
             } else if (ev.type === 'github.saved.updated' && payload) {
               window.dispatchEvent(new CustomEvent('readx:github-saved-updated', { detail: payload }));
             } else if (ev.type === 'library.updated') {
-              reload();
+              refreshLibraryAll(payload);
+            } else if (ev.type === 'latex.updated') {
+              window.dispatchEvent(new CustomEvent('readx:latex-updated', { detail: payload }));
             } else if (ev.type === 'mail.synced') {
               window.dispatchEvent(new CustomEvent('readx:mail-synced', { detail: payload }));
+            } else if (ev.type === 'app.action' && payload) {
+              window.dispatchEvent(new CustomEvent('readx:app-action', { detail: payload }));
+              const actPath = typeof payload.path === 'string' ? payload.path : '';
+              if (actPath.startsWith('/ai/') || actPath.startsWith('/themes')) {
+                window.dispatchEvent(new Event('cbct-ai-settings'));
+              }
             }
           }, ctrl.signal);
         } catch {
@@ -735,7 +757,7 @@ export default function App() {
       if (retryTimer != null) window.clearTimeout(retryTimer);
       ctrl.abort();
     };
-  }, [popupTarget, reload]);
+  }, [libraryMeta.reload, popupTarget, reload]);
 
   // 响应后台桌面唤醒、顶部灵动岛提醒点击跳转，以及研究工作台「交给灵枢 / 立项跳转」
   useEffect(() => {
@@ -771,8 +793,12 @@ export default function App() {
         jumpToTarget({ screen: 'lab', chatKind: 'group', chatId: detail.groupId, prefill: detail.prefill });
       }
     };
+    const onReplayOpening = () => {
+      setOpeningIntroOpen(true);
+    };
     window.addEventListener('readx:ask-lingshu', onAskLingshu);
     window.addEventListener('readx:open-lab-group', onOpenLabGroup);
+    window.addEventListener('readx:replay-opening', onReplayOpening);
 
     const appBridge = (window as unknown as {
       __READX_APP__?: {
@@ -873,6 +899,7 @@ export default function App() {
     return () => {
       window.removeEventListener('readx:ask-lingshu', onAskLingshu);
       window.removeEventListener('readx:open-lab-group', onOpenLabGroup);
+      window.removeEventListener('readx:replay-opening', onReplayOpening);
       window.removeEventListener('readx:open-evidence-matrix', onOpenMatrix);
       window.removeEventListener('readx:open-rebuttal', onOpenRebuttal);
       window.removeEventListener('readx:open-simulated-review', onOpenSimReview);
@@ -955,6 +982,21 @@ export default function App() {
       }}
     >
       <GlassStyles />
+      {!anyPopup ? (
+        <WindowTitlebar
+          screen={screen}
+          mode={mode}
+          themeChoice={theme.choice}
+          resolvedTheme={theme.resolved}
+          onScreen={setScreen}
+          onMode={(next) => switchMode(next)}
+          onThemeChange={theme.setTheme}
+          onImport={() => setImportFiles([])}
+          onCommandPalette={() => setCommandOpen(true)}
+          onSettings={() => setSettingsTarget({ tab: 'ai' })}
+          onReload={reload}
+        />
+      ) : null}
       <LiquidAmbientBackdrop
         fluted={mode === 'research' && screen !== 'reader' && screen !== 'latex' && screen !== 'lab' && screen !== 'mail' && theme.skin === 'none'}
       />
@@ -1443,7 +1485,22 @@ export default function App() {
       <Suspense fallback={null}>
         <TranslatePackGate />
       </Suspense>
-      {!anyPopup ? <StartupSelfCheckGate onReady={reload} /> : null}
+      {!anyPopup ? (
+        <StartupSelfCheckGate
+          onReady={reload}
+          onPlayOpening={() => setOpeningIntroOpen(true)}
+        />
+      ) : null}
+      {!anyPopup ? (
+        <DsBotOpeningIntro
+          open={openingIntroOpen}
+          onEnterLibrary={() => {
+            setMode('research');
+            setScreen('library');
+          }}
+          onDone={() => setOpeningIntroOpen(false)}
+        />
+      ) : null}
       {!anyPopup ? <GlobalUpdateAnnouncement /> : null}
       {!anyPopup && showSetupGate ? (
         <Suspense fallback={null}>

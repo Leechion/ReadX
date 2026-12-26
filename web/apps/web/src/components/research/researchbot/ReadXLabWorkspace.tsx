@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { Component, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { api } from '../../../api/client';
 import { computeThemeVars } from './tokens';
@@ -139,6 +139,16 @@ export function ReadXLabWorkspace({
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [sideChatOpen, setSideChatOpen] = useState(false);
+  const [sideChatQuote, setSideChatQuote] = useState<{ text: string; senderName?: string } | null>(null);
+
+  const openSideChat = useCallback((quote?: { text: string; senderName?: string } | null) => {
+    if (quote?.text?.trim()) {
+      setSideChatQuote({ text: quote.text.trim(), senderName: quote.senderName });
+    }
+    setDrawerOpen(false);
+    setWorkbenchOpen(false);
+    setSideChatOpen(true);
+  }, []);
   const [liveIslandVisible, setLiveIslandVisible] = useState(false);
   const [memoryModal, setMemoryModal] = useState<{
     scope: 'team' | 'group' | 'bot';
@@ -325,11 +335,23 @@ export function ReadXLabWorkspace({
           activeBot={store.activeBot}
           activeGroup={store.activeGroup}
           drawerOpen={drawerOpen}
+          sideChatOpen={sideChatOpen}
           connectionState={store.connectionState}
           memoryBannerBotId={store.memoryBannerBotId}
           onToggleDrawer={() => {
             setWorkbenchOpen(false);
+            setSideChatOpen(false);
             setDrawerOpen((v) => !v);
+          }}
+          onToggleSideChat={() => {
+            setSideChatOpen((v) => {
+              const next = !v;
+              if (next) {
+                setDrawerOpen(false);
+                setWorkbenchOpen(false);
+              }
+              return next;
+            });
           }}
           onOpenDrawerTab={(tab) => openDrawerTab(tab)}
           onOpenWorkbenchTab={(tab) => openWorkbenchTab(tab)}
@@ -355,6 +377,7 @@ export function ReadXLabWorkspace({
           enterToSend={snap.prefs.enterToSend}
           externalDraft={quickPromptDraft}
           onSendMessage={(text, opts) => store.sendMessage(text, opts)}
+          onEditMessage={(msgId, text, regenerate) => store.editMessage(msgId, text, regenerate)}
           onUpdateBotModel={(botId, modelRef) => store.updateBotModel(botId, modelRef)}
           onUpdateBotPermission={(botId, permissionPreset) => store.updateBotPermission(botId, permissionPreset)}
           onStopBot={(botId, scope) => store.stopBotScoped(botId, scope)}
@@ -370,7 +393,7 @@ export function ReadXLabWorkspace({
             void store.loadMessages(store.activeChat.kind, store.activeChat.id, res?.part?.id ?? '');
           }}
           onSeedResearchTeam={() => void handleSeedResearchTeam()}
-          onOpenSideChat={() => setSideChatOpen(true)}
+          onOpenSideChat={(quote) => openSideChat(quote)}
           onSelectChat={store.selectChat}
           onOpenDrawerTab={openDrawerTab}
           onOpenLatexProject={onOpenLatexProject}
@@ -379,6 +402,21 @@ export function ReadXLabWorkspace({
         />
         </ResearchBotDrawerErrorBoundary>
       </div>
+
+      {sideChatOpen && (store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0]) && (
+        <ResearchBotDrawerErrorBoundary onReset={() => setSideChatOpen(false)}>
+          <SideChatSheet
+            bot={(store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0])!}
+            chatKind={store.activeChat?.kind ?? 'bot'}
+            chatId={store.activeChat?.id}
+            partId={store.activePartId || 'main'}
+            quotedContext={sideChatQuote}
+            onClearQuote={() => setSideChatQuote(null)}
+            onInsertToMain={(txt) => prefillChatDraft(txt)}
+            onClose={() => setSideChatOpen(false)}
+          />
+        </ResearchBotDrawerErrorBoundary>
+      )}
 
       {drawerOpen && (
         <ResearchBotDrawerErrorBoundary onReset={() => setDrawerOpen(false)}>
@@ -488,16 +526,6 @@ export function ReadXLabWorkspace({
             setMemoryModal(null);
             void store.loadSnapshot();
           }}
-        />
-      )}
-
-      {sideChatOpen && (store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0]) && (
-        <SideChatSheet
-          bot={(store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0])!}
-          chatKind={store.activeChat?.kind ?? 'bot'}
-          chatId={store.activeChat?.id}
-          partId={store.activePartId || 'main'}
-          onClose={() => setSideChatOpen(false)}
         />
       )}
     </div>

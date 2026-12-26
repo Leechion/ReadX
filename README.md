@@ -30,7 +30,7 @@
 
 **ReadX** 是一套面向科研人员的一体化本地桌面工作区，将 **论文双语精读**、**多智能体自动科研（ReadX Lab）**、**3D 跨文献知识图谱**、**LaTeX 实时编译写作** 与 **学术演示稿生成** 整合在同一窗口内。所有论文、笔记、代码仓与实验产物默认保存在本机。
 
-本仓库是 ReadX v2.1.3 的 **Rust 重构版**：用 Rust 重写桌面外壳与后端服务，界面继续复用原版的 React 19 + Vite 前端，由系统 WebView（Windows 为 WebView2）承载。
+本仓库是 ReadX（当前 workspace 版本 `2.5.4`）的 **Rust 重构版**：用 Rust 重写桌面外壳与后端服务，界面由 React 19 + Vite 前端驱动，由系统 WebView（Windows 为 WebView2）承载。
 
 ### 一眼看懂 ReadX
 
@@ -38,7 +38,7 @@
 
 | 模块 | 核心能力 |
 | :--- | :--- |
-| **ReadX Lab** | 7-Bot 科研协作流水线、三档工具审批、独立右侧工作台（Diff / Files / Terminal / Browser / Tasks）、科研 Skill 分配、课题级会话隔离 |
+| **ReadX Lab** | 7-Bot 科研协作流水线、全域个人助理「灵枢」、三档工具审批、MCP Market（精选 50+ 主流 MCP + 官方 Registry / GitHub 实时发现）、GitHub Skill 商店一键下载、课题级会话隔离 |
 | **文献库与翻译** | PDF / EPUB / arXiv / DOI / URL 导入，OCR → 翻译 → 渲染 → 论文记忆四段可视流水线，断点续传与智能重译 |
 | **双语阅读与批注** | 原文/译文并排同步翻页、保留双栏版面与公式、高亮翻译、手写页边笔记、VoiceStudio 语音速听与跨设备同步 |
 | **AI 精读与图谱** | 带页码出处的论文问答、五步精读五重奏、跨文献 7 维实验对照、3D 双环知识图谱点云与 OpenAlex 引用网络 |
@@ -53,23 +53,25 @@
 
 与原版（Electron 主进程 + Go HTTP 服务 + React 前端）相比，本版本的改动集中在 **桌面容器** 与 **本地后端** 两层，前端与产品功能保持一致：
 
-- **去掉 Electron 运行时依赖**：桌面外壳改为 `tao` + `wry` 单进程原生壳，不再随包分发 Chromium，由系统 WebView2（Windows）/ WKWebView（macOS）加载前端；原 Electron preload 暴露的 8 组全局桥接对象（`window.__CBCT_V2__`、`window.__READX_*` 等）由注入脚本 + Rust IPC 兼容层提供，前端代码零改动；
-- **后端 Go → Rust**：HTTP 服务改为 axum（`/v1/*` 233 条路由 / 285 个 handler），持久化改为 rusqlite（SQLite WAL）+ 文件系统，SSE 实时事件流、Bearer/回环 Host 校验与后台定时调度全部保留；
-- **译文排版引擎**：优先调用原版 `rendering-engine`（LeePDF，Node + fontkit + MathJax 直接输出 PDF 叠加层，再合并回原 PDF），支持公式排版、中文避头尾断行与字体度量；引擎缺失时自动降级到 `cjk_pdf.rs` 的纯 Rust 逐框覆盖实现（lopdf + TrueType Identity-H 字体子集化），并支持接入 PaddleOCR 服务获取真实版面做按块翻译；
-- **领域能力拆分为独立 crate**：AI 客户端、LaTeX 编译、Lab 流水线均为独立 Rust 实现，接口与原版对齐。
+- **去掉 Electron 运行时依赖**：桌面外壳改为 `tao` + `wry` 单进程原生壳，支持 Windows 11 无边框圆角一体化标题栏、按需创建 6 个 WebView 窗口（主窗 / Alt 快捷轮盘 / 桌面宠物 / 屏幕顶栏灵动岛 / 右侧灵枢 Dock / openSkydive 悬浮控制条）以及每 2 小时自动检查 GitHub Releases 更新；
+- **后端 Go → Rust**：HTTP 服务改为 axum（`/v1/*` 330+ 条路由注册），持久化改为 rusqlite（SQLite WAL）+ 文件系统，SSE 实时事件流、Bearer/回环 Host 校验与后台定时调度全部保留；
+- **译文排版引擎**：默认主引擎为 **Typst**（高清晰度公式与双栏重排），同时兼容 `rendering-engine`（LeePDF，Node + fontkit + MathJax）与 `cjk_pdf.rs` 纯 Rust 逐框覆盖降级实现（lopdf + TrueType Identity-H 字体子集化），并支持接入 PaddleOCR 服务获取真实版面做按块翻译；
+- **领域能力拆分为独立 crate**：AI 客户端、LaTeX 编译、Lab 流水线、openSkydive 桌面操控引擎均为独立 Rust 实现。
 
 ```
-┌─ readx-app（原生壳，单进程）──────────────────────────────┐
-│  tao 事件循环：主窗 / Alt 轮盘 / 桌宠 3 个 WebView 按需创建   │
-│  Win32 全局键鼠钩子 · rfd 文件对话框 · 备份 ZIP             │
-│      │ 加载 http://127.0.0.1:<port> + 注入 token/IPC 脚本   │
-│      ▼                                                     │
-│  React 19 + Vite 前端（web-dist/）──HTTP /v1/* + SSE──┐      │
-│                                                       ▼      │
-│  readx-server（tokio 线程）：axum 233 条路由／285 个 handler │
-│      ├─ readx-ai / readx-latex / readx-lab / readx-core     │
-│      └─ SQLite（app/data/v2/reader.db, WAL）+ 文件系统       │
-└────────────────────────────────────────────────────────────┘
+┌─ readx-app（原生壳，单进程）────────────────────────────────┐
+│  tao 事件循环：主窗 / Alt 轮盘 / 桌宠 / 灵动岛 / 灵枢 Dock / │
+│  openSkydive HUD 共 6 个 WebView 按需创建                    │
+│  Win32 融合标题栏 & 全局钩子 · 自动更新 · 备份 ZIP           │
+│      │ 加载 http://127.0.0.1:<port> + 注入 token/IPC 脚本    │
+│      ▼                                                      │
+│  React 19 + Vite 前端（web-dist/）──HTTP /v1/* + SSE──┐       │
+│                                                       ▼       │
+│  readx-server（tokio 线程）：axum 330+ 条路由注册             │
+│      ├─ readx-ai / readx-latex / readx-lab / readx-core      │
+│      ├─ openskydive-core（Computer Use 桌面操控核心）         │
+│      └─ SQLite（app/data/v2/reader.db, WAL）+ 文件系统        │
+└─────────────────────────────────────────────────────────────┘
 ```
 
 ### Workspace 架构
@@ -80,10 +82,9 @@
 | `crates/readx-ai` | OpenAI / Anthropic 兼容异步客户端、凭证登录与刷新、SSE 与工具调用解析 | 使用中 |
 | `crates/readx-latex` | LaTeX 工程文件树、本机 TeX 多趟真实编译（引擎白名单）、日志诊断、SyncTeX、快照回滚 | 使用中 |
 | `crates/readx-lab` | ReadX Lab 7-Bot 协作流水线、跨课题组 `groupId::botId` 隔离、Git 工作树与 Diff、Shell 执行 | 使用中 |
-| `crates/readx-server` | axum HTTP 服务（`/v1/*` 与静态资源）、SQLite 持久化、SSE、后台定时调度、OCR / 翻译 / 排版管线 | 使用中 |
-| `crates/readx-app` | `tao` + `wry` 原生壳、IPC 桥、Win32 钩子、三个 WebView 窗口、备份/恢复 | 使用中 |
-| `crates/readx-db` | SQLite schema、FTS5 全文索引等早期存储层实现 | 预留，未被依赖 |
-| `crates/readx-graph` | 3D 双环力导向布局算法与轨道相机 | 预留，未被依赖 |
+| `crates/openskydive-core` | 移植自 ThinkFlowLab/openSkydive 的桌面操控（Computer Use）核心引擎（backend / tracker / Esc×2 急停） | 使用中 |
+| `crates/readx-server` | axum HTTP 服务（`/v1/*` 与静态资源）、SQLite 持久化、SSE、MCP Market、GitHub Skill 商店、后台定时调度、OCR / 翻译 / Typst 排版管线 | 使用中 |
+| `crates/readx-app` | `tao` + `wry` 原生壳、Win11 融合标题栏、IPC 桥、Win32 钩子、6 个 WebView 窗口、自动更新、备份/恢复 | 使用中 |
 
 ---
 
@@ -159,7 +160,7 @@
 
 - Rust 工具链 1.80+（Windows 需要 MSVC Build Tools）；
 - Windows 需系统自带的 WebView2 Runtime；
-- 可选：Node.js ≥ 22.8（启用原版 LeePDF 排版引擎）、本机 TeX 发行版（LaTeX Studio）、PaddleOCR 服务（真实版面识别）。
+- 可选：Typst（默认主排版引擎，内置于运行包 `resources/typst/`）、Node.js ≥ 22.8（备选 LeePDF 排版引擎）、本机 TeX 发行版（LaTeX Studio）、PaddleOCR 服务（真实版面识别）。
 
 ```powershell
 cargo run --release -p readx-app
@@ -207,7 +208,7 @@ npm --prefix web run build
 
 ## English
 
-**ReadX (Rust edition)** is a Rust rewrite of the ReadX desktop workspace for **bilingual paper reading**, **multi-agent automated research (ReadX Lab)**, **3D knowledge graphs**, **local LaTeX writing**, and **academic slide generation**. The React 19 front-end is reused as-is and hosted by the system WebView via a `tao` + `wry` native shell, with the Go/Electron backend replaced by an axum + rusqlite Rust server. Translation rendering reuses the original LeePDF rendering engine (Node + MathJax) when available and falls back to a pure-Rust overlay renderer built on lopdf with subsetted CJK TrueType fonts.
+**ReadX (Rust edition)** is a Rust rewrite of the ReadX desktop workspace for **bilingual paper reading**, **multi-agent automated research (ReadX Lab)**, **3D knowledge graphs**, **local LaTeX writing**, **MCP Market & GitHub Skill Store**, and **academic slide generation**. The React 19 front-end is hosted by the system WebView via a `tao` + `wry` native shell, with the backend powered by an axum + rusqlite Rust server. Translation rendering uses **Typst** as the primary layout engine, with fallback support for LeePDF (Node + MathJax) and a pure-Rust overlay renderer built on lopdf with subsetted CJK TrueType fonts.
 
 ### Build from Source
 
@@ -215,7 +216,7 @@ npm --prefix web run build
 cargo run --release -p readx-app
 ```
 
-Requirements: Rust 1.80+ with MSVC Build Tools (Windows), WebView2 Runtime, and optionally Node.js ≥ 22.8 for the LeePDF rendering backend.
+Requirements: Rust 1.80+ with MSVC Build Tools (Windows), WebView2 Runtime, and optionally Typst / Node.js ≥ 22.8 for alternative translation rendering backends.
 
 ### License
 

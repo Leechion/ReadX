@@ -293,6 +293,172 @@ pub async fn get_document(
     .into_response()
 }
 
+fn parse_authors_value(v: &Value) -> Option<Vec<String>> {
+    if let Some(arr) = v.as_array() {
+        let out: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        return Some(out);
+    }
+    if let Some(s) = v.as_str() {
+        let out: Vec<String> = s
+            .split(|c: char| matches!(c, ',' | '，' | ';' | '；' | '、' | '\n'))
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(String::from)
+            .collect();
+        return Some(out);
+    }
+    None
+}
+
+fn parse_year_value(v: &Value) -> Option<Option<i64>> {
+    if v.is_null() {
+        return Some(None);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(if n > 0 { Some(n) } else { None });
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return Some(None);
+        }
+        if let Ok(n) = t.parse::<i64>() {
+            return Some(if n > 0 { Some(n) } else { None });
+        }
+    }
+    None
+}
+
+/// 更新文献书目元数据（title / translatedTitle / authors / year / venue / doi / url / status）并同步广播界面刷新。
+pub(crate) fn update_document_fields_in_db(
+    state: &AppState,
+    key: &str,
+    body: &Value,
+) -> Result<Value, (StatusCode, String)> {
+    let conn = state
+        .db_lock()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let existing = conn
+        .query_row(
+            "SELECT id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, format, translated_title, raw_json
+             FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+            params![key],
+            |r| {
+                let row = RawDocRow::from_row(r)?;
+                let raw_json: String = r.get::<_, Option<String>>(14)?.unwrap_or_else(|| "{}".into());
+                Ok((row, raw_json))
+            },
+        )
+        .optional()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let Some((mut doc, raw_json_str)) = existing else {
+        return Err((StatusCode::NOT_FOUND, "没有这篇文档".into()));
+    };
+
+    if let Some(title) = body.get("title").and_then(|v| v.as_str()) {
+        let t = title.trim();
+        if !t.is_empty() {
+            doc.title = t.to_string();
+        }
+    }
+    if let Some(tt) = body
+        .get("translatedTitle")
+        .or_else(|| body.get("translated_title"))
+        .and_then(|v| v.as_str())
+    {
+        doc.translated_title = tt.trim().to_string();
+    }
+    if let Some(av) = body.get("authors") {
+        if let Some(list) = parse_authors_value(av) {
+            doc.authors_raw = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+        }
+    }
+    if let Some(yv) = body.get("year") {
+        if let Some(parsed) = parse_year_value(yv) {
+            doc.year = parsed;
+        }
+    }
+    if let Some(venue) = body.get("venue").and_then(|v| v.as_str()) {
+        doc.venue = venue.trim().to_string();
+    }
+    if let Some(doi) = body.get("doi").and_then(|v| v.as_str()) {
+        doc.doi = doi.trim().to_string();
+    }
+    if let Some(url) = body.get("url").and_then(|v| v.as_str()) {
+        doc.url = url.trim().to_string();
+    }
+    if let Some(st) = body.get("status").and_then(|v| v.as_str()) {
+        let s = st.trim();
+        if matches!(s, "queue" | "reading" | "done" | "archive" | "trash") {
+            doc.status = s.to_string();
+        }
+    }
+
+    let now = now_iso();
+    doc.updated_at = now.clone();
+
+    let mut raw_val: Value = serde_json::from_str(&raw_json_str).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = raw_val.as_object_mut() {
+        obj.insert("title".into(), json!(doc.title));
+        obj.insert("translatedTitle".into(), json!(doc.translated_title));
+        let authors_val: Value = serde_json::from_str(&doc.authors_raw).unwrap_or_else(|_| json!([]));
+        obj.insert("authors".into(), authors_val);
+        obj.insert("year".into(), json!(doc.year));
+        obj.insert("venue".into(), json!(doc.venue));
+        obj.insert("doi".into(), json!(doc.doi));
+        obj.insert("url".into(), json!(doc.url));
+        obj.insert("status".into(), json!(doc.status));
+        obj.insert("updatedAt".into(), json!(now));
+    }
+    let next_raw_json = serde_json::to_string(&raw_val).unwrap_or_else(|_| "{}".into());
+
+    conn.execute(
+        "UPDATE documents
+         SET title = ?1, translated_title = ?2, authors = ?3, year = ?4, venue = ?5, doi = ?6, url = ?7, status = ?8, raw_json = ?9, updated_at = ?10
+         WHERE id = ?11",
+        params![
+            doc.title,
+            doc.translated_title,
+            doc.authors_raw,
+            doc.year,
+            doc.venue,
+            doc.doi,
+            doc.url,
+            doc.status,
+            next_raw_json,
+            now,
+            doc.id
+        ],
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let lib_dir = state.cfg.library_dir();
+    let has_pdf = !doc.pdf_path.trim().is_empty()
+        && (std::path::Path::new(&doc.pdf_path).is_file() || lib_dir.join(&doc.pdf_path).is_file());
+    let doc_json = doc.into_json(has_pdf);
+    state.publish_sse("library.updated", json!({ "key": key, "updated": "bibliographic" }));
+    Ok(doc_json)
+}
+
+/// PATCH /v1/documents/{key} — 修改单篇论文的标题、译名、作者、年份、会议/期刊、DOI、URL 或状态
+pub async fn patch_document(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match update_document_fields_in_db(&state, &key, &body) {
+        Ok(doc) => Json(json!({ "ok": true, "document": doc })).into_response(),
+        Err((status, msg)) => api_err(status, msg).into_response(),
+    }
+}
+
 pub async fn patch_status(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
@@ -669,11 +835,17 @@ pub async fn get_epub_resource(
     let Some(name) = target_name else {
         return api_err(StatusCode::NOT_FOUND, "资源不存在").into_response();
     };
-    let Ok(mut entry) = archive.by_name(&name) else {
+    const MAX_EPUB_RESOURCE_BYTES: u64 = 25 * 1024 * 1024;
+    let Ok(entry) = archive.by_name(&name) else {
         return api_err(StatusCode::NOT_FOUND, "资源读取失败").into_response();
     };
     let mut buf = Vec::new();
-    let _ = entry.read_to_end(&mut buf);
+    if entry.take(MAX_EPUB_RESOURCE_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "资源解压失败").into_response();
+    }
+    if buf.len() as u64 > MAX_EPUB_RESOURCE_BYTES {
+        return api_err(StatusCode::PAYLOAD_TOO_LARGE, "EPUB 资源体积超过 25 MB 上限").into_response();
+    }
     let mime = mime_guess::from_path(&name).first_or_octet_stream().to_string();
     let mut resp = Response::new(Body::from(buf));
     resp.headers_mut().insert(
@@ -2423,6 +2595,19 @@ pub async fn document_meta_patch(
     let updated = map.get(&key).cloned().unwrap_or_else(|| json!({}));
     let all = Value::Object(map.into_iter().collect());
     let _ = state.save_app_state_value("documents.meta", &all);
+
+    // 若同时传入书目字段（title / translatedTitle / authors / year / venue / doi / url），一并更新 documents 表
+    let has_biblio = ["title", "translatedTitle", "translated_title", "authors", "year", "venue", "doi", "url"]
+        .iter()
+        .any(|f| body.get(*f).is_some());
+    if has_biblio {
+        if let Ok(doc_json) = update_document_fields_in_db(&state, &key, &body) {
+            let mut merged = updated.as_object().cloned().unwrap_or_default();
+            merged.insert("document".into(), doc_json);
+            return Json(Value::Object(merged));
+        }
+    }
+    state.publish_sse("library.updated", json!({ "key": key }));
     Json(updated)
 }
 
@@ -2541,27 +2726,45 @@ pub async fn trash_empty(
 
     let lib_dir = state.cfg.library_dir();
     let mut copies_removed = 0usize;
+    let mut files_to_remove: Vec<std::path::PathBuf> = Vec::new();
+    let mut actually_deleted: Vec<String> = Vec::new();
     if let Ok(conn) = state.db_lock() {
         for k in &deleted_keys {
-            if let Ok(Some(pdf_path)) = conn
+            let pdf_path = conn
                 .query_row("SELECT pdf_path FROM documents WHERE id = ?1 OR key = ?1", params![k], |r| r.get::<_, String>(0))
                 .optional()
-            {
-                let p = std::path::PathBuf::from(&pdf_path);
-                if p.starts_with(&lib_dir) && p.is_file() && std::fs::remove_file(&p).is_ok() {
-                    copies_removed += 1;
-                }
+                .ok()
+                .flatten();
+            if conn.execute_batch("BEGIN IMMEDIATE").is_err() {
+                continue;
             }
-            let _ = conn.execute("DELETE FROM document_pages WHERE document_id = ?1", params![k]);
-            let _ = conn.execute("DELETE FROM document_sections WHERE document_id = ?1", params![k]);
-            let _ = conn.execute("DELETE FROM readings WHERE document_id = ?1", params![k]);
-            let _ = conn.execute("DELETE FROM annotations WHERE document_id = ?1", params![k]);
-            let _ = conn.execute("DELETE FROM reading_locations WHERE document_id = ?1", params![k]);
-            let _ = conn.execute("DELETE FROM translations WHERE document_id = ?1", params![k]);
-            let _ = conn.execute("DELETE FROM documents WHERE id = ?1 OR key = ?1", params![k]);
-            map.remove(k);
+            let db_ok = conn.execute("DELETE FROM document_pages WHERE document_id = ?1", params![k]).is_ok()
+                && conn.execute("DELETE FROM document_sections WHERE document_id = ?1", params![k]).is_ok()
+                && conn.execute("DELETE FROM readings WHERE document_id = ?1", params![k]).is_ok()
+                && conn.execute("DELETE FROM annotations WHERE document_id = ?1", params![k]).is_ok()
+                && conn.execute("DELETE FROM reading_locations WHERE document_id = ?1", params![k]).is_ok()
+                && conn.execute("DELETE FROM translations WHERE document_id = ?1", params![k]).is_ok()
+                && conn.execute("DELETE FROM documents WHERE id = ?1 OR key = ?1", params![k]).is_ok();
+            if db_ok && conn.execute_batch("COMMIT").is_ok() {
+                map.remove(k);
+                actually_deleted.push(k.clone());
+                if let Some(p_str) = pdf_path {
+                    let p = std::path::PathBuf::from(&p_str);
+                    if p.starts_with(&lib_dir) && p.is_file() {
+                        files_to_remove.push(p);
+                    }
+                }
+            } else {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
         }
     }
+    for p in files_to_remove {
+        if std::fs::remove_file(&p).is_ok() {
+            copies_removed += 1;
+        }
+    }
+    let deleted_keys = actually_deleted;
     if copies_removed > 0 {
         state.invalidate_library_pdf_cache();
     }
@@ -2887,6 +3090,72 @@ mod tests {
         assert!(state.load_app_state_value("import-job:retranslate-readx-old1").unwrap().is_none());
         assert!(state.load_app_state_value("import-job:retranslate-readx-old2").unwrap().is_none());
         assert!(state.load_app_state_value("import-job:retranslate-readx-u1").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn patch_document_updates_authors_year_venue_and_title() {
+        let tmp = std::env::temp_dir().join(format!("readx-patch-doc-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = AppState::open(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: tmp.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        })
+        .unwrap();
+
+        {
+            let conn = state.db_lock().unwrap();
+            conn.execute(
+                "INSERT INTO documents(id, key, title, authors, year, venue, doi, url, status, pdf_path, added_at, updated_at, raw_json, format, translated_title)
+                 VALUES('doc-1', 'doc-1', 'Old Title', '[]', NULL, '', '', '', 'queue', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{}', 'pdf', '')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let resp = patch_document(
+            State(state.clone()),
+            Path("doc-1".into()),
+            Json(json!({
+                "title": "Sparse-View CBCT Reconstruction",
+                "translatedTitle": "稀疏视角 CBCT 重建",
+                "authors": ["Yulun Wu", "Haodong Li"],
+                "year": 2026,
+                "venue": "ECCV",
+                "doi": "10.1000/test"
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["document"]["title"], "Sparse-View CBCT Reconstruction");
+        assert_eq!(payload["document"]["translatedTitle"], "稀疏视角 CBCT 重建");
+        assert_eq!(payload["document"]["authors"][0], "Yulun Wu");
+        assert_eq!(payload["document"]["authors"][1], "Haodong Li");
+        assert_eq!(payload["document"]["year"], 2026);
+        assert_eq!(payload["document"]["venue"], "ECCV");
+        assert_eq!(payload["document"]["doi"], "10.1000/test");
+
+        // 也验证字符串形式的 authors 与 year
+        let resp2 = patch_document(
+            State(state.clone()),
+            Path("doc-1".into()),
+            Json(json!({ "authors": "Alice, Bob；Charlie", "year": "2025" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap();
+        let payload2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(payload2["document"]["authors"], json!(["Alice", "Bob", "Charlie"]));
+        assert_eq!(payload2["document"]["year"], 2025);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

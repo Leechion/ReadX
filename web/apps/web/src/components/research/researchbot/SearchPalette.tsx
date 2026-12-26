@@ -11,6 +11,7 @@ const SETTINGS_HITS: Array<{ page: SettingsPageId; label: string; group: string 
   { page: 'general', label: '通用与快捷键', group: '设置' },
   { page: 'appearance', label: '外观、主题与字号', group: '设置' },
   { page: 'skills', label: '科研 Skill 与工作流规范', group: '科研' },
+  { page: 'mcp', label: 'MCP 服务器与外部工具协议', group: '科研' },
   { page: 'models', label: '模型服务商与本地智能体', group: '设置' },
   { page: 'bots', label: 'Bot 团队成员', group: '团队' },
   { page: 'groups', label: '群聊与协作', group: '团队' },

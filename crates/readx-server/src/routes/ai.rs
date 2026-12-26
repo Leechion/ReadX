@@ -100,6 +100,12 @@ pub(crate) fn saved_connection_key(state: &AppState, provider: &str, base_url: &
     if let Some(k) = cfg.connections.get(&dest).filter(|s| !s.trim().is_empty()) {
         return k.trim().to_string();
     }
+    if base_url.trim().is_empty() {
+        let prov_only = format!("{}|", provider.trim().to_lowercase());
+        if let Some(k) = cfg.connections.get(&prov_only).filter(|s| !s.trim().is_empty()) {
+            return k.trim().to_string();
+        }
+    }
     if cfg.provider.eq_ignore_ascii_case(provider.trim())
         && cfg.base_url.trim().trim_end_matches('/') == base_url.trim().trim_end_matches('/')
         && !cfg.api_key.trim().is_empty()
@@ -107,6 +113,161 @@ pub(crate) fn saved_connection_key(state: &AppState, provider: &str, base_url: &
         return cfg.api_key.trim().to_string();
     }
     String::new()
+}
+
+fn load_workflows_map(state: &AppState) -> serde_json::Map<String, Value> {
+    let from_file = std::fs::read_to_string(readx_core::config_path(&state.cfg.data_root))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|raw| raw.get("workflows").and_then(|v| v.as_object()).cloned())
+        .filter(|m| !m.is_empty());
+    if let Some(map) = from_file {
+        return map;
+    }
+    state
+        .load_app_state_value("ai.workflows")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn normalize_and_extract_workflow_keys(
+    wf_in: &Value,
+    root_obj: &mut serde_json::Map<String, Value>,
+) -> Value {
+    let Some(wf_map) = wf_in.as_object() else {
+        return json!({});
+    };
+    let mut cleaned = serde_json::Map::new();
+    for (kind, item) in wf_map {
+        if let Some(item_obj) = item.as_object() {
+            let prov = item_obj
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let base = item_obj
+                .get("baseURL")
+                .or_else(|| item_obj.get("baseUrl"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/');
+            let key = item_obj
+                .get("apiKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if !prov.is_empty() && !key.is_empty() {
+                let dest = readx_core::connection_key(prov, base);
+                let conns = root_obj
+                    .entry("connections".to_string())
+                    .or_insert_with(|| json!({}));
+                if let Some(cm) = conns.as_object_mut() {
+                    cm.insert(dest, json!(key));
+                }
+            }
+            let mut stripped = item_obj.clone();
+            stripped.remove("apiKey");
+            cleaned.insert(kind.clone(), Value::Object(stripped));
+        } else {
+            cleaned.insert(kind.clone(), item.clone());
+        }
+    }
+    Value::Object(cleaned)
+}
+
+pub(crate) fn load_cfg_for_workflow(state: &AppState, workflow: &str) -> AiProviderConfig {
+    let base_cfg = load_cfg(state);
+    let workflows = load_workflows_map(state);
+    let wf = workflows
+        .get(workflow)
+        .or_else(|| match workflow {
+            "translation" => workflows.get("translate"),
+            "translate" => workflows.get("translation"),
+            _ => None,
+        })
+        .and_then(|v| v.as_object());
+
+    let Some(wf) = wf else {
+        return base_cfg;
+    };
+    if wf
+        .get("followGlobal")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        return base_cfg;
+    }
+
+    let raw_prov = wf
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let raw_model = wf
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    if raw_prov.is_empty() && raw_model.unwrap_or("").is_empty() {
+        return base_cfg;
+    }
+
+    let prov = if raw_prov.is_empty() {
+        base_cfg.provider.trim()
+    } else {
+        raw_prov
+    };
+    let provider_changed = !prov.eq_ignore_ascii_case(base_cfg.provider.trim());
+
+    let mut eff = base_cfg.clone();
+    eff.provider = prov.to_string();
+
+    if let Some(base) = wf
+        .get("baseURL")
+        .or_else(|| wf.get("baseUrl"))
+        .and_then(|v| v.as_str())
+    {
+        eff.base_url = base.trim().to_string();
+    } else if provider_changed {
+        eff.base_url.clear();
+    }
+
+    if let Some(model) = raw_model {
+        eff.model = model.to_string();
+    } else if provider_changed {
+        eff.model.clear();
+    }
+
+    if let Some(effort) = wf.get("reasoningEffort").and_then(|v| v.as_str()) {
+        eff.reasoning_effort = effort.trim().to_string();
+    } else if provider_changed {
+        eff.reasoning_effort.clear();
+    }
+
+    if let Some(t) = wf.get("temperature").and_then(|v| v.as_f64()) {
+        eff.temperature = (t as f32).clamp(0.0, 2.0);
+    }
+
+    let wf_key = wf
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !wf_key.is_empty() {
+        eff.api_key = wf_key.to_string();
+    } else {
+        eff.api_key = saved_connection_key(state, &eff.provider, &eff.base_url);
+    }
+
+    if eff.workbuddy_auth_path.trim().is_empty() {
+        eff.workbuddy_auth_path = readx_core::workbuddy_auth_path(&state.cfg.data_root)
+            .display()
+            .to_string();
+    }
+
+    crate::routes::automation_ecosystem::apply_offline_override(state, eff)
 }
 
 pub(crate) fn workbuddy_status_value(state: &AppState) -> Value {
@@ -280,11 +441,7 @@ pub async fn ai_settings_get(State(state): State<Arc<AppState>>) -> impl IntoRes
         .get("codexFastMode")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let workflows = raw_cfg
-        .get("workflows")
-        .cloned()
-        .or_else(|| state.load_app_state_value("ai.workflows").ok().flatten())
-        .unwrap_or_else(|| json!({}));
+    let workflows = Value::Object(load_workflows_map(&state));
 
     let magpie_base = if provider.eq_ignore_ascii_case("magpie") {
         public_base.as_str()
@@ -403,8 +560,9 @@ pub async fn ai_settings_put(
                     obj.insert("codexFastMode".into(), json!(cf));
                 }
                 if let Some(wf) = body.get("workflows").filter(|v| v.is_object()) {
-                    obj.insert("workflows".into(), wf.clone());
-                    let _ = state.save_app_state_value("ai.workflows", wf);
+                    let cleaned = normalize_and_extract_workflow_keys(wf, obj);
+                    obj.insert("workflows".into(), cleaned.clone());
+                    let _ = state.save_app_state_value("ai.workflows", &cleaned);
                 }
                 if let Ok(pretty) = serde_json::to_string_pretty(&root) {
                     let _ = std::fs::write(&cfg_path, pretty);
@@ -643,6 +801,249 @@ pub async fn ai_models(
     }
 }
 
+fn load_latex_cfg(state: &AppState) -> AiProviderConfig {
+    let cfg = load_cfg(state);
+    let raw_cfg: Value = std::fs::read_to_string(readx_core::config_path(&state.cfg.data_root))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let saved = raw_cfg
+        .get("latexAI")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| state.load_app_state_value("ai.latex_settings").ok().flatten());
+    if let Some(s) = saved {
+        if s.get("followGlobal").and_then(|v| v.as_bool()) == Some(false) {
+            let prov = s.get("provider").and_then(|v| v.as_str()).unwrap_or(&cfg.provider);
+            let base = s
+                .get("baseURL")
+                .or_else(|| s.get("baseUrl"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let model = s.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            let effort = s.get("reasoningEffort").and_then(|v| v.as_str()).unwrap_or("");
+            let key = saved_connection_key(state, prov, base);
+            let mut eff = cfg.clone();
+            eff.provider = prov.to_string();
+            eff.base_url = base.to_string();
+            eff.model = model.to_string();
+            eff.api_key = key;
+            eff.reasoning_effort = effort.to_string();
+            return crate::routes::automation_ecosystem::apply_offline_override(state, eff);
+        }
+    }
+    cfg
+}
+
+fn build_assistant_tools(is_latex_mode: bool, has_project: bool, has_paper: bool, agent_mode: &str) -> Vec<Value> {
+    let mut tools = Vec::new();
+    if is_latex_mode && has_project {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "list_latex_files",
+                "description": "列出当前 LaTeX 项目中的全部源码文件（.tex/.bib/.cls/.sty 等）",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_latex_file",
+                "description": "读取当前 LaTeX 项目内指定相对路径的源码文件内容",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string", "description": "项目内相对路径，如 main.tex 或 sections/method.tex" }
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "compile_latex_project",
+                "description": "编译当前 LaTeX 项目并返回结构化编译诊断错误与警告列表",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+        if agent_mode != "readonly" {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "propose_latex_edit",
+                    "description": "为指定 LaTeX 文件提交完整的修改后源码（审批模式生成行级差异卡片供用户确认；直改模式自动建快照并直接写入保存）",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["file_path", "summary", "content"],
+                        "properties": {
+                            "file_path": { "type": "string", "description": "要修改或新建的相对路径，如 main.tex 或 references.bib" },
+                            "summary": { "type": "string", "description": "简短说明本次修改内容" },
+                            "content": { "type": "string", "description": "该文件的完整最新内容（不要省略未改段落）" }
+                        }
+                    }
+                }
+            }));
+        }
+    }
+    if has_paper {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_paper_pages",
+                "description": "按页码区间读取当前论文的完整原文内容（适合查阅首页摘要外的任意页码、公式或实验表格）",
+                "parameters": {
+                    "type": "object",
+                    "required": ["start_page"],
+                    "properties": {
+                        "start_page": { "type": "integer", "description": "起始页码（从 1 开始）" },
+                        "end_page": { "type": "integer", "description": "结束页码（含，单次最多 8 页）" }
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_paper_text",
+                "description": "在当前论文全部页面中检索关键词或公式术语，返回命中页码与上下文片段",
+                "parameters": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string", "description": "检索关键词" }
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "get_paper_notes",
+                "description": "读取用户在当前论文中保存的高亮批注、笔记以及本地术语表",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }));
+    }
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "search_library",
+            "description": "检索本地 ReadX 书库中的文献标题、作者、年份、期刊会议及正文片段",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "description": "文献关键词、作者或主题" }
+                }
+            }
+        }
+    }));
+    if !is_latex_mode {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "readx_list_actions",
+                "description": "检索 ReadX 全部可执行业务操作接口（书库、书架、批注、闪卡、术语、工作台等）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "domain": { "type": "string" }
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "readx_execute_action",
+                "description": "执行 ReadX 业务操作接口（写操作自动实时刷新界面；删除等高风险操作需先确认再传 confirm: true）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "actionId": { "type": "string" },
+                        "method": { "type": "string" },
+                        "path": { "type": "string" },
+                        "pathParams": { "type": "object" },
+                        "query": { "type": "object" },
+                        "body": {},
+                        "confirm": { "type": "boolean" }
+                    }
+                }
+            }
+        }));
+    }
+    tools
+}
+
+fn assistant_tool_label(tool_name: &str, args: &Value) -> (String, String) {
+    let preview = match tool_name {
+        "list_latex_files" => ("列出 LaTeX 项目文件".to_string(), String::new()),
+        "read_latex_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("main.tex");
+            (format!("读取文件 {p}"), p.to_string())
+        }
+        "propose_latex_edit" => {
+            let p = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("main.tex");
+            let s = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            (format!("修改文件 {p}"), s.chars().take(120).collect())
+        }
+        "compile_latex_project" => ("编译 LaTeX 项目并检查诊断".to_string(), String::new()),
+        "read_paper_pages" => {
+            let sp = args.get("start_page").and_then(|v| v.as_i64()).unwrap_or(1);
+            let ep = args.get("end_page").and_then(|v| v.as_i64()).unwrap_or(sp);
+            let lbl = if ep > sp {
+                format!("读取论文 Page {sp}-{ep}")
+            } else {
+                format!("读取论文 Page {sp}")
+            };
+            (lbl, format!("Page {sp}-{ep}"))
+        }
+        "search_paper_text" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            (format!("检索论文: {q}"), q.to_string())
+        }
+        "get_paper_notes" => ("读取论文批注与术语表".to_string(), String::new()),
+        "search_library" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            (format!("检索书库: {q}"), q.to_string())
+        }
+        "readx_list_actions" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            (if q.is_empty() { "检索 ReadX 功能接口".into() } else { format!("检索接口: {q}") }, q.to_string())
+        }
+        "readx_execute_action" => {
+            let aid = args.get("actionId").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("action");
+            (format!("执行 ReadX 操作: {aid}"), aid.to_string())
+        }
+        other => (format!("调用工具 {other}"), String::new()),
+    };
+    preview
+}
+
+fn load_latex_project_info(state: &AppState, project_id: &str) -> Option<readx_latex::LatexProjectInfo> {
+    let conn = state.db_lock().ok()?;
+    let row = conn
+        .query_row(
+            "SELECT title, main_file, engine FROM latex_projects WHERE id = ?1",
+            params![project_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    let root = state.cfg.latex_projects_dir();
+    Some(readx_latex::LatexProjectInfo {
+        id: project_id.to_string(),
+        title: row.0,
+        main_file: row.1,
+        engine: row.2,
+        root_dir: root.join(project_id),
+    })
+}
+
 pub async fn ai_chat_sse(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -651,51 +1052,158 @@ pub async fn ai_chat_sse(
     let question = body.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let scope = body.get("scope").and_then(|v| v.as_str()).unwrap_or("all").to_string();
+    let project_id = body.get("projectId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let project_title = body.get("projectTitle").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let file_path = body.get("filePath").and_then(|v| v.as_str()).unwrap_or("main.tex").trim().to_string();
+    let latex_source = body.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let agent_mode = body
+        .get("agentMode")
+        .or_else(|| body.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "agent" | "review" | "readonly" | "auto" | "ask"))
+        .unwrap_or_else(|| "review".to_string());
+    let summary_input = body.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let reference_keys: Vec<String> = body
+        .get("referenceKeys")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let is_latex_mode = !project_id.is_empty() || !latex_source.trim().is_empty();
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let state_bg = state.clone();
 
     tokio::spawn(async move {
-        let cfg = load_cfg(&state_bg);
+        let cfg = if is_latex_mode {
+            load_latex_cfg(&state_bg)
+        } else {
+            load_cfg(&state_bg)
+        };
         let mut context_text = String::new();
         let mut page_count = 0usize;
+        let mut total_pages = 0usize;
+        let mut ref_context = String::new();
+
         if let Ok(conn) = state_bg.db_lock() {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT page, text FROM document_pages WHERE document_id = ?1 ORDER BY page LIMIT 24",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![key], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                }) {
-                    for (p, t) in rows.flatten() {
-                        page_count += 1;
-                        context_text.push_str(&format!("=== Page {p} ===\n{t}\n\n"));
-                        if context_text.len() > 28_000 {
-                            break;
+            if !is_latex_mode && !key.is_empty() {
+                total_pages = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM document_pages WHERE document_id = ?1",
+                        params![key],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0) as usize;
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT page, text FROM document_pages WHERE document_id = ?1 ORDER BY page LIMIT 16",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![key], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    }) {
+                        for (p, t) in rows.flatten() {
+                            page_count += 1;
+                            context_text.push_str(&format!("=== Page {p} ===\n{t}\n\n"));
+                            if context_text.len() > 22_000 {
+                                break;
+                            }
                         }
+                    }
+                }
+            }
+            if !reference_keys.is_empty() {
+                for rkey in &reference_keys {
+                    if let Ok(Some((doc_id, title, authors, year, venue))) = conn
+                        .query_row(
+                            "SELECT id, title, authors, year, venue FROM documents WHERE id = ?1 OR key = ?1",
+                            params![rkey],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, Option<i64>>(3)?,
+                                    r.get::<_, String>(4)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                    {
+                        let snippet: String = conn
+                            .query_row(
+                                "SELECT text FROM document_pages WHERE document_id = ?1 ORDER BY page LIMIT 1",
+                                params![doc_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .unwrap_or_default()
+                            .chars()
+                            .take(1200)
+                            .collect();
+                        ref_context.push_str(&format!(
+                            "【关联文献 key={rkey}】《{title}》 | authors={authors} | year={} | venue={venue}\n摘要片段：{snippet}\n\n",
+                            year.map(|y| y.to_string()).unwrap_or_else(|| "未知".into())
+                        ));
                     }
                 }
             }
         }
 
+        let proj_info = if !project_id.is_empty() {
+            load_latex_project_info(&state_bg, &project_id)
+        } else {
+            None
+        };
+        let has_project = proj_info.is_some();
+        let has_paper = !is_latex_mode && total_pages > 0;
+
         let meta_ev = json!({
             "meta": {
                 "included": page_count,
-                "total": page_count,
+                "total": total_pages.max(page_count),
                 "scope": scope,
                 "unit": "page",
                 "provider": cfg.provider,
                 "model": cfg.model,
                 "reasoningEffort": cfg.reasoning_effort,
-            }
+            },
+            "agentMode": if is_latex_mode { agent_mode.as_str() } else { "assistant" },
+            "agentRole": if is_latex_mode { "LaTeX 智能体" } else { "AI 助教" },
         });
         let _ = tx.send(Ok(Event::default().data(meta_ev.to_string())));
 
-        let mut msgs = vec![ChatMessage {
-            role: "system".into(),
-            content: format!(
-                "你是 ReadX 学术论文精读助教。严格基于以下论文原文回答，用中文给出清晰、带页码依据的解析。\n\n{context_text}"
-            ),
-        }];
+        let system_prompt = if is_latex_mode {
+            let mode_rule = match agent_mode.as_str() {
+                "agent" | "auto" => "当前为「智能体直改」模式：你可以直接调用 propose_latex_edit 工具自动创建快照并写入修改后的完整文件内容。",
+                "readonly" => "当前为「只读规划」模式：只可读取/编译/检索，不得修改文件，请给出清晰建议与代码片段。",
+                _ => "当前为「审批修改」模式：需要改写源码时，请调用 propose_latex_edit 提交完整修改方案，前端会生成行级差异卡供用户审批。",
+            };
+            format!(
+                "你是 ReadX LaTeX 科研写作智能体（项目：{title}，当前文件：`{fp}`）。\n\
+                 {mode_rule}\n\
+                 工作流要求：\n\
+                 1. 需要检查其他文件、诊断编译错误或检索引用文献时，主动调用工具而不是猜测。\n\
+                 2. 修改文件时必须通过 propose_latex_edit 传入完整文件内容（不要用省略号截断）。\n\
+                 3. 用简洁、结构清晰的中文回答；涉及公式与 LaTeX 命令保持准确。\n\n{ref_ctx}",
+                title = if project_title.is_empty() { "LaTeX 项目" } else { &project_title },
+                fp = file_path,
+                ref_ctx = ref_context,
+            )
+        } else {
+            format!(
+                "你是 ReadX 学术论文精读助教智能体。严格基于论文原文与工具结果用中文回答，关键结论标注页码（如 Page 3）。\n\
+                 当前已预载前 {inc}/{tot} 页原文；若问题涉及后续页码、特定关键词、用户批注或书库其他论文对比，请主动调用 read_paper_pages / search_paper_text / get_paper_notes / search_library 工具查证。\n\n{ctx}",
+                inc = page_count,
+                tot = total_pages.max(page_count),
+                ctx = context_text,
+            )
+        };
+
+        let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": system_prompt })];
         if let Some(hist) = body.get("history").and_then(|v| v.as_array()) {
             for h in hist.iter().rev().take(8).rev() {
                 if let (Some(r), Some(t)) = (
@@ -703,76 +1211,607 @@ pub async fn ai_chat_sse(
                     h.get("text").or_else(|| h.get("content")).and_then(|v| v.as_str()),
                 ) {
                     let role = if r == "ai" { "assistant" } else { r };
-                    msgs.push(ChatMessage {
-                        role: role.to_string(),
-                        content: t.to_string(),
-                    });
+                    messages.push(json!({ "role": role, "content": t }));
                 }
             }
         }
-        let summary_input = body
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let latex_source = body
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+
         let user_prompt = if !question.trim().is_empty() {
-            if !latex_source.is_empty() {
-                let file_path = body
-                    .get("filePath")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("main.tex");
+            if !latex_source.trim().is_empty() {
                 let clipped: String = latex_source.chars().take(18_000).collect();
-                format!("当前 LaTeX 文件 `{file_path}` 内容：\n```tex\n{clipped}\n```\n\n用户问题：{question}")
+                format!(
+                    "当前 LaTeX 文件 `{file_path}` 内容：\n```tex\n{clipped}\n```\n\n用户需求：{question}"
+                )
             } else {
-                question
+                question.clone()
             }
         } else if !summary_input.is_empty() {
             format!("请分析以下 PPT 模板摘要，提炼配色方案、版式结构与学术汇报适配建议：\n\n{summary_input}")
         } else {
             format!("请按模式「{mode}」深度总结当前论文。")
         };
-        msgs.push(ChatMessage {
-            role: "user".into(),
-            content: user_prompt,
-        });
+        messages.push(json!({ "role": "user", "content": user_prompt.clone() }));
 
-        let mut sent_any_content = false;
-        let tx_stream = tx.clone();
-        match state_bg
-            .ai_client
-            .chat_stream(&cfg, &msgs, |c_delta, r_delta| {
-                if !r_delta.is_empty() {
-                    let _ = tx_stream
-                        .send(Ok(Event::default().data(json!({ "reasoning": r_delta }).to_string())));
+        let tools = if summary_input.is_empty() {
+            build_assistant_tools(is_latex_mode, has_project, has_paper, &agent_mode)
+        } else {
+            Vec::new()
+        };
+
+        let mut collected_edits: Vec<Value> = Vec::new();
+        let mut auto_applied = false;
+        let mut snapshot_id: Option<String> = None;
+        let mut all_text_parts: Vec<String> = Vec::new();
+        let mut last_error: Option<String> = None;
+
+        const MAX_STEPS: usize = 6;
+        for step in 0..MAX_STEPS {
+            let mut step_content = String::new();
+            let tx_stream = tx.clone();
+            let turn_res = state_bg
+                .ai_client
+                .chat_with_tools_stream(&cfg, &messages, &tools, |c_delta, r_delta| {
+                    if !r_delta.is_empty() {
+                        let _ = tx_stream.send(Ok(Event::default().data(
+                            json!({ "reasoning": r_delta, "step": step }).to_string(),
+                        )));
+                    }
+                    if !c_delta.is_empty() {
+                        step_content.push_str(c_delta);
+                        let _ = tx_stream.send(Ok(Event::default().data(
+                            json!({ "delta": c_delta, "step": step }).to_string(),
+                        )));
+                    }
+                })
+                .await;
+
+            let turn = match turn_res {
+                Ok(t) => t,
+                Err(e) if step == 0 && !tools.is_empty() && step_content.is_empty() => {
+                    // 某些兼容接口不支持 OpenAI tools 字段时，自动优雅回退到纯流式 chat_stream
+                    let simple_msgs: Vec<ChatMessage> = messages
+                        .iter()
+                        .filter_map(|m| {
+                            Some(ChatMessage {
+                                role: m.get("role")?.as_str()?.to_string(),
+                                content: m.get("content")?.as_str()?.to_string(),
+                            })
+                        })
+                        .collect();
+                    let tx_fb = tx.clone();
+                    let mut fb_sent = false;
+                    match state_bg
+                        .ai_client
+                        .chat_stream(&cfg, &simple_msgs, |c_delta, r_delta| {
+                            if !r_delta.is_empty() {
+                                let _ = tx_fb.send(Ok(Event::default().data(
+                                    json!({ "reasoning": r_delta, "step": 0 }).to_string(),
+                                )));
+                            }
+                            if !c_delta.is_empty() {
+                                fb_sent = true;
+                                step_content.push_str(c_delta);
+                                let _ = tx_fb.send(Ok(Event::default().data(
+                                    json!({ "delta": c_delta, "step": 0 }).to_string(),
+                                )));
+                            }
+                        })
+                        .await
+                    {
+                        Ok(reply) => {
+                            if !fb_sent && !reply.content.is_empty() {
+                                step_content.push_str(&reply.content);
+                                let _ = tx.send(Ok(Event::default().data(
+                                    json!({ "delta": reply.content, "step": 0 }).to_string(),
+                                )));
+                            }
+                            if !step_content.is_empty() {
+                                all_text_parts.push(step_content);
+                            }
+                            break;
+                        }
+                        Err(e2) => {
+                            last_error = Some(format!("{e2} (tools 回退前: {e})"));
+                            break;
+                        }
+                    }
                 }
-                if !c_delta.is_empty() {
-                    sent_any_content = true;
-                    let _ = tx_stream
-                        .send(Ok(Event::default().data(json!({ "delta": c_delta }).to_string())));
+                Err(e) => {
+                    last_error = Some(e.to_string());
+                    break;
                 }
-            })
-            .await
-        {
-            Ok(reply) => {
-                if !sent_any_content && !reply.content.is_empty() {
-                    let _ = tx
-                        .send(Ok(Event::default().data(json!({ "delta": reply.content }).to_string())));
-                }
-                let _ = tx
-                    .send(Ok(Event::default().data(json!({ "done": true }).to_string())));
+            };
+
+            if step_content.is_empty() && !turn.content.is_empty() {
+                step_content.push_str(&turn.content);
+                let _ = tx.send(Ok(Event::default().data(
+                    json!({ "delta": turn.content, "step": step }).to_string(),
+                )));
             }
-            Err(e) => {
-                let _ = tx
-                    .send(Ok(Event::default().data(json!({ "error": e.to_string() }).to_string())));
+            if !step_content.trim().is_empty() {
+                all_text_parts.push(step_content.clone());
+            }
+
+            if turn.tool_calls.is_empty() {
+                break;
+            }
+
+            // 通知前端保留本轮工具调用前的中间文本回复，并开启下一阶段工具时间线
+            let _ = tx.send(Ok(Event::default().data(
+                json!({ "stepBoundary": true, "step": step }).to_string(),
+            )));
+
+            let tc_json: Vec<Value> = turn
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": { "name": tc.name, "arguments": tc.arguments }
+                    })
+                })
+                .collect();
+            messages.push(json!({
+                "role": "assistant",
+                "content": if turn.content.is_empty() { Value::Null } else { json!(turn.content) },
+                "tool_calls": tc_json,
+            }));
+
+            for tc in &turn.tool_calls {
+                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let (label, input_preview) = assistant_tool_label(&tc.name, &args);
+                let _ = tx.send(Ok(Event::default().data(
+                    json!({
+                        "step": step,
+                        "toolCall": {
+                            "id": tc.id,
+                            "toolName": tc.name,
+                            "label": label,
+                            "status": "running",
+                            "inputPreview": input_preview,
+                        }
+                    })
+                    .to_string(),
+                )));
+
+                let mut locations: Vec<String> = Vec::new();
+                let (ok, output_str) = match tc.name.as_str() {
+                    "list_latex_files" => {
+                        if let Some(ref pi) = proj_info {
+                            let root = state_bg.cfg.latex_projects_dir();
+                            let pi_c = pi.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                readx_latex::LatexWorkspace::new(root)?.list_source_files(&pi_c)
+                            })
+                            .await
+                            {
+                                Ok(Ok(files)) => (true, json!({ "files": files }).to_string()),
+                                Ok(Err(e)) => (false, format!("读取项目文件列表失败: {e}")),
+                                Err(e) => (false, format!("执行失败: {e}")),
+                            }
+                        } else {
+                            (false, "未绑定 LaTeX 项目".into())
+                        }
+                    }
+                    "read_latex_file" => {
+                        let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        if rel.is_empty() {
+                            (false, "缺少 path 参数".into())
+                        } else if let Some(ref pi) = proj_info {
+                            locations.push(rel.clone());
+                            let root = state_bg.cfg.latex_projects_dir();
+                            let pi_c = pi.clone();
+                            let rel_c = rel.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                readx_latex::LatexWorkspace::new(root)?.read_file(&pi_c, &rel_c)
+                            })
+                            .await
+                            {
+                                Ok(Ok(content)) => {
+                                    let clipped: String = content.chars().take(16_000).collect();
+                                    (true, clipped)
+                                }
+                                Ok(Err(e)) => (false, format!("读取 `{rel}` 失败: {e}")),
+                                Err(e) => (false, format!("执行失败: {e}")),
+                            }
+                        } else {
+                            (false, "未绑定 LaTeX 项目".into())
+                        }
+                    }
+                    "compile_latex_project" => {
+                        if let Some(ref pi) = proj_info {
+                            let root = state_bg.cfg.latex_projects_dir();
+                            let pi_c = pi.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                readx_latex::LatexWorkspace::new(root)?.compile(&pi_c)
+                            })
+                            .await
+                            {
+                                Ok(Ok(res)) => {
+                                    let diags: Vec<Value> = res
+                                        .diagnostics
+                                        .iter()
+                                        .take(20)
+                                        .map(|d| {
+                                            if !d.file.is_empty() {
+                                                let loc = if let Some(ln) = d.line {
+                                                    format!("{}:{ln}", d.file)
+                                                } else {
+                                                    d.file.clone()
+                                                };
+                                                if locations.len() < 6 && !locations.contains(&loc) {
+                                                    locations.push(loc);
+                                                }
+                                            }
+                                            json!({
+                                                "severity": d.severity,
+                                                "file": d.file,
+                                                "line": d.line,
+                                                "message": d.message,
+                                            })
+                                        })
+                                        .collect();
+                                    (
+                                        true,
+                                        json!({
+                                            "success": res.success,
+                                            "errorCount": res.error_count,
+                                            "warningCount": res.warning_count,
+                                            "diagnostics": diags,
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                                Ok(Err(e)) => (false, format!("编译失败: {e}")),
+                                Err(e) => (false, format!("编译任务异常: {e}")),
+                            }
+                        } else {
+                            (false, "未绑定 LaTeX 项目".into())
+                        }
+                    }
+                    "propose_latex_edit" => {
+                        if agent_mode == "readonly" {
+                            (false, "当前为只读规划模式，不允许写入或提交文件修改。".into())
+                        } else {
+                            let rel = args
+                                .get("file_path")
+                                .or_else(|| args.get("path"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&file_path)
+                                .trim()
+                                .to_string();
+                            let summary = args
+                                .get("summary")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("AI 智能体修改建议")
+                                .trim()
+                                .to_string();
+                            let new_content = args
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if rel.is_empty() || new_content.is_empty() {
+                                (false, "propose_latex_edit 需要非空的 file_path 和 content".into())
+                            } else if let Some(ref pi) = proj_info {
+                                locations.push(rel.clone());
+                                let root = state_bg.cfg.latex_projects_dir();
+                                let pi_c = pi.clone();
+                                let rel_c = rel.clone();
+                                let original = tokio::task::spawn_blocking(move || {
+                                    readx_latex::LatexWorkspace::new(root)
+                                        .and_then(|ws| ws.read_file(&pi_c, &rel_c))
+                                        .unwrap_or_default()
+                                })
+                                .await
+                                .unwrap_or_default();
+
+                                if agent_mode == "agent" || agent_mode == "auto" {
+                                    if snapshot_id.is_none() {
+                                        let root_s = state_bg.cfg.latex_projects_dir();
+                                        let pi_s = pi.clone();
+                                        if let Ok(Ok(sid)) = tokio::task::spawn_blocking(move || {
+                                            readx_latex::LatexWorkspace::new(root_s)?.create_snapshot(&pi_s)
+                                        })
+                                        .await
+                                        {
+                                            let _ = state_bg.db_lock().map(|conn| {
+                                                let _ = conn.execute(
+                                                    "INSERT OR REPLACE INTO latex_snapshots (id, project_id, note, manifest, file_count, byte_count, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                                    params![sid, pi.id, "智能体直改自动快照", "[]", 0i64, 0i64, now_iso()],
+                                                );
+                                            });
+                                            snapshot_id = Some(sid);
+                                        }
+                                    }
+                                    if snapshot_id.is_none() {
+                                        (false, format!("创建写前快照失败，已中止直接写入 `{rel}` 以保护源码"))
+                                    } else {
+                                        let root_w = state_bg.cfg.latex_projects_dir();
+                                        let pi_w = pi.clone();
+                                        let rel_w = rel.clone();
+                                        let content_w = new_content.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            readx_latex::LatexWorkspace::new(root_w)?.write_file(&pi_w, &rel_w, &content_w)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {
+                                                auto_applied = true;
+                                                collected_edits.push(json!({
+                                                    "filePath": rel,
+                                                    "summary": summary,
+                                                    "original": original,
+                                                    "content": new_content,
+                                                }));
+                                                state_bg.publish_sse("latex.updated", json!({ "projectId": pi.id, "filePath": rel }));
+                                                (true, format!("已自动创建快照并写入保存 `{rel}`"))
+                                            }
+                                            Ok(Err(e)) => (false, format!("写入 `{rel}` 失败: {e}")),
+                                            Err(e) => (false, format!("写入异常: {e}")),
+                                        }
+                                    }
+                                } else {
+                                    collected_edits.push(json!({
+                                        "filePath": rel,
+                                        "summary": summary,
+                                        "original": original,
+                                        "content": new_content,
+                                    }));
+                                    (true, format!("已为 `{rel}` 生成差异修改提案，等待用户审批"))
+                                }
+                            } else {
+                                (false, "未绑定 LaTeX 项目".into())
+                            }
+                        }
+                    }
+                    "read_paper_pages" => {
+                        let sp = args.get("start_page").and_then(|v| v.as_i64()).unwrap_or(1).max(1);
+                        let ep = args
+                            .get("end_page")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(sp)
+                            .max(sp)
+                            .min(sp + 7);
+                        let st_c = state_bg.clone();
+                        let k_c = key.clone();
+                        match tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
+                            let conn = st_c.db_lock().map_err(|e| e.to_string())?;
+                            let mut stmt = conn
+                                .prepare("SELECT page, text FROM document_pages WHERE document_id = ?1 AND page BETWEEN ?2 AND ?3 ORDER BY page")
+                                .map_err(|e| e.to_string())?;
+                            let mut out = String::new();
+                            let mut locs = Vec::new();
+                            let rows = stmt
+                                .query_map(params![k_c, sp, ep], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                                .map_err(|e| e.to_string())?;
+                            for (p, t) in rows.flatten() {
+                                locs.push(format!("Page {p}"));
+                                out.push_str(&format!("=== Page {p} ===\n{t}\n\n"));
+                                if out.len() > 16_000 {
+                                    break;
+                                }
+                            }
+                            if out.is_empty() {
+                                Ok((format!("未找到 Page {sp}-{ep} 的文本内容"), locs))
+                            } else {
+                                Ok((out, locs))
+                            }
+                        })
+                        .await
+                        {
+                            Ok(Ok((txt, locs))) => {
+                                locations.extend(locs.into_iter().take(6));
+                                (true, txt)
+                            }
+                            Ok(Err(e)) => (false, e),
+                            Err(e) => (false, e.to_string()),
+                        }
+                    }
+                    "search_paper_text" => {
+                        let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        if q.is_empty() {
+                            (false, "缺少 query 参数".into())
+                        } else {
+                            let st_c = state_bg.clone();
+                            let k_c = key.clone();
+                            let ql = q.to_lowercase();
+                            match tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), String> {
+                                let conn = st_c.db_lock().map_err(|e| e.to_string())?;
+                                let mut stmt = conn
+                                    .prepare("SELECT page, text FROM document_pages WHERE document_id = ?1 ORDER BY page")
+                                    .map_err(|e| e.to_string())?;
+                                let mut hits = Vec::new();
+                                let mut locs = Vec::new();
+                                let rows = stmt
+                                    .query_map(params![k_c], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                                    .map_err(|e| e.to_string())?;
+                                for (p, t) in rows.flatten() {
+                                    let tl = t.to_lowercase();
+                                    if let Some(pos) = tl.find(&ql) {
+                                        // 始终在同一个字符串 `tl` 上按 UTF-8 字符边界切片，避免 Unicode 大小写字节长度变化导致 panic
+                                        let start = tl[..pos].char_indices().rev().nth(120).map(|(i, _)| i).unwrap_or(0);
+                                        let end = tl[pos..].char_indices().nth(260).map(|(i, _)| pos + i).unwrap_or(tl.len());
+                                        locs.push(format!("Page {p}"));
+                                        hits.push(format!("[Page {p}] …{}…", tl[start..end].replace('\n', " ")));
+                                        if hits.len() >= 8 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if hits.is_empty() {
+                                    Ok((format!("全文未检出包含 `{q}` 的页面"), locs))
+                                } else {
+                                    Ok((hits.join("\n"), locs))
+                                }
+                            })
+                            .await
+                            {
+                                Ok(Ok((txt, locs))) => {
+                                    locations.extend(locs.into_iter().take(6));
+                                    (true, txt)
+                                }
+                                Ok(Err(e)) => (false, e),
+                                Err(e) => (false, e.to_string()),
+                            }
+                        }
+                    }
+                    "get_paper_notes" => {
+                        let st_c = state_bg.clone();
+                        let k_c = key.clone();
+                        match tokio::task::spawn_blocking(move || -> Result<String, String> {
+                            let conn = st_c.db_lock().map_err(|e| e.to_string())?;
+                            let mut notes = Vec::new();
+                            if let Ok(mut stmt) = conn.prepare(
+                                "SELECT page, kind, quote, note FROM annotations WHERE document_id = ?1 ORDER BY page LIMIT 30",
+                            ) {
+                                if let Ok(rows) = stmt.query_map(params![k_c], |r| {
+                                    Ok(json!({
+                                        "page": r.get::<_, Option<i64>>(0)?,
+                                        "kind": r.get::<_, String>(1)?,
+                                        "quote": r.get::<_, String>(2)?,
+                                        "note": r.get::<_, String>(3)?,
+                                    }))
+                                }) {
+                                    for item in rows.flatten() {
+                                        notes.push(item);
+                                    }
+                                }
+                            }
+                            let mut terms = Vec::new();
+                            if let Ok(mut stmt) = conn.prepare(
+                                "SELECT source, target, note FROM glossary_terms ORDER BY updated_at DESC LIMIT 30",
+                            ) {
+                                if let Ok(rows) = stmt.query_map([], |r| {
+                                    Ok(json!({
+                                        "source": r.get::<_, String>(0)?,
+                                        "target": r.get::<_, String>(1)?,
+                                        "note": r.get::<_, String>(2)?,
+                                    }))
+                                }) {
+                                    for item in rows.flatten() {
+                                        terms.push(item);
+                                    }
+                                }
+                            }
+                            Ok(json!({ "annotations": notes, "glossary": terms }).to_string())
+                        })
+                        .await
+                        {
+                            Ok(Ok(s)) => (true, s),
+                            Ok(Err(e)) => (false, e),
+                            Err(e) => (false, e.to_string()),
+                        }
+                    }
+                    "search_library" => {
+                        let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        let st_c = state_bg.clone();
+                        let ql = q.to_lowercase();
+                        match tokio::task::spawn_blocking(move || -> Result<String, String> {
+                            let conn = st_c.db_lock().map_err(|e| e.to_string())?;
+                            let mut stmt = conn
+                                .prepare("SELECT id, title, authors, year, venue, doi FROM documents ORDER BY updated_at DESC LIMIT 120")
+                                .map_err(|e| e.to_string())?;
+                            let mut hits = Vec::new();
+                            let rows = stmt
+                                .query_map([], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, Option<i64>>(3)?,
+                                        r.get::<_, String>(4)?,
+                                        r.get::<_, String>(5)?,
+                                    ))
+                                })
+                                .map_err(|e| e.to_string())?;
+                            for (id, title, authors, year, venue, doi) in rows.flatten() {
+                                let hay = format!("{title} {authors} {venue} {id}").to_lowercase();
+                                if ql.is_empty() || hay.contains(&ql) {
+                                    hits.push(json!({
+                                        "id": id,
+                                        "title": title,
+                                        "authors": authors,
+                                        "year": year,
+                                        "venue": venue,
+                                        "doi": doi,
+                                    }));
+                                    if hits.len() >= 12 {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(json!({ "count": hits.len(), "documents": hits }).to_string())
+                        })
+                        .await
+                        {
+                            Ok(Ok(s)) => (true, s),
+                            Ok(Err(e)) => (false, e),
+                            Err(e) => (false, e.to_string()),
+                        }
+                    }
+                    "readx_list_actions" => crate::readx_actions::execute_readx_list_actions_tool(&args),
+                    "readx_execute_action" => {
+                        match crate::readx_actions::execute_readx_action_async(state_bg.clone(), &args).await {
+                            Ok(v) => (
+                                v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false),
+                                serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
+                            ),
+                            Err(e) => (false, e),
+                        }
+                    }
+                    other => (false, format!("未知工具: {other}")),
+                };
+
+                let out_preview: String = output_str.chars().take(600).collect();
+                let _ = tx.send(Ok(Event::default().data(
+                    json!({
+                        "step": step,
+                        "toolCall": {
+                            "id": tc.id,
+                            "toolName": tc.name,
+                            "label": label,
+                            "status": if ok { "completed" } else { "failed" },
+                            "inputPreview": input_preview,
+                            "outputPreview": out_preview,
+                            "locations": locations,
+                            "isError": !ok,
+                        }
+                    })
+                    .to_string(),
+                )));
+
+                let tool_msg_text: String = output_str.chars().take(12_000).collect();
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": tool_msg_text,
+                }));
             }
         }
+
+        if let Some(err) = last_error {
+            let _ = tx.send(Ok(Event::default().data(json!({ "error": err }).to_string())));
+            return;
+        }
+
+        let mut done_ev = json!({
+            "done": true,
+            "agentMode": if is_latex_mode { agent_mode.as_str() } else { "assistant" },
+        });
+        if !all_text_parts.is_empty() {
+            done_ev["text"] = json!(all_text_parts.join("\n\n"));
+        }
+        if !collected_edits.is_empty() {
+            done_ev["edit"] = collected_edits[0].clone();
+            done_ev["edits"] = json!(collected_edits);
+            done_ev["autoApplied"] = json!(auto_applied);
+            if let Some(sid) = snapshot_id {
+                done_ev["snapshotId"] = json!(sid);
+            }
+        }
+        let _ = tx.send(Ok(Event::default().data(done_ev.to_string())));
     });
 
     Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default())
@@ -871,7 +1910,7 @@ pub async fn ai_translate_title(
     if title.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "缺少待翻译的论文标题 title").into_response();
     }
-    let cfg = load_cfg(&state);
+    let cfg = load_cfg_for_workflow(&state, "translation");
     let msgs = vec![
         ChatMessage {
             role: "system".into(),
@@ -1385,16 +2424,7 @@ pub async fn ai_latex_settings_put(
 pub async fn ai_workflows_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = load_cfg(&state);
     let saved_channels = build_saved_channels(&cfg);
-    let raw_cfg: Value = std::fs::read_to_string(readx_core::config_path(&state.cfg.data_root))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-    let wf = raw_cfg
-        .get("workflows")
-        .filter(|v| v.is_object())
-        .cloned()
-        .or_else(|| state.load_app_state_value("ai.workflows").ok().flatten())
-        .unwrap_or_else(|| json!({}));
+    let wf = Value::Object(load_workflows_map(&state));
     Json(json!({ "workflows": wf, "savedChannels": saved_channels }))
 }
 
@@ -1411,32 +2441,23 @@ pub async fn ai_workflows_put(
         root = json!({});
     }
     let wf_in = body.get("workflows").filter(|v| v.is_object()).unwrap_or(&body);
-    if let Some(obj) = root.as_object_mut() {
-        if let Some(wf_map) = wf_in.as_object() {
-            for (_, item) in wf_map {
-                let prov = item.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let base = item.get("baseURL").and_then(|v| v.as_str()).unwrap_or("").trim().trim_end_matches('/');
-                let key = item.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if !prov.is_empty() && !key.is_empty() {
-                    let dest = readx_core::connection_key(prov, base);
-                    let conns = obj.entry("connections".to_string()).or_insert_with(|| json!({}));
-                    if let Some(cm) = conns.as_object_mut() {
-                        cm.insert(dest, json!(key));
-                    }
-                }
-            }
-        }
-        obj.insert("workflows".into(), wf_in.clone());
-    }
+    let cleaned = if let Some(obj) = root.as_object_mut() {
+        let c = normalize_and_extract_workflow_keys(wf_in, obj);
+        obj.insert("workflows".into(), c.clone());
+        c
+    } else {
+        wf_in.clone()
+    };
     if let Some(parent) = cfg_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(pretty) = serde_json::to_string_pretty(&root) {
         let _ = std::fs::write(&cfg_path, pretty);
     }
-    let _ = state.save_app_state_value("ai.workflows", wf_in);
+    let _ = state.save_app_state_value("ai.workflows", &cleaned);
+    invalidate_cfg_cache();
     let cfg = load_cfg(&state);
-    Json(json!({ "saved": true, "workflows": wf_in, "savedChannels": build_saved_channels(&cfg) }))
+    Json(json!({ "saved": true, "workflows": cleaned, "savedChannels": build_saved_channels(&cfg) }))
 }
 
 pub async fn workbuddy_login_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1893,4 +2914,123 @@ pub async fn ai_presentation_compare_plan(
     Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ServerConfig;
+
+    fn test_state(name: &str) -> (Arc<AppState>, PathBuf) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp-test")
+            .join(format!(
+                "readx-ai-wf-test-{name}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::open(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: dir.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        })
+        .unwrap();
+        (state, dir)
+    }
+
+    #[test]
+    fn load_cfg_for_workflow_uses_custom_translation_model_and_saved_key() {
+        let (state, dir) = test_state("custom-translation");
+        let cfg_path = readx_core::config_path(&dir);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        let raw = json!({
+            "provider": "openai",
+            "baseURL": "https://api.openai.com/v1",
+            "model": "gpt-5.4",
+            "apiKey": "sk-global-key",
+            "reasoningEffort": "high",
+            "connections": {
+                "openai|https://api.openai.com/v1": "sk-global-key",
+                "openai|https://api.deepseek.com/v1": "sk-deepseek-saved"
+            },
+            "workflows": {
+                "translation": {
+                    "followGlobal": false,
+                    "provider": "openai",
+                    "baseURL": "https://api.deepseek.com/v1",
+                    "model": "deepseek-chat",
+                    "reasoningEffort": ""
+                }
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        invalidate_cfg_cache();
+
+        // Both "translation" and "translate" alias should resolve to the custom model & saved key.
+        for wf_name in ["translation", "translate"] {
+            let eff = load_cfg_for_workflow(&state, wf_name);
+            assert_eq!(eff.provider, "openai");
+            assert_eq!(eff.base_url, "https://api.deepseek.com/v1");
+            assert_eq!(eff.model, "deepseek-chat");
+            assert_eq!(eff.api_key, "sk-deepseek-saved");
+            assert_eq!(eff.reasoning_effort, "");
+        }
+
+        // Switching to CLI provider with empty model should clear global model/url/key.
+        let cli_raw = json!({
+            "provider": "openai",
+            "baseURL": "https://api.openai.com/v1",
+            "model": "gpt-5.4",
+            "apiKey": "sk-global-key",
+            "reasoningEffort": "high",
+            "workflows": {
+                "translation": {
+                    "followGlobal": false,
+                    "provider": "claude",
+                    "baseURL": "",
+                    "model": "",
+                    "reasoningEffort": "low"
+                }
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cli_raw).unwrap()).unwrap();
+        invalidate_cfg_cache();
+
+        let cli_eff = load_cfg_for_workflow(&state, "translate");
+        assert_eq!(cli_eff.provider, "claude");
+        assert_eq!(cli_eff.base_url, "");
+        assert_eq!(cli_eff.model, "");
+        assert_eq!(cli_eff.api_key, "");
+        assert_eq!(cli_eff.reasoning_effort, "low");
+
+        // When followGlobal is true, falls back to global config.
+        let follow_raw = json!({
+            "provider": "openai",
+            "baseURL": "https://api.openai.com/v1",
+            "model": "gpt-5.4",
+            "apiKey": "sk-global-key",
+            "reasoningEffort": "high",
+            "workflows": {
+                "translation": {
+                    "followGlobal": true,
+                    "provider": "openai",
+                    "baseURL": "https://api.deepseek.com/v1",
+                    "model": "deepseek-chat"
+                }
+            }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&follow_raw).unwrap()).unwrap();
+        invalidate_cfg_cache();
+
+        let global_eff = load_cfg_for_workflow(&state, "translate");
+        assert_eq!(global_eff.provider, "openai");
+        assert_eq!(global_eff.base_url, "https://api.openai.com/v1");
+        assert_eq!(global_eff.model, "gpt-5.4");
+        assert_eq!(global_eff.api_key, "sk-global-key");
+        assert_eq!(global_eff.reasoning_effort, "high");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

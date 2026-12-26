@@ -2,7 +2,7 @@
 
 .mode-pendant {
   position: fixed;
-  top: 0;
+  top: var(--titlebar-height, 0px);
   right: auto;
   z-index: var(--z-floating);
   width: 68px;

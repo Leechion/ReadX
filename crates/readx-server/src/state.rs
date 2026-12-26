@@ -704,12 +704,76 @@ pub fn resolve_static_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.join("index.html").is_file())
 }
 
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339()
-}
+pub use readx_lab::now_iso;
 
 pub fn api_err(status: axum::http::StatusCode, msg: impl Into<String>) -> (axum::http::StatusCode, axum::Json<Value>) {
     (status, axum::Json(json!({ "error": msg.into() })))
+}
+
+/// 统一路由错误类型：handler 可直接返回 `Result<Json<Value>, AppError>` 并通过 `?` 传播错误。
+#[derive(Debug)]
+pub struct AppError {
+    pub status: axum::http::StatusCode,
+    pub message: String,
+}
+
+impl AppError {
+    pub fn new(status: axum::http::StatusCode, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: msg.into(),
+        }
+    }
+
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self::new(axum::http::StatusCode::BAD_REQUEST, msg)
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(axum::http::StatusCode::NOT_FOUND, msg)
+    }
+
+    pub fn bad_gateway(msg: impl Into<String>) -> Self {
+        Self::new(axum::http::StatusCode::BAD_GATEWAY, msg)
+    }
+
+    pub fn payload_too_large(msg: impl Into<String>) -> Self {
+        Self::new(axum::http::StatusCode::PAYLOAD_TOO_LARGE, msg)
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg)
+    }
+}
+
+impl axum::response::IntoResponse for AppError {
+    fn into_response(self) -> axum::response::Response {
+        api_err(self.status, self.message).into_response()
+    }
+}
+
+impl From<rusqlite::Error> for AppError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<anyhow::Error> for AppError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<std::io::Error> for AppError {
+    fn from(err: std::io::Error) -> Self {
+        Self::internal(err.to_string())
+    }
+}
+
+impl From<String> for AppError {
+    fn from(msg: String) -> Self {
+        Self::bad_request(msg)
+    }
 }
 
 /// 仅对全新空库创建原版 v25 兼容表结构；已存在的原版 v2/reader.db 绝不修改表结构。
@@ -860,6 +924,14 @@ CREATE TABLE IF NOT EXISTS researchbot_schedules (
 CREATE TABLE IF NOT EXISTS researchbot_secrets (
     name TEXT PRIMARY KEY, masked TEXT NOT NULL, value TEXT NOT NULL, delivery TEXT NOT NULL DEFAULT 'env',
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS researchbot_mcp_servers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL DEFAULT 'stdio',
+    command TEXT NOT NULL DEFAULT '', args_json TEXT NOT NULL DEFAULT '[]',
+    env_enc TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+    headers_enc TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+    cached_tools_json TEXT NOT NULL DEFAULT '[]', last_error TEXT NOT NULL DEFAULT '',
+    last_synced_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS researchbot_usage (
     id TEXT PRIMARY KEY, bot_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '',

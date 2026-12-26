@@ -18,12 +18,12 @@ use std::sync::mpsc;
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Icon, Window, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
 use win32_native::{
-    capture_screen_png_base64, enumerate_monitors, get_cursor_pos, read_clipboard_text,
-    register_capture_protocol, set_click_through, show_window_no_activate, start_hooks_into_proxy,
-    start_tray_into_proxy, DisplayRect, GlobalHookEvent, TrayAction, LAUNCHER_ENABLED,
-    LAUNCHER_VISIBLE, PET_ENABLED,
+    apply_window_appearance, capture_screen_png_base64, enumerate_monitors, get_cursor_pos,
+    read_clipboard_text, register_capture_protocol, set_click_through, show_window_no_activate,
+    start_hooks_into_proxy, start_tray_into_proxy, DisplayRect, GlobalHookEvent, TrayAction,
+    LAUNCHER_ENABLED, LAUNCHER_VISIBLE, PET_ENABLED,
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -1106,10 +1106,20 @@ fn main() -> Result<()> {
         .with_title("ReadX")
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
         .with_min_inner_size(LogicalSize::new(1024.0, 660.0));
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        main_builder = main_builder
+            .with_decorations(false)
+            .with_undecorated_shadow(true);
+    }
     if let Some(icon) = load_window_icon() {
         main_builder = main_builder.with_window_icon(Some(icon));
     }
     let main_window = main_builder.build(&event_loop).context("failed to build main window")?;
+    #[cfg(windows)]
+    apply_window_appearance(get_hwnd(&main_window), false);
+    let mut main_was_maximized = main_window.is_maximized();
 
     let webview_dir = local_dir.join("webview2");
     let _ = std::fs::create_dir_all(&webview_dir);
@@ -1331,6 +1341,18 @@ fn main() -> Result<()> {
                         let _ = hud
                             .webview
                             .evaluate_script(&skydive_hud_visibility_js(false, false));
+                    }
+                }
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::Resized(_), .. } => {
+                if window_id == main_id {
+                    let is_max = main_window.is_maximized();
+                    if is_max != main_was_maximized {
+                        main_was_maximized = is_max;
+                        let _ = main_webview.evaluate_script(&emit_js(
+                            "win:maximized-changed",
+                            &json!({ "maximized": is_max }),
+                        ));
                     }
                 }
             }
@@ -1763,6 +1785,77 @@ fn main() -> Result<()> {
                     "app:quit" => {
                         let _ = std::fs::remove_file(&instance_path);
                         *control_flow = ControlFlow::Exit;
+                    }
+                    // ---- Integrated Custom Titlebar / Frameless Window IPC ----
+                    "win:minimize" => {
+                        main_window.set_minimized(true);
+                    }
+                    "win:toggle-maximize" => {
+                        let next = !main_window.is_maximized();
+                        main_window.set_maximized(next);
+                        main_was_maximized = next;
+                        let _ = main_webview.evaluate_script(&emit_js(
+                            "win:maximized-changed",
+                            &json!({ "maximized": next }),
+                        ));
+                        reply_to(&role, &id, &json!({ "maximized": next }), &launcher, &pet, &dock);
+                    }
+                    "win:is-maximized" => {
+                        reply_to(
+                            &role,
+                            &id,
+                            &json!({ "maximized": main_window.is_maximized() }),
+                            &launcher,
+                            &pet,
+                            &dock,
+                        );
+                    }
+                    "win:start-drag" => {
+                        if !main_window.is_maximized() {
+                            let _ = main_window.drag_window();
+                        }
+                    }
+                    "win:drag-resize" => {
+                        if !main_window.is_maximized() {
+                            let dir = match payload.as_str().unwrap_or("") {
+                                "North" => Some(ResizeDirection::North),
+                                "South" => Some(ResizeDirection::South),
+                                "East" => Some(ResizeDirection::East),
+                                "West" => Some(ResizeDirection::West),
+                                "NorthWest" => Some(ResizeDirection::NorthWest),
+                                "NorthEast" => Some(ResizeDirection::NorthEast),
+                                "SouthWest" => Some(ResizeDirection::SouthWest),
+                                "SouthEast" => Some(ResizeDirection::SouthEast),
+                                _ => None,
+                            };
+                            if let Some(d) = dir {
+                                let _ = main_window.drag_resize_window(d);
+                            }
+                        }
+                    }
+                    "win:close" => {
+                        let keep_bg = desktop_settings
+                            .get("closeToBackground")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if keep_bg {
+                            main_window.set_visible(false);
+                            if !bg_close_hint_shown {
+                                bg_close_hint_shown = true;
+                                send_native_os_notification(
+                                    "ReadX 已转入后台常驻",
+                                    "点击系统托盘（隐藏的图标）中的 ReadX 图标、重开应用或点击灵动岛可随时唤回窗口；右键托盘图标可退出。",
+                                );
+                            }
+                        } else {
+                            tray_handle.remove();
+                            let _ = std::fs::remove_file(&instance_path);
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                    "win:set-theme" => {
+                        let is_dark = payload.as_str().unwrap_or("light") == "dark";
+                        apply_window_appearance(get_hwnd(&main_window), is_dark);
                     }
                     // ---- Sync folder picker & DPAPI credentials ----
                     "sync:choose-folder" => {

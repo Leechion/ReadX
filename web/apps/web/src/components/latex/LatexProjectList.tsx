@@ -32,6 +32,9 @@ export function LatexProjectList({ onOpen }: { onOpen: (project: LatexProject) =
 
   useEffect(() => {
     void load();
+    const onLatexUpdated = () => { void load(); };
+    window.addEventListener('readx:latex-updated', onLatexUpdated);
+    return () => window.removeEventListener('readx:latex-updated', onLatexUpdated);
   }, [load]);
 
   const create = useCallback(

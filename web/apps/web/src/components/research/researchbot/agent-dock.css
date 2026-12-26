@@ -458,6 +458,250 @@ html.readx-dock-window #root {
   align-items: flex-start;
 }
 
+.rx-dock-row.is-highlight {
+  animation: rxDockMsgFlash 1.5s ease;
+  border-radius: 10px;
+}
+
+@keyframes rxDockMsgFlash {
+  0% { background: rgba(59, 130, 246, 0.16); }
+  100% { background: transparent; }
+}
+
+.rx-dock-msg-actions {
+  display: inline-flex;
+  gap: 2px;
+  margin-top: 3px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.rx-dock-row:hover .rx-dock-msg-actions,
+.rx-dock-msg-actions.is-visible {
+  opacity: 1;
+}
+
+.rx-dock-msg-actions button {
+  border: 0;
+  background: transparent;
+  color: var(--dock-ink-muted, #64748b);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.rx-dock-msg-actions button:hover {
+  background: rgba(128, 128, 136, 0.14);
+  color: var(--dock-ink);
+}
+
+.rx-dock-quote-card {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 88%;
+  margin-bottom: 4px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 2px solid #3b82f6;
+  border-radius: 4px 8px 8px 4px;
+  background: rgba(128, 128, 136, 0.1);
+  color: var(--dock-ink-muted, #64748b);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rx-dock-quote-card strong {
+  flex: none;
+  color: var(--dock-ink);
+  font-weight: 600;
+}
+
+.rx-dock-quote-card span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rx-dock-editor {
+  width: 94%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(128, 128, 136, 0.28);
+  background: var(--dock-surface);
+}
+
+.rx-dock-editor-ta {
+  width: 100%;
+  resize: vertical;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--dock-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.48;
+}
+
+.rx-dock-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.rx-dock-ed-btn {
+  border: 1px solid rgba(128, 128, 136, 0.28);
+  background: transparent;
+  color: var(--dock-ink);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.rx-dock-ed-btn.is-primary {
+  border-color: transparent;
+  background: var(--dock-ink);
+  color: var(--dock-surface);
+}
+
+.rx-dock-ed-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.rx-dock-reply-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: rgba(128, 128, 136, 0.12);
+  font-size: 11.5px;
+  color: var(--dock-ink-muted, #64748b);
+}
+
+.rx-dock-reply-bar-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rx-dock-reply-bar-text strong {
+  flex: none;
+  color: var(--dock-ink);
+}
+
+.rx-dock-reply-bar-text span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rx-dock-reply-bar-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.rx-dock-sel-pill {
+  position: fixed;
+  z-index: 1200;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(20, 22, 26, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+}
+
+.rx-dock-sel-pill button {
+  border: 0;
+  background: transparent;
+  color: #f3f4f6;
+  font-size: 11.5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.rx-dock-sel-pill button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.rx-dock-md-streaming > div:last-child > p:last-child,
+.rx-dock-md-streaming > div:last-child > ul:last-child > li:last-child,
+.rx-dock-md-streaming > div:last-child > ol:last-child > li:last-child {
+  animation: rxDockStreamBloom 180ms ease-out;
+}
+
+.rx-dock-md-streaming > div:last-child > p:last-child::after,
+.rx-dock-md-streaming > div:last-child > ul:last-child > li:last-child::after,
+.rx-dock-md-streaming > div:last-child > ol:last-child > li:last-child::after {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 13px;
+  margin-left: 3px;
+  border-radius: 2.5px;
+  vertical-align: -2px;
+  background: currentColor;
+  opacity: 0.5;
+  animation: rxDockCaretBreathe 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes rxDockStreamBloom {
+  from {
+    opacity: 0.68;
+    transform: translateY(1.5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.rx-dock-stream-caret {
+  display: inline-block;
+  width: 5px;
+  height: 13px;
+  margin-left: 3px;
+  border-radius: 2.5px;
+  vertical-align: -2px;
+  background: currentColor;
+  opacity: 0.5;
+  animation: rxDockCaretBreathe 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.rx-dock-stream-caret.is-subtle {
+  width: 4px;
+  height: 11px;
+  opacity: 0.35;
+}
+
+@keyframes rxDockCaretBreathe {
+  0%, 100% {
+    opacity: 0.2;
+    transform: scaleY(0.86);
+  }
+  50% {
+    opacity: 0.68;
+    transform: scaleY(1);
+  }
+}
+
 .rx-dock-bubble-user {
   max-width: 82%;
   padding: 8px 14px;

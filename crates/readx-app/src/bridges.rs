@@ -6,6 +6,7 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
     let role_json = serde_json::to_string(role).unwrap_or_else(|_| "\"main\"".into());
     let ver_json = serde_json::to_string(env!("CARGO_PKG_VERSION")).unwrap_or_else(|_| "\"2.5.4\"".into());
     let is_main = role == "main";
+    let custom_titlebar = cfg!(windows);
     let log_errors = role == "main" || role == "dock";
 
     format!(
@@ -269,10 +270,19 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
 
     // 8. 桌面常驻后台与主窗口控制桥
     window.__READX_APP__ = {{
+      customTitlebar: {custom_titlebar},
       getSettings: function() {{ return invokeHost('app:get-settings', null); }},
       updateSettings: function(patch) {{ return invokeHost('app:update-settings', patch || {{}}); }},
       hideToBackground: function() {{ postHost('app:hide-to-background', null); }},
       quitApp: function() {{ postHost('app:quit', null); }},
+      minimize: function() {{ postHost('win:minimize', null); }},
+      toggleMaximize: function() {{ return invokeHost('win:toggle-maximize', null); }},
+      isMaximized: function() {{ return invokeHost('win:is-maximized', null); }},
+      startDrag: function() {{ postHost('win:start-drag', null); }},
+      dragResize: function(direction) {{ postHost('win:drag-resize', String(direction || '')); }},
+      closeWindow: function() {{ postHost('win:close', null); }},
+      setWindowTheme: function(theme) {{ postHost('win:set-theme', String(theme || 'light')); }},
+      onMaximizedChanged: function(cb) {{ return onChannel('win:maximized-changed', cb); }},
       onNavigate: function(cb) {{ return onChannel('app:navigate', cb); }},
       onSpotlight: function(cb) {{ return onChannel('app:spotlight', cb); }},
       captureScreen: function() {{ return invokeHost('app:capture-screen', null); }},

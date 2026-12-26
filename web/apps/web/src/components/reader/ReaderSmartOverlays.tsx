@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { Code2, Sigma, Sparkles } from 'lucide-react';
 import { api } from '../../api/client';
 import { MathText } from '../FormulaContent';
+import {
+  GlassMenu,
+  GlassMenuContent,
+  GlassMenuItem,
+  GlassMenuTrigger,
+} from '../research/researchbot/leibox/liquid-glass/glass-menu';
 
 interface BibItem {
   num: string;
@@ -256,9 +264,13 @@ function caretOffsetInSpan(span: HTMLElement, clientX: number, clientY: number):
 export function ReaderSmartOverlays({
   documentKey,
   currentPage,
+  containerSelector,
   onJumpPage,
   onOpenPaperToCode,
 }: ReaderSmartOverlaysProps) {
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const [paperPaneEl, setPaperPaneEl] = useState<HTMLElement | null>(null);
+  const [dockBottom, setDockBottom] = useState(18);
   const [bib, setBib] = useState<Record<string, BibItem>>({});
   const [figures, setFigures] = useState<FigureItem[]>([]);
   const [equations, setEquations] = useState<EquationItem[]>([]);
@@ -281,6 +293,80 @@ export function ReaderSmartOverlays({
   const [deriving, setDeriving] = useState(false);
   const [derivation, setDerivation] = useState('');
   const [deriveErr, setDeriveErr] = useState('');
+
+  // Locate the paper viewport container (.translation-panes) so all reader overlays stay strictly inside the paper page.
+  useLayoutEffect(() => {
+    const selector = containerSelector || '.translation-panes';
+    const findPane = (): HTMLElement | null => {
+      const root = anchorRef.current?.closest('.workspace-reader');
+      return (
+        root?.querySelector<HTMLElement>(selector) ??
+        document.querySelector<HTMLElement>(`.workspace-reader ${selector}`) ??
+        document.querySelector<HTMLElement>(selector)
+      );
+    };
+
+    const existing = findPane();
+    if (existing) {
+      setPaperPaneEl(existing);
+      return;
+    }
+
+    const scope = anchorRef.current?.closest('.workspace-reader') ?? document.body;
+    const observer = new MutationObserver(() => {
+      const found = findPane();
+      if (found) {
+        setPaperPaneEl(found);
+        observer.disconnect();
+      }
+    });
+    observer.observe(scope, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [containerSelector, documentKey]);
+
+  // Keep the floating GlassMenu trigger inside the paper pane without colliding with the bottom pagination pill.
+  useEffect(() => {
+    if (!paperPaneEl) return;
+
+    const updateDockBottom = () => {
+      const paneRect = paperPaneEl.getBoundingClientRect();
+      if (paneRect.width <= 0 || paneRect.height <= 0) return;
+      const pillEl = paperPaneEl
+        .closest('.workspace-reader')
+        ?.querySelector<HTMLElement>('.rx-reader-pill-wrap');
+      const pillRect = pillEl?.getBoundingClientRect();
+      const dockRight = paneRect.right - 18;
+      const dockLeft = dockRight - 118;
+      const dockTopAtBase = paneRect.bottom - 62;
+      const collidesWithPill = Boolean(
+        pillRect &&
+        pillRect.width > 0 &&
+        pillRect.height > 0 &&
+        pillRect.right + 10 > dockLeft &&
+        pillRect.left - 10 < dockRight &&
+        pillRect.top < paneRect.bottom &&
+        pillRect.bottom > dockTopAtBase,
+      );
+      const rawBottom = collidesWithPill && pillRect
+        ? Math.max(72, Math.ceil(paneRect.bottom - pillRect.top + 12))
+        : 18;
+      const clamped = Math.min(rawBottom, Math.max(18, Math.floor(paneRect.height - 64)));
+      setDockBottom((prev) => (prev === clamped ? prev : clamped));
+    };
+
+    updateDockBottom();
+    const ro = new ResizeObserver(updateDockBottom);
+    ro.observe(paperPaneEl);
+    const pillEl = paperPaneEl
+      .closest('.workspace-reader')
+      ?.querySelector<HTMLElement>('.rx-reader-pill-wrap');
+    if (pillEl) ro.observe(pillEl);
+    window.addEventListener('resize', updateDockBottom);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateDockBottom);
+    };
+  }, [paperPaneEl]);
 
   useEffect(() => {
     if (!documentKey) return;
@@ -513,11 +599,17 @@ export function ReaderSmartOverlays({
 
     const showPeekAt = (matched: { payload: PeekPayload; key: string }, anchorRect: DOMRect) => {
       cancelHide();
-      const x = Math.min(window.innerWidth - 436, Math.max(12, anchorRect.left));
+      const bounds = paperPaneEl?.getBoundingClientRect();
+      const minLeft = bounds ? bounds.left + 12 : 12;
+      const maxRight = bounds ? bounds.right - 12 : window.innerWidth - 12;
+      const minTop = bounds ? bounds.top + 12 : 12;
+      const maxBottom = bounds ? bounds.bottom - 12 : window.innerHeight - 12;
+      const cardW = Math.min(420, Math.max(240, maxRight - minLeft));
+      const x = Math.min(Math.max(minLeft, anchorRect.left), Math.max(minLeft, maxRight - cardW));
       const y =
-        anchorRect.bottom + 10 + 260 > window.innerHeight
-          ? Math.max(12, anchorRect.top - 240)
-          : anchorRect.bottom + 10;
+        anchorRect.bottom + 10 + 260 > maxBottom
+          ? Math.max(minTop, anchorRect.top - 240)
+          : Math.max(minTop, anchorRect.bottom + 10);
       setPeek((prev) => (prev && prev.key === matched.key ? prev : { ...matched, x, y }));
     };
 
@@ -624,7 +716,7 @@ export function ReaderSmartOverlays({
       document.removeEventListener('mouseout', onMouseOut, true);
       document.removeEventListener('click', onClick, true);
     };
-  }, [currentPage, formulas, matchTokenAtOffset]);
+  }, [currentPage, formulas, matchTokenAtOffset, paperPaneEl]);
 
   // 加载悬停图表的高清 PDF 区域裁剪图
   useEffect(() => {
@@ -703,126 +795,57 @@ export function ReaderSmartOverlays({
     }
   };
 
-  return (
-    <>
-      {/* #1 Hover Citation (单条 & 多条完整展开) / Figure / Equation Peek Card */}
-      {peek ? (
-        <div
-          className="rx-sp-card rx-hover-peek"
-          style={{ left: peek.x, top: peek.y }}
-          onMouseEnter={() => {
-            if (hideTimerRef.current != null) {
-              window.clearTimeout(hideTimerRef.current);
-              hideTimerRef.current = null;
-            }
-          }}
-          onMouseLeave={() => setPeek(null)}
-        >
-          {peek.payload.kind === 'bib' ? (
-            <div className="rx-hover-peek-bib-list">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, fontWeight: 600 }}>
-                <span>
-                  {peek.payload.items.length > 1
-                    ? `参考文献（共 ${peek.payload.items.length} 条）`
-                    : `参考文献 [${peek.payload.items[0]?.num ?? ''}]`}
-                </span>
-                <button type="button" className="rx-sp-btn" style={{ padding: '1px 7px', fontSize: 11 }} onClick={() => setPeek(null)}>
-                  ✕
-                </button>
-              </div>
-              {peek.payload.items.map((item) => {
-                const isFocused = peek.payload.kind === 'bib' && peek.payload.focusedNum === item.num && peek.payload.items.length > 1;
-                return (
-                  <div key={item.num} className={`rx-hover-peek-bib-item${isFocused ? ' is-focused' : ''}`}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
-                      <strong style={{ fontSize: 12 }}>[{item.num}]</strong>
-                      <button
-                        type="button"
-                        className="rx-sp-btn"
-                        style={{ padding: '1px 8px', fontSize: 11 }}
-                        onClick={() => {
-                          onJumpPage(item.page);
-                          setPeek(null);
-                        }}
-                      >
-                        跳至第 {item.page} 页
-                      </button>
-                    </div>
-                    <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55 }}>{item.text}</p>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (() => {
-            const detail = peek.payload;
-            return (
-              <>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
-                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>{detail.title}</span>
-                  <button
-                    type="button"
-                    className="rx-sp-btn"
-                    style={{ padding: '2px 9px', fontSize: 11.5 }}
-                    onClick={() => {
-                      onJumpPage(detail.page);
-                      setPeek(null);
-                    }}
-                  >
-                    跳转第 {detail.page} 页
-                  </button>
-                </div>
-                {peekImgUrl ? <img src={peekImgUrl} alt="区域预览" className="rx-hover-peek-img" /> : null}
-                {detail.kind === 'equation' ? (
-                  <div>
-                    <div style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,136,0.1)', marginBottom: 8 }}>
-                      <MathText text={`$$${detail.latex}$$`} />
-                    </div>
-                    <button
-                      type="button"
-                      className="rx-sp-btn is-primary"
-                      style={{ fontSize: 11.5 }}
-                      onClick={() => {
-                        const found = formulas.find((f) => f.latex === detail.latex);
-                        if (found) setSelectedFormulaId(found.id);
-                        setMathOpen(true);
-                        setPeek(null);
-                      }}
-                    >
-                      在公式检视器中推导
-                    </button>
-                  </div>
-                ) : (
-                  <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.58 }}>
-                    {detail.body}
-                  </p>
-                )}
-              </>
-            );
-          })()}
-        </div>
-      ) : null}
+  const dockCssVars = useMemo(
+    () => ({ '--rx-math-dock-bottom': `${dockBottom}px` }) as CSSProperties,
+    [dockBottom],
+  );
 
-      {/* Floating Reader Superpowers Trigger Bar (#2 Math Inspector & #7 Paper-to-Code) */}
-      <div className="rx-math-dock-bar">
-        {onOpenPaperToCode ? (
-          <button type="button" className="rx-sp-card rx-sp-btn" onClick={onOpenPaperToCode} title="对照 GitHub 代码或生成 PyTorch 脚手架">
-            <span>Paper-to-Code</span>
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className={`rx-sp-card rx-sp-btn${mathOpen ? ' is-primary' : ''}`}
-          onClick={() => setMathOpen((v) => !v)}
-          title="查看本页/全篇公式、符号首次定义溯源与 AI 分步推导"
-        >
-          <span>∑ 公式检视</span>
-          <span className="rx-sp-chip" style={{ padding: '0 6px' }}>{formulas.length}</span>
-        </button>
+  const paperViewportOverlays = (
+    <>
+      {/* Floating Paper Tools GlassMenu Trigger (#2 Math Inspector & #7 Paper-to-Code) */}
+      <div className="rx-math-dock-bar" style={dockCssVars}>
+        <GlassMenu tempo="quick">
+          <GlassMenuTrigger
+            aria-label="论文工具"
+            className="rx-math-dock-trigger"
+            data-active={mathOpen ? 'true' : undefined}
+          >
+            <Sparkles aria-hidden="true" />
+            <span>论文工具</span>
+          </GlassMenuTrigger>
+          <GlassMenuContent
+            side="top"
+            align="end"
+            sideOffset={10}
+            collisionPadding={12}
+            className="rx-math-glass-menu"
+          >
+            {onOpenPaperToCode ? (
+              <GlassMenuItem
+                value="paper-to-code"
+                onSelect={() => onOpenPaperToCode()}
+              >
+                <Code2 aria-hidden="true" />
+                <span>Paper-to-Code</span>
+              </GlassMenuItem>
+            ) : null}
+            <GlassMenuItem
+              value="math-inspector"
+              onSelect={() => setMathOpen((v) => !v)}
+            >
+              <Sigma aria-hidden="true" />
+              <span>公式检视</span>
+              <span className="rx-sp-menu-count" data-active={mathOpen ? 'true' : undefined}>
+                {formulas.length}
+              </span>
+            </GlassMenuItem>
+          </GlassMenuContent>
+        </GlassMenu>
       </div>
 
-      {/* #2 Math Inspector Popover Drawer (不透明纯色背景) */}
+      {/* #2 Math Inspector Popover Drawer (不透明纯色背景，严格限定在论文页内) */}
       {mathOpen ? (
-        <div className="rx-sp-card rx-math-drawer" role="dialog" aria-label="公式交互检视器">
+        <div className="rx-sp-card rx-math-drawer" style={dockCssVars} role="dialog" aria-label="公式交互检视器">
           <div className="rx-sp-modal-head" style={{ padding: '10px 14px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <strong style={{ fontSize: 13.5 }}>公式交互检视器</strong>
@@ -930,6 +953,110 @@ export function ReaderSmartOverlays({
           )}
         </div>
       ) : null}
+    </>
+  );
+
+  return (
+    <>
+      <span ref={anchorRef} hidden />
+      {/* #1 Hover Citation (单条 & 多条完整展开) / Figure / Equation Peek Card */}
+      {peek ? (
+        <div
+          className="rx-sp-card rx-hover-peek"
+          style={{ left: peek.x, top: peek.y }}
+          onMouseEnter={() => {
+            if (hideTimerRef.current != null) {
+              window.clearTimeout(hideTimerRef.current);
+              hideTimerRef.current = null;
+            }
+          }}
+          onMouseLeave={() => setPeek(null)}
+        >
+          {peek.payload.kind === 'bib' ? (
+            <div className="rx-hover-peek-bib-list">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, fontWeight: 600 }}>
+                <span>
+                  {peek.payload.items.length > 1
+                    ? `参考文献（共 ${peek.payload.items.length} 条）`
+                    : `参考文献 [${peek.payload.items[0]?.num ?? ''}]`}
+                </span>
+                <button type="button" className="rx-sp-btn" style={{ padding: '1px 7px', fontSize: 11 }} onClick={() => setPeek(null)}>
+                  ✕
+                </button>
+              </div>
+              {peek.payload.items.map((item) => {
+                const isFocused = peek.payload.kind === 'bib' && peek.payload.focusedNum === item.num && peek.payload.items.length > 1;
+                return (
+                  <div key={item.num} className={`rx-hover-peek-bib-item${isFocused ? ' is-focused' : ''}`}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                      <strong style={{ fontSize: 12 }}>[{item.num}]</strong>
+                      <button
+                        type="button"
+                        className="rx-sp-btn"
+                        style={{ padding: '1px 8px', fontSize: 11 }}
+                        onClick={() => {
+                          onJumpPage(item.page);
+                          setPeek(null);
+                        }}
+                      >
+                        跳至第 {item.page} 页
+                      </button>
+                    </div>
+                    <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55 }}>{item.text}</p>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (() => {
+            const detail = peek.payload;
+            return (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>{detail.title}</span>
+                  <button
+                    type="button"
+                    className="rx-sp-btn"
+                    style={{ padding: '2px 9px', fontSize: 11.5 }}
+                    onClick={() => {
+                      onJumpPage(detail.page);
+                      setPeek(null);
+                    }}
+                  >
+                    跳转第 {detail.page} 页
+                  </button>
+                </div>
+                {peekImgUrl ? <img src={peekImgUrl} alt="区域预览" className="rx-hover-peek-img" /> : null}
+                {detail.kind === 'equation' ? (
+                  <div>
+                    <div style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,136,0.1)', marginBottom: 8 }}>
+                      <MathText text={`$$${detail.latex}$$`} />
+                    </div>
+                    <button
+                      type="button"
+                      className="rx-sp-btn is-primary"
+                      style={{ fontSize: 11.5 }}
+                      onClick={() => {
+                        const found = formulas.find((f) => f.latex === detail.latex);
+                        if (found) setSelectedFormulaId(found.id);
+                        setMathOpen(true);
+                        setPeek(null);
+                      }}
+                    >
+                      在公式检视器中推导
+                    </button>
+                  </div>
+                ) : (
+                  <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.58 }}>
+                    {detail.body}
+                  </p>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      ) : null}
+
+      {paperPaneEl ? createPortal(paperViewportOverlays, paperPaneEl) : null}
     </>
   );
 }

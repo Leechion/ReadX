@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import type { PointerEvent as ReactPointerEvent, RefObject } from 'react';
+import type { PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react';
 import type { DocumentSummary, PDFLayout } from '@cbct/shared';
 import { segmentParagraph } from '@cbct/shared';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
@@ -110,6 +110,7 @@ export interface ReaderCanvasProps {
   tab: AssistantTab;
   onTabChange: (tab: AssistantTab) => void;
   paragraphQuestion: ParagraphQuestion | null;
+  paperOverlay?: ReactNode;
 }
 
 export const ReaderCanvas = memo(function ReaderCanvas({
@@ -200,6 +201,7 @@ export const ReaderCanvas = memo(function ReaderCanvas({
   tab,
   onTabChange,
   paragraphQuestion,
+  paperOverlay,
 }: ReaderCanvasProps) {
   const [hoveredPreviewBlock, setHoveredPreviewBlock] = useState<number | null>(null);
 
@@ -464,7 +466,7 @@ export const ReaderCanvas = memo(function ReaderCanvas({
             {swapped ? source : translated}
             <button
               className="translation-swap"
-              style={{ left: `${swapped ? 100 - divider : divider}%` }}
+              style={{ left: `clamp(18px, ${swapped ? 100 - divider : divider}%, calc(100% - 18px))` }}
               onClick={onToggleSwap}
               aria-label="交换原文和译文"
             >
@@ -472,6 +474,7 @@ export const ReaderCanvas = memo(function ReaderCanvas({
             </button>
           </>
         )}
+        {paperOverlay}
       </div>
 
       {splitOpen && !epub && documentKey ? (

@@ -1,0 +1,537 @@
+/* ==========================================================================
+   DS Bot Inspired Opening Splash (Post Self-Check Iris & Orbit Choreography)
+   ========================================================================== */
+
+:root {
+  --ds-intro-bg: #ffffff;
+  --ds-intro-ink: #0b0d13;
+  --ds-intro-ink-2: rgb(11 13 19 / 0.56);
+  --ds-intro-ink-3: rgb(11 13 19 / 0.36);
+  --ds-intro-orbit: rgb(77 107 254 / 0.24);
+  --ds-intro-glow-1: rgb(77 107 254 / 0.045);
+  --ds-intro-glow-2: rgb(77 107 254 / 0.015);
+  --ds-intro-prop-bg: #ffffff;
+  --ds-intro-prop-line: rgb(11 13 19 / 0.08);
+  --ds-intro-spring: linear(
+    0.0000, 0.0510, 0.1692, 0.3153, 0.4639, 0.6001, 0.7163, 0.8102,
+    0.8823, 0.9350, 0.9717, 0.9955, 1.0098, 1.0171, 1.0198, 1.0195,
+    1.0175, 1.0147, 1.0117, 1.0089, 1.0064, 1.0044, 1.0028, 1.0016,
+    1.0000
+  );
+}
+
+/* 开场动画揭幕阶段让下方书库界面从轻微景深缩放柔和落位（对齐 DS Bot .h-win 揭幕手感） */
+:root[data-intro-revealing='true'] .rx-shell {
+  animation: rxDsLibrarySettle 1220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: 50% 45%;
+}
+
+@keyframes rxDsLibrarySettle {
+  from {
+    transform: scale(1.036);
+    opacity: 0.72;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.rx-dsintro {
+  position: fixed;
+  top: var(--titlebar-height, 0px);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9996;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  animation: rxDsIntroMount 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.rx-dsintro--reveal {
+  pointer-events: none;
+}
+
+@property --ds-iris-r {
+  syntax: '<length-percentage>';
+  inherits: false;
+  initial-value: 0vmax;
+}
+
+/* 1. 全白实底幕布 + 中心圆形光圈揭幕（第一/二幕 100% 纯白实底，第三幕由中心扩开露出书库） */
+.rx-dsintro-backdrop {
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  pointer-events: none;
+  --ds-iris-r: 0vmax;
+  -webkit-mask-image: radial-gradient(
+    circle at 50% 45%,
+    transparent 0,
+    transparent calc(var(--ds-iris-r) - 1px),
+    #000 var(--ds-iris-r)
+  );
+  mask-image: radial-gradient(
+    circle at 50% 45%,
+    transparent 0,
+    transparent calc(var(--ds-iris-r) - 1px),
+    #000 var(--ds-iris-r)
+  );
+  transition: --ds-iris-r 1280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 340ms ease 940ms;
+}
+
+.rx-dsintro--reveal .rx-dsintro-backdrop {
+  --ds-iris-r: 118vmax;
+  opacity: 0;
+}
+
+/* 2. 极轻中心环境柔光（保持背景纯净全白） */
+.rx-dsintro-glow {
+  position: absolute;
+  left: 50%;
+  top: 45%;
+  width: 540px;
+  height: 540px;
+  border-radius: 50%;
+  transform: translate3d(-50%, -50%, 0) scale(1.25);
+  background: radial-gradient(
+    circle,
+    var(--ds-intro-glow-1) 0%,
+    var(--ds-intro-glow-2) 42%,
+    transparent 68%
+  );
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: transform 1050ms cubic-bezier(0.22, 1, 0.36, 1), opacity 620ms ease;
+}
+
+.rx-dsintro--reveal .rx-dsintro-glow {
+  transform: translate3d(-50%, -50%, 0) scale(2.1);
+  opacity: 0;
+}
+
+/* 3. 中央轨道舞台 */
+.rx-dsintro-stage {
+  position: relative;
+  width: 376px;
+  height: 376px;
+  margin-top: -32px;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.rx-dsintro-ring {
+  position: absolute;
+  color: var(--ds-intro-orbit);
+  opacity: 1;
+  transform: scale(1) rotate(0deg);
+  animation:
+    rxDsRingIn 960ms var(--ds-intro-spring) 80ms both,
+    rxDsRingSpin 52s linear 1040ms infinite;
+  will-change: transform, opacity;
+}
+
+.rx-dsintro--reveal .rx-dsintro-ring {
+  animation: rxDsRingOut 920ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* 4. 中心 Chief / 灵枢 */
+.rx-dsintro-chief {
+  position: relative;
+  z-index: 4;
+  transform: scale(1);
+  opacity: 1;
+  animation: rxDsChiefIn 920ms var(--ds-intro-spring) 60ms both;
+  will-change: transform, opacity;
+}
+
+.rx-dsintro-chief-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  filter: drop-shadow(0 16px 24px rgb(22 32 90 / 0.14));
+  animation: rxDsBreathe 5.2s ease-in-out 900ms infinite;
+}
+
+.rx-dsintro-chief-label {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--ds-intro-prop-bg);
+  border: 1px solid var(--ds-intro-prop-line);
+  color: var(--ds-intro-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  box-shadow: 0 4px 12px rgb(22 32 90 / 0.08);
+}
+
+.rx-dsintro--work .rx-dsintro-chief-inner {
+  animation: rxDsChiefPulse 1150ms var(--ds-intro-spring) 540ms both;
+}
+
+.rx-dsintro--reveal .rx-dsintro-chief {
+  animation: rxDsChiefOut 1120ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* 5. 7 个环绕协作角色 */
+.rx-dsintro-orbit-slot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 3;
+  transform: translate3d(calc(-50% + var(--ox)), calc(-50% + var(--oy)), 0);
+  will-change: transform, opacity;
+  transition: transform 1080ms cubic-bezier(0.22, 1, 0.36, 1), opacity 640ms ease;
+}
+
+.rx-dsintro--reveal .rx-dsintro-orbit-slot {
+  transform: translate3d(
+      calc(-50% + var(--ox) + var(--fx)),
+      calc(-50% + var(--oy) + var(--fy)),
+      0
+    )
+    rotate(var(--frot))
+    scale(1.38);
+  opacity: 0;
+}
+
+.rx-dsintro-bot-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  filter: drop-shadow(0 10px 16px rgb(22 32 90 / 0.12));
+  opacity: 1;
+  transform: scale(1);
+  animation: rxDsBotPop 760ms var(--ds-intro-spring) var(--enter-delay) both;
+}
+
+.rx-dsintro-bot-label {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ds-intro-prop-bg);
+  border: 1px solid var(--ds-intro-prop-line);
+  color: var(--ds-intro-ink-2);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rx-dsintro-avatar-img {
+  display: block;
+  border-radius: 26%;
+  object-fit: cover;
+  box-shadow: 0 8px 18px rgb(22 32 90 / 0.16);
+}
+
+.rx-dsintro-mascot-svg {
+  display: block;
+  overflow: visible;
+}
+
+.rx-dsintro-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: rxDsBlink 4.4s linear infinite;
+}
+
+/* 6. 弹簧浮现小工具（.h-prop） */
+.rx-dsintro-prop {
+  position: absolute;
+  top: -14px;
+  right: -16px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--ds-intro-prop-bg);
+  color: var(--bot-color);
+  border: 1px solid var(--ds-intro-prop-line);
+  box-shadow: 0 8px 18px rgb(22 32 90 / 0.12);
+  opacity: 0;
+  transform: scale(0.5) translate3d(0, 6px, 0);
+  transition: transform 420ms var(--ds-intro-spring), opacity 220ms ease;
+}
+
+.rx-dsintro--work .rx-dsintro-prop {
+  opacity: 1;
+  transform: scale(1) translate3d(0, 0, 0);
+  transition-delay: var(--prop-delay);
+}
+
+.rx-dsintro--reveal .rx-dsintro-prop {
+  opacity: 0;
+  transform: scale(0.6);
+  transition-delay: 0ms;
+}
+
+/* 7. 成果微粒飞向中心灵枢（.h-token） */
+.rx-dsintro-token {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bot-color);
+  box-shadow: 0 0 12px var(--bot-color);
+  opacity: 0;
+  transform: translate3d(-50%, -50%, 0) scale(0.4);
+  pointer-events: none;
+}
+
+.rx-dsintro--work .rx-dsintro-token {
+  animation: rxDsTokenFly 880ms cubic-bezier(0.32, 0.04, 0.2, 1) calc(var(--prop-delay) + 340ms) forwards;
+}
+
+.rx-dsintro--reveal .rx-dsintro-token {
+  opacity: 0;
+  animation: none;
+}
+
+/* 8. 几何字标与副标题（对齐 DS Bot .h-word） */
+.rx-dsintro-word {
+  position: relative;
+  z-index: 4;
+  margin-top: -6px;
+  text-align: center;
+  pointer-events: none;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  animation: rxDsWordIn 820ms var(--ds-intro-spring) 340ms both;
+  will-change: transform, opacity;
+}
+
+.rx-dsintro--reveal .rx-dsintro-word {
+  animation: rxDsWordOut 720ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.rx-dsintro-wordmark {
+  font-family: var(--font-sans);
+  font-size: clamp(46px, 6.2vw, 76px);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.045em;
+  color: var(--ds-intro-ink);
+}
+
+.rx-dsintro-subtitle {
+  margin: 12px 0 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--ds-intro-ink-2);
+}
+
+.rx-dsintro-skip {
+  position: absolute;
+  bottom: 22px;
+  z-index: 4;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--ds-intro-ink-3);
+  transition: opacity 220ms ease;
+}
+
+.rx-dsintro--reveal .rx-dsintro-skip {
+  opacity: 0;
+}
+
+/* SVG 微动效 */
+.rx-dsintro-write {
+  stroke-dasharray: 12;
+  stroke-dashoffset: 12;
+  animation: rxDsDraw 420ms ease forwards;
+}
+
+.rx-dsintro-bar {
+  transform-box: fill-box;
+  transform-origin: bottom;
+  transform: scaleY(0.2);
+  animation: rxDsBarGrow 450ms cubic-bezier(0.34, 1.3, 0.64, 1) forwards;
+}
+
+.rx-dsintro-mag {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: rxDsMagScan 1.1s ease-in-out infinite;
+}
+
+.rx-dsintro-tick {
+  stroke-dasharray: 20;
+  stroke-dashoffset: 20;
+  animation: rxDsDraw 440ms ease 80ms forwards;
+}
+
+@keyframes rxDsIntroMount {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rxDsRingIn {
+  from {
+    opacity: 0;
+    transform: scale(0.7) rotate(-18deg);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes rxDsRingSpin {
+  from { transform: scale(1) rotate(0deg); }
+  to { transform: scale(1) rotate(360deg); }
+}
+
+@keyframes rxDsRingOut {
+  from {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.42) rotate(32deg);
+  }
+}
+
+@keyframes rxDsChiefIn {
+  from {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes rxDsChiefOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  25% {
+    opacity: 1;
+    transform: translate3d(-4vw, -4vh, 0) rotate(-3deg) scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-34vw, -34vh, 0) rotate(-12.5deg) scale(0.44);
+  }
+}
+
+@keyframes rxDsChiefPulse {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.12); }
+  100% { transform: scale(1.02); }
+}
+
+@keyframes rxDsBreathe {
+  0%, 100% { transform: translateY(0) scale(1, 1); }
+  50% { transform: translateY(-2.5%) scale(1.016, 0.988); }
+}
+
+@keyframes rxDsBotPop {
+  from {
+    opacity: 0;
+    transform: scale(0.35);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes rxDsTokenFly {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, -50%, 0) scale(0.4);
+  }
+  20% {
+    opacity: 1;
+    transform: translate3d(-50%, -50%, 0) scale(1);
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(
+        calc(-50% - var(--ox)),
+        calc(-50% - var(--oy)),
+        0
+      )
+      scale(0.3);
+  }
+}
+
+@keyframes rxDsWordIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rxDsWordOut {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -40px, 0);
+  }
+}
+
+@keyframes rxDsBlink {
+  0%, 44%, 49%, 100% { transform: scaleY(1); }
+  46.5% { transform: scaleY(0.1); }
+}
+
+@keyframes rxDsDraw {
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes rxDsBarGrow {
+  to { transform: scaleY(1); }
+}
+
+@keyframes rxDsMagScan {
+  0%, 100% { transform: translate(0, 0) rotate(0deg); }
+  50% { transform: translate(1.5px, -1.5px) rotate(10deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rx-dsintro,
+  .rx-dsintro * {
+    animation: none !important;
+    transition-duration: 160ms !important;
+  }
+  .rx-dsintro-chief,
+  .rx-dsintro-bot-tile,
+  .rx-dsintro-ring,
+  .rx-dsintro-word {
+    opacity: 1;
+    transform: none;
+  }
+}

@@ -455,6 +455,92 @@ export interface DSInstalledSkill {
   removable: boolean;
 }
 
+export type DSMcpTransport = 'stdio' | 'http';
+
+export interface DSMcpToolSpec {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface DSMcpServer {
+  id: string;
+  name: string;
+  transport: DSMcpTransport;
+  command: string;
+  args: string[];
+  envMasked: Record<string, string>;
+  envKeys: string[];
+  url: string;
+  headersMasked: Record<string, string>;
+  headerKeys: string[];
+  enabled: boolean;
+  tools: DSMcpToolSpec[];
+  toolCount: number;
+  lastError: string;
+  lastSyncedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DSMcpEnvField {
+  key: string;
+  label: string;
+  required: boolean;
+  secret: boolean;
+  placeholder: string;
+  defaultValue: string;
+  target: 'env' | 'header' | 'arg';
+}
+
+export interface DSMcpMarketItem {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  author: string;
+  official: boolean;
+  verified: boolean;
+  transport: DSMcpTransport;
+  command: string;
+  args: string[];
+  url: string;
+  envFields: DSMcpEnvField[];
+  repoUrl: string;
+  docsUrl: string;
+  tags: string[];
+  stars: number;
+  source: 'curated' | 'registry' | 'github' | string;
+  installed: boolean;
+}
+
+export interface DSGitHubSkillRepo {
+  fullName: string;
+  name: string;
+  owner: string;
+  ownerAvatar: string;
+  description: string;
+  category: string;
+  stars: number;
+  forks: number;
+  language: string;
+  topics: string[];
+  updatedAt: string;
+  htmlUrl: string;
+  defaultBranch: string;
+  featured: boolean;
+  installedPack?: string | null;
+  installedCount: number;
+}
+
+export interface DSGitHubSkillPreview {
+  path: string;
+  skillFile: string;
+  name: string;
+  description: string;
+}
+
 export interface DSTeamPrefs {
   appearance: DSAppearancePrefs;
   enterToSend: boolean;

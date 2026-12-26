@@ -13,7 +13,6 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use encoding_rs::Encoding;
 use regex::Regex;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -572,48 +571,16 @@ pub fn encrypt_secret(data_root: &Path, plain: &str) -> Result<String> {
         return Ok(String::new());
     }
     let raw_key = load_or_create_mail_key(data_root);
-    let unbound = UnboundKey::new(&AES_256_GCM, &raw_key).map_err(|_| anyhow!("初始化加密密钥失败"))?;
-    let key = LessSafeKey::new(unbound);
-
-    let mut nonce_bytes = [0u8; 12];
-    SystemRandom::new()
-        .fill(&mut nonce_bytes)
-        .map_err(|_| anyhow!("生成随机 Nonce 失败"))?;
-    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-
-    let mut in_out = plain.as_bytes().to_vec();
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
-        .map_err(|_| anyhow!("凭据加密失败"))?;
-
-    let mut combined = Vec::with_capacity(12 + in_out.len());
-    combined.extend_from_slice(&nonce_bytes);
-    combined.extend_from_slice(&in_out);
-    Ok(format!("enc:v1:{}", B64.encode(combined)))
+    crate::crypto::seal_aes_gcm(&raw_key, b"", plain).map_err(|e| anyhow!(e))
 }
 
 pub fn decrypt_secret(data_root: &Path, stored: &str) -> Result<String> {
     if stored.is_empty() {
         return Ok(String::new());
     }
-    let Some(encoded) = stored.strip_prefix("enc:v1:") else {
-        // 兼容旧明文回退
-        return Ok(stored.to_string());
-    };
-    let combined = B64.decode(encoded).context("凭据 Base64 解码失败")?;
-    if combined.len() < 12 + 16 {
-        return Err(anyhow!("凭据密文长度无效"));
-    }
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes.copy_from_slice(&combined[..12]);
-    let mut ct = combined[12..].to_vec();
-
     let raw_key = load_or_create_mail_key(data_root);
-    let unbound = UnboundKey::new(&AES_256_GCM, &raw_key).map_err(|_| anyhow!("初始化解密密钥失败"))?;
-    let key = LessSafeKey::new(unbound);
-    let plain = key
-        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::empty(), &mut ct)
-        .map_err(|_| anyhow!("邮箱凭据解密失败，请重新输入授权码或密码"))?;
-    String::from_utf8(plain.to_vec()).context("凭据 UTF-8 解码失败")
+    crate::crypto::open_aes_gcm(&raw_key, b"", stored)
+        .map_err(|e| anyhow!("邮箱凭据解密失败，请重新输入授权码或密码: {e}"))
 }
 
 // ============================================================================
@@ -2734,6 +2701,163 @@ pub fn analyze_academic_mail(
         review_action_items,
         pdf_attachments,
         suggested_todos,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypt_and_decrypt_secret_roundtrip_and_tamper_rejection() {
+        let dir = std::env::temp_dir().join(format!("readx-mail-crypto-{}", Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        assert_eq!(encrypt_secret(&dir, "").unwrap(), "");
+        assert_eq!(decrypt_secret(&dir, "").unwrap(), "");
+        // Legacy plaintext compatibility
+        assert_eq!(decrypt_secret(&dir, "legacy-plain-pass").unwrap(), "legacy-plain-pass");
+
+        let enc = encrypt_secret(&dir, "super-secret-auth-code-123").unwrap();
+        assert!(enc.starts_with("enc:v1:"));
+        assert_ne!(enc, "super-secret-auth-code-123");
+        assert_eq!(decrypt_secret(&dir, &enc).unwrap(), "super-secret-auth-code-123");
+
+        // Tampered ciphertext must fail AEAD authentication
+        let mut tampered = enc.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(decrypt_secret(&dir, &tampered).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infer_preset_for_email_matches_major_providers() {
+        let qq = infer_preset_for_email("alice@qq.com");
+        assert_eq!(qq["imapHost"], "imap.qq.com");
+        let gmail = infer_preset_for_email("researcher@gmail.com");
+        assert_eq!(gmail["imapHost"], "imap.gmail.com");
+        let netease = infer_preset_for_email("bob@163.com");
+        assert_eq!(netease["imapHost"], "imap.163.com");
+    }
+
+    #[test]
+    fn decode_imap_utf7_handles_chinese_and_escaped_ampersand() {
+        assert_eq!(decode_imap_utf7("INBOX"), "INBOX");
+        assert_eq!(decode_imap_utf7("R&-D"), "R&D");
+        // "&UXZO1mWHTvZZOQ-" is standard IMAP UTF-7 for "已发送邮件" or similar CJK; verify roundtrip non-empty CJK
+        let decoded = decode_imap_utf7("&XfJT0ZAB-");
+        assert_eq!(decoded, "已发送");
+    }
+
+    #[test]
+    fn parse_imap_list_line_detects_roles_and_skips_noselect() {
+        assert!(parse_imap_list_line(r#"* LIST (\Noselect \HasChildren) "/" "[Gmail]""#).is_none());
+
+        let inbox = parse_imap_list_line(r#"* LIST (\HasNoChildren) "/" "INBOX""#).unwrap();
+        assert_eq!(inbox.role, "inbox");
+        assert_eq!(inbox.display_name, "收件箱");
+
+        let sent = parse_imap_list_line(r#"* LIST (\Sent) "/" "Sent Messages""#).unwrap();
+        assert_eq!(sent.role, "sent");
+        assert_eq!(sent.display_name, "已发送");
+    }
+
+    #[test]
+    fn sanitize_header_line_strips_crlf_injection() {
+        let malicious = "Normal Subject\r\nBcc: attacker@evil.com\nX-Injected: 1\0";
+        let clean = sanitize_header_line(malicious);
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\0'));
+        assert_eq!(clean, "Normal SubjectBcc: attacker@evil.comX-Injected: 1");
+    }
+
+    #[test]
+    fn dot_stuff_smtp_escapes_leading_dots_and_normalizes_crlf() {
+        let input = "hello\n.leading\r\n..double\nnormal";
+        let stuffed = dot_stuff_smtp(input);
+        assert_eq!(stuffed, "hello\r\n..leading\r\n...double\r\nnormal");
+    }
+
+    #[test]
+    fn build_rfc5322_and_parse_rfc822_roundtrip() {
+        let outgoing = OutgoingMail {
+            from_name: "科研助手".into(),
+            from_email: "alice@example.edu".into(),
+            to: vec!["审稿人 <reviewer@conf.org>".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "论文返修说明".into(),
+            body_text: "您好，附件为修订版本。".into(),
+            body_html: Some("<p>您好，附件为修订版本。</p>".into()),
+            in_reply_to: Some("<orig-1@conf.org>".into()),
+            references: None,
+        };
+        let raw = build_rfc5322_message(&outgoing, "<msg-1@example.edu>");
+        assert!(raw.contains("MIME-Version: 1.0"));
+        assert!(raw.contains("multipart/alternative"));
+
+        let parsed = parse_rfc822_message(raw.as_bytes(), "INBOX", "inbox", 42);
+        assert_eq!(parsed.subject, "论文返修说明");
+        assert_eq!(parsed.sender_email, "alice@example.edu");
+        assert!(parsed.body_text.contains("附件为修订版本"));
+        assert!(parsed.body_html.contains("<p>您好"));
+    }
+
+    #[test]
+    fn decode_quoted_printable_handles_soft_breaks_and_utf8() {
+        let input = b"Hello =\r\nWorld =E4=B8=AD=E6=96=87";
+        let decoded = decode_quoted_printable(input, false);
+        assert_eq!(String::from_utf8(decoded).unwrap(), "Hello World 中文");
+    }
+
+    #[test]
+    fn analyze_academic_mail_extracts_arxiv_digest_and_pdf_attachments() {
+        let body = "New submissions:\n1. Sparse-View CBCT Reconstruction https://arxiv.org/abs/2501.12345v2\n2. Diffusion Priors for CT arXiv:2502.00456";
+        let atts = vec![MailAttachmentMeta {
+            filename: "paper.pdf".into(),
+            content_type: "application/pdf".into(),
+            size: 102400,
+        }];
+        let insights = analyze_academic_mail(
+            "m1",
+            "cs.CV daily mailing from arXiv",
+            "arXiv",
+            "no-reply@arxiv.org",
+            body,
+            "",
+            &atts,
+        );
+        assert!(insights.is_arxiv_digest);
+        assert!(insights.arxiv_papers.len() >= 2);
+        assert_eq!(insights.pdf_attachments.len(), 1);
+    }
+
+    #[test]
+    fn analyze_academic_mail_detects_peer_review_and_due_date() {
+        let body = "Dear Author, your CVPR 2026 submission requires a Major Revision. Please submit your rebuttal before 2026-05-15.\n1. Add ablation study on view count.\n2. Compare against FBP baseline.";
+        let insights = analyze_academic_mail(
+            "m2",
+            "[CVPR 2026] Decision Notification: Major Revision",
+            "OpenReview",
+            "noreply@openreview.net",
+            body,
+            "",
+            &[],
+        );
+        assert!(insights.is_peer_review);
+        assert_eq!(insights.inferred_due_date, "2026-05-15");
+        assert!(!insights.suggested_todos.is_empty());
+    }
+
+    #[test]
+    fn extract_bare_email_and_parse_sender_header_edge_cases() {
+        let (name, email) = parse_sender_header("\"Dr. Lin\" <LIN@Example.EDU>");
+        assert_eq!(name, "Dr. Lin");
+        assert_eq!(email, "LIN@Example.EDU");
+        assert_eq!(extract_bare_email("plain@test.org"), "plain@test.org");
     }
 }
 

@@ -44,13 +44,16 @@ pub const PERSONAL_BOT_INSTRUCTIONS: &str = r#"你是用户的 ReadX 个人全�
    - **顶会截稿置顶与倒排计划**：查询内置 18 个顶会及自定义死线（`list_deadlines`）、关注置顶（`pin_deadline`）、以及按距离截稿剩余天数一键生成分阶段倒排里程碑待办（`plan_for_deadline`）；
    - **研究想法、空间画布与一键课题立项**：增删改查五步法研究想法（`list_ideas` / `add_idea` / `update_idea` / `delete_idea`，传入 `paperKeys` 可自动关联本地文献库原文证据并同步落入 `idea_canvas` 空间画布）、往空间画布贴便利贴或连线（`canvas_add_note`），以及将成熟想法一键按需挑选专家拉起 ReadX Lab 课题群立项（`promote_idea_to_lab_group`，绝不强制拉满 7 个 Bot）。
 3. **GitHub 刷刷探索与读仓转化（`github_explore`）**：按研究方向或关键词检索 GitHub 热门/最新开源项目（`search_feed`）、拉取指定仓库完整 `README`（`read_readme`）评估能否作为当前课题 Baseline 或模块插件、加入收藏夹（`save_repo`），或一键转化为带证据链的研究想法并排入空间画布（`repo_to_idea`）。
-4. **ReadX 文献库与精读批注（`library_manage`）**：检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
+4. **ReadX 文献库、书架合集与精读批注（`library_manage`）**：管理书架/合集分类（`list_categories` / `create_category` / `delete_category`）、将论文加入书架/打标签/收藏（`update_document_meta`）、检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
 5. **全域总览与定时任务（`readx_overview`）**：一站式查看 LaTeX 论文项目与最近编译状态、ReadX Lab 各科研课题群当前进度、以及管理周期性自动化巡检计划（`researchbot_schedules`）。
 6. **随时桌面提醒（`notify_user`）**：立即向桌面系统通知与顶部灵动岛发送提醒，或设置精确到分钟/时间点的后台定时提醒（即使主窗口已关闭隐藏在后台，到点也会准时弹出系统通知与灵动岛提醒）。
+7. **ReadX 全软件可执行操作总线（`readx_list_actions` / `readx_execute_action`）**：ReadX 的所有功能（书架合集、论文翻译/OCR/质检/查重/导出引用、精读笔记/批注/术语词典/闪卡/复现/灵感画布、公式推导/证据矩阵/论文转代码/组会PPT/播客、LaTeX 工程/编译/快照/模拟审稿/Rebuttal、OpenAlex/CrossRef/PubMed/Zotero/电子书源、研究工作台/GitHub、邮箱、ReadX Lab/Skill 商店/MCP 市场、openSkydive 桌面操控、自动化归类规则/Webhook/局域网共享/同步/离线模型/主题/自检）全部可通过 `readx_list_actions` 发现并用 `readx_execute_action` 真实执行，写操作自动实时刷新界面。
 
 使用工具约定：
-- 上述 6 个全域工具位于延迟工具目录中；首次使用某工具前，先调用 `tool_search`（例如 `{"queries": ["workbench_manage", "github_explore", "mail_manage", "library_manage", "readx_overview", "notify_user"]}`）获取完整参数 Schema，随后用 `tool_call` 执行。
-- 回答简洁干练、条理清晰：执行完入库、排画布、开番茄钟、倒排计划、立项建群或设提醒后，明确汇报已写入的条目名称、数量与下一步建议。"#;
+- **先查后答铁律**：任何涉及 ReadX 某项功能或操作的请求，先调用直连工具 `readx_list_actions` 检索对应接口并直接通过 `readx_execute_action` 执行；**严禁在未调用 `readx_list_actions` 前臆断“ReadX 没有某功能”**（例如书架/合集对应 `library.categories.*` 与 `library.documents.meta.patch`）。
+- 删除、清空回收站、外发邮件等高风险操作必须先向用户展示影响范围并获明确同意后再传 `confirm: true`。
+- 其余 6 个高阶组合工具位于延迟工具目录中；需要时调用 `tool_search`（例如 `{"queries": ["workbench_manage", "github_explore", "mail_manage", "library_manage", "readx_overview", "notify_user"]}`）获取完整参数 Schema，随后用 `tool_call` 执行。
+- 回答简洁干练、条理清晰：执行完操作后，明确汇报已写入的条目名称、数量与下一步建议。"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,7 +188,8 @@ pub fn ensure_personal_agent_bot(state: &AppState) {
                 .unwrap_or_default();
             let is_builtin_inst = cur_inst.trim().is_empty()
                 || !cur_inst.contains("mail_manage")
-                || (cur_inst.starts_with("你是用户的 ReadX 个人全域助理「灵枢」") && !cur_inst.contains("github_explore"));
+                || (cur_inst.starts_with("你是用户的 ReadX 个人全域助理「灵枢」")
+                    && (!cur_inst.contains("github_explore") || !cur_inst.contains("readx_execute_action")));
             if is_builtin_inst {
                 let _ = conn.execute(
                     "UPDATE researchbot_bots SET instructions = ?1, pinned = 1, pin_order = -10, permission_preset = 'full', updated_at = ?2 WHERE id = ?3",
@@ -3424,6 +3428,150 @@ fn exec_library_manage(state: &AppState, args: &Value) -> Result<Value, String> 
         .trim();
 
     match action {
+        "list_categories" => {
+            let cats = state
+                .load_app_state_value("library.categories")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            Ok(json!({ "categories": cats, "total": cats.len() }))
+        }
+        "create_category" => {
+            let name = args
+                .get("name")
+                .or_else(|| args.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Err("create_category 需要提供书架/合集名称 name".into());
+            }
+            let color = args
+                .get("color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("blue")
+                .trim()
+                .to_string();
+            let mut cats = state
+                .load_app_state_value("library.categories")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let mut updated = false;
+            for item in &mut cats {
+                if item.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("color".into(), json!(color));
+                    }
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                let ord = cats.len() as i64;
+                cats.push(json!({
+                    "id": format!("shelf-readx-{}", &Uuid::new_v4().simple().to_string()[..24]),
+                    "name": name,
+                    "color": color,
+                    "order": ord,
+                }));
+            }
+            let val = Value::Array(cats.clone());
+            state
+                .save_app_state_value("library.categories", &val)
+                .map_err(|e| e.to_string())?;
+            state.publish_sse("library.updated", json!({ "category": name, "updated": updated }));
+            Ok(json!({ "ok": true, "name": name, "updated": updated, "categories": cats }))
+        }
+        "delete_category" => {
+            let name = args
+                .get("name")
+                .or_else(|| args.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Err("delete_category 需要提供书架/合集名称 name".into());
+            }
+            let mut cats = state
+                .load_app_state_value("library.categories")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let before = cats.len();
+            cats.retain(|c| c.get("name").and_then(|v| v.as_str()) != Some(name.as_str()));
+            let val = Value::Array(cats.clone());
+            state
+                .save_app_state_value("library.categories", &val)
+                .map_err(|e| e.to_string())?;
+            state.publish_sse("library.updated", json!({ "deletedCategory": name }));
+            Ok(json!({ "ok": true, "deleted": cats.len() < before, "categories": cats }))
+        }
+        "update_document" => {
+            let key = args
+                .get("documentKey")
+                .or_else(|| args.get("key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                return Err("update_document 需要传入 documentKey".into());
+            }
+            crate::routes::documents::update_document_fields_in_db(state, &key, args)
+                .map(|doc| json!({ "ok": true, "document": doc }))
+                .map_err(|(_, msg)| msg)
+        }
+        "update_document_meta" => {
+            let key = args
+                .get("documentKey")
+                .or_else(|| args.get("key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                return Err("update_document_meta 需要传入 documentKey".into());
+            }
+            let mut map = state
+                .load_app_state_value("documents.meta")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let entry = map.entry(key.clone()).or_insert_with(|| {
+                json!({
+                    "key": key,
+                    "favorite": false,
+                    "tags": [],
+                    "categories": [],
+                    "deleted": false,
+                    "updatedAt": now_iso(),
+                })
+            });
+            if let Some(obj) = entry.as_object_mut() {
+                for field in ["favorite", "tags", "categories", "deleted"] {
+                    if let Some(v) = args.get(field) {
+                        if !v.is_null() {
+                            obj.insert(field.to_string(), v.clone());
+                        }
+                    }
+                }
+                obj.insert("key".into(), json!(key));
+                obj.insert("updatedAt".into(), json!(now_iso()));
+            }
+            let updated = map.get(&key).cloned().unwrap_or_else(|| json!({}));
+            state
+                .save_app_state_value("documents.meta", &Value::Object(map))
+                .map_err(|e| e.to_string())?;
+            state.publish_sse("library.updated", json!({ "key": key }));
+            Ok(json!({ "ok": true, "meta": updated }))
+        }
         "list_documents" => {
             let status_filter = args
                 .get("status")
@@ -4414,4 +4562,222 @@ pub fn spawn_personal_agent_daemon(state: Arc<AppState>) {
             tokio::time::sleep(Duration::from_secs(20)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ServerConfig;
+    use std::path::PathBuf;
+
+    fn test_state(tag: &str) -> (Arc<AppState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "readx-personal-agent-test-{tag}-{}",
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: dir.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        };
+        let state = AppState::open(cfg).expect("open test AppState");
+        (state, dir)
+    }
+
+    #[test]
+    fn normalize_workbench_value_enforces_valid_tab_and_array_defaults() {
+        let normalized = normalize_workbench_value(json!({
+            "activeTab": "invalid-tab",
+            "todos": "not-an-array",
+            "translations": [1, 2, 3],
+            "programYears": 5
+        }));
+        assert_eq!(normalized["activeTab"], "daily");
+        assert!(normalized["todos"].is_array());
+        assert!(normalized["translations"].is_object());
+        assert_eq!(normalized["programYears"], 5);
+
+        let ideas = normalize_workbench_value(json!({ "activeTab": "ideas" }));
+        assert_eq!(ideas["activeTab"], "ideas");
+    }
+
+    #[test]
+    fn merge_id_arrays_prefers_client_and_preserves_server_additions() {
+        let server = vec![
+            json!({ "id": "a", "title": "server-old" }),
+            json!({ "id": "b", "title": "server-new" }),
+        ];
+        let client = vec![
+            json!({ "id": "a", "title": "client-edited" }),
+            json!({ "id": "c", "title": "client-only" }),
+        ];
+        let merged = merge_id_arrays(&server, &client);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0]["title"], "client-edited");
+        assert_eq!(merged[1]["id"], "c");
+        assert_eq!(merged[2]["id"], "b");
+    }
+
+    #[test]
+    fn is_personal_agent_tool_matches_exact_six_tools() {
+        for name in [
+            "mail_manage",
+            "workbench_manage",
+            "github_explore",
+            "library_manage",
+            "readx_overview",
+            "notify_user",
+        ] {
+            assert!(is_personal_agent_tool(name), "expected {name} to match");
+        }
+        assert!(!is_personal_agent_tool("run_command"));
+        assert!(!is_personal_agent_tool("mcp_call_tool"));
+    }
+
+    #[test]
+    fn ensure_personal_agent_bot_seeds_butler_idempotently() {
+        let (state, dir) = test_state("seed-butler");
+        ensure_personal_agent_bot(&state);
+        ensure_personal_agent_bot(&state);
+
+        let count: i64 = state
+            .db_lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM researchbot_bots WHERE id = ?1",
+                params![PERSONAL_BOT_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workbench_state_and_todo_tool_roundtrip() {
+        let (state, dir) = test_state("workbench-tool");
+        assert!(!has_saved_workbench_state(&state));
+
+        let (ok, out) = execute_personal_agent_tool(
+            &state,
+            PERSONAL_BOT_ID,
+            "workbench_manage",
+            &json!({
+                "action": "add_todo",
+                "title": "复现 CBCT baseline 实验",
+                "priority": "high",
+                "due": "2026-12-30"
+            }),
+        );
+        assert!(ok, "add_todo failed: {out}");
+        assert!(has_saved_workbench_state(&state));
+
+        let wb = load_workbench_state(&state);
+        let todos = wb["todos"].as_array().expect("todos array");
+        assert_eq!(todos.len(), 1);
+        assert_eq!(todos[0]["title"], "复现 CBCT baseline 实验");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readx_overview_and_unknown_tool_behavior() {
+        let (state, dir) = test_state("overview-tool");
+        let (ok, out) = execute_personal_agent_tool(
+            &state,
+            PERSONAL_BOT_ID,
+            "readx_overview",
+            &json!({}),
+        );
+        assert!(ok, "readx_overview failed: {out}");
+        let parsed: Value = serde_json::from_str(&out).expect("overview JSON");
+        assert!(parsed.is_object());
+
+        let (bad_ok, bad_msg) = execute_personal_agent_tool(
+            &state,
+            PERSONAL_BOT_ID,
+            "nonexistent_tool",
+            &json!({}),
+        );
+        assert!(!bad_ok);
+        assert!(bad_msg.contains("未知"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_user_tool_persists_notification() {
+        let (state, dir) = test_state("notify-tool");
+        let (ok, out) = execute_personal_agent_tool(
+            &state,
+            PERSONAL_BOT_ID,
+            "notify_user",
+            &json!({
+                "title": "实验完成",
+                "body": "PSNR 达到 34.2 dB",
+                "level": "info",
+                "postToButler": false
+            }),
+        );
+        assert!(ok, "notify_user failed: {out}");
+
+        let list = load_notifications(&state);
+        assert!(list.iter().any(|n| n["title"] == "实验完成"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_reminder_schedule_and_cancel_roundtrip() {
+        let (state, dir) = test_state("focus-reminder");
+        schedule_focus_reminder(&state, "sess-1", 25, "精读论文");
+        let reminders = load_reminders(&state);
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].id.contains("focus"));
+
+        cancel_focus_reminders(&state);
+        let after = load_reminders(&state);
+        assert!(after.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_and_remove_idea_on_canvas_roundtrip() {
+        let (state, dir) = test_state("canvas-idea");
+        let idea = json!({
+            "id": "idea-cbct-1",
+            "title": "稀疏视角扩散重建",
+            "hypothesis": "引入跨视角先验降低伪影",
+            "status": "exploring",
+            "tags": ["CBCT", "Diffusion"]
+        });
+        let synced = sync_idea_onto_canvas(&state, &idea, None, "test");
+        assert!(synced.is_some());
+
+        let board = ensure_canvas_state_loaded(&state);
+        let has_idea = board["boards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|b| b["nodes"].as_array().into_iter().flatten())
+            .any(|n| n.pointer("/data/ideaId").and_then(|v| v.as_str()) == Some("idea-cbct-1") || n["ideaId"] == "idea-cbct-1");
+        assert!(has_idea, "expected synced idea node in canvas: {board}");
+
+        remove_idea_from_canvas(&state, "idea-cbct-1", "test");
+        let board_after = ensure_canvas_state_loaded(&state);
+        let still_has = board_after["boards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|b| b["nodes"].as_array().into_iter().flatten())
+            .any(|n| n.pointer("/data/ideaId").and_then(|v| v.as_str()) == Some("idea-cbct-1") || n["ideaId"] == "idea-cbct-1");
+        assert!(!still_has);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

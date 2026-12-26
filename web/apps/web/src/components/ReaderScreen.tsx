@@ -1100,110 +1100,121 @@ export function ReaderScreen({
         tab={tab}
         onTabChange={setTab}
         paragraphQuestion={paragraphQuestion}
+        paperOverlay={
+          <>
+            <div className={`rx-reader-pill-wrap${pillIdle && !podcastOpen && !focusMode ? ' idle' : ''}`}>
+              {podcastOpen && documentKey ? (
+                <ReaderPodcastBar
+                  documentKey={documentKey}
+                  documentTitle={selected?.title || documentKey}
+                  currentPage={current}
+                  currentPageText={epub ? (section?.text ?? '') : paragraphs.join('\n')}
+                  onClose={() => setPodcastOpen(false)}
+                />
+              ) : null}
+              <footer className="reader-statusbar rx-reader-pill" aria-label="阅读状态">
+                <div className="reader-statusbar__pages">
+                  <button type="button" aria-label={epub ? '上一章' : '上一页'} title={epub ? '上一章' : '上一页'} disabled={current <= 1 || !count} onClick={() => navigatePage(current - 1)}>‹</button>
+                  <input
+                    type="number" min={1} max={count || 1} disabled={!count}
+                    aria-label={epub ? '章节序号' : '页码'} value={pageDraft}
+                    onChange={(event) => setPageDraft(event.target.value)}
+                    onBlur={() => {
+                      const value = Number(pageDraft);
+                      if (Number.isInteger(value) && value >= 1 && value <= count) { if (value !== current) navigatePage(value); }
+                      else setPageDraft(String(current));
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); }
+                      else if (event.key === 'Escape') { event.stopPropagation(); setPageDraft(String(current)); }
+                    }}
+                  />
+                  <span>/ {count || '—'} {epub ? '章' : '页'}</span>
+                  <button type="button" aria-label={epub ? '下一章' : '下一页'} title={epub ? '下一章' : '下一页'} disabled={current >= count || !count} onClick={() => navigatePage(current + 1)}>›</button>
+                </div>
+                <span className="rx-reader-pill-sep rx-reader-pill-sep--progress" aria-hidden="true" />
+                <div className="reader-statusbar__progress"><progress value={count ? current : 0} max={count || 1} aria-label="阅读进度" /><span>{readingPercent}%</span></div>
+                {savedLocationPage && savedLocationPage > 1 && (!count || savedLocationPage <= count) && current === 1 ? (
+                  <>
+                    <span className="rx-reader-pill-sep" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="reader-statusbar__resume text-xs font-medium text-ink-soft hover:text-ink px-1.5 py-0.5 rounded-full transition-colors cursor-pointer"
+                      title={`点击跳转到上次阅读的第 ${savedLocationPage} ${epub ? '章' : '页'}`}
+                      onClick={() => {
+                        const target = savedLocationPage;
+                        setSavedLocationPage(null);
+                        navigatePage(target, 0, true);
+                      }}
+                    >
+                      续读第 {savedLocationPage} {epub ? '章' : '页'}
+                    </button>
+                  </>
+                ) : null}
+                {!epub ? (
+                  <>
+                    <span className="rx-reader-pill-sep" aria-hidden="true" />
+                    <div className="rx-reader-zoom" role="group" aria-label="页面缩放">
+                      <button
+                        type="button"
+                        aria-label="缩小"
+                        onClick={() => {
+                          const next = (v: number) => Math.max(0.5, Math.round((v - 0.15) * 100) / 100);
+                          if (mode === 'translation') setTranslatedZoom(next);
+                          else { setSourceZoom(next); if (mode === 'parallel') setTranslatedZoom(next); }
+                        }}
+                      >
+                        <Icon name="minus" size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        title="重置缩放至 100%"
+                        onClick={() => { setSourceZoom(1); setTranslatedZoom(1); }}
+                      >
+                        {Math.round((mode === 'translation' ? translatedZoom : sourceZoom) * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="放大"
+                        onClick={() => {
+                          const next = (v: number) => Math.min(3, Math.round((v + 0.15) * 100) / 100);
+                          if (mode === 'translation') setTranslatedZoom(next);
+                          else { setSourceZoom(next); if (mode === 'parallel') setTranslatedZoom(next); }
+                        }}
+                      >
+                        <Icon name="plus" size={13} />
+                      </button>
+                    </div>
+                  </>
+                ) : null}
+                <span className="rx-reader-pill-sep rx-reader-pill-sep--status" aria-hidden="true" />
+                <span className="reader-statusbar__processing" title={[selected && statusLabel(selected.status), processingDetail].filter(Boolean).join(' · ')} role="status"><i data-busy={documentJob?.status === 'running' || translationStatus === '翻译中'} />{translationStatus}</span>
+                {documentKey ? (
+                  <button
+                    type="button"
+                    className={`rx-reader-pill-podcast${podcastOpen ? ' active' : ''}`}
+                    aria-pressed={podcastOpen}
+                    onClick={() => setPodcastOpen((v) => !v)}
+                    title="展开语音速听与讲稿控制"
+                  >
+                    <Icon name={podcastOpen ? 'pause' : 'play'} size={12} />
+                    <span>速听</span>
+                  </button>
+                ) : null}
+                {focusMode ? <button type="button" className="reader-focus-exit" onClick={leaveFocus} title="退出专注（Ctrl+Shift+Enter / Esc）">退出专注</button> : null}
+              </footer>
+            </div>
+            {!epub && documentKey ? (
+              <ReaderSmartOverlays
+                documentKey={documentKey}
+                currentPage={current}
+                onJumpPage={(p) => navigatePage(p)}
+                onOpenPaperToCode={() => setPaperToCodeOpen(true)}
+              />
+            ) : null}
+          </>
+        }
       />
-
-      <div className={`rx-reader-pill-wrap${pillIdle && !podcastOpen && !focusMode ? ' idle' : ''}`}>
-        {podcastOpen && documentKey ? (
-          <ReaderPodcastBar
-            documentKey={documentKey}
-            documentTitle={selected?.title || documentKey}
-            currentPage={current}
-            currentPageText={epub ? (section?.text ?? '') : paragraphs.join('\n')}
-            onClose={() => setPodcastOpen(false)}
-          />
-        ) : null}
-        <footer className="reader-statusbar rx-reader-pill" aria-label="阅读状态">
-          <div className="reader-statusbar__pages">
-            <button type="button" aria-label={epub ? '上一章' : '上一页'} title={epub ? '上一章' : '上一页'} disabled={current <= 1 || !count} onClick={() => navigatePage(current - 1)}>‹</button>
-            <input
-              type="number" min={1} max={count || 1} disabled={!count}
-              aria-label={epub ? '章节序号' : '页码'} value={pageDraft}
-              onChange={(event) => setPageDraft(event.target.value)}
-              onBlur={() => {
-                const value = Number(pageDraft);
-                if (Number.isInteger(value) && value >= 1 && value <= count) { if (value !== current) navigatePage(value); }
-                else setPageDraft(String(current));
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); }
-                else if (event.key === 'Escape') { event.stopPropagation(); setPageDraft(String(current)); }
-              }}
-            />
-            <span>/ {count || '—'} {epub ? '章' : '页'}</span>
-            <button type="button" aria-label={epub ? '下一章' : '下一页'} title={epub ? '下一章' : '下一页'} disabled={current >= count || !count} onClick={() => navigatePage(current + 1)}>›</button>
-          </div>
-          <span className="rx-reader-pill-sep" aria-hidden="true" />
-          <div className="reader-statusbar__progress"><progress value={count ? current : 0} max={count || 1} aria-label="阅读进度" /><span>{readingPercent}%</span></div>
-          {savedLocationPage && savedLocationPage > 1 && (!count || savedLocationPage <= count) && current === 1 ? (
-            <>
-              <span className="rx-reader-pill-sep" aria-hidden="true" />
-              <button
-                type="button"
-                className="text-xs font-medium text-ink-soft hover:text-ink px-1.5 py-0.5 rounded-full transition-colors cursor-pointer"
-                title={`点击跳转到上次阅读的第 ${savedLocationPage} ${epub ? '章' : '页'}`}
-                onClick={() => {
-                  const target = savedLocationPage;
-                  setSavedLocationPage(null);
-                  navigatePage(target, 0, true);
-                }}
-              >
-                续读第 {savedLocationPage} {epub ? '章' : '页'}
-              </button>
-            </>
-          ) : null}
-          {!epub ? (
-            <>
-              <span className="rx-reader-pill-sep" aria-hidden="true" />
-              <div className="rx-reader-zoom" role="group" aria-label="页面缩放">
-                <button
-                  type="button"
-                  aria-label="缩小"
-                  onClick={() => {
-                    const next = (v: number) => Math.max(0.5, Math.round((v - 0.15) * 100) / 100);
-                    if (mode === 'translation') setTranslatedZoom(next);
-                    else { setSourceZoom(next); if (mode === 'parallel') setTranslatedZoom(next); }
-                  }}
-                >
-                  <Icon name="minus" size={13} />
-                </button>
-                <button
-                  type="button"
-                  title="重置缩放至 100%"
-                  onClick={() => { setSourceZoom(1); setTranslatedZoom(1); }}
-                >
-                  {Math.round((mode === 'translation' ? translatedZoom : sourceZoom) * 100)}%
-                </button>
-                <button
-                  type="button"
-                  aria-label="放大"
-                  onClick={() => {
-                    const next = (v: number) => Math.min(3, Math.round((v + 0.15) * 100) / 100);
-                    if (mode === 'translation') setTranslatedZoom(next);
-                    else { setSourceZoom(next); if (mode === 'parallel') setTranslatedZoom(next); }
-                  }}
-                >
-                  <Icon name="plus" size={13} />
-                </button>
-              </div>
-            </>
-          ) : null}
-          <span className="rx-reader-pill-sep" aria-hidden="true" />
-          <span className="reader-statusbar__processing" title={[selected && statusLabel(selected.status), processingDetail].filter(Boolean).join(' · ')} role="status"><i data-busy={documentJob?.status === 'running' || translationStatus === '翻译中'} />{translationStatus}</span>
-          {documentKey ? (
-            <button
-              type="button"
-              className={`rx-reader-pill-podcast${podcastOpen ? ' active' : ''}`}
-              aria-pressed={podcastOpen}
-              onClick={() => setPodcastOpen((v) => !v)}
-              title="展开语音速听与讲稿控制"
-            >
-              <Icon name={podcastOpen ? 'pause' : 'play'} size={12} />
-              <span>速听</span>
-            </button>
-          ) : null}
-          {focusMode ? <button type="button" className="reader-focus-exit" onClick={leaveFocus} title="退出专注（Ctrl+Shift+Enter / Esc）">退出专注</button> : null}
-        </footer>
-      </div>
 
       {error && !pending ? (
         <p className="reader-error" role="alert">
@@ -1266,20 +1277,12 @@ export function ReaderScreen({
         onRunRegionOCR={(pageNum, img, target) => void runRegionOCR(pageNum, img, target)}
       />
       {!epub && documentKey ? (
-        <>
-          <ReaderSmartOverlays
-            documentKey={documentKey}
-            currentPage={current}
-            onJumpPage={(p) => navigatePage(p)}
-            onOpenPaperToCode={() => setPaperToCodeOpen(true)}
-          />
-          <PaperToCodeModal
-            open={paperToCodeOpen}
-            onClose={() => setPaperToCodeOpen(false)}
-            documentKey={documentKey}
-            documentTitle={selected?.title || documentKey}
-          />
-        </>
+        <PaperToCodeModal
+          open={paperToCodeOpen}
+          onClose={() => setPaperToCodeOpen(false)}
+          documentKey={documentKey}
+          documentTitle={selected?.title || documentKey}
+        />
       ) : null}
     </div>
   );

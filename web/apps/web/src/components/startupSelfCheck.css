@@ -1,17 +1,17 @@
 .rx-selfcheck-backdrop {
-  animation: rxSelfcheckFadeIn 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: rxSelfcheckFadeIn 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .rx-selfcheck-backdrop--leaving {
   opacity: 0;
   transform: scale(1.022);
-  transition: opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 560ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 560ms cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
 }
 
 .rx-selfcheck-stage {
-  animation: rxSelfcheckPopIn 460ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: rxSelfcheckPopIn 640ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .rx-selfcheck-item {
@@ -78,11 +78,187 @@
   100% { transform: translateX(100%); }
 }
 
+/* 灵枢自检动态舞台 */
+.rx-lingshu-check {
+  position: relative;
+  display: grid;
+  place-items: center;
+  color: #00b8d4;
+}
+
+.rx-lingshu-check--done {
+  color: #22c55e;
+}
+
+.rx-lingshu-check--error {
+  color: #ef4444;
+}
+
+.rx-lingshu-ring {
+  position: absolute;
+  inset: 0;
+  opacity: 0.72;
+  animation: rxLingshuRingSpin 10s linear infinite;
+}
+
+.rx-lingshu-check--done .rx-lingshu-ring {
+  opacity: 0.85;
+  animation: rxLingshuRingLock 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.rx-lingshu-ripple {
+  position: absolute;
+  inset: 8px;
+  border-radius: 50%;
+  border: 2px solid #22c55e;
+  opacity: 0;
+  animation: rxLingshuRipple 960ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.rx-lingshu-scanline {
+  position: absolute;
+  left: 16%;
+  right: 16%;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, #00d4e8 50%, transparent);
+  box-shadow: 0 0 10px rgba(0, 212, 232, 0.75);
+  z-index: 4;
+  pointer-events: none;
+  animation: rxLingshuScanSweep 2.1s ease-in-out infinite;
+}
+
+.rx-lingshu-body {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  filter: drop-shadow(0 10px 18px rgba(0, 184, 212, 0.22));
+  animation: rxLingshuInspectBob 2.4s ease-in-out infinite;
+}
+
+.rx-lingshu-check--done .rx-lingshu-body {
+  filter: drop-shadow(0 10px 18px rgba(34, 197, 94, 0.24));
+  animation: rxLingshuHappyHop 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.rx-lingshu-img {
+  display: block;
+  border-radius: 26%;
+  object-fit: cover;
+}
+
+.rx-lingshu-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 8px;
+  z-index: 5;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #ffffff;
+  color: #2563eb;
+  border: 1.5px solid rgba(37, 99, 235, 0.22);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.14);
+  animation: rxLingshuBadgeFloat 2.2s ease-in-out infinite;
+}
+
+.rx-lingshu-check.is-compact .rx-lingshu-badge {
+  right: 1px;
+  bottom: 2px;
+  width: 22px;
+  height: 22px;
+}
+
+:root[data-theme='dark'] .rx-lingshu-badge {
+  background: #18181f;
+  color: #60a5fa;
+  border-color: rgba(96, 165, 250, 0.32);
+}
+
+.rx-lingshu-check--done .rx-lingshu-badge {
+  background: #22c55e;
+  color: #ffffff;
+  border-color: #22c55e;
+  animation: rxLingshuBadgePop 460ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+.rx-lingshu-check--error .rx-lingshu-badge {
+  background: #ef4444;
+  color: #ffffff;
+  border-color: #ef4444;
+  animation: none;
+}
+
+.rx-lingshu-mag {
+  transform-origin: center;
+  animation: rxLingshuMagSearch 1.8s ease-in-out infinite;
+}
+
+@keyframes rxLingshuRingSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes rxLingshuRingLock {
+  from { transform: scale(0.92); opacity: 0.4; }
+  to { transform: scale(1); opacity: 0.9; }
+}
+
+@keyframes rxLingshuRipple {
+  0% { transform: scale(0.82); opacity: 0.7; }
+  100% { transform: scale(1.26); opacity: 0; }
+}
+
+@keyframes rxLingshuScanSweep {
+  0%, 100% { top: 20%; opacity: 0.2; }
+  15%, 85% { opacity: 0.95; }
+  50% { top: 76%; opacity: 0.95; }
+}
+
+@keyframes rxLingshuInspectBob {
+  0%, 100% { transform: translateY(0) rotate(-3deg) scale(1); }
+  25% { transform: translateY(-4px) rotate(1.5deg) scale(1.02); }
+  50% { transform: translateY(-1px) rotate(3.5deg) scale(1); }
+  75% { transform: translateY(-4px) rotate(-1.5deg) scale(1.02); }
+}
+
+@keyframes rxLingshuHappyHop {
+  0% { transform: translateY(0) scale(1); }
+  40% { transform: translateY(-8px) scale(1.08); }
+  75% { transform: translateY(1px) scale(0.98); }
+  100% { transform: translateY(0) scale(1); }
+}
+
+@keyframes rxLingshuBadgeFloat {
+  0%, 100% { transform: translate(0, 0) rotate(-6deg); }
+  50% { transform: translate(-3px, -5px) rotate(8deg); }
+}
+
+@keyframes rxLingshuBadgePop {
+  from { transform: scale(0.4); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+@keyframes rxLingshuMagSearch {
+  0%, 100% { transform: translate(0, 0); }
+  33% { transform: translate(1.4px, -1.2px); }
+  66% { transform: translate(-1.2px, 1px); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rx-selfcheck-backdrop,
   .rx-selfcheck-stage,
   .rx-selfcheck-item,
-  .rx-selfcheck-bar-shimmer::after {
+  .rx-selfcheck-bar-shimmer::after,
+  .rx-lingshu-ring,
+  .rx-lingshu-ripple,
+  .rx-lingshu-scanline,
+  .rx-lingshu-body,
+  .rx-lingshu-badge,
+  .rx-lingshu-mag {
     animation: none !important;
     transition: none !important;
   }

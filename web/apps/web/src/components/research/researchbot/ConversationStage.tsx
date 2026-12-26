@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   isDSResearchGroup,
   type ResearchBot,
@@ -17,10 +17,16 @@ import { api } from '../../../api/client';
 import { MathText } from '../../FormulaContent';
 import { inkCssText } from './tokens';
 import { type ActiveChatRef, parseScopedBotChatId, scopedBotChatId } from './useResearchBotStore';
+import { useSmoothStream } from './useSmoothStream';
+import {
+  ThinkingParticleIcon,
+  inferShapeForThinkingText,
+  inferShapeForTraces,
+} from './thinking-particles/ThinkingParticles';
+import { ConversationTurnRail, type TurnRailItem } from './ConversationTurnRail';
 import {
   LabBorderBeam,
   LabMatrixPulse,
-  LabThinkingBadge,
   LabThinkingOrb,
 } from './leibox/LabLeiBoxKit';
 import { resolveProviderModel } from '../../../modelCatalog';
@@ -131,27 +137,112 @@ function isSafeMarkdownHref(raw: string): boolean {
   return /^(https?:|mailto:|tel:)/i.test(raw.trim());
 }
 
+function resolveTimelineThinkingShape(
+  timeline: NonNullable<DSMessage['timeline']>,
+  segIdx: number,
+  isStreaming: boolean,
+): number {
+  const seg = timeline[segIdx];
+  if (!seg || seg.kind !== 'thinking') return 1;
+
+  // 1) 优先看紧随其后的工具段（本段思考正是为了触发接下来的工具任务）
+  for (let j = segIdx + 1; j < Math.min(timeline.length, segIdx + 3); j++) {
+    const next = timeline[j];
+    if (!next) continue;
+    if (next.kind === 'thinking') break;
+    if (next.kind === 'tools' && next.traces && next.traces.length > 0) {
+      return inferShapeForTraces(next.traces);
+    }
+  }
+
+  // 2) 判断之前是否已调用过工具、后面是否不再调工具（即最终收尾思考段）
+  let hasPriorTools = false;
+  for (let j = 0; j < segIdx; j++) {
+    const prev = timeline[j];
+    if (prev && prev.kind === 'tools' && prev.traces && prev.traces.length > 0) {
+      hasPriorTools = true;
+      break;
+    }
+  }
+  let hasLaterTools = false;
+  let hasLaterText = false;
+  for (let j = segIdx + 1; j < timeline.length; j++) {
+    const later = timeline[j];
+    if (!later) continue;
+    if (later.kind === 'tools' && later.traces && later.traces.length > 0) {
+      hasLaterTools = true;
+      break;
+    }
+    if (later.kind === 'text' && later.text.trim()) {
+      hasLaterText = true;
+    }
+  }
+  const isFinalBeforeAnswer = !hasLaterTools && (hasLaterText || !isStreaming);
+  return inferShapeForThinkingText(seg.text, hasPriorTools, isFinalBeforeAnswer);
+}
+
+function resolveMessageShapeIndex(msg: DSMessage): number {
+  if (Array.isArray(msg.timeline) && msg.timeline.length > 0) {
+    for (let i = msg.timeline.length - 1; i >= 0; i--) {
+      const seg = msg.timeline[i];
+      if (!seg) continue;
+      if (seg.kind === 'tools' && seg.traces && seg.traces.length > 0) {
+        return inferShapeForTraces(seg.traces);
+      }
+      if (seg.kind === 'thinking') {
+        return resolveTimelineThinkingShape(msg.timeline, i, msg.status === 'streaming');
+      }
+    }
+  }
+  if (msg.toolCalls && msg.toolCalls.length > 0) {
+    return inferShapeForTraces(msg.toolCalls);
+  }
+  if (msg.thinking) {
+    return inferShapeForThinkingText(msg.thinking, false, msg.status !== 'streaming' && Boolean(msg.content));
+  }
+  return msg.status === 'streaming' ? 1 : 4;
+}
+
+const SmoothThinkingBody = memo(function SmoothThinkingBody({
+  text,
+  active,
+}: {
+  text: string;
+  active: boolean;
+}) {
+  const { text: shown, isAnimating } = useSmoothStream(text, active);
+  return (
+    <div className="dsb-thinking-body">
+      {shown}
+      {isAnimating ? <span className="dsb-stream-caret is-subtle" aria-hidden="true" /> : null}
+    </div>
+  );
+});
+
 const RichMarkdownBody = memo(function RichMarkdownBody({
   content,
   botsByName,
+  streaming = false,
 }: {
   content: string;
   botsByName: Record<string, ResearchBot>;
+  streaming?: boolean;
 }) {
+  const { text: liveContent, isAnimating } = useSmoothStream(content, streaming);
   // Split fenced code blocks first (handles unclosed trailing fence while streaming)
   const segments = useMemo(() => {
     const out: Array<{ type: 'text' | 'code'; lang?: string; body: string }> = [];
     const fenceRe = /```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)(?:```|$)/g;
     let last = 0;
     let m: RegExpExecArray | null;
-    while ((m = fenceRe.exec(content)) !== null) {
-      if (m.index > last) out.push({ type: 'text', body: content.slice(last, m.index) });
+    while ((m = fenceRe.exec(liveContent)) !== null) {
+      if (m.index > last) out.push({ type: 'text', body: liveContent.slice(last, m.index) });
       out.push({ type: 'code', lang: m[1] || '', body: (m[2] ?? '').replace(/\n$/, '') });
       last = m.index + m[0].length;
     }
-    if (last < content.length) out.push({ type: 'text', body: content.slice(last) });
+    if (last < liveContent.length) out.push({ type: 'text', body: liveContent.slice(last) });
     return out;
-  }, [content]);
+  }, [liveContent]);
 
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
@@ -391,8 +482,9 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
   };
 
   return (
-    <div className="bt-md">
+    <div className={`bt-md${isAnimating ? ' is-streaming' : ''}`}>
       {segments.map((seg, idx) => {
+        const isLastSeg = idx === segments.length - 1;
         if (seg.type === 'code') {
           return (
             <div key={idx} className="dsb-code-block">
@@ -411,17 +503,55 @@ const RichMarkdownBody = memo(function RichMarkdownBody({
                 </button>
               </div>
               <pre>
-                <code>{seg.body}</code>
+                <code>
+                  {seg.body}
+                  {isAnimating && isLastSeg ? (
+                    <span className="dsb-stream-caret" aria-hidden="true" />
+                  ) : null}
+                </code>
               </pre>
             </div>
           );
         }
         return renderTextBlocks(seg.body, idx);
       })}
+      {isAnimating && segments.length === 0 ? (
+        <span className="dsb-stream-caret" aria-hidden="true" />
+      ) : null}
     </div>
   );
 });
 
+
+function formatRelativeAge(iso?: string): string {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return formatClock(iso);
+}
+
+type ReplyQuoteTarget = {
+  msgId?: string;
+  senderName: string;
+  excerpt: string;
+  isExcerpt?: boolean;
+};
+
+type SelectionPillState = {
+  text: string;
+  msgId?: string;
+  senderName?: string;
+  top: number;
+  left: number;
+};
 
 const QUICK_EMOJIS = ['👍', '❤️', '🎉', '🔥', '👀'];
 
@@ -440,6 +570,7 @@ export function ConversationStage({
   enterToSend,
   externalDraft,
   onSendMessage,
+  onEditMessage,
   onUpdateBotModel,
   onUpdateBotPermission,
   onStopBot,
@@ -471,12 +602,14 @@ export function ConversationStage({
     text: string,
     opts?: {
       replyToMsgId?: string;
+      replyQuote?: string;
       attachments?: DSMessageAttachment[];
       model?: string;
       effort?: string;
       permissionPreset?: string;
     },
   ) => Promise<void>;
+  onEditMessage?: (msgId: string, text: string, regenerate?: boolean) => Promise<void>;
   onUpdateBotModel?: (botId: string, modelRef: string) => void | Promise<void>;
   onUpdateBotPermission?: (botId: string, permissionPreset: string) => void | Promise<void>;
   onStopBot: (
@@ -487,7 +620,7 @@ export function ConversationStage({
   onReaction: (msgId: string, emoji: string) => void;
   onNewPart: () => void;
   onSeedResearchTeam: () => void;
-  onOpenSideChat: () => void;
+  onOpenSideChat: (quote?: { text: string; senderName?: string } | null) => void;
   onSelectChat: (kind: DSChatKind, id: string) => void;
   onOpenDrawerTab?: (tab: DrawerTargetTab, filePath?: string) => void;
   onOpenLatexProject?: (projectId: string) => void;
@@ -498,13 +631,21 @@ export function ConversationStage({
   const composerPermission = permissionValueForPreset(activeBot?.permissionPreset);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
-  const [replyTarget, setReplyTarget] = useState<DSMessage | null>(null);
+  const [replyTarget, setReplyTarget] = useState<ReplyQuoteTarget | null>(null);
+  const [selectionPill, setSelectionPill] = useState<SelectionPillState | null>(null);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState('');
+  const [editingBusy, setEditingBusy] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [openThinkingIds, setOpenThinkingIds] = useState<Record<string, boolean>>({});
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{ id: string; ok: boolean } | null>(null);
 
   const feedRef = useRef<HTMLDivElement>(null);
+  const feedInnerRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const composerOuterRef = useRef<HTMLDivElement>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const botsByName = useMemo(() => {
@@ -556,16 +697,47 @@ export function ConversationStage({
   const prevSessionKeyRef = useRef(activeSessionKey);
   const autoScrollingRef = useRef(false);
   const stickToBottomRef = useRef(true);
+  const smoothScrollRafRef = useRef<number | null>(null);
 
   const scrollFeedToBottom = () => {
     const el = feedRef.current;
     if (!el) return;
+    if (smoothScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(smoothScrollRafRef.current);
+      smoothScrollRafRef.current = null;
+    }
     autoScrollingRef.current = true;
     el.scrollTop = el.scrollHeight;
     stickToBottomRef.current = true;
     window.requestAnimationFrame(() => {
       autoScrollingRef.current = false;
     });
+  };
+
+  const glideFeedToBottom = () => {
+    if (smoothScrollRafRef.current !== null) return;
+    const tick = () => {
+      smoothScrollRafRef.current = null;
+      const el = feedRef.current;
+      if (!el || !stickToBottomRef.current) return;
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      const diff = target - el.scrollTop;
+      if (diff <= 1.5) {
+        if (diff > 0) {
+          autoScrollingRef.current = true;
+          el.scrollTop = target;
+          window.requestAnimationFrame(() => { autoScrollingRef.current = false; });
+        }
+        return;
+      }
+      autoScrollingRef.current = true;
+      el.scrollTop = el.scrollTop + Math.max(2, diff * 0.32);
+      smoothScrollRafRef.current = window.requestAnimationFrame(() => {
+        autoScrollingRef.current = false;
+        tick();
+      });
+    };
+    smoothScrollRafRef.current = window.requestAnimationFrame(tick);
   };
 
   useEffect(() => {
@@ -585,22 +757,213 @@ export function ConversationStage({
       scrollFeedToBottom();
       return;
     }
-    // 工具调用与流式增量更新期间：仅当用户当前本就在底部附近时才轻柔跟随，
+    // 工具调用与流式增量更新期间：仅当用户当前本就在底部附近时才柔顺插值跟随，
     // 绝不在用户查看上方思考/工具流时强行拉回底部。
     if (stickToBottomRef.current && feedRef.current) {
-      autoScrollingRef.current = true;
-      feedRef.current.scrollTop = feedRef.current.scrollHeight;
-      window.requestAnimationFrame(() => {
-        autoScrollingRef.current = false;
-      });
+      glideFeedToBottom();
     }
   }, [activeSessionKey, messages.length, lastMsgId, lastMsgStreamSig, lastMsg?.senderKind]);
 
   useEffect(() => {
+    const inner = feedInnerRef.current;
+    if (!inner || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) glideFeedToBottom();
+    });
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+      if (smoothScrollRafRef.current !== null) window.cancelAnimationFrame(smoothScrollRafRef.current);
     };
   }, []);
+
+  const messagesById = useMemo(() => {
+    const map: Record<string, DSMessage> = {};
+    for (const m of messages) map[m.id] = m;
+    return map;
+  }, [messages]);
+
+  const jumpToMessage = useCallback((id: string) => {
+    const el = document.getElementById(`dsb-msg-${id}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setHighlightedMsgId(id);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMsgId(null);
+    }, 1800);
+  }, []);
+
+  const railAnchorSelector = useCallback((id: string) => `#dsb-msg-${CSS.escape(id)}`, []);
+
+  const turnRailItems = useMemo<TurnRailItem[]>(() => {
+    const out: TurnRailItem[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || m.senderKind !== 'user') continue;
+      let answer = '';
+      for (let j = i + 1; j < messages.length; j++) {
+        const next = messages[j];
+        if (!next) continue;
+        if (next.senderKind === 'user') break;
+        if (next.senderKind === 'bot' && next.content.trim()) {
+          answer = next.content;
+          break;
+        }
+      }
+      const attCount = (m.attachments ?? []).filter((a) => a.kind !== 'quote').length;
+      out.push({
+        id: m.id,
+        question: m.content,
+        attachmentCount: attCount || undefined,
+        answerPreview: answer,
+        createdAt: m.createdAt,
+      });
+    }
+    return out;
+  }, [messages]);
+
+  const focusMainComposer = () => {
+    window.setTimeout(() => {
+      const ta = composerOuterRef.current?.querySelector('textarea') as HTMLTextAreaElement | null;
+      ta?.focus();
+    }, 30);
+  };
+
+  const selectQuoteTarget = (msg: DSMessage, excerpt?: string) => {
+    const cleanExcerpt = (excerpt ?? msg.content).trim();
+    if (!cleanExcerpt) return;
+    setReplyTarget({
+      msgId: msg.id,
+      senderName: msg.senderName || (msg.senderKind === 'bot' ? '智能体' : '用户'),
+      excerpt: cleanExcerpt,
+      isExcerpt: Boolean(excerpt),
+    });
+    setSelectionPill(null);
+    window.getSelection()?.removeAllRanges();
+    focusMainComposer();
+  };
+
+  const readCurrentFeedSelection = (): SelectionPillState | null => {
+    const feed = feedRef.current;
+    if (!feed) return null;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    const text = sel.toString().trim();
+    if (!text) return null;
+    const anchorNode = sel.anchorNode;
+    if (!anchorNode) return null;
+    const anchorEl = anchorNode instanceof Element ? anchorNode : anchorNode.parentElement;
+    if (!anchorEl || !feed.contains(anchorEl)) return null;
+    if (anchorEl.closest('input, textarea, .dsb-inline-editor, .dsb-sel-pill')) return null;
+
+    const range = sel.getRangeAt(0);
+    const rects = range.getClientRects();
+    const rect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+
+    const msgEl = anchorEl.closest('[data-msg-id]') as HTMLElement | null;
+    const msgId = msgEl?.dataset.msgId;
+    const senderName = msgEl?.dataset.senderName;
+
+    const pillWidth = 286;
+    const left = Math.max(16, Math.min(window.innerWidth - pillWidth - 16, rect.right - pillWidth * 0.4));
+    const top = Math.min(window.innerHeight - 54, rect.bottom + 8);
+    return { text, msgId, senderName, top, left };
+  };
+
+  const handleFeedSelectionCheck = () => {
+    window.requestAnimationFrame(() => {
+      setSelectionPill(readCurrentFeedSelection());
+    });
+  };
+
+  const handleQuoteFromSelection = (pill?: SelectionPillState | null) => {
+    const target = pill ?? selectionPill ?? readCurrentFeedSelection();
+    if (!target || !target.text.trim()) return;
+    setReplyTarget({
+      msgId: target.msgId,
+      senderName: target.senderName || '智能体',
+      excerpt: target.text.trim(),
+      isExcerpt: true,
+    });
+    setSelectionPill(null);
+    window.getSelection()?.removeAllRanges();
+    focusMainComposer();
+  };
+
+  const handleSideQuestionFromSelection = (pill?: SelectionPillState | null) => {
+    const target = pill ?? selectionPill ?? readCurrentFeedSelection();
+    setSelectionPill(null);
+    window.getSelection()?.removeAllRanges();
+    if (target?.text?.trim()) {
+      onOpenSideChat({ text: target.text.trim(), senderName: target.senderName });
+    } else {
+      onOpenSideChat(null);
+    }
+  };
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setSelectionPill(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'l') {
+        const cur = readCurrentFeedSelection();
+        if (cur) {
+          e.preventDefault();
+          handleQuoteFromSelection(cur);
+        }
+      } else if (key === 'e') {
+        const cur = readCurrentFeedSelection();
+        if (cur || feedRef.current?.contains(document.activeElement) || composerOuterRef.current?.contains(document.activeElement)) {
+          e.preventDefault();
+          handleSideQuestionFromSelection(cur);
+        }
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
+
+  const startEditMessage = (msg: DSMessage) => {
+    setEditingMsgId(msg.id);
+    setEditingDraft(msg.content);
+  };
+
+  const cancelEditMessage = () => {
+    if (editingBusy) return;
+    setEditingMsgId(null);
+    setEditingDraft('');
+  };
+
+  const submitEditMessage = async (msg: DSMessage, regenerate: boolean) => {
+    const nextText = editingDraft.trim();
+    if (!nextText || !onEditMessage || editingBusy) return;
+    setEditingBusy(true);
+    try {
+      await onEditMessage(msg.id, nextText, regenerate);
+      setEditingMsgId(null);
+      setEditingDraft('');
+    } finally {
+      setEditingBusy(false);
+    }
+  };
 
   const handleScroll = () => {
     if (autoScrollingRef.current) return;
@@ -614,11 +977,25 @@ export function ConversationStage({
   const copyMessage = async (msg: DSMessage) => {
     let ok = false;
     try {
-      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
-      await navigator.clipboard.writeText(msg.content);
-      ok = true;
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(msg.content);
+        ok = true;
+      } else {
+        throw new Error('clipboard unavailable');
+      }
     } catch {
-      ok = false;
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = msg.content;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
     }
     setCopyFeedback({ id: msg.id, ok });
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -654,13 +1031,22 @@ export function ConversationStage({
               : undefined,
         };
       });
+      if (replyTarget?.excerpt) {
+        mapped.unshift({
+          name: replyTarget.senderName || '智能体',
+          kind: 'quote',
+          refId: replyTarget.msgId,
+          excerpt: replyTarget.excerpt,
+        });
+      }
       const effortMap: Record<string, string> = {
         simple: 'low',
         medium: 'medium',
         deep: 'high',
       };
       await onSendMessage(payload.text, {
-        replyToMsgId: replyTarget?.id,
+        replyToMsgId: replyTarget?.msgId,
+        replyQuote: replyTarget?.excerpt,
         attachments: mapped.length > 0 ? mapped : undefined,
         // 群聊中每个 Bot 使用各自在设置里配置的模型/推理档位，不把输入框当前模型强加给所有成员。
         ...(activeGroup
@@ -765,8 +1151,17 @@ export function ConversationStage({
 
   return (
     <main className="dsb-main">
-      <div className="dsb-feed" ref={feedRef} onScroll={handleScroll}>
-        <div className="dsb-feed-inner">
+      <div
+        className="dsb-feed"
+        ref={feedRef}
+        onScroll={() => {
+          handleScroll();
+          if (selectionPill) setSelectionPill(null);
+        }}
+        onMouseUp={handleFeedSelectionCheck}
+        onKeyUp={handleFeedSelectionCheck}
+      >
+        <div className="dsb-feed-inner" ref={feedInnerRef}>
           {messages.map((msg, idx) => {
             const prev = idx > 0 ? messages[idx - 1] : null;
             const gapMs = prev
@@ -789,14 +1184,44 @@ export function ConversationStage({
             }
 
             if (msg.senderKind === 'user') {
+              const quoteAtt = (msg.attachments ?? []).find((a) => a.kind === 'quote');
+              const visibleAtts = (msg.attachments ?? []).filter((a) => a.kind !== 'quote');
+              const quotedMsg = (quoteAtt?.refId ? messagesById[quoteAtt.refId] : undefined)
+                ?? (msg.replyToMsgId ? messagesById[msg.replyToMsgId] : undefined);
+              const quoteAuthor =
+                quoteAtt?.name ||
+                quotedMsg?.senderName ||
+                (quotedMsg?.senderKind === 'bot' ? '智能体' : '用户');
+              const quoteText = quoteAtt?.excerpt || quotedMsg?.content || '';
+              const quoteTargetId = quoteAtt?.refId || quotedMsg?.id;
+              const isEditingThis = editingMsgId === msg.id;
               return (
-                <div key={msg.id}>
+                <div
+                  key={msg.id}
+                  id={`dsb-msg-${msg.id}`}
+                  data-msg-id={msg.id}
+                  data-sender-name="用户"
+                  className={highlightedMsgId === msg.id ? 'dsb-msg-highlight' : undefined}
+                >
                   {showPartSep && <div className="dsb-part-sep"><span>新段落</span></div>}
                   {showSep && <span className="bt-time">{dayDividerLabel(msg.createdAt)}</span>}
                   <div className="dsb-user-row">
-                    {msg.attachments?.length ? (
+                    {quoteText ? (
+                      <button
+                        type="button"
+                        className="dsb-quote-card"
+                        onClick={() => { if (quoteTargetId) jumpToMessage(quoteTargetId); }}
+                        title={quoteTargetId ? '定位到被引用的消息' : undefined}
+                      >
+                        <span className="dsb-quote-author">引用 {quoteAuthor}</span>
+                        <span className="dsb-quote-preview">
+                          {quoteText.replace(/\s+/g, ' ').slice(0, 110)}
+                        </span>
+                      </button>
+                    ) : null}
+                    {visibleAtts.length ? (
                       <div className="dsb-att-chips">
-                        {msg.attachments.map((att, ai) => (
+                        {visibleAtts.map((att, ai) => (
                           <span key={ai} className="dsb-att-chip" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                             {att.kind === 'image' ? <Icon name="image" size={12} /> : null}
                             <span>{att.name}</span>
@@ -804,9 +1229,94 @@ export function ConversationStage({
                         ))}
                       </div>
                     ) : null}
-                    <div className="dsb-user-bubble">
-                      {renderUserText(msg.content, botsByName)}
-                    </div>
+                    {isEditingThis ? (
+                      <div className="dsb-inline-editor">
+                        <textarea
+                          className="dsb-inline-editor-ta"
+                          rows={Math.min(8, Math.max(2, editingDraft.split('\n').length))}
+                          value={editingDraft}
+                          autoFocus
+                          disabled={editingBusy}
+                          onChange={(e) => setEditingDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelEditMessage();
+                            } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                              e.preventDefault();
+                              void submitEditMessage(msg, true);
+                            }
+                          }}
+                        />
+                        <div className="dsb-inline-editor-actions">
+                          <button
+                            type="button"
+                            className="dsb-ie-btn"
+                            disabled={editingBusy}
+                            onClick={cancelEditMessage}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="dsb-ie-btn"
+                            disabled={editingBusy || !editingDraft.trim()}
+                            onClick={() => void submitEditMessage(msg, false)}
+                          >
+                            仅保存
+                          </button>
+                          <button
+                            type="button"
+                            className="dsb-ie-btn is-primary"
+                            disabled={editingBusy || !editingDraft.trim()}
+                            onClick={() => void submitEditMessage(msg, true)}
+                          >
+                            {editingBusy ? '发送中…' : '撤回并重发'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="dsb-user-bubble">
+                          {renderUserText(msg.content, botsByName)}
+                        </div>
+                        <div className={`dsb-user-meta-bar${copyFeedback?.id === msg.id ? ' is-visible' : ''}`}>
+                          <span className="dsb-user-meta-time">{formatRelativeAge(msg.createdAt)}</span>
+                          <button
+                            type="button"
+                            className="dsb-user-icon-btn"
+                            onClick={() => void copyMessage(msg)}
+                            title={copyFeedback?.id === msg.id ? (copyFeedback.ok ? '已复制' : '复制失败') : '复制'}
+                            aria-label="复制"
+                          >
+                            {copyFeedback?.id === msg.id && copyFeedback.ok ? (
+                              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+                              </svg>
+                            ) : (
+                              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="5.5" y="5.5" width="7.5" height="8" rx="1.4" />
+                                <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H4.4A1.4 1.4 0 0 0 3 3.9v5.7A1.4 1.4 0 0 0 4.4 11h1.1" />
+                              </svg>
+                            )}
+                          </button>
+                          {onEditMessage ? (
+                            <button
+                              type="button"
+                              className="dsb-user-icon-btn"
+                              onClick={() => startEditMessage(msg)}
+                              title="撤回并编辑重发"
+                              aria-label="撤回并编辑重发"
+                            >
+                              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M5.5 4 2.5 7l3 3" />
+                                <path d="M3 7h6.2a3.3 3.3 0 1 1 0 6.6H7" />
+                              </svg>
+                            </button>
+                          ) : null}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               );
@@ -818,10 +1328,7 @@ export function ConversationStage({
             const lastTextSegIdx = timelineSegments
               ? timelineSegments.reduce((acc, seg, si) => (seg.kind === 'text' ? si : acc), -1)
               : -1;
-            const isThinkingOpen =
-              openThinkingIds[msg.id] !== undefined
-                ? Boolean(openThinkingIds[msg.id])
-                : msg.status === 'streaming' && !msg.content;
+            const isThinkingOpen = Boolean(openThinkingIds[msg.id]);
             const planWidgets = (msg.widgets ?? []).filter((w) => w.kind === 'execution_plan');
             const otherWidgets = (msg.widgets ?? []).filter((w) => w.kind !== 'execution_plan');
             const hasPendingApproval = Boolean(
@@ -832,6 +1339,7 @@ export function ConversationStage({
                 msg.toolCalls?.length ||
                 (timelineSegments && timelineSegments.length > 0),
             );
+            const msgShapeIdx = resolveMessageShapeIndex(msg);
             const showReplyBubble =
               Boolean(msg.content) ||
               planWidgets.length > 0 ||
@@ -867,7 +1375,7 @@ export function ConversationStage({
                     })}
                   </div>
                 ) : null}
-                <div className="dsb-msg-tools">
+                <div className={`dsb-msg-tools${copyFeedback?.id === msg.id ? ' is-visible' : ''}`}>
                   <button
                     type="button"
                     onClick={() => void copyMessage(msg)}
@@ -877,8 +1385,8 @@ export function ConversationStage({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setReplyTarget(msg)}
-                    title="引用回复"
+                    onClick={() => selectQuoteTarget(msg)}
+                    title="引用整条回复（划选文字可引用局部选段）"
                   >
                     引用
                   </button>
@@ -897,7 +1405,13 @@ export function ConversationStage({
             );
 
             return (
-              <div key={msg.id} className="dsb-bot-turn">
+              <div
+                key={msg.id}
+                id={`dsb-msg-${msg.id}`}
+                data-msg-id={msg.id}
+                data-sender-name={sender?.name || msg.senderName || '智能体'}
+                className={`dsb-bot-turn${highlightedMsgId === msg.id ? ' dsb-msg-highlight' : ''}`}
+              >
                 {showPartSep && <div className="dsb-part-sep"><span>新段落</span></div>}
                 {showSep && <span className="bt-time">{dayDividerLabel(msg.createdAt)}</span>}
 
@@ -922,7 +1436,7 @@ export function ConversationStage({
                 {msg.status === 'streaming' && !msg.content && !hasTraceActivity && !hasPendingApproval && planWidgets.length === 0 ? (
                   <div className="dsb-thinking-wrap">
                     <div className="dsb-thinking-toggle" style={{ cursor: 'default' }}>
-                      <LabThinkingBadge active />
+                      <ThinkingParticleIcon active shapeIndex={1} />
                       <span>正在思考与准备调用工具…</span>
                     </div>
                   </div>
@@ -936,10 +1450,12 @@ export function ConversationStage({
                         if (!showThinking || !seg.text) return null;
                         const tKey = `${msg.id}:${seg.id}`;
                         const segActive = msg.status === 'streaming' && Boolean(seg.active);
-                        const segOpen =
-                          openThinkingIds[tKey] !== undefined
-                            ? Boolean(openThinkingIds[tKey])
-                            : segActive;
+                        const segOpen = Boolean(openThinkingIds[tKey]);
+                        const segShape = resolveTimelineThinkingShape(
+                          timelineSegments,
+                          si,
+                          msg.status === 'streaming',
+                        );
                         return (
                           <div key={seg.id} className="dsb-thinking-wrap">
                             <button
@@ -948,15 +1464,15 @@ export function ConversationStage({
                               onClick={() =>
                                 setOpenThinkingIds((p) => ({
                                   ...p,
-                                  [tKey]: !(p[tKey] !== undefined ? p[tKey] : segActive),
+                                  [tKey]: !p[tKey],
                                 }))
                               }
                             >
-                              <LabThinkingBadge active={segActive} />
+                              <ThinkingParticleIcon active={segActive} shapeIndex={segShape} />
                               <span>{segActive ? '继续思考中' : '思考过程'}</span>
                               <span className={`dsb-think-chev ${segOpen ? 'is-open' : ''}`}>›</span>
                             </button>
-                            {segOpen && <div className="dsb-thinking-body">{seg.text}</div>}
+                            {segOpen && <SmoothThinkingBody text={seg.text} active={segActive} />}
                           </div>
                         );
                       }
@@ -1011,7 +1527,11 @@ export function ConversationStage({
                                   </div>
                                 ) : null}
 
-                                <RichMarkdownBody content={seg.text} botsByName={botsByName} />
+                                <RichMarkdownBody
+                                  content={seg.text}
+                                  botsByName={botsByName}
+                                  streaming={isActiveStreamSeg}
+                                />
 
                                 {isLastText && msg.attachments?.length ? (
                                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
@@ -1119,7 +1639,6 @@ export function ConversationStage({
                   </>
                 ) : (
                   <>
-                    {/* 历史无 timeline 字段消息的兼容渲染 */}
                     {showThinking && msg.thinking ? (
                       <div className="dsb-thinking-wrap">
                         <button
@@ -1129,7 +1648,10 @@ export function ConversationStage({
                             setOpenThinkingIds((p) => ({ ...p, [msg.id]: !p[msg.id] }))
                           }
                         >
-                          <LabThinkingBadge active={msg.status === 'streaming'} />
+                          <ThinkingParticleIcon
+                            active={msg.status === 'streaming'}
+                            shapeIndex={msgShapeIdx}
+                          />
                           <span>思考过程</span>
                           {msg.durationMs ? (
                             <span className="dsb-think-ms">
@@ -1138,7 +1660,9 @@ export function ConversationStage({
                           ) : null}
                           <span className={`dsb-think-chev ${isThinkingOpen ? 'is-open' : ''}`}>›</span>
                         </button>
-                        {isThinkingOpen && <div className="dsb-thinking-body">{msg.thinking}</div>}
+                        {isThinkingOpen && (
+                          <SmoothThinkingBody text={msg.thinking} active={msg.status === 'streaming'} />
+                        )}
                       </div>
                     ) : null}
 
@@ -1188,7 +1712,11 @@ export function ConversationStage({
                                   <span className="dsb-stream-orb-text">等待你批准操作…</span>
                                 </div>
                               ) : msg.content ? (
-                                <RichMarkdownBody content={msg.content} botsByName={botsByName} />
+                                <RichMarkdownBody
+                                  content={msg.content}
+                                  botsByName={botsByName}
+                                  streaming={msg.status === 'streaming'}
+                                />
                               ) : null}
 
                               {msg.attachments?.length ? (
@@ -1376,14 +1904,45 @@ export function ConversationStage({
         </button>
       )}
 
+      <ConversationTurnRail
+        items={turnRailItems}
+        scrollContainerRef={feedRef}
+        anchorSelector={railAnchorSelector}
+        onJump={jumpToMessage}
+        className="is-lab-stage"
+      />
+
+      {selectionPill ? (
+        <div
+          className="dsb-sel-pill"
+          style={{ top: selectionPill.top, left: selectionPill.left }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <button type="button" onClick={() => handleQuoteFromSelection(selectionPill)}>
+            <span>Quote</span>
+            <kbd>Ctrl+L</kbd>
+          </button>
+          <span className="dsb-sel-sep" />
+          <button type="button" onClick={() => handleSideQuestionFromSelection(selectionPill)}>
+            <span>Side Question</span>
+            <kbd>Ctrl+E</kbd>
+          </button>
+        </div>
+      ) : null}
+
       {/* Bottom Composer Capsule */}
-      <div className="dsb-composer-outer">
+      <div className="dsb-composer-outer" ref={composerOuterRef}>
         {replyTarget && (
           <div className="dsb-reply-bar">
-            <span>
-              引用 {replyTarget.senderName || '消息'}: {replyTarget.content.slice(0, 60)}
-            </span>
-            <button type="button" onClick={() => setReplyTarget(null)}>
+            <div className="dsb-reply-bar-body">
+              <span className="dsb-reply-bar-tag">
+                引用 {replyTarget.senderName}{replyTarget.isExcerpt ? ' 选段' : ''}
+              </span>
+              <span className="dsb-reply-bar-text">
+                {replyTarget.excerpt.replace(/\s+/g, ' ').slice(0, 110)}
+              </span>
+            </div>
+            <button type="button" className="dsb-reply-bar-close" onClick={() => setReplyTarget(null)} title="取消引用">
               ×
             </button>
           </div>

@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::net::{IpAddr, UdpSocket};
+use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -33,33 +33,6 @@ fn discovery_feed_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
-                || a == 0
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
-}
-
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
     crate::http_client::public_client(
         Duration::from_secs(timeout_secs),
@@ -67,36 +40,57 @@ fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
     )
 }
 
-fn is_safe_public_url(url: &str) -> Result<reqwest::Url, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "无效的 URL".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("仅允许 http / https 协议".into());
+/// 针对用户可控外部 URL 的防 SSRF 客户端：每一跳 HTTP 重定向都会重新执行公网地址校验。
+fn safe_redirect_http_client(timeout_secs: u64) -> reqwest::Client {
+    crate::http_client::safe_redirect_http_client(
+        timeout_secs,
+        "ReadX-Rust/2.5.4 (mailto:readx@local)",
+    )
+}
+
+/// 流式读取外部响应体并施加字节上限，防止恶意大文件引发 OOM。
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("响应体超过 {} MB 上限", max_bytes / (1024 * 1024)),
+            ));
+        }
     }
-    let raw_host = parsed.host_str().unwrap_or("");
-    let host = raw_host.trim_matches(|c| c == '[' || c == ']');
-    if host.is_empty()
-        || host.eq_ignore_ascii_case("localhost")
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("读取响应流失败: {e}")))?
     {
-        return Err("安全策略拒绝访问本机或内网地址".into());
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_forbidden_ip(ip) {
-            return Err("安全策略拒绝访问回环或私网 IP".into());
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("响应体超过 {} MB 上限", max_bytes / (1024 * 1024)),
+            ));
         }
-        return Ok(parsed);
+        out.extend_from_slice(&chunk);
     }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
-        for sa in addrs {
-            if is_forbidden_ip(sa.ip()) {
-                return Err("安全策略拒绝域名解析到本机或内网 IP".into());
-            }
-        }
+    Ok(out)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    Ok(parsed)
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_safe_public_url(url: &str) -> Result<reqwest::Url, String> {
+    crate::http_client::is_safe_public_url(url)
 }
 
 // =========================================================================
@@ -568,15 +562,16 @@ pub async fn import_url_pdf(
     if let Err(e) = is_safe_public_url(&url) {
         return api_err(StatusCode::BAD_REQUEST, e).into_response();
     }
-    let client = ext_http_client(45);
+    let client = safe_redirect_http_client(45);
     let resp = match client.get(&url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return api_err(StatusCode::BAD_GATEWAY, format!("下载失败 HTTP {}", r.status().as_u16())).into_response(),
         Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("下载失败: {e}")).into_response(),
     };
     let final_url = resp.url().to_string();
-    let Ok(bytes) = resp.bytes().await else {
-        return api_err(StatusCode::BAD_GATEWAY, "读取 PDF 响应失败").into_response();
+    let bytes = match read_response_bytes_capped(resp, 100 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err((status, e)) => return api_err(status, format!("读取 PDF 响应失败: {e}")).into_response(),
     };
     if !bytes.starts_with(b"%PDF") {
         return api_err(StatusCode::BAD_REQUEST, "目标地址返回的不是有效 PDF 文件（可能需要机构订阅或直接提供 PDF 链接）").into_response();
@@ -695,7 +690,7 @@ pub(crate) async fn import_url_into_library(
     }
     let url = normalize_import_url(trimmed);
     is_safe_public_url(&url)?;
-    let client = ext_http_client(45);
+    let client = safe_redirect_http_client(45);
     let resp = client
         .get(&url)
         .send()
@@ -705,10 +700,9 @@ pub(crate) async fn import_url_into_library(
         return Err(format!("下载失败 HTTP {}", resp.status().as_u16()));
     }
     let final_url = resp.url().to_string();
-    let bytes = resp
-        .bytes()
+    let bytes = read_response_bytes_capped(resp, 100 * 1024 * 1024)
         .await
-        .map_err(|e| format!("读取 PDF 响应失败: {e}"))?;
+        .map_err(|(_, e)| format!("读取 PDF 响应失败: {e}"))?;
     if !bytes.starts_with(b"%PDF") {
         return Err("目标地址返回的不是有效 PDF 文件".into());
     }
@@ -864,7 +858,7 @@ pub async fn books_fetch_web(Query(q): Query<HashMap<String, String>>) -> Respon
     if let Err(e) = is_safe_public_url(url) {
         return api_err(StatusCode::BAD_REQUEST, e).into_response();
     }
-    let client = ext_http_client(20);
+    let client = safe_redirect_http_client(20);
     let Ok(resp) = client.get(url).send().await else {
         return api_err(StatusCode::BAD_GATEWAY, "抓取网页失败").into_response();
     };
@@ -874,8 +868,9 @@ pub async fn books_fetch_web(Query(q): Query<HashMap<String, String>>) -> Respon
         .and_then(|v| v.to_str().ok())
         .unwrap_or(if mode == "image" { "image/png" } else { "text/html; charset=utf-8" })
         .to_string();
-    let Ok(bytes) = resp.bytes().await else {
-        return api_err(StatusCode::BAD_GATEWAY, "读取网页内容失败").into_response();
+    let bytes = match read_response_bytes_capped(resp, 20 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err((status, e)) => return api_err(status, e).into_response(),
     };
     let mut out = Response::new(Body::from(bytes));
     if let Ok(hv) = HeaderValue::from_str(&ct) {
@@ -978,10 +973,22 @@ pub async fn zlibrary_connection_post(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
+    let secret_key = crate::routes::researchbot_ext::load_or_create_secret_key(&state.cfg.data_root).ok();
     for k in ["email", "password", "userId", "userKey"] {
         if let Some(v) = body.get(k).and_then(|x| x.as_str()) {
-            if !v.trim().is_empty() {
-                cur[k] = json!(v.trim());
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let stored = if matches!(k, "password" | "userKey") {
+                    match secret_key.as_ref().and_then(|key| {
+                        crate::routes::researchbot_ext::seal_secret(key, &format!("zlibrary.{k}"), trimmed).ok()
+                    }) {
+                        Some(sealed) => sealed,
+                        None => return api_err(StatusCode::INTERNAL_SERVER_ERROR, "加密保存 Z-Library 凭据失败").into_response(),
+                    }
+                } else {
+                    trimmed.to_string()
+                };
+                cur[k] = json!(stored);
             }
         }
     }
@@ -989,7 +996,7 @@ pub async fn zlibrary_connection_post(
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&p, serde_json::to_string_pretty(&cur).unwrap_or_default());
-    Json(load_zlibrary_status(&state))
+    Json(load_zlibrary_status(&state)).into_response()
 }
 
 pub async fn zlibrary_connection_delete(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1001,7 +1008,7 @@ pub async fn zlibrary_probe(State(state): State<Arc<AppState>>) -> impl IntoResp
     let mut status = load_zlibrary_status(&state);
     let origin = status.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if is_safe_public_url(&origin).is_ok() {
-        let ok = ext_http_client(10)
+        let ok = safe_redirect_http_client(10)
             .get(&origin)
             .send()
             .await
@@ -1499,6 +1506,10 @@ pub async fn shares_lan_post(
         .iter()
         .map(|ip| format!("http://{ip}:{port}/?token={token}"))
         .collect();
+    const LAN_SHARE_TTL_SECS: u64 = 4 * 3600;
+    let now = chrono::Utc::now();
+    let exp = now + chrono::Duration::seconds(LAN_SHARE_TTL_SECS as i64);
+    let expires_ts = exp.timestamp();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let tok_arc = Arc::new(token.clone());
@@ -1509,11 +1520,18 @@ pub async fn shares_lan_post(
             let tok = tok_arc.clone();
             let page = html_arc.clone();
             async move {
-                if q.get("token").map(|s| s.as_str()) != Some(tok.as_str()) {
+                if chrono::Utc::now().timestamp() >= expires_ts {
+                    return (StatusCode::GONE, "局域网分享已过期").into_response();
+                }
+                let provided = q.get("token").map(|s| s.as_str()).unwrap_or("");
+                if !constant_time_eq_bytes(provided.as_bytes(), tok.as_bytes()) {
                     return (StatusCode::UNAUTHORIZED, "缺少有效访问令牌").into_response();
                 }
                 let mut r = Response::new(Body::from((*page).clone()));
-                r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+                let h = r.headers_mut();
+                h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+                h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
                 r
             }
         }),
@@ -1522,13 +1540,14 @@ pub async fn shares_lan_post(
     tokio::spawn(async move {
         let _ = axum::serve(listener, lan_router)
             .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
+                tokio::select! {
+                    _ = shutdown_rx => {}
+                    _ = tokio::time::sleep(Duration::from_secs(LAN_SHARE_TTL_SECS)) => {}
+                }
             })
             .await;
     });
 
-    let now = chrono::Utc::now();
-    let exp = now + chrono::Duration::hours(4);
     let resp_json = json!({
         "active": true,
         "port": port,
@@ -1591,26 +1610,27 @@ pub async fn sync_now(
         .unwrap_or("")
         .trim();
 
-    let (doc_cnt, ann_cnt, loc_cnt, snapshot_json) = {
+    let (doc_cnt, ann_cnt, loc_cnt) = {
         let Ok(conn) = state.db_lock() else {
             return api_err(StatusCode::INTERNAL_SERVER_ERROR, "DB 锁失败").into_response();
         };
         let doc_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0)).unwrap_or(0);
         let ann_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM annotations", [], |r| r.get(0)).unwrap_or(0);
         let loc_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM reading_locations", [], |r| r.get(0)).unwrap_or(0);
-        let meta = state.load_app_state_value("documents.meta").ok().flatten().unwrap_or(json!({}));
-        let cats = state.load_app_state_value("library.categories").ok().flatten().unwrap_or(json!([]));
-        let snap = json!({
-            "version": 2,
-            "syncedAt": now_iso(),
-            "documents": doc_cnt,
-            "annotations": ann_cnt,
-            "readingPositions": loc_cnt,
-            "documentsMeta": meta,
-            "categories": cats,
-        });
-        (doc_cnt, ann_cnt, loc_cnt, snap)
+        (doc_cnt, ann_cnt, loc_cnt)
     };
+    // 必须在释放 conn 锁后再调用 load_app_state_value，避免 std::sync::Mutex 重入死锁
+    let meta = state.load_app_state_value("documents.meta").ok().flatten().unwrap_or(json!({}));
+    let cats = state.load_app_state_value("library.categories").ok().flatten().unwrap_or(json!([]));
+    let snapshot_json = json!({
+        "version": 2,
+        "syncedAt": now_iso(),
+        "documents": doc_cnt,
+        "annotations": ann_cnt,
+        "readingPositions": loc_cnt,
+        "documentsMeta": meta,
+        "categories": cats,
+    });
 
     if provider == "jianguoyun" {
         if webdav_user.is_empty() || webdav_pass.is_empty() {
@@ -1650,4 +1670,98 @@ pub async fn sync_now(
         "lastSync": now,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::is_forbidden_ip;
+    use crate::state::ServerConfig;
+
+    #[test]
+    fn is_forbidden_ip_blocks_loopback_private_cgnat_and_mapped_v6() {
+        assert!(is_forbidden_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("10.0.0.5".parse().unwrap()));
+        assert!(is_forbidden_ip("172.16.1.1".parse().unwrap()));
+        assert!(is_forbidden_ip("192.168.1.10".parse().unwrap()));
+        assert!(is_forbidden_ip("100.64.0.1".parse().unwrap())); // CGNAT
+        assert!(is_forbidden_ip("169.254.169.254".parse().unwrap())); // Cloud metadata
+        assert!(is_forbidden_ip("::1".parse().unwrap()));
+        assert!(is_forbidden_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("fc00::1".parse().unwrap()));
+        assert!(!is_forbidden_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_forbidden_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn is_safe_public_url_blocks_ssrf_targets_and_allows_public_ip() {
+        assert!(is_safe_public_url("http://127.0.0.1:18765/v1/documents").is_err());
+        assert!(is_safe_public_url("http://localhost:8080/").is_err());
+        assert!(is_safe_public_url("http://metadata.internal/latest").is_err());
+        assert!(is_safe_public_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(is_safe_public_url("file:///etc/passwd").is_err());
+        assert!(is_safe_public_url("ftp://1.1.1.1/file").is_err());
+        assert!(is_safe_public_url("https://1.1.1.1/dns-query").is_ok());
+    }
+
+    #[test]
+    fn constant_time_eq_bytes_verifies_exact_equality() {
+        assert!(constant_time_eq_bytes(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq_bytes(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq_bytes(b"short", b"longer"));
+    }
+
+    #[test]
+    fn normalize_import_url_handles_arxiv_doi_and_urls() {
+        assert_eq!(normalize_import_url("2501.12345"), "https://arxiv.org/pdf/2501.12345.pdf");
+        assert_eq!(normalize_import_url("arXiv:2501.12345v2"), "https://arxiv.org/pdf/2501.12345v2.pdf");
+        assert_eq!(
+            normalize_import_url("https://arxiv.org/abs/2401.00001"),
+            "https://arxiv.org/pdf/2401.00001.pdf"
+        );
+        assert_eq!(
+            normalize_import_url("10.1109/TMI.2026.123456"),
+            "https://doi.org/10.1109/TMI.2026.123456"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_now_does_not_deadlock_on_sqlite_mutex_reentry() {
+        let dir = std::env::temp_dir().join(format!(
+            "readx-sync-deadlock-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = AppState::open(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: dir.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        })
+        .expect("open test AppState");
+
+        let sync_dir = dir.join("sync-out");
+        state
+            .save_app_state_value(
+                "sync.settings",
+                &json!({
+                    "provider": "folder",
+                    "folderPath": sync_dir.display().to_string()
+                }),
+            )
+            .expect("save sync.settings");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            sync_now(State(state.clone()), None),
+        )
+        .await
+        .expect("sync_now must not deadlock on db_lock")
+        .into_response();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(sync_dir.join("readx-sync.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -24,10 +24,17 @@ export interface HarnessPendingApproval extends HarnessApprovalRequest {
   error?: string;
 }
 
+export type ChatTimelineSegment =
+  | { id: string; kind: 'thinking'; text: string; active?: boolean }
+  | { id: string; kind: 'tools'; traces: AgentToolTrace[] }
+  | { id: string; kind: 'text'; text: string; intermediate?: boolean };
+
 export interface ChatTurn {
   id: string;
   role: 'user' | 'ai';
   text: string;
+  createdAt?: string;
+  durationMs?: number;
   error?: string;
   completed?: boolean;
   scope?: { included: number; total: number; unit?: string };
@@ -44,6 +51,7 @@ export interface ChatTurn {
   thinking?: string;
   taskPlan?: AgentTaskStep[];
   toolCalls?: AgentToolTrace[];
+  timeline?: ChatTimelineSegment[];
 }
 interface Conversation {
   id: string;
@@ -115,12 +123,22 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
     catch { setStorageError('本机历史保存失败；请及时复制需要保留的回答。'); }
   }, [data, dataKey, busy, key]);
 
-  const send = useCallback(async (question: string, mode = '', regenerate = false, images: string[] = [], agentMode?: string) => {
+  const send = useCallback(async (
+    question: string,
+    mode = '',
+    regenerate = false,
+    images: string[] = [],
+    agentMode?: string,
+    truncateBeforeTurnId?: string,
+  ) => {
     if (!key || controller.current || !question.trim()) return;
     const snapshot = dataRef.current;
     const conversation = snapshot.conversations.find((c) => c.id === snapshot.active)!;
     let previous = conversation.turns;
-    if (regenerate) {
+    if (truncateBeforeTurnId) {
+      const cut = previous.findIndex((t) => t.id === truncateBeforeTurnId);
+      if (cut >= 0) previous = previous.slice(0, cut);
+    } else if (regenerate) {
       const lastUser = previous.map((t) => t.role).lastIndexOf('user');
       if (lastUser < 0) return;
       question = previous[lastUser]!.text;
@@ -130,6 +148,8 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
       ? [{ role: 'user', text: turn.text }, { role: 'ai', text: previous[i + 1]!.text }] : []);
     const requestEpoch = epoch.current;
     const requestID = crypto.randomUUID();
+    const startedAtMs = Date.now();
+    const nowIso = new Date().toISOString();
     const abort = new AbortController();
     controller.current = abort; setBusy(true);
     const update = (turns: ChatTurn[]) => {
@@ -137,13 +157,92 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
       const current = dataRef.current;
       commit({ ...current, conversations: current.conversations.map((c) => c.id === conversation.id ? { ...c, turns, title: c.turns.length > 0 ? c.title : question.replace(/\s+/g, ' ').slice(0, 48), updatedAt: new Date().toISOString() } : c) });
     };
-    let turns: ChatTurn[] = [...previous, { id: crypto.randomUUID(), role: 'user', text: question }, { id: requestID, role: 'ai', text: '' }];
+    let turns: ChatTurn[] = [
+      ...previous,
+      { id: crypto.randomUUID(), role: 'user', text: question, createdAt: nowIso },
+      { id: requestID, role: 'ai', text: '', createdAt: nowIso, timeline: [] },
+    ];
     const patch = (changes: Partial<ChatTurn>) => { turns = turns.map((t) => t.id === requestID ? { ...t, ...changes } : t); update(turns); };
     update(turns);
     let streaming = '';
+    let thinkingFull = '';
     let finished = false;
+    let hasEdit = false;
     let hasError = false;
     let toolCalls: AgentToolTrace[] = [];
+    let timeline: ChatTimelineSegment[] = [];
+    let segCounter = 0;
+    const nextSegId = (prefix: string) => `${prefix}-${++segCounter}`;
+
+    const closeActiveThinking = () => {
+      timeline = timeline.map((seg) =>
+        seg.kind === 'thinking' && seg.active ? { ...seg, active: false } : seg,
+      );
+    };
+    const appendThinkingDelta = (deltaText: string, replace = false) => {
+      if (!deltaText) return;
+      const last = timeline[timeline.length - 1];
+      if (last && last.kind === 'thinking' && last.active) {
+        const nextText = replace ? deltaText : last.text + deltaText;
+        timeline = [...timeline.slice(0, -1), { ...last, text: nextText }];
+      } else {
+        closeActiveThinking();
+        timeline = [...timeline, { id: nextSegId('think'), kind: 'thinking', text: deltaText, active: true }];
+      }
+      thinkingFull = timeline
+        .filter((s): s is Extract<ChatTimelineSegment, { kind: 'thinking' }> => s.kind === 'thinking')
+        .map((s) => s.text)
+        .join('\n\n');
+    };
+    const appendTextDelta = (deltaText: string) => {
+      if (!deltaText) return;
+      closeActiveThinking();
+      const last = timeline[timeline.length - 1];
+      if (last && last.kind === 'text' && !last.intermediate) {
+        timeline = [...timeline.slice(0, -1), { ...last, text: last.text + deltaText }];
+      } else {
+        timeline = [...timeline, { id: nextSegId('text'), kind: 'text', text: deltaText, intermediate: false }];
+      }
+    };
+    const markStepBoundary = () => {
+      closeActiveThinking();
+      const last = timeline[timeline.length - 1];
+      if (last && last.kind === 'text' && !last.intermediate) {
+        timeline = [...timeline.slice(0, -1), { ...last, intermediate: true }];
+      }
+    };
+    const upsertTimelineTool = (incoming: AgentToolTrace) => {
+      closeActiveThinking();
+      // 若此前有正在流的文本段，先将其定格为中间汇报，防止后续步骤覆盖
+      const lastBefore = timeline[timeline.length - 1];
+      if (lastBefore && lastBefore.kind === 'text' && !lastBefore.intermediate) {
+        timeline = [...timeline.slice(0, -1), { ...lastBefore, intermediate: true }];
+      }
+      // 先找已有工具段中是否已含该 id
+      for (let i = timeline.length - 1; i >= 0; i--) {
+        const seg = timeline[i];
+        if (seg && seg.kind === 'tools') {
+          const hitIdx = seg.traces.findIndex((t) => t.id === incoming.id);
+          if (hitIdx >= 0) {
+            const nextTraces = seg.traces.map((t, idx) => (idx === hitIdx ? incoming : t));
+            timeline = timeline.map((s, idx) => (idx === i ? { ...seg, traces: nextTraces } : s));
+            return;
+          }
+        }
+      }
+      const last = timeline[timeline.length - 1];
+      if (last && last.kind === 'tools') {
+        timeline = [...timeline.slice(0, -1), { ...last, traces: [...last.traces, incoming] }];
+      } else {
+        timeline = [...timeline, { id: nextSegId('tools'), kind: 'tools', traces: [incoming] }];
+      }
+    };
+    const combineTimelineText = () =>
+      timeline
+        .filter((s): s is Extract<ChatTimelineSegment, { kind: 'text' }> => s.kind === 'text' && Boolean(s.text.trim()))
+        .map((s) => s.text)
+        .join('\n\n');
+
     const sessionId = conversation.harnessSessionId || `hs-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     if (!conversation.harnessSessionId) {
       const current = dataRef.current;
@@ -182,8 +281,17 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
         if (chunk.taskPlan) {
           patch({ taskPlan: chunk.taskPlan });
         }
+        if (chunk.reasoning) {
+          appendThinkingDelta(chunk.reasoning, false);
+          patch({ thinking: thinkingFull, timeline: [...timeline] });
+        }
         if (chunk.thinking) {
-          patch({ thinking: chunk.thinking });
+          appendThinkingDelta(chunk.thinking, true);
+          patch({ thinking: thinkingFull, timeline: [...timeline] });
+        }
+        if (chunk.stepBoundary) {
+          markStepBoundary();
+          patch({ timeline: [...timeline] });
         }
         if (chunk.toolCall) {
           const incoming = chunk.toolCall;
@@ -193,7 +301,8 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
           } else {
             toolCalls = [...toolCalls, incoming];
           }
-          patch({ toolCalls });
+          upsertTimelineTool(incoming);
+          patch({ toolCalls, timeline: [...timeline] });
         } else if (chunk.tool_call) {
           const tc = chunk.tool_call;
           const incoming: AgentToolTrace = {
@@ -205,7 +314,8 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
           };
           const idx = toolCalls.findIndex((item) => item.id === incoming.id);
           toolCalls = idx >= 0 ? toolCalls.map((item, i) => (i === idx ? incoming : item)) : [...toolCalls, incoming];
-          patch({ toolCalls });
+          upsertTimelineTool(incoming);
+          patch({ toolCalls, timeline: [...timeline] });
         } else if (chunk.tool_output) {
           const to = chunk.tool_output;
           const existing = toolCalls.find((item) => item.id === to.id);
@@ -219,7 +329,8 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
           };
           const idx = toolCalls.findIndex((item) => item.id === incoming.id);
           toolCalls = idx >= 0 ? toolCalls.map((item, i) => (i === idx ? incoming : item)) : [...toolCalls, incoming];
-          patch({ toolCalls });
+          upsertTimelineTool(incoming);
+          patch({ toolCalls, timeline: [...timeline] });
         } else if (chunk.tool_result) {
           const tr = chunk.tool_result;
           const existing = toolCalls.find((item) => item.id === tr.id);
@@ -235,15 +346,25 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
           };
           const idx = toolCalls.findIndex((item) => item.id === incoming.id);
           toolCalls = idx >= 0 ? toolCalls.map((item, i) => (i === idx ? incoming : item)) : [...toolCalls, incoming];
-          patch({ toolCalls, pendingApproval: null });
+          upsertTimelineTool(incoming);
+          patch({ toolCalls, timeline: [...timeline], pendingApproval: null });
         }
         if (chunk.approval_request) {
           patch({ pendingApproval: { ...chunk.approval_request, status: 'pending' } });
         }
-        if (chunk.delta) { streaming += chunk.delta; patch({ text: streaming }); }
+        if (chunk.delta) {
+          appendTextDelta(chunk.delta);
+          streaming = combineTimelineText() || (streaming + chunk.delta);
+          patch({ text: streaming, timeline: [...timeline] });
+        }
         if (chunk.done) {
           finished = true;
-          streaming = chunk.text ?? streaming;
+          closeActiveThinking();
+          const combined = combineTimelineText();
+          if (chunk.text && !combined) {
+            appendTextDelta(chunk.text);
+          }
+          streaming = combineTimelineText() || chunk.text || streaming;
           const proposals = chunk.edits && chunk.edits.length > 0 ? chunk.edits : chunk.edit ? [chunk.edit] : undefined;
           const primaryProposal = chunk.edit ?? proposals?.[0];
           const editReq: ChatEditRequest | undefined = primaryProposal
@@ -258,9 +379,12 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
                   : undefined,
               }
             : undefined;
+          if (editReq) hasEdit = true;
           patch({
             text: streaming,
-            completed: !!streaming,
+            completed: !!streaming || Boolean(editReq),
+            durationMs: Math.max(1, Date.now() - startedAtMs),
+            timeline: [...timeline],
             edit: editReq,
             pendingApproval: null,
             ...(chunk.agentMode ? { agentMode: chunk.agentMode } : {}),
@@ -269,15 +393,55 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
             ...(chunk.mutated !== undefined ? { mutated: chunk.mutated } : {}),
           });
         }
-        if (chunk.error) { finished = true; hasError = true; patch({ text: chunk.partial ?? streaming, error: chunk.error, completed: false, pendingApproval: null }); }
+        if (chunk.error) {
+          finished = true;
+          hasError = true;
+          closeActiveThinking();
+          patch({
+            text: chunk.partial ?? streaming,
+            error: chunk.error,
+            completed: false,
+            durationMs: Math.max(1, Date.now() - startedAtMs),
+            timeline: [...timeline],
+            pendingApproval: null,
+          });
+        }
       }, abort.signal);
-      if (!hasError && (!finished || !streaming)) patch({ error: '连接结束，未收到完整回答。可重新回答。', completed: false });
+      if (!hasError && (!finished || (!streaming && !hasEdit))) patch({ error: '连接结束，未收到完整回答。可重新回答。', completed: false });
     } catch (cause) {
-      patch({ error: abort.signal.aborted ? '已停止；这条回答不进入后续上下文。' : cause instanceof Error ? cause.message : String(cause), completed: false, pendingApproval: null });
+      closeActiveThinking();
+      patch({
+        error: abort.signal.aborted ? '已停止；这条回答不进入后续上下文。' : cause instanceof Error ? cause.message : String(cause),
+        completed: false,
+        timeline: [...timeline],
+        pendingApproval: null,
+      });
     } finally {
       if (epoch.current === requestEpoch) { controller.current = null; setBusy(false); }
     }
   }, [key, commit, transport]);
+
+  const editUserTurn = useCallback((turnId: string, nextText: string, regenerate: boolean, agentMode?: string) => {
+    const trimmed = nextText.trim();
+    if (!trimmed || controller.current) return;
+    if (!regenerate) {
+      const current = dataRef.current;
+      commit({
+        ...current,
+        conversations: current.conversations.map((c) =>
+          c.id === current.active
+            ? {
+                ...c,
+                updatedAt: new Date().toISOString(),
+                turns: c.turns.map((t) => (t.id === turnId && t.role === 'user' ? { ...t, text: trimmed } : t)),
+              }
+            : c,
+        ),
+      });
+      return;
+    }
+    void send(trimmed, '', false, [], agentMode, turnId);
+  }, [commit, send]);
   const approveEdit = useCallback(async (
     turnID: string,
     apply: (proposal: LatexAIEditProposal, signal?: AbortSignal) => Promise<string>,
@@ -428,6 +592,7 @@ export function useChat(key: string | null, transport: ChatTransport = streamCha
     activeHarnessSessionId: activeConversation?.harnessSessionId ?? '',
     busy,
     send,
+    editUserTurn,
     stop,
     approveEdit,
     rejectEdit,

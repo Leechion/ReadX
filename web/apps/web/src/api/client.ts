@@ -354,6 +354,9 @@ export interface ChatChunk {
   sessionId?: string;
   alwaysAllow?: Record<string, boolean>;
   progress?: string;
+  reasoning?: string;
+  step?: number;
+  stepBoundary?: boolean;
   delta?: string;
   done?: boolean;
   text?: string;
@@ -856,6 +859,100 @@ export interface ReproductionChecklist {
     }
   >;
   repoChecks: Record<string, ReproductionTask>;
+}
+
+export interface DiscoveredRepo {
+  url: string;
+  owner: string;
+  repo: string;
+  page: number | null;
+  description: string;
+  language: string;
+  stars: number;
+  defaultBranch: string;
+  files: string[];
+  hasRequirements: boolean;
+  hasEnvYml: boolean;
+  hasDockerfile: boolean;
+  readmeExcerpt: string;
+}
+
+export interface PaperMetricClaim {
+  id: string;
+  metric: string;
+  dataset: string;
+  value: number;
+  unit: string;
+  page: number | null;
+  higherIsBetter: boolean;
+}
+
+export interface DemoSpec {
+  id: string;
+  name: string;
+  command: string;
+  note: string;
+}
+
+export interface MeasuredMetric {
+  metric: string;
+  value: number;
+  unit: string;
+  rawLine: string;
+}
+
+export interface MetricComparison {
+  metric: string;
+  dataset: string;
+  paperValue: number | null;
+  measuredValue: number | null;
+  unit: string;
+  page: number | null;
+  delta: number | null;
+  relDeltaPct: number | null;
+  verdict: 'matched' | 'close' | 'mismatch' | 'pending' | 'extra' | string;
+}
+
+export interface DeployState {
+  status: 'idle' | 'deployed' | 'failed' | string;
+  nodeId: string;
+  nodeName: string;
+  workDir: string;
+  deployedPath: string;
+  setupCmd: string;
+  exitCode: number | null;
+  elapsedMs: number | null;
+  stdout: string;
+  stderr: string;
+  deployedAt: string;
+}
+
+export interface DemoRunRecord {
+  id: string;
+  demoId: string;
+  demoName: string;
+  command: string;
+  nodeId: string;
+  nodeName: string;
+  exitCode: number;
+  elapsedMs: number;
+  stdout: string;
+  stderr: string;
+  measuredMetrics: MeasuredMetric[];
+  comparisons: MetricComparison[];
+  ranAt: string;
+}
+
+export interface ReproductionPipelineState {
+  key: string;
+  scannedAt: string;
+  repos: DiscoveredRepo[];
+  selectedRepoUrl: string;
+  paperMetrics: PaperMetricClaim[];
+  demos: DemoSpec[];
+  deploy: DeployState;
+  runs: DemoRunRecord[];
+  updatedAt: string;
 }
 
 export interface RepoCheck {
@@ -1989,6 +2086,52 @@ export const api = {
       `/v1/reproduction/${encodeURIComponent(key)}`,
       { signal },
     ),
+  reproductionPipeline: (key: string, signal?: AbortSignal) =>
+    request<{ ok: boolean; pipeline: ReproductionPipelineState }>(
+      `/v1/reproduction/${encodeURIComponent(key)}/pipeline`,
+      { signal },
+    ),
+  saveReproductionPipeline: (
+    key: string,
+    body: Partial<{
+      selectedRepoUrl: string;
+      paperMetrics: PaperMetricClaim[];
+      demos: DemoSpec[];
+      deploy: Partial<{ nodeId: string; workDir: string; setupCmd: string }>;
+    }>,
+  ) =>
+    request<{ ok: boolean; pipeline: ReproductionPipelineState }>(
+      `/v1/reproduction/${encodeURIComponent(key)}/pipeline`,
+      { method: 'PUT', body },
+    ),
+  scanReproductionPipeline: (key: string, repoUrl?: string) =>
+    request<{ ok: boolean; pipeline: ReproductionPipelineState }>(
+      `/v1/reproduction/${encodeURIComponent(key)}/scan`,
+      { method: 'POST', body: repoUrl ? { repoUrl } : {} },
+    ),
+  deployReproductionRepo: (
+    key: string,
+    body: { repoUrl?: string; nodeId?: string; workDir?: string; setupCmd?: string },
+  ) =>
+    request<{ ok: boolean; error?: string; pipeline: ReproductionPipelineState }>(
+      `/v1/reproduction/${encodeURIComponent(key)}/deploy`,
+      { method: 'POST', body },
+    ),
+  runReproductionDemo: (
+    key: string,
+    body: {
+      demoId?: string;
+      demoName: string;
+      command: string;
+      nodeId?: string;
+      deployedPath?: string;
+      timeoutSecs?: number;
+    },
+  ) =>
+    request<{ ok: boolean; run: DemoRunRecord; pipeline: ReproductionPipelineState }>(
+      `/v1/reproduction/${encodeURIComponent(key)}/run-demo`,
+      { method: 'POST', body },
+    ),
   analyzeReproduction: (key: string, value: string) =>
     request<{
       ok: boolean;
@@ -2567,8 +2710,10 @@ export const api = {
     if (partId) qs.set('partId', partId);
     return request<{ messages: DSMessage[] }>(`/v1/researchbot/messages?${qs.toString()}`, { signal });
   },
-  researchbotSendMessage: (body: { chatKind: DSChatKind; chatId: string; partId?: string; text: string; replyToMsgId?: string; attachments?: DSMessageAttachment[]; model?: string; effort?: string; permissionPreset?: string }) =>
+  researchbotSendMessage: (body: { chatKind: DSChatKind; chatId: string; partId?: string; text: string; replyToMsgId?: string; replyQuote?: string; attachments?: DSMessageAttachment[]; model?: string; effort?: string; permissionPreset?: string }) =>
     request<{ message: DSMessage }>('/v1/researchbot/messages', { method: 'POST', body }),
+  researchbotEditMessage: (msgId: string, body: { text: string; regenerate?: boolean }) =>
+    request<{ message: DSMessage; truncatedAfterSeq?: number | null }>(`/v1/researchbot/messages/${encodeURIComponent(msgId)}`, { method: 'PATCH', body }),
   researchbotSearchMessages: (q: string, chatKind?: DSChatKind, chatId?: string, signal?: AbortSignal) => {
     const qs = new URLSearchParams({ q });
     if (chatKind) qs.set('chatKind', chatKind);
@@ -2675,6 +2820,119 @@ export const api = {
       '/v1/researchbot/skills/auto-assign',
       { method: 'POST', body: {} },
     ),
+  researchbotGitHubSkillsSearch: (
+    params: { q?: string; category?: string; page?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set('q', params.q);
+    if (params.category) sp.set('category', params.category);
+    if (params.page) sp.set('page', String(params.page));
+    const qs = sp.toString();
+    return request<{
+      category: string;
+      total: number;
+      hasGitHubToken: boolean;
+      items: import('@cbct/shared').DSGitHubSkillRepo[];
+      remoteNotice?: string;
+    }>(`/v1/researchbot/skills/github/search${qs ? `?${qs}` : ''}`, { signal });
+  },
+  researchbotGitHubSkillsInspect: (repo: string) =>
+    request<{
+      repo: string;
+      branch: string;
+      description: string;
+      stars: number;
+      total?: number;
+      skills: import('@cbct/shared').DSGitHubSkillPreview[];
+      message?: string;
+    }>('/v1/researchbot/skills/github/inspect', { method: 'POST', body: { repo } }),
+  researchbotGitHubSkillsDownload: (payload: {
+    repo: string;
+    branch?: string;
+    selectedPaths?: string[];
+    autoAssign?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      pack: string;
+      repo: string;
+      installedCount: number;
+      skills: import('@cbct/shared').DSInstalledSkill[];
+    }>('/v1/researchbot/skills/github/download', { method: 'POST', body: payload }),
+  researchbotMcpMarket: (
+    params: { q?: string; category?: string; source?: string; page?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set('q', params.q);
+    if (params.category) sp.set('category', params.category);
+    if (params.source) sp.set('source', params.source);
+    if (params.page) sp.set('page', String(params.page));
+    const qs = sp.toString();
+    return request<{
+      source: string;
+      total: number;
+      categories: Array<{ id: string; label: string }>;
+      items: import('@cbct/shared').DSMcpMarketItem[];
+      remoteNotice?: string;
+    }>(`/v1/researchbot/mcp/market${qs ? `?${qs}` : ''}`, { signal });
+  },
+  researchbotMcpServers: (signal?: AbortSignal) =>
+    request<{ servers: import('@cbct/shared').DSMcpServer[] }>('/v1/researchbot/mcp/servers', { signal }),
+  researchbotSaveMcpServer: (payload: {
+    id?: string;
+    name: string;
+    transport: 'stdio' | 'http';
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string;
+    headers?: Record<string, string>;
+    enabled?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      id: string;
+      server?: import('@cbct/shared').DSMcpServer;
+      servers: import('@cbct/shared').DSMcpServer[];
+    }>('/v1/researchbot/mcp/servers', { method: 'POST', body: payload }),
+  researchbotImportMcpJson: (mcpServers: Record<string, unknown>) =>
+    request<{
+      ok: boolean;
+      importedIds: string[];
+      servers: import('@cbct/shared').DSMcpServer[];
+    }>('/v1/researchbot/mcp/servers', { method: 'POST', body: { mcpServers } }),
+  researchbotToggleMcpServer: (id: string, enabled: boolean) =>
+    request<{ ok: boolean; servers: import('@cbct/shared').DSMcpServer[] }>(
+      `/v1/researchbot/mcp/servers/${encodeURIComponent(id)}/toggle`,
+      { method: 'POST', body: { enabled } },
+    ),
+  researchbotSyncMcpServer: (id: string) =>
+    request<{
+      ok: boolean;
+      elapsedMs: number;
+      tools: import('@cbct/shared').DSMcpToolSpec[];
+      server?: import('@cbct/shared').DSMcpServer;
+      servers: import('@cbct/shared').DSMcpServer[];
+      error?: string;
+    }>(`/v1/researchbot/mcp/servers/${encodeURIComponent(id)}/sync`, { method: 'POST', body: {} }),
+  researchbotCallMcpTool: (id: string, tool: string, argsObj: Record<string, unknown> = {}) =>
+    request<{
+      ok: boolean;
+      isError: boolean;
+      elapsedMs: number;
+      content: string;
+      raw: unknown;
+    }>(`/v1/researchbot/mcp/servers/${encodeURIComponent(id)}/call`, {
+      method: 'POST',
+      body: { tool, arguments: argsObj },
+    }),
+  researchbotDeleteMcpServer: (id: string) =>
+    request<{ ok: boolean; servers: import('@cbct/shared').DSMcpServer[] }>(
+      `/v1/researchbot/mcp/servers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
   researchbotAttentionQueue: (signal?: AbortSignal) =>
     request<{
       count: number;
@@ -2705,6 +2963,7 @@ export const api = {
     chatId: string;
     partId?: string;
     botId?: string;
+    quotedText?: string;
     earlier?: Array<{ question: string; answer: string }>;
   }) =>
     request<{ ok: boolean; answer: string; elapsedMs: number; snapshotChars: number; persisted: boolean }>(

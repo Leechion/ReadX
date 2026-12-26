@@ -94,6 +94,9 @@ export function useLatexProject(projectId: string | null) {
 
   useEffect(() => {
     void reload();
+    const onLatexUpdated = () => { void reload(); };
+    window.addEventListener('readx:latex-updated', onLatexUpdated);
+    return () => window.removeEventListener('readx:latex-updated', onLatexUpdated);
   }, [reload]);
 
   // 关掉项目时清掉挂起的自动保存计时器，避免离开后还在往服务端写。

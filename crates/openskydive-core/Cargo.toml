@@ -6,7 +6,6 @@ license = "Apache-2.0"
 description = "Verbatim core Rust modules from ThinkFlowLab/openSkydive (backend, tracker, esc_esc)"
 
 [dependencies]
-serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

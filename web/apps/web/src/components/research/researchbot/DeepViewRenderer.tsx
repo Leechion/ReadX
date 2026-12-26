@@ -1,6 +1,11 @@
 import { memo, useRef, useState } from 'react';
 import type { ResearchBot, DSToolCallTrace, DSWidgetCard } from '@cbct/shared';
 import { LabBorderBeam, LabTactileButton, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import {
+  ThinkingParticleIcon,
+  inferShapeForTool,
+  inferShapeForTraces,
+} from './thinking-particles/ThinkingParticles';
 import { FileTypeIcon } from '../../ui/FileTypeIcon';
 import { ChatConfigReceiptCard } from './autoresearch-ui/ChatConfigReceiptCard';
 import { MilestoneGateCard } from './autoresearch-ui/MilestoneGateCard';
@@ -28,7 +33,11 @@ export const ToolActivityRow = memo(function ToolActivityRow({ trace }: { trace:
       >
         <span className="dsb-tool-icon-slot" aria-hidden="true">
           {trace.status === 'running' ? (
-            <LabThinkingOrb state="searching" size={20} />
+            <ThinkingParticleIcon
+              active
+              shapeIndex={inferShapeForTool(trace.tool, trace.label, trace.summary)}
+              size={18}
+            />
           ) : (
             <span className={`dsb-tool-dot is-${dotTone}`} />
           )}
@@ -106,6 +115,7 @@ export function ToolActivityGroup({
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const isOpen = userExpanded !== null ? userExpanded : initialOpenRef.current;
   const headerText = summarizeToolActions(traces);
+  const groupShape = inferShapeForTraces(traces);
 
   return (
     <div className="dsb-tools-group">
@@ -116,11 +126,7 @@ export function ToolActivityGroup({
         aria-expanded={isOpen}
       >
         <span className="dsb-tool-icon-slot" aria-hidden="true">
-          {hasRunning ? (
-            <LabThinkingOrb state="searching" size={20} />
-          ) : (
-            <span className="dsb-tool-dot is-muted" />
-          )}
+          <ThinkingParticleIcon active={hasRunning} shapeIndex={groupShape} size={20} />
         </span>
         <span className="dsb-tools-group-label">{headerText}</span>
         <span className={`dsb-think-chev ${isOpen ? 'is-open' : ''}`} aria-hidden="true">›</span>

@@ -40,6 +40,8 @@ import {
   LabThinkingOrb,
 } from './leibox/LabLeiBoxKit';
 import { ComputeNodesSettingsPanel } from './autoresearch-ui/GroupInceptionModal';
+import { McpSettingsSection } from './McpSettingsSection';
+import { GitHubSkillMarketPanel } from './GitHubSkillMarketPanel';
 
 interface LabProviderPreset {
   id: string;
@@ -89,6 +91,7 @@ const NAV_ITEMS: Array<{ id: SettingsPageId; label: string }> = [
   { id: 'general', label: '通用' },
   { id: 'appearance', label: '外观' },
   { id: 'skills', label: '科研 Skill' },
+  { id: 'mcp', label: 'MCP 市场' },
   { id: 'models', label: '模型与服务商' },
   { id: 'compute', label: '算力服务器' },
   { id: 'bots', label: 'Bot 成员' },
@@ -167,7 +170,6 @@ export function SettingsConsole({
   const [skillQuery, setSkillQuery] = useState<string>(
     initialPage === 'skills' && initialTargetId && !initialTargetId.startsWith('bot:') ? initialTargetId : '',
   );
-  const [skillRepoInput, setSkillRepoInput] = useState<string>('');
   const [skillInstalling, setSkillInstalling] = useState<string>('');
   const [skillStatusMsg, setSkillStatusMsg] = useState<string>('');
   const [assignPopSkillId, setAssignPopSkillId] = useState<string>('');
@@ -734,23 +736,6 @@ export function SettingsConsole({
                   );
                 });
 
-                const installRepo = async (repoSpec: string) => {
-                  const target = repoSpec.trim();
-                  if (!target || skillInstalling) return;
-                  setSkillInstalling(target);
-                  setSkillStatusMsg('');
-                  try {
-                    const res = await api.researchbotInstallSkillRepo(target);
-                    setSkillStatusMsg(`已安装 ${res.pack}（${res.installedCount} 个 Skill）`);
-                    if (target === skillRepoInput.trim()) setSkillRepoInput('');
-                    onRefresh();
-                  } catch (err) {
-                    setSkillStatusMsg(err instanceof Error ? err.message : '安装失败');
-                  } finally {
-                    setSkillInstalling('');
-                  }
-                };
-
                 const runAutoAssign = async () => {
                   if (skillInstalling) return;
                   setSkillInstalling('auto-assign');
@@ -1061,78 +1046,43 @@ export function SettingsConsole({
                     </div>
 
                     <div className="bt-set-section">
-                      <h3>GitHub Skill 仓库</h3>
-                      <div className="bt-set-card dsb-pad-card">
-                        <div className="dsb-skill-presets">
-                          <button
-                            type="button"
-                            className="bt-more"
-                            disabled={Boolean(skillInstalling)}
-                            onClick={() => void installRepo('nature-skills')}
-                          >
-                            {skillInstalling === 'nature-skills'
-                              ? '同步 Nature-Skills…'
-                              : packCounts.has('nature-skills')
-                                ? `更新 Nature-Skills (${packCounts.get('nature-skills')})`
-                                : '安装 Nature-Skills'}
-                          </button>
-                          <button
-                            type="button"
-                            className="bt-more"
-                            disabled={Boolean(skillInstalling)}
-                            onClick={() => void installRepo('ccfa-skills')}
-                          >
-                            {skillInstalling === 'ccfa-skills'
-                              ? '同步 CCFA-Skills…'
-                              : packCounts.has('ccfa-skills')
-                                ? `更新 CCFA-Skills (${packCounts.get('ccfa-skills')})`
-                                : '安装 CCFA-Skills'}
-                          </button>
-                          {skillPackFilter !== 'all' &&
-                            skillPackFilter !== 'pinned' &&
-                            skillPackFilter !== 'local' &&
-                            filteredSkills.some((sk) => sk.removable) && (
-                              <button
-                                type="button"
-                                className="bt-more dsb-btn-danger"
-                                disabled={Boolean(skillInstalling)}
-                                onClick={async () => {
-                                  setSkillStatusMsg('');
-                                  try {
-                                    await api.researchbotUninstallSkillPack(skillPackFilter);
-                                    setSkillPackFilter('all');
-                                    setSkillStatusMsg(`已卸载 ${skillPackFilter}`);
-                                    onRefresh();
-                                  } catch (err) {
-                                    setSkillStatusMsg(err instanceof Error ? err.message : '卸载失败');
-                                  }
-                                }}
-                              >
-                                卸载 {skillPackFilter}
-                              </button>
-                            )}
-                        </div>
-                        <div className="dsb-inline-row">
-                          <input
-                            className="bt-input"
-                            placeholder="owner/repo 或 https://github.com/..."
-                            value={skillRepoInput}
-                            onChange={(e) => setSkillRepoInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') void installRepo(skillRepoInput);
-                            }}
-                          />
-                          <LabTactileButton
-                            variant="primary"
-                            size="sm"
-                            disabled={!skillRepoInput.trim() || Boolean(skillInstalling)}
-                            onClick={() => void installRepo(skillRepoInput)}
-                          >
-                            {skillInstalling && skillInstalling === skillRepoInput.trim() ? '克隆中…' : '安装'}
-                          </LabTactileButton>
-                        </div>
-                        {skillStatusMsg && <div className="dsb-skill-status">{skillStatusMsg}</div>}
+                      <div className="dsb-sec-between" style={{ marginBottom: 8 }}>
+                        <h3>GitHub Skill 商店（随时搜索下载）</h3>
+                        {skillPackFilter !== 'all' &&
+                          skillPackFilter !== 'pinned' &&
+                          skillPackFilter !== 'local' &&
+                          filteredSkills.some((sk) => sk.removable) && (
+                            <button
+                              type="button"
+                              className="bt-more dsb-btn-danger"
+                              disabled={Boolean(skillInstalling)}
+                              onClick={async () => {
+                                setSkillStatusMsg('');
+                                try {
+                                  await api.researchbotUninstallSkillPack(skillPackFilter);
+                                  setSkillPackFilter('all');
+                                  setSkillStatusMsg(`已卸载 ${skillPackFilter}`);
+                                  onRefresh();
+                                } catch (err) {
+                                  setSkillStatusMsg(err instanceof Error ? err.message : '卸载失败');
+                                }
+                              }}
+                            >
+                              卸载当前包：{skillPackFilter}
+                            </button>
+                          )}
                       </div>
+                      <GitHubSkillMarketPanel
+                        onInstalled={(msg) => {
+                          setSkillStatusMsg(msg);
+                          onRefresh();
+                        }}
+                      />
+                      {skillStatusMsg && (
+                        <div className="dsb-skill-status" style={{ marginTop: 8 }}>
+                          {skillStatusMsg}
+                        </div>
+                      )}
                     </div>
 
                     {inspectSkill && (
@@ -2064,6 +2014,8 @@ export function SettingsConsole({
                   </div>
                 </div>
               )}
+
+              {page === 'mcp' && <McpSettingsSection />}
 
               {page === 'secrets' && (
                 <div className="bt-set-section">

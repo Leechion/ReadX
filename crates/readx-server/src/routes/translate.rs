@@ -32,6 +32,10 @@ fn load_ai_cfg(state: &AppState) -> AiProviderConfig {
     crate::routes::ai::load_cfg(state)
 }
 
+fn load_translation_cfg(state: &AppState) -> AiProviderConfig {
+    crate::routes::ai::load_cfg_for_workflow(state, "translation")
+}
+
 /// 读取术语库（与原版 `translationGlossary` 一致：直接读 `glossary_terms` 表，
 /// 长术语优先匹配，避免把 `glossary` 的旧 `app_state` 占位值当成术语表）。
 fn load_glossary_rules_from_conn(conn: &rusqlite::Connection) -> Vec<(String, String, String)> {
@@ -420,7 +424,7 @@ pub async fn translated_page_post(
         if full_source.trim().is_empty() {
             return original_page_pdf_response(src_pdf, page).await;
         }
-        let cfg = load_ai_cfg(&state);
+        let cfg = load_translation_cfg(&state);
         if !readx_ai::is_config_ready(&cfg) {
             return api_err(StatusCode::SERVICE_UNAVAILABLE, "未配置可用的 AI 服务商，无法执行翻译").into_response();
         }
@@ -2072,7 +2076,7 @@ async fn spawn_translation_pipeline(state: Arc<AppState>, key: String, resume_on
         return api_err(status, format!("该文档需要 OCR 才能翻译：{detail}")).into_response();
     }
 
-    let cfg = load_ai_cfg(&state);
+    let cfg = load_translation_cfg(&state);
     if !readx_ai::is_config_ready(&cfg) {
         return api_err(StatusCode::SERVICE_UNAVAILABLE, "尚未配置可用的 AI 服务商，无法启动整本翻译").into_response();
     }

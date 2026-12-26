@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::error::Error as _;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -324,6 +325,157 @@ fn get_or_build_client(
     client
 }
 
+/// 判断 IP 是否属于回环、内网、链路本地或保留网段（用于 SSRF 校验）。
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+                || a == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// 校验 URL 是否为安全公网 `http/https` 地址（阻断 localhost / 私网 / 元数据 / 域名重绑定至内网）。
+pub fn is_safe_public_url(url: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "无效的 URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅允许 http / https 协议".into());
+    }
+    let raw_host = parsed.host_str().unwrap_or("");
+    let host = raw_host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return Err("安全策略拒绝访问本机或内网地址".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err("安全策略拒绝访问回环或私网 IP".into());
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) {
+        for sa in addrs {
+            if is_forbidden_ip(sa.ip()) {
+                return Err("安全策略拒绝域名解析到本机或内网 IP".into());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// 判断 URL 是否显式指向本机回环地址（用于合法的本地 HTTP MCP 服务）。
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+/// 针对用户可控外部 URL 的防 SSRF 客户端：每一跳 HTTP 重定向都会重新执行公网地址校验。
+pub fn safe_redirect_http_client(timeout_secs: u64, user_agent: &str) -> reqwest::Client {
+    let timeout = Duration::from_secs(timeout_secs);
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 8 {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "重定向次数超过上限",
+            ));
+        }
+        if let Err(reason) = is_safe_public_url(attempt.url().as_str()) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ));
+        }
+        attempt.follow()
+    });
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(8)))
+        .user_agent(user_agent)
+        .redirect(policy);
+    let (builder, _) = apply_system_proxy(builder);
+    builder
+        .build()
+        .unwrap_or_else(|_| public_client(timeout, user_agent))
+}
+
+/// 供 MCP HTTP 服务使用的安全客户端：
+/// - 远程地址：入口校验 `is_safe_public_url` 且每一跳重定向复用 `safe_redirect_http_client` 防 SSRF；
+/// - 显式本地回环 MCP（`127.0.0.1` / `localhost` / `::1`）：强制直连，并限制仅允许同源同端口重定向（禁止跨端口/跨网段跳转）。
+pub fn safe_mcp_http_client(
+    base_url: &str,
+    timeout_secs: u64,
+    user_agent: &str,
+) -> Result<reqwest::Client, String> {
+    if is_loopback_http_url(base_url) {
+        let parsed = reqwest::Url::parse(base_url).map_err(|_| "无效的 MCP URL".to_string())?;
+        let origin_scheme = parsed.scheme().to_string();
+        let origin_host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let origin_port = parsed.port_or_known_default();
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "本地 MCP 重定向次数超过上限",
+                ));
+            }
+            let next = attempt.url();
+            let same_origin = next.scheme() == origin_scheme
+                && next.host_str().unwrap_or("").to_ascii_lowercase() == origin_host
+                && next.port_or_known_default() == origin_port;
+            if !same_origin {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "安全策略拒绝本地 MCP 跨端口或跨主机重定向",
+                ));
+            }
+            attempt.follow()
+        });
+        return reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(timeout_secs))
+            .connect_timeout(Duration::from_secs(8))
+            .user_agent(user_agent)
+            .redirect(policy)
+            .build()
+            .map_err(|e| format!("初始化本地 MCP HTTP 客户端失败: {e}"));
+    }
+
+    is_safe_public_url(base_url)?;
+    Ok(safe_redirect_http_client(timeout_secs, user_agent))
+}
+
 /// 展开 reqwest 底层错误链，避免前端只看到模糊的 `error sending request for url (...)`。
 pub fn format_reqwest_error(err: &reqwest::Error) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -392,5 +544,15 @@ mod tests {
         let _c1 = local_client(Duration::from_millis(800));
         let _c2 = local_client(Duration::from_millis(800));
         assert!(local_client_pool().lock().unwrap().contains_key(&800));
+    }
+
+    #[test]
+    fn safe_mcp_http_client_blocks_private_ssrf_and_allows_loopback_or_public() {
+        assert!(safe_mcp_http_client("http://169.254.169.254/latest/meta-data", 10, "t").is_err());
+        assert!(safe_mcp_http_client("http://10.0.0.5:8080/mcp", 10, "t").is_err());
+        assert!(safe_mcp_http_client("file:///etc/passwd", 10, "t").is_err());
+        assert!(safe_mcp_http_client("http://127.0.0.1:3456/mcp", 10, "t").is_ok());
+        assert!(safe_mcp_http_client("http://localhost:3456/mcp", 10, "t").is_ok());
+        assert!(safe_mcp_http_client("https://1.1.1.1/mcp", 10, "t").is_ok());
     }
 }

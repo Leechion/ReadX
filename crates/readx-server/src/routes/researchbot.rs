@@ -1364,109 +1364,87 @@ pub(crate) fn resolve_chat_part_id(
     "part_1".to_string()
 }
 
-pub async fn messages_post(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    let chat_kind = body.get("chatKind").and_then(|v| v.as_str()).unwrap_or("bot").to_string();
-    let chat_id = body.get("chatId").and_then(|v| v.as_str()).unwrap_or("chief").to_string();
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if text.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "消息不能为空").into_response();
-    }
-    let part_id = resolve_chat_part_id(
-        &state,
-        &chat_kind,
-        &chat_id,
-        body.get("partId").and_then(|v| v.as_str()),
-    );
-    let reply_to_msg_id = body.get("replyToMsgId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let attachments_val = body.get("attachments").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([]));
-    let attachments_json = serde_json::to_string(&attachments_val).unwrap_or_else(|_| "[]".into());
-    let user_msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
-    let now = now_iso();
-
-    // 若用户在课题群任务执行期间直接发新消息：立即递增 group_epoch 并中断旧回合/接力链，无缝转向新指令
-    let group_epoch_for_new_msg = if chat_kind == "group" {
-        let members: Vec<String> = state
-            .db_lock()
-            .ok()
-            .and_then(|c| crate::routes::researchbot_lab::load_group_row(&c, &chat_id))
-            .map(|g| g.members)
-            .unwrap_or_default();
-        let _ = state.cancel_group_runs(&chat_id, &members);
-        state.current_group_epoch(&chat_id)
+/// 若用户消息带有划词选段 `reply_quote` 或 `reply_to_msg_id`，将所引用片段注入发给大模型的提示词，使智能体准确看到被引用内容。
+fn build_quoted_prompt(
+    state: &AppState,
+    reply_to_msg_id: &str,
+    reply_quote: &str,
+    text: &str,
+) -> String {
+    let rid = reply_to_msg_id.trim();
+    let explicit_quote = reply_quote.trim();
+    let quoted_row: Option<(String, String)> = if rid.is_empty() {
+        None
     } else {
-        if let Ok(map) = state.bot_cancels.lock() {
-            if let Some(flag) = map.get(&chat_id) {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        0
+        state.db_lock().ok().and_then(|conn| {
+            conn.query_row(
+                "SELECT sender_name, content FROM researchbot_messages WHERE id = ?1",
+                params![rid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
     };
 
-    let next_seq: i64 = state
-        .db_lock()
-        .ok()
-        .and_then(|c| {
-            c.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2",
-                params![chat_kind, chat_id],
-                |r| r.get(0),
-            )
-            .ok()
+    let (who, raw_excerpt, label) = if !explicit_quote.is_empty() {
+        let sender = quoted_row
+            .as_ref()
+            .map(|(s, _)| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("智能体");
+        (sender.to_string(), explicit_quote.to_string(), "选段")
+    } else if let Some((sender_name, content)) = quoted_row {
+        let sender = if sender_name.trim().is_empty() {
+            "智能体".to_string()
+        } else {
+            sender_name.trim().to_string()
+        };
+        (sender, content.trim().to_string(), "历史回复")
+    } else {
+        return text.to_string();
+    };
+
+    if raw_excerpt.is_empty() {
+        return text.to_string();
+    }
+    let excerpt: String = raw_excerpt.chars().take(1000).collect();
+    let suffix = if raw_excerpt.chars().count() > 1000 { "…" } else { "" };
+    let quoted_lines = excerpt
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("> [引用 {who} 的{label}]\n{quoted_lines}{suffix}\n\n{text}")
+}
+
+fn extract_quote_from_attachments(attachments: &Value) -> String {
+    attachments
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find_map(|a| {
+                if a.get("kind").and_then(|v| v.as_str()) == Some("quote") {
+                    a.get("excerpt")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            })
         })
-        .unwrap_or(1);
+        .unwrap_or_default()
+}
 
-    if let Ok(conn) = state.db_lock() {
-        let _ = conn.execute(
-            "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, 'user', 'user', '用户', '', '', ?6, '', ?7, '[]', '[]', ?8, '[]', 'null', 'done', 0, ?9)",
-            params![user_msg_id, next_seq, chat_kind, chat_id, part_id, reply_to_msg_id, text, attachments_json, now],
-        );
-    }
-    let user_msg = json!({
-        "id": user_msg_id,
-        "seq": next_seq,
-        "chatKind": chat_kind,
-        "chatId": chat_id,
-        "partId": part_id,
-        "senderKind": "user",
-        "senderId": "user",
-        "senderName": "用户",
-        "replyToMsgId": reply_to_msg_id,
-        "thinking": "",
-        "content": text,
-        "toolCalls": [],
-        "widgets": [],
-        "attachments": attachments_val,
-        "reactions": [],
-        "usage": null,
-        "status": "done",
-        "durationMs": 0,
-        "createdAt": now,
-    });
-    state.publish_sse("message", user_msg.clone());
-
-    // 科研课题群走完整多智能体单棒接力状态机（含 @Role 路由、参群成员边界、最多 2 次打回收敛与实时插话转向）
-    if chat_kind == "group" {
-        crate::routes::researchbot_lab::spawn_group_research_relay_with_epoch(
-            state.clone(),
-            chat_id.clone(),
-            part_id.clone(),
-            text.clone(),
-            None,
-            group_epoch_for_new_msg,
-        );
-        return Json(json!({ "message": user_msg })).into_response();
-    }
-
-    // 私聊 Bot：立即下发 streaming 占位气泡，异步调用自主工具循环并通过 SSE 推送最终回复
-    let st_bg = state.clone();
-    let ck_bg = chat_kind.clone();
-    let cid_bg = chat_id.clone();
-    let pid_bg = part_id.clone();
-    let prompt_bg = text.clone();
+fn spawn_direct_bot_reply(
+    st_bg: Arc<AppState>,
+    ck_bg: String,
+    cid_bg: String,
+    pid_bg: String,
+    prompt_bg: String,
+    fallback_seq: i64,
+) {
     tokio::spawn(async move {
         let target_bot_id = bare_bot_id(&cid_bg).to_string();
         let (bot_id, bot_name, bot_instructions) = {
@@ -1501,7 +1479,7 @@ pub async fn messages_post(
                 )
                 .ok()
             })
-            .unwrap_or(next_seq + 1);
+            .unwrap_or(fallback_seq + 1);
         if let Ok(conn) = st_bg.db_lock() {
             let _ = conn.execute(
                 "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
@@ -1642,8 +1620,265 @@ pub async fn messages_post(
             }),
         );
     });
+}
+
+pub async fn messages_post(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let chat_kind = body.get("chatKind").and_then(|v| v.as_str()).unwrap_or("bot").to_string();
+    let chat_id = body.get("chatId").and_then(|v| v.as_str()).unwrap_or("chief").to_string();
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "消息不能为空").into_response();
+    }
+    let part_id = resolve_chat_part_id(
+        &state,
+        &chat_kind,
+        &chat_id,
+        body.get("partId").and_then(|v| v.as_str()),
+    );
+    let reply_to_msg_id = body.get("replyToMsgId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let attachments_val = body.get("attachments").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([]));
+    let reply_quote = body
+        .get("replyQuote")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extract_quote_from_attachments(&attachments_val));
+    let attachments_json = serde_json::to_string(&attachments_val).unwrap_or_else(|_| "[]".into());
+    let user_msg_id = format!("msg_{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let now = now_iso();
+
+    // 若用户在课题群任务执行期间直接发新消息：立即递增 group_epoch 并中断旧回合/接力链，无缝转向新指令
+    let group_epoch_for_new_msg = if chat_kind == "group" {
+        let members: Vec<String> = state
+            .db_lock()
+            .ok()
+            .and_then(|c| crate::routes::researchbot_lab::load_group_row(&c, &chat_id))
+            .map(|g| g.members)
+            .unwrap_or_default();
+        let _ = state.cancel_group_runs(&chat_id, &members);
+        state.current_group_epoch(&chat_id)
+    } else {
+        if let Ok(map) = state.bot_cancels.lock() {
+            if let Some(flag) = map.get(&chat_id) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        0
+    };
+
+    let next_seq: i64 = state
+        .db_lock()
+        .ok()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2",
+                params![chat_kind, chat_id],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(1);
+
+    if let Ok(conn) = state.db_lock() {
+        let _ = conn.execute(
+            "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'user', 'user', '用户', '', '', ?6, '', ?7, '[]', '[]', ?8, '[]', 'null', 'done', 0, ?9)",
+            params![user_msg_id, next_seq, chat_kind, chat_id, part_id, reply_to_msg_id, text, attachments_json, now],
+        );
+    }
+    let user_msg = json!({
+        "id": user_msg_id,
+        "seq": next_seq,
+        "chatKind": chat_kind,
+        "chatId": chat_id,
+        "partId": part_id,
+        "senderKind": "user",
+        "senderId": "user",
+        "senderName": "用户",
+        "replyToMsgId": reply_to_msg_id,
+        "thinking": "",
+        "content": text,
+        "toolCalls": [],
+        "widgets": [],
+        "attachments": attachments_val,
+        "reactions": [],
+        "usage": null,
+        "status": "done",
+        "durationMs": 0,
+        "createdAt": now,
+    });
+    state.publish_sse("message", user_msg.clone());
+
+    let effective_prompt = build_quoted_prompt(&state, &reply_to_msg_id, &reply_quote, &text);
+
+    // 科研课题群走完整多智能体单棒接力状态机（含 @Role 路由、参群成员边界、最多 2 次打回收敛与实时插话转向）
+    if chat_kind == "group" {
+        crate::routes::researchbot_lab::spawn_group_research_relay_with_epoch(
+            state.clone(),
+            chat_id.clone(),
+            part_id.clone(),
+            effective_prompt,
+            None,
+            group_epoch_for_new_msg,
+        );
+        return Json(json!({ "message": user_msg })).into_response();
+    }
+
+    // 私聊 Bot：立即下发 streaming 占位气泡，异步调用自主工具循环并通过 SSE 推送最终回复
+    spawn_direct_bot_reply(
+        state.clone(),
+        chat_kind,
+        chat_id,
+        part_id,
+        effective_prompt,
+        next_seq,
+    );
 
     Json(json!({ "message": user_msg })).into_response()
+}
+
+/// PATCH /v1/researchbot/messages/{id} — 编辑历史对话消息；用户消息支持 `regenerate: true` 截断后续回复并重新生成。
+pub async fn messages_edit(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let text = body
+        .get("text")
+        .or_else(|| body.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "编辑后的消息不能为空").into_response();
+    }
+    let regenerate = body
+        .get("regenerate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let meta: Option<(i64, String, String, String, String, String, String)> = state
+        .db_lock()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT seq, chat_kind, chat_id, part_id, sender_kind, reply_to_msg_id, attachments_json FROM researchbot_messages WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+    let Some((msg_seq, chat_kind, chat_id, part_id, sender_kind, reply_to_msg_id, attachments_json)) = meta else {
+        return api_err(StatusCode::NOT_FOUND, "未找到该历史消息").into_response();
+    };
+    if sender_kind != "user" {
+        return api_err(StatusCode::BAD_REQUEST, "仅支持编辑用户自己的历史消息").into_response();
+    }
+
+    let updated_msg = {
+        let Ok(conn) = state.db_lock() else {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法锁定数据库").into_response();
+        };
+        if let Err(e) = conn.execute(
+            "UPDATE researchbot_messages SET content = ?1 WHERE id = ?2",
+            params![text, id],
+        ) {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("更新消息失败: {e}")).into_response();
+        }
+        conn.query_row(
+            "SELECT m.id, m.seq, m.chat_kind, m.chat_id, m.part_id, m.sender_kind, m.sender_id, m.sender_name, m.recipient_id, m.work_id, m.reply_to_msg_id, m.thinking, m.content, m.tool_calls_json, m.widgets_json, m.attachments_json, m.reactions_json, m.usage_json, m.status, m.duration_ms, m.created_at, COALESCE(t.timeline_json, '[]')
+             FROM researchbot_messages m LEFT JOIN researchbot_message_timelines t ON t.msg_id = m.id WHERE m.id = ?1",
+            params![id],
+            row_to_message,
+        )
+        .ok()
+    };
+
+    let Some(updated_msg) = updated_msg else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "读取已更新消息失败").into_response();
+    };
+
+    let mut truncated_after_seq: Option<i64> = None;
+    if regenerate && sender_kind == "user" {
+        let group_epoch = if chat_kind == "group" {
+            let members: Vec<String> = state
+                .db_lock()
+                .ok()
+                .and_then(|c| crate::routes::researchbot_lab::load_group_row(&c, &chat_id))
+                .map(|g| g.members)
+                .unwrap_or_default();
+            let _ = state.cancel_group_runs(&chat_id, &members);
+            state.current_group_epoch(&chat_id)
+        } else {
+            if let Ok(map) = state.bot_cancels.lock() {
+                if let Some(flag) = map.get(&chat_id) {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            0
+        };
+
+        if let Ok(conn) = state.db_lock() {
+            let _ = conn.execute(
+                "DELETE FROM researchbot_message_timelines WHERE msg_id IN (
+                    SELECT id FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2 AND part_id=?3 AND seq > ?4
+                 )",
+                params![chat_kind, chat_id, part_id, msg_seq],
+            );
+            let _ = conn.execute(
+                "DELETE FROM researchbot_messages WHERE chat_kind=?1 AND chat_id=?2 AND part_id=?3 AND seq > ?4",
+                params![chat_kind, chat_id, part_id, msg_seq],
+            );
+        }
+        truncated_after_seq = Some(msg_seq);
+        state.publish_sse(
+            "messages.truncated",
+            json!({
+                "chatKind": chat_kind,
+                "chatId": chat_id,
+                "partId": part_id,
+                "afterSeq": msg_seq,
+            }),
+        );
+        state.publish_sse("message", updated_msg.clone());
+
+        let saved_attachments: Value = serde_json::from_str(&attachments_json).unwrap_or_else(|_| json!([]));
+        let saved_quote = extract_quote_from_attachments(&saved_attachments);
+        let effective_prompt = build_quoted_prompt(&state, &reply_to_msg_id, &saved_quote, &text);
+        if chat_kind == "group" {
+            crate::routes::researchbot_lab::spawn_group_research_relay_with_epoch(
+                state.clone(),
+                chat_id,
+                part_id,
+                effective_prompt,
+                None,
+                group_epoch,
+            );
+        } else {
+            spawn_direct_bot_reply(
+                state.clone(),
+                chat_kind,
+                chat_id,
+                part_id,
+                effective_prompt,
+                msg_seq,
+            );
+        }
+    } else {
+        state.publish_sse("message", updated_msg.clone());
+    }
+
+    Json(json!({
+        "message": updated_msg,
+        "truncatedAfterSeq": truncated_after_seq,
+    }))
+    .into_response()
 }
 
 /// 按 Bot 的 `model_ref`（如 `prv_f89a95e456c48e1a/workbuddy/deepseek-v4.1-flash`）精准路由供应商与模型；
@@ -2187,5 +2422,77 @@ mod provider_dedup_tests {
         assert_eq!(deduped[0].1, vec!["a".to_string()]);
         assert_eq!(deduped[1].0.id, "c");
         assert!(deduped[1].1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quoted_prompt_and_message_edit_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("readx-msg-edit-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::open(crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: dir.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        })
+        .unwrap();
+
+        {
+            let conn = state.db_lock().unwrap();
+            conn.execute(
+                "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
+                 VALUES('m_user_1', 1, 'bot', 'butler', 'part_1', 'user', 'user', '用户', '', '', '', '', '原始问题', '[]', '[]', '[]', '[]', 'null', 'done', 0, '2026-12-26T00:00:00Z')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO researchbot_messages(id, seq, chat_kind, chat_id, part_id, sender_kind, sender_id, sender_name, recipient_id, work_id, reply_to_msg_id, thinking, content, tool_calls_json, widgets_json, attachments_json, reactions_json, usage_json, status, duration_ms, created_at)
+                 VALUES('m_bot_1', 2, 'bot', 'butler', 'part_1', 'bot', 'butler', '灵枢', '', '', '', '', '这是智能体的详细结论。', '[]', '[]', '[]', '[]', 'null', 'done', 100, '2026-12-26T00:00:01Z')",
+                [],
+            ).unwrap();
+        }
+
+        // 1. 划词选段引用与整条引用应正确注入上下文
+        let quoted_sel = build_quoted_prompt(&state, "m_bot_1", "详细结论", "请解释这部分");
+        assert!(quoted_sel.contains("[引用 灵枢 的选段]"));
+        assert!(quoted_sel.contains("详细结论"));
+        assert!(quoted_sel.contains("请解释这部分"));
+
+        let quoted_full = build_quoted_prompt(&state, "m_bot_1", "", "请展开讲第二点");
+        assert!(quoted_full.contains("[引用 灵枢 的历史回复]"));
+        assert!(quoted_full.contains("这是智能体的详细结论。"));
+
+        // 2. 禁止编辑智能体回复（必须返回 400）
+        let bot_edit_resp = messages_edit(
+            State(state.clone()),
+            Path("m_bot_1".to_string()),
+            Json(json!({ "text": "试图篡改智能体回复" })),
+        )
+        .await
+        .into_response();
+        assert_eq!(bot_edit_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. 编辑用户历史消息成功
+        let resp = messages_edit(
+            State(state.clone()),
+            Path("m_user_1".to_string()),
+            Json(json!({ "text": "修订后的问题", "regenerate": false })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"]["content"], "修订后的问题");
+        assert!(body["truncatedAfterSeq"].is_null());
+
+        // 3. 验证后续消息保留
+        let count_after_save: i64 = state
+            .db_lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM researchbot_messages WHERE chat_id = 'butler'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after_save, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

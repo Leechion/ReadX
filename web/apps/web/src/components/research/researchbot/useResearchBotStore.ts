@@ -363,7 +363,7 @@ export function useResearchBotStore() {
                     resolvePartIdFromSnapshot(snapshotRef.current, cur.kind, cur.id),
                   );
                   if (updated.sessionKey === curSk && pendingFlushRef.current === null) {
-                    pendingFlushRef.current = window.setTimeout(() => {
+                    pendingFlushRef.current = window.requestAnimationFrame(() => {
                       pendingFlushRef.current = null;
                       const active = activeChatRef.current;
                       const activeSk = buildSessionKey(
@@ -376,8 +376,26 @@ export function useResearchBotStore() {
                         if (v.sessionKey === activeSk) visible[k] = v;
                       }
                       setStreamsByRunId(visible);
-                    }, 50);
+                    });
                   }
+                }
+                return;
+              }
+              if (ev.type === 'messages.truncated' && ev.payload) {
+                const p = ev.payload as {
+                  chatKind?: DSChatKind;
+                  chatId?: string;
+                  partId?: string;
+                  afterSeq?: number;
+                };
+                if (p.chatKind && p.chatId && typeof p.afterSeq === 'number') {
+                  const sk = buildSessionKey(p.chatKind, p.chatId, p.partId);
+                  const cutoff = p.afterSeq;
+                  setMessagesBySession((prev) => {
+                    const list = prev[sk];
+                    if (!list) return prev;
+                    return { ...prev, [sk]: list.filter((m) => m.seq <= cutoff) };
+                  });
                 }
                 return;
               }
@@ -462,7 +480,7 @@ export function useResearchBotStore() {
       disposed = true;
       ac.abort();
       if (pendingFlushRef.current !== null) {
-        window.clearTimeout(pendingFlushRef.current);
+        window.cancelAnimationFrame(pendingFlushRef.current);
         pendingFlushRef.current = null;
       }
       if (usageTimerRef.current !== null) {
@@ -523,6 +541,7 @@ export function useResearchBotStore() {
         kind?: DSChatKind;
         chatId?: string;
         replyToMsgId?: string;
+        replyQuote?: string;
         attachments?: DSMessageAttachment[];
         model?: string;
         effort?: string;
@@ -538,6 +557,7 @@ export function useResearchBotStore() {
         partId: pid,
         text,
         replyToMsgId: options?.replyToMsgId,
+        replyQuote: options?.replyQuote,
         attachments: options?.attachments,
         model: options?.model,
         effort: options?.effort,
@@ -550,6 +570,26 @@ export function useResearchBotStore() {
           ...prev,
           [sk]: upsertMergeSessionMessages(prev[sk] ?? [], [msg]),
         }));
+      }
+    },
+    [],
+  );
+
+  const editMessage = useCallback(
+    async (msgId: string, text: string, regenerate = false) => {
+      const res = await api.researchbotEditMessage(msgId, { text, regenerate });
+      if (res?.message) {
+        const msg = res.message;
+        const sk = buildSessionKey(msg.chatKind, msg.chatId, msg.partId);
+        const cutoff = typeof res.truncatedAfterSeq === 'number' ? res.truncatedAfterSeq : null;
+        setMessagesBySession((prev) => {
+          const base = prev[sk] ?? [];
+          const pruned = cutoff !== null ? base.filter((m) => m.seq <= cutoff) : base;
+          return {
+            ...prev,
+            [sk]: upsertMergeSessionMessages(pruned, [msg]),
+          };
+        });
       }
     },
     [],
@@ -662,6 +702,7 @@ export function useResearchBotStore() {
     loadMessages,
     loadUsage,
     sendMessage,
+    editMessage,
     stopBotScoped,
     savePrefs,
     updateBotModel,

@@ -15,7 +15,7 @@ use axum::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub const DIRECT_SCHEMA_BUDGET_BYTES: usize = 14_000;
+pub const DIRECT_SCHEMA_BUDGET_BYTES: usize = 16_000;
 pub const DEFERRED_CATALOG_BUDGET_BYTES: usize = 4_000;
 
 #[derive(Debug, Clone)]
@@ -154,6 +154,22 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             summary: "调用通过 tool_search / tool_describe 发现的专业工具",
             guidance: "传入 { name, arguments } 执行目标延迟工具。",
             schema: json!({ "type": "function", "function": { "name": "tool_call", "description": "执行通过 tool_search / tool_describe 发现的专业工具", "parameters": { "type": "object", "required": ["name"], "properties": { "name": { "type": "string" }, "tool": { "type": "string" }, "arguments": { "type": "object" } } } } }),
+        },
+        ToolSpec {
+            name: "readx_list_actions",
+            category: "readx",
+            direct: true,
+            summary: "检索 ReadX 全软件可执行操作接口（书架合集、论文、翻译、批注、术语、闪卡、画布、LaTeX、审稿、工作台、邮箱、GitHub、MCP、Skill、自动化等）",
+            guidance: "任何涉及 ReadX 功能或操作的问题，先调用 readx_list_actions 查询对应 actionId 与参数，绝不凭猜测断言无此功能。",
+            schema: json!({ "type": "function", "function": { "name": "readx_list_actions", "description": "检索 ReadX 全软件所有可执行操作接口（覆盖书库/书架合集/标签/翻译/OCR、精读批注/术语/闪卡/灵感画布/复现、公式推导/证据矩阵/PPT/播客、LaTeX/模拟审稿/Rebuttal、学术检索/Zotero、工作台/GitHub、邮箱、Lab/Skills/MCP、Skydive桌面操控、自动化规则与设置）。支持中英文关键词、domain 过滤或空查询看全域总览。", "parameters": { "type": "object", "properties": { "query": { "type": "string", "description": "中英文关键词，如 书架、合集、翻译、批注、术语、LaTeX、审稿、MCP、自动化" }, "domain": { "type": "string", "enum": ["library", "reading", "intelligence", "latex", "scholar", "zotero", "books", "workbench", "github", "mail", "lab", "skills", "mcp", "skydive", "automation", "sync", "settings", "system"] }, "limit": { "type": "integer" } } } } }),
+        },
+        ToolSpec {
+            name: "readx_execute_action",
+            category: "readx",
+            direct: true,
+            summary: "执行任意 ReadX 产品功能接口（通过 actionId 或 /v1/* 路径直调真实后端并自动刷新界面）",
+            guidance: "传入 actionId（来自 readx_list_actions）或 method+path，附带 pathParams/query/body；删除/外发类操作需用户确认后传 confirm: true。",
+            schema: json!({ "type": "function", "function": { "name": "readx_execute_action", "description": "统一执行 ReadX 任意业务操作接口（支持按 actionId 执行，也支持直接传 method + path 调用任意 /v1/* 内部接口），写操作自动实时同步桌面界面。删除、清空回收站、外发邮件等高风险操作需先向用户确认后再传 confirm: true。", "parameters": { "type": "object", "properties": { "actionId": { "type": "string", "description": "动作 ID，如 library.categories.upsert / library.documents.meta.patch" }, "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] }, "path": { "type": "string", "description": "可选，直调 /v1/* 内部路径，如 /categories 或 /documents/{key}/meta" }, "pathParams": { "type": "object", "description": "替换路径中的 {key}/{id}/{name} 参数" }, "query": { "type": "object", "description": "URL 查询参数键值对" }, "body": { "type": "object", "description": "JSON 请求体" }, "confirm": { "type": "boolean", "description": "破坏性/外发类操作需用户同意后设为 true" } } } } }),
         },
         // ---- Deferred Domain Tools (discovered on demand) ----
         ToolSpec {
@@ -406,9 +422,9 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "library_manage",
             category: "personal",
             direct: false,
-            summary: "管理 ReadX 文献库与批注（列出/检索文献、查看精读笔记、改阅读状态、增查批注、arXiv/URL导入论文）",
-            guidance: "action 支持 list_documents / search / get_document / update_status / list_annotations / add_annotation / import_url_or_arxiv。",
-            schema: json!({ "type": "function", "function": { "name": "library_manage", "description": "跨模块管理 ReadX 文献库：按状态列出文献、全文搜索、查看单篇元数据与精读记录、更新阅读状态、管理批注、或通过 arXiv ID / PDF URL 导入新论文", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list_documents", "search", "get_document", "update_status", "list_annotations", "add_annotation", "import_url_or_arxiv"] }, "documentKey": { "type": "string" }, "query": { "type": "string" }, "status": { "type": "string" }, "limit": { "type": "integer" }, "page": { "type": "integer" }, "quote": { "type": "string" }, "note": { "type": "string" }, "input": { "type": "string" }, "title": { "type": "string" } } } } }),
+            summary: "管理 ReadX 文献库、书架合集、书目信息与批注（改作者/年份/标题/会议/DOI、书架增删改、标签收藏、检索、批注、arXiv导入）",
+            guidance: "action 支持 update_document / list_categories / create_category / delete_category / update_document_meta / list_documents / search / get_document / update_status / list_annotations / add_annotation / import_url_or_arxiv。",
+            schema: json!({ "type": "function", "function": { "name": "library_manage", "description": "跨模块管理 ReadX 文献库与书架合集：修改论文作者/年份/标题/译名/会议期刊/DOI、创建/列出/删除书架分类、把论文加入书架或打标签/星标收藏、按状态列出文献、全文搜索、查看单篇元数据与精读记录、更新阅读状态、管理批注、或通过 arXiv ID / PDF URL 导入新论文", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["update_document", "list_categories", "create_category", "delete_category", "update_document_meta", "list_documents", "search", "get_document", "update_status", "list_annotations", "add_annotation", "import_url_or_arxiv"] }, "documentKey": { "type": "string" }, "title": { "type": "string" }, "translatedTitle": { "type": "string" }, "authors": { "type": "array", "items": { "type": "string" }, "description": "作者列表" }, "year": { "type": "integer", "description": "发表年份" }, "venue": { "type": "string", "description": "发表会议或期刊" }, "doi": { "type": "string" }, "url": { "type": "string" }, "name": { "type": "string", "description": "书架/合集名称" }, "color": { "type": "string", "description": "书架颜色（slate/blue/emerald/amber/rose/violet）" }, "categories": { "type": "array", "items": { "type": "string" }, "description": "论文所属书架/合集名称列表" }, "tags": { "type": "array", "items": { "type": "string" }, "description": "论文标签列表" }, "favorite": { "type": "boolean" }, "deleted": { "type": "boolean" }, "query": { "type": "string" }, "status": { "type": "string" }, "limit": { "type": "integer" }, "page": { "type": "integer" }, "quote": { "type": "string" }, "note": { "type": "string" }, "input": { "type": "string" } } } } }),
         },
         ToolSpec {
             name: "readx_overview",
@@ -425,6 +441,22 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             summary: "发送即时桌面通知与灵动岛提醒，或设置未来指定分钟/时间点的后台定时提醒",
             guidance: "传 message 立即提醒；若附带 delayMinutes 或 remindAt (RFC3339) 则安排后台准点弹窗提醒。",
             schema: json!({ "type": "function", "function": { "name": "notify_user", "description": "向用户发送系统原生通知与桌面灵动岛提醒（即使关闭主窗口在后台驻留也可准点触发）", "parameters": { "type": "object", "required": ["message"], "properties": { "title": { "type": "string" }, "message": { "type": "string" }, "delayMinutes": { "type": "integer" }, "remindAt": { "type": "string" }, "targetScreen": { "type": "string", "enum": ["lab", "mail", "research", "library", "latex"] } } } } }),
+        },
+        ToolSpec {
+            name: "mcp_list_tools",
+            category: "mcp",
+            direct: false,
+            summary: "列出 ReadX Lab 已启用的外部 MCP 服务器及其已发现的工具列表与参数 Schema",
+            guidance: "调用外部 MCP 工具前先调用 mcp_list_tools 获取 serverId、tool 名与参数定义。",
+            schema: json!({ "type": "function", "function": { "name": "mcp_list_tools", "description": "列出 ReadX Lab 已启用的 MCP 服务器及其提供的工具清单", "parameters": { "type": "object", "properties": { "serverId": { "type": "string", "description": "可选，按服务器 ID 或名称过滤" } } } } }),
+        },
+        ToolSpec {
+            name: "mcp_call_tool",
+            category: "mcp",
+            direct: false,
+            summary: "调用 ReadX Lab 已配置的外部 MCP（Model Context Protocol）服务器上的指定工具",
+            guidance: "传入 serverId（或服务器名称）、tool 名称和 arguments JSON 对象执行外部 MCP 工具。",
+            schema: json!({ "type": "function", "function": { "name": "mcp_call_tool", "description": "通过 MCP 协议（stdio 或 Streamable HTTP）调用指定 MCP 服务器上的工具", "parameters": { "type": "object", "required": ["serverId", "tool"], "properties": { "serverId": { "type": "string", "description": "MCP 服务器 ID 或名称" }, "tool": { "type": "string", "description": "要调用的工具名称" }, "arguments": { "type": "object", "description": "传给 MCP 工具的参数对象" } } } } }),
         },
     ]
 }

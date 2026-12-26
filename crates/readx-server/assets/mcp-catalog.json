@@ -1,0 +1,1975 @@
+[
+  {
+    "id": "filesystem",
+    "name": "filesystem",
+    "title": "Filesystem · 本地文件系统",
+    "description": "Anthropic 官方参考服务器，受控读写本地目录、检索文件与批量修改。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-filesystem",
+      "{{ALLOWED_DIR}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "ALLOWED_DIR",
+        "label": "授权根目录",
+        "required": true,
+        "secret": false,
+        "placeholder": "如 E:\\CODE 或 C:\\Users\\...",
+        "defaultValue": ".",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+    "tags": [
+      "官方",
+      "文件",
+      "本地",
+      "stdio"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "fetch",
+    "name": "fetch",
+    "title": "Fetch · 网页抓取与 Markdown 转换",
+    "description": "官方参考服务器，抓取任意网页并转换为干净的 Markdown 供智能体阅读。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-server-fetch"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+    "tags": [
+      "官方",
+      "网页",
+      "爬虫",
+      "无需密钥"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "sequential-thinking",
+    "name": "sequential-thinking",
+    "title": "Sequential Thinking · 结构化深度思考",
+    "description": "官方动态思维链服务器，支持分步推理、回溯反思与分支假设验证。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-sequential-thinking"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
+    "tags": [
+      "官方",
+      "推理",
+      "无需密钥"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "memory",
+    "name": "memory",
+    "title": "Memory · 持久化知识图谱记忆",
+    "description": "官方知识图谱服务器，跨会话持久化实体、关系与观察笔记。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-memory"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+    "tags": [
+      "官方",
+      "记忆",
+      "知识图谱",
+      "无需密钥"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "git",
+    "name": "git",
+    "title": "Git · 仓库历史与差异分析",
+    "description": "官方 Git MCP 服务器，读取提交记录、diff、分支状态并辅助代码审查。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-server-git",
+      "--repository",
+      "{{REPO_PATH}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "REPO_PATH",
+        "label": "Git 仓库路径",
+        "required": true,
+        "secret": false,
+        "placeholder": "如 E:\\CODE\\my-repo",
+        "defaultValue": ".",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
+    "tags": [
+      "官方",
+      "Git",
+      "代码"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "time",
+    "name": "time",
+    "title": "Time · 精确时间与时区换算",
+    "description": "官方时间与 IANA 时区换算服务，适合跨时区顶会截稿与日程计算。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-server-time"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+    "tags": [
+      "官方",
+      "时间",
+      "无需密钥"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "everything",
+    "name": "everything",
+    "title": "Everything · MCP 协议联调测试服",
+    "description": "官方参考测试服务器，包含工具、资源、提示词与采样全特性演示。",
+    "category": "official",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-everything"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/everything",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers/tree/main/src/everything",
+    "tags": [
+      "官方",
+      "调试",
+      "无需密钥"
+    ],
+    "stars": 42000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "context7",
+    "name": "context7",
+    "title": "Context7 · 实时开源库最新文档",
+    "description": "Upstash 出品，实时拉取 React/Rust/PyTorch 等任意开源库的最新版官方文档与示例。",
+    "category": "search",
+    "author": "Upstash",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@upstash/context7-mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "CONTEXT7_API_KEY",
+        "label": "Context7 API Key（可选，提升限额）",
+        "required": false,
+        "secret": true,
+        "placeholder": "ctx7sk-...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/upstash/context7",
+    "docsUrl": "https://github.com/upstash/context7",
+    "tags": [
+      "文档",
+      "开发",
+      "热门",
+      "无需密钥"
+    ],
+    "stars": 28500,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "brave-search",
+    "name": "brave-search",
+    "title": "Brave Search · 网页与本地实时搜索",
+    "description": "接入 Brave Search API 进行高质量全网网页搜索与新闻检索。",
+    "category": "search",
+    "author": "Brave / MCP",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-brave-search"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "BRAVE_API_KEY",
+        "label": "Brave Search API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "BSA...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers",
+    "tags": [
+      "搜索",
+      "网页",
+      "实时"
+    ],
+    "stars": 24000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "tavily",
+    "name": "tavily",
+    "title": "Tavily · AI 深度调研搜索引擎",
+    "description": "专为 LLM Agent 设计的实时搜索与正文提取引擎，适合科研调研与事实核查。",
+    "category": "search",
+    "author": "Tavily",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "tavily-mcp@latest"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "TAVILY_API_KEY",
+        "label": "Tavily API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "tvly-...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/tavily-ai/tavily-mcp",
+    "docsUrl": "https://github.com/tavily-ai/tavily-mcp",
+    "tags": [
+      "搜索",
+      "科研",
+      "AI搜索"
+    ],
+    "stars": 12500,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "exa",
+    "name": "exa",
+    "title": "Exa · 神经语义与论文搜索",
+    "description": "支持语义搜索、相似论文查找、代码仓库与人物主页检索。",
+    "category": "search",
+    "author": "Exa",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "exa-mcp-server"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "EXA_API_KEY",
+        "label": "Exa API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "exa-...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/exa-labs/exa-mcp-server",
+    "docsUrl": "https://github.com/exa-labs/exa-mcp-server",
+    "tags": [
+      "语义搜索",
+      "学术",
+      "研究"
+    ],
+    "stars": 11800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "firecrawl",
+    "name": "firecrawl",
+    "title": "Firecrawl · 全站爬取与结构化抽取",
+    "description": "将复杂 JS 渲染网站整站抓取为干净 Markdown 或 JSON 结构数据。",
+    "category": "search",
+    "author": "Mendable / Firecrawl",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "firecrawl-mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "FIRECRAWL_API_KEY",
+        "label": "Firecrawl API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "fc-...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/mendableai/firecrawl-mcp-server",
+    "docsUrl": "https://github.com/mendableai/firecrawl-mcp-server",
+    "tags": [
+      "爬虫",
+      "网页",
+      "Markdown"
+    ],
+    "stars": 16000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "duckduckgo",
+    "name": "duckduckgo",
+    "title": "DuckDuckGo · 免密钥全网搜索",
+    "description": "无需任何 API Key 即可进行隐私网页检索与网页内容提取。",
+    "category": "search",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "duckduckgo-mcp-server"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/nickclyde/duckduckgo-mcp-server",
+    "docsUrl": "https://github.com/nickclyde/duckduckgo-mcp-server",
+    "tags": [
+      "搜索",
+      "无需密钥",
+      "免费"
+    ],
+    "stars": 5200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "jina-reader",
+    "name": "jina-reader",
+    "title": "Jina AI · 网页阅读与向量重排",
+    "description": "远程 Streamable HTTP MCP，支持网页转 Markdown、深度搜索、PDF 读取与 Rerank。",
+    "category": "search",
+    "author": "Jina AI",
+    "official": true,
+    "verified": true,
+    "transport": "http",
+    "command": "",
+    "args": [],
+    "url": "https://mcp.jina.ai/sse",
+    "envFields": [
+      {
+        "key": "Authorization",
+        "label": "Bearer Token（可选，填写 Bearer jina_...）",
+        "required": false,
+        "secret": true,
+        "placeholder": "Bearer jina_...",
+        "defaultValue": "",
+        "target": "header"
+      }
+    ],
+    "repoUrl": "https://github.com/jina-ai/MCP",
+    "docsUrl": "https://github.com/jina-ai/MCP",
+    "tags": [
+      "HTTP",
+      "网页阅读",
+      "搜索"
+    ],
+    "stars": 7600,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "perplexity",
+    "name": "perplexity",
+    "title": "Perplexity Ask · 带引用的联网问答",
+    "description": "调用 Perplexity Sonar 模型进行带实时网页来源引用的深度问答。",
+    "category": "search",
+    "author": "Perplexity",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "server-perplexity-ask"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "PERPLEXITY_API_KEY",
+        "label": "Perplexity API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "pplx-...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/ppl-ai/modelcontextprotocol",
+    "docsUrl": "https://github.com/ppl-ai/modelcontextprotocol",
+    "tags": [
+      "搜索",
+      "问答",
+      "引用"
+    ],
+    "stars": 8900,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "playwright",
+    "name": "playwright",
+    "title": "Playwright · 微软官方浏览器自动化",
+    "description": "基于无障碍快照（Accessibility Tree）操控真实浏览器，支持点击、填表、截图与下载。",
+    "category": "browser",
+    "author": "Microsoft",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@playwright/mcp@latest"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/microsoft/playwright-mcp",
+    "docsUrl": "https://github.com/microsoft/playwright-mcp",
+    "tags": [
+      "官方",
+      "浏览器",
+      "自动化",
+      "无需密钥"
+    ],
+    "stars": 24500,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "chrome-devtools",
+    "name": "chrome-devtools",
+    "title": "Chrome DevTools · 浏览器深度调试与性能分析",
+    "description": "Google 官方出品，操控 Chrome 检查 DOM、网络请求、Console 日志与性能追踪。",
+    "category": "browser",
+    "author": "ChromeDevTools / Google",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "chrome-devtools-mcp@latest"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+    "docsUrl": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+    "tags": [
+      "官方",
+      "Chrome",
+      "调试",
+      "无需密钥"
+    ],
+    "stars": 18200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "puppeteer",
+    "name": "puppeteer",
+    "title": "Puppeteer · 无头浏览器抓取与截图",
+    "description": "轻量驱动 Chromium 打开页面、执行脚本与截取高清网页截图。",
+    "category": "browser",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-puppeteer"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers",
+    "tags": [
+      "浏览器",
+      "截图",
+      "无需密钥"
+    ],
+    "stars": 15400,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "desktop-commander",
+    "name": "desktop-commander",
+    "title": "Desktop Commander · 终端与桌面文件编辑",
+    "description": "长时终端会话管理、模糊块编辑与进程监控，适合本地工程与实验运维。",
+    "category": "browser",
+    "author": "Wonderwhy-er",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@wonderwhy-er/desktop-commander"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/wonderwhy-er/DesktopCommanderMCP",
+    "docsUrl": "https://github.com/wonderwhy-er/DesktopCommanderMCP",
+    "tags": [
+      "终端",
+      "本地",
+      "自动化",
+      "无需密钥"
+    ],
+    "stars": 11400,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "arxiv-mcp",
+    "name": "arxiv-mcp",
+    "title": "arXiv · 学术论文检索与下载解析",
+    "description": "按关键词/分类/作者检索 arXiv 最新预印本，下载并提取论文全文供精读。",
+    "category": "academic",
+    "author": "Blazickjp",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "arxiv-mcp-server",
+      "--storage-path",
+      "{{ARXIV_DIR}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "ARXIV_DIR",
+        "label": "论文缓存目录",
+        "required": false,
+        "secret": false,
+        "placeholder": "如 E:\\papers\\arxiv",
+        "defaultValue": ".",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/blazickjp/arxiv-mcp-server",
+    "docsUrl": "https://github.com/blazickjp/arxiv-mcp-server",
+    "tags": [
+      "科研",
+      "arXiv",
+      "论文",
+      "无需密钥"
+    ],
+    "stars": 6400,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "pubmed-mcp",
+    "name": "pubmed-mcp",
+    "title": "PubMed · 生物医学与临床文献检索",
+    "description": "检索 NCBI PubMed 医学文献、摘要、MeSH 主题词与相似临床论文（医学/CBCT 科研利器）。",
+    "category": "academic",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "pubmed-mcp-server"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "NCBI_API_KEY",
+        "label": "NCBI API Key（可选，提高并发）",
+        "required": false,
+        "secret": true,
+        "placeholder": "可选留空",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/cyanheads/pubmed-mcp-server",
+    "docsUrl": "https://github.com/cyanheads/pubmed-mcp-server",
+    "tags": [
+      "科研",
+      "医学",
+      "PubMed",
+      "无需密钥"
+    ],
+    "stars": 3900,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "zotero-mcp",
+    "name": "zotero-mcp",
+    "title": "Zotero · 文献库语义检索与笔记联动",
+    "description": "直连本地或云端 Zotero 文献库，检索条目标签、批注与 PDF 附件。",
+    "category": "academic",
+    "author": "54yyyu",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "zotero-mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "ZOTERO_LOCAL",
+        "label": "连接本地 Zotero（true/false）",
+        "required": false,
+        "secret": false,
+        "placeholder": "true",
+        "defaultValue": "true",
+        "target": "env"
+      },
+      {
+        "key": "ZOTERO_API_KEY",
+        "label": "Zotero Web API Key（云端模式填写）",
+        "required": false,
+        "secret": true,
+        "placeholder": "本地模式可留空",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/54yyyu/zotero-mcp",
+    "docsUrl": "https://github.com/54yyyu/zotero-mcp",
+    "tags": [
+      "科研",
+      "Zotero",
+      "文献管理"
+    ],
+    "stars": 4600,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "semantic-scholar",
+    "name": "semantic-scholar",
+    "title": "Semantic Scholar · 引文图谱与作者追踪",
+    "description": "检索论文引用网络、被引频次、TLDR 摘要与领域权威学者。",
+    "category": "academic",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "semantic-scholar-mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "SEMANTIC_SCHOLAR_API_KEY",
+        "label": "Semantic Scholar API Key（可选）",
+        "required": false,
+        "secret": true,
+        "placeholder": "可选留空",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/FujishigeTemma/semantic-scholar-mcp",
+    "docsUrl": "https://github.com/FujishigeTemma/semantic-scholar-mcp",
+    "tags": [
+      "科研",
+      "引文",
+      "论文",
+      "无需密钥"
+    ],
+    "stars": 3200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "jupyter-mcp",
+    "name": "jupyter-mcp",
+    "title": "Jupyter · 交互式 Notebook 实验执行",
+    "description": "连接运行中的 Jupyter Server，写入并执行 Python Cell、读取图表与实验输出。",
+    "category": "academic",
+    "author": "Datalayer",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "jupyter-mcp-server"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "DOCUMENT_URL",
+        "label": "Jupyter Server URL",
+        "required": true,
+        "secret": false,
+        "placeholder": "http://localhost:8888",
+        "defaultValue": "http://localhost:8888",
+        "target": "env"
+      },
+      {
+        "key": "DOCUMENT_TOKEN",
+        "label": "Jupyter Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "启动 Jupyter 时的 token",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/datalayer/jupyter-mcp-server",
+    "docsUrl": "https://github.com/datalayer/jupyter-mcp-server",
+    "tags": [
+      "科研",
+      "Jupyter",
+      "Python",
+      "实验"
+    ],
+    "stars": 5100,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "biorxiv-mcp",
+    "name": "biorxiv-mcp",
+    "title": "bioRxiv / medRxiv · 生命科学预印本",
+    "description": "按日期与关键词检索 bioRxiv 和 medRxiv 最新预印本论文元数据与全文。",
+    "category": "academic",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "biorxiv-mcp-server"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/JackKuo666/bioRxiv-MCP-Server",
+    "docsUrl": "https://github.com/JackKuo666/bioRxiv-MCP-Server",
+    "tags": [
+      "科研",
+      "医学",
+      "预印本",
+      "无需密钥"
+    ],
+    "stars": 2100,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "github",
+    "name": "github",
+    "title": "GitHub · 仓库、Issue 与 PR 全流程管理",
+    "description": "GitHub 官方 MCP，检索代码、创建 Issue/PR、查看 Actions 日志与评审提交。",
+    "category": "dev",
+    "author": "GitHub",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-github"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "label": "GitHub Personal Access Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "ghp_... 或 github_pat_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/github/github-mcp-server",
+    "docsUrl": "https://github.com/github/github-mcp-server",
+    "tags": [
+      "官方",
+      "GitHub",
+      "代码",
+      "PR"
+    ],
+    "stars": 26000,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "gitlab",
+    "name": "gitlab",
+    "title": "GitLab · 代码库与 MR 协同",
+    "description": "访问 GitLab 项目、Merge Request、流水线与仓库文件。",
+    "category": "dev",
+    "author": "GitLab / MCP",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-gitlab"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "GITLAB_PERSONAL_ACCESS_TOKEN",
+        "label": "GitLab Access Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "glpat-...",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "GITLAB_API_URL",
+        "label": "GitLab API 地址",
+        "required": false,
+        "secret": false,
+        "placeholder": "https://gitlab.com/api/v4",
+        "defaultValue": "https://gitlab.com/api/v4",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers",
+    "tags": [
+      "GitLab",
+      "代码",
+      "DevOps"
+    ],
+    "stars": 9800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "linear",
+    "name": "linear",
+    "title": "Linear · 研发任务与迭代追踪",
+    "description": "Linear 官方远程 MCP，读写 Issue、Project、Cycle 与研发路线图。",
+    "category": "dev",
+    "author": "Linear",
+    "official": true,
+    "verified": true,
+    "transport": "http",
+    "command": "",
+    "args": [],
+    "url": "https://mcp.linear.app/mcp",
+    "envFields": [
+      {
+        "key": "Authorization",
+        "label": "Bearer Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "Bearer lin_api_...",
+        "defaultValue": "",
+        "target": "header"
+      }
+    ],
+    "repoUrl": "https://linear.app/docs/mcp",
+    "docsUrl": "https://linear.app/docs/mcp",
+    "tags": [
+      "官方",
+      "HTTP",
+      "项目管理"
+    ],
+    "stars": 9200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "sentry",
+    "name": "sentry",
+    "title": "Sentry · 线上异常与堆栈排查",
+    "description": "拉取 Sentry 报错事件、堆栈跟踪与 Release 回归信息，辅助自动定位 Bug。",
+    "category": "dev",
+    "author": "Sentry",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@sentry/mcp-server@latest"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "SENTRY_ACCESS_TOKEN",
+        "label": "Sentry Auth Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "sntrys_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/getsentry/sentry-mcp",
+    "docsUrl": "https://github.com/getsentry/sentry-mcp",
+    "tags": [
+      "官方",
+      "监控",
+      "排错"
+    ],
+    "stars": 7500,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "docker",
+    "name": "docker",
+    "title": "Docker · 容器镜像与日志运维",
+    "description": "管理本机 Docker 容器、Compose 栈、镜像构建与实时容器日志。",
+    "category": "dev",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "docker-mcp"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/ckreiling/mcp-server-docker",
+    "docsUrl": "https://github.com/ckreiling/mcp-server-docker",
+    "tags": [
+      "Docker",
+      "容器",
+      "运维",
+      "无需密钥"
+    ],
+    "stars": 6100,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "kubernetes",
+    "name": "kubernetes",
+    "title": "Kubernetes · K8s 集群观测与诊断",
+    "description": "读取 Pod/Deployment/Service 状态、日志与事件，支持多集群上下文切换。",
+    "category": "dev",
+    "author": "Flux159",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "mcp-server-kubernetes"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/Flux159/mcp-server-kubernetes",
+    "docsUrl": "https://github.com/Flux159/mcp-server-kubernetes",
+    "tags": [
+      "K8s",
+      "运维",
+      "集群",
+      "无需密钥"
+    ],
+    "stars": 5400,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "e2b",
+    "name": "e2b",
+    "title": "E2B · 云端安全代码执行沙箱",
+    "description": "在隔离云端微虚拟机中运行 Python / JS 代码与数据分析脚本。",
+    "category": "dev",
+    "author": "E2B",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@e2b/mcp-server"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "E2B_API_KEY",
+        "label": "E2B API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "e2b_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/e2b-dev/mcp-server",
+    "docsUrl": "https://github.com/e2b-dev/mcp-server",
+    "tags": [
+      "沙箱",
+      "Python",
+      "代码执行"
+    ],
+    "stars": 6800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "postgres",
+    "name": "postgres",
+    "title": "PostgreSQL · 只读 SQL 探查与表结构分析",
+    "description": "官方参考服务器，自动读取数据库 Schema 并执行只读 SQL 分析查询。",
+    "category": "database",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-postgres",
+      "{{POSTGRES_URL}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "POSTGRES_URL",
+        "label": "PostgreSQL 连接串",
+        "required": true,
+        "secret": true,
+        "placeholder": "postgresql://user:pass@localhost:5432/mydb",
+        "defaultValue": "",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers",
+    "tags": [
+      "官方",
+      "SQL",
+      "PostgreSQL"
+    ],
+    "stars": 17500,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "sqlite",
+    "name": "sqlite",
+    "title": "SQLite · 本地数据库分析与洞察",
+    "description": "直接查询本地 .db/.sqlite 文件、查看表结构并生成商业/科研统计摘要。",
+    "category": "database",
+    "author": "Model Context Protocol",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-server-sqlite",
+      "--db-path",
+      "{{SQLITE_PATH}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "SQLITE_PATH",
+        "label": "SQLite 数据库文件路径",
+        "required": true,
+        "secret": false,
+        "placeholder": "如 E:\\data\\app.db",
+        "defaultValue": "",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers",
+    "tags": [
+      "官方",
+      "SQLite",
+      "本地",
+      "无需密钥"
+    ],
+    "stars": 16200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "mysql",
+    "name": "mysql",
+    "title": "MySQL · 关系型数据库查询",
+    "description": "支持安全只读或受控写操作访问 MySQL / MariaDB 实例。",
+    "category": "database",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@benborla29/mcp-server-mysql"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "MYSQL_HOST",
+        "label": "主机地址",
+        "required": true,
+        "secret": false,
+        "placeholder": "127.0.0.1",
+        "defaultValue": "127.0.0.1",
+        "target": "env"
+      },
+      {
+        "key": "MYSQL_USER",
+        "label": "用户名",
+        "required": true,
+        "secret": false,
+        "placeholder": "root",
+        "defaultValue": "root",
+        "target": "env"
+      },
+      {
+        "key": "MYSQL_PASS",
+        "label": "密码",
+        "required": true,
+        "secret": true,
+        "placeholder": "数据库密码",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "MYSQL_DB",
+        "label": "数据库名",
+        "required": true,
+        "secret": false,
+        "placeholder": "mydb",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/benborla/mcp-server-mysql",
+    "docsUrl": "https://github.com/benborla/mcp-server-mysql",
+    "tags": [
+      "MySQL",
+      "SQL",
+      "数据库"
+    ],
+    "stars": 5800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "redis",
+    "name": "redis",
+    "title": "Redis · 键值缓存与数据结构检查",
+    "description": "读写 Redis Key、Hash、Stream 与过期策略排查。",
+    "category": "database",
+    "author": "Redis / MCP",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-redis",
+      "{{REDIS_URL}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "REDIS_URL",
+        "label": "Redis 连接地址",
+        "required": true,
+        "secret": true,
+        "placeholder": "redis://localhost:6379",
+        "defaultValue": "redis://localhost:6379",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/redis/mcp-redis",
+    "docsUrl": "https://github.com/redis/mcp-redis",
+    "tags": [
+      "官方",
+      "Redis",
+      "缓存"
+    ],
+    "stars": 7900,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "mongodb",
+    "name": "mongodb",
+    "title": "MongoDB · 文档数据库聚合与检索",
+    "description": "MongoDB 官方 MCP，支持集合探索、聚合管道查询与 Atlas 管理。",
+    "category": "database",
+    "author": "MongoDB",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "mongodb-mcp-server"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "MDB_MCP_CONNECTION_STRING",
+        "label": "MongoDB Connection String",
+        "required": true,
+        "secret": true,
+        "placeholder": "mongodb://localhost:27017",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/mongodb-js/mongodb-mcp-server",
+    "docsUrl": "https://github.com/mongodb-js/mongodb-mcp-server",
+    "tags": [
+      "官方",
+      "MongoDB",
+      "NoSQL"
+    ],
+    "stars": 8400,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "supabase",
+    "name": "supabase",
+    "title": "Supabase · Postgres、Auth 与 Edge Functions",
+    "description": "Supabase 官方 MCP，管理数据库迁移、SQL 查询、日志与云端项目。",
+    "category": "database",
+    "author": "Supabase",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@supabase/mcp-server-supabase@latest",
+      "--access-token",
+      "{{SUPABASE_TOKEN}}"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "SUPABASE_TOKEN",
+        "label": "Supabase Personal Access Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "sbp_...",
+        "defaultValue": "",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/supabase-community/supabase-mcp",
+    "docsUrl": "https://github.com/supabase-community/supabase-mcp",
+    "tags": [
+      "官方",
+      "Supabase",
+      "Postgres"
+    ],
+    "stars": 13500,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "qdrant",
+    "name": "qdrant",
+    "title": "Qdrant · 向量知识库语义存储",
+    "description": "Qdrant 官方向量记忆引擎，存储并按语义相似度召回科研文档片段。",
+    "category": "database",
+    "author": "Qdrant",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-server-qdrant"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "QDRANT_URL",
+        "label": "Qdrant 地址",
+        "required": true,
+        "secret": false,
+        "placeholder": "http://localhost:6333",
+        "defaultValue": "http://localhost:6333",
+        "target": "env"
+      },
+      {
+        "key": "COLLECTION_NAME",
+        "label": "集合名称",
+        "required": true,
+        "secret": false,
+        "placeholder": "readx-knowledge",
+        "defaultValue": "readx-knowledge",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/qdrant/mcp-server-qdrant",
+    "docsUrl": "https://github.com/qdrant/mcp-server-qdrant",
+    "tags": [
+      "官方",
+      "向量库",
+      "RAG"
+    ],
+    "stars": 7200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "neo4j",
+    "name": "neo4j",
+    "title": "Neo4j · Cypher 图数据库查询",
+    "description": "官方图数据库 MCP，执行 Cypher 查询并探索知识图谱与引文关系网。",
+    "category": "database",
+    "author": "Neo4j",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-neo4j-cypher"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "NEO4J_URI",
+        "label": "Neo4j Bolt URI",
+        "required": true,
+        "secret": false,
+        "placeholder": "bolt://localhost:7687",
+        "defaultValue": "bolt://localhost:7687",
+        "target": "env"
+      },
+      {
+        "key": "NEO4J_USERNAME",
+        "label": "用户名",
+        "required": true,
+        "secret": false,
+        "placeholder": "neo4j",
+        "defaultValue": "neo4j",
+        "target": "env"
+      },
+      {
+        "key": "NEO4J_PASSWORD",
+        "label": "密码",
+        "required": true,
+        "secret": true,
+        "placeholder": "密码",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/neo4j-contrib/mcp-neo4j",
+    "docsUrl": "https://github.com/neo4j-contrib/mcp-neo4j",
+    "tags": [
+      "官方",
+      "图数据库",
+      "知识图谱"
+    ],
+    "stars": 5600,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "notion",
+    "name": "notion",
+    "title": "Notion · 知识库页面与数据库协同",
+    "description": "Notion 官方 MCP，搜索、创建、更新 Notion 页面与科研项目 Database。",
+    "category": "productivity",
+    "author": "Notion",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@notionhq/notion-mcp-server"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "NOTION_TOKEN",
+        "label": "Notion Internal Integration Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "ntn_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/makenotion/notion-mcp-server",
+    "docsUrl": "https://github.com/makenotion/notion-mcp-server",
+    "tags": [
+      "官方",
+      "Notion",
+      "知识库"
+    ],
+    "stars": 15600,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "obsidian",
+    "name": "obsidian",
+    "title": "Obsidian · 本地双链笔记库联动",
+    "description": "通过 Obsidian Local REST API 读写双链笔记、标签与每日日记。",
+    "category": "productivity",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-obsidian"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "OBSIDIAN_API_KEY",
+        "label": "Obsidian Local REST API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "在 Obsidian 插件设置获取",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "OBSIDIAN_HOST",
+        "label": "主机地址",
+        "required": false,
+        "secret": false,
+        "placeholder": "127.0.0.1",
+        "defaultValue": "127.0.0.1",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/MarkusPfundstein/mcp-obsidian",
+    "docsUrl": "https://github.com/MarkusPfundstein/mcp-obsidian",
+    "tags": [
+      "Obsidian",
+      "笔记",
+      "Markdown"
+    ],
+    "stars": 10200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "slack",
+    "name": "slack",
+    "title": "Slack · 团队频道消息与检索",
+    "description": "读取频道历史、发送消息、回复线程与检索团队沟通记录。",
+    "category": "productivity",
+    "author": "Slack / MCP",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@modelcontextprotocol/server-slack"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "SLACK_BOT_TOKEN",
+        "label": "Slack Bot Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "xoxb-...",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "SLACK_TEAM_ID",
+        "label": "Slack Team ID",
+        "required": true,
+        "secret": false,
+        "placeholder": "T01234567",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/modelcontextprotocol/servers",
+    "docsUrl": "https://github.com/modelcontextprotocol/servers",
+    "tags": [
+      "官方",
+      "Slack",
+      "IM"
+    ],
+    "stars": 12800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "google-calendar",
+    "name": "google-calendar",
+    "title": "Google Calendar · 日程与截稿日同步",
+    "description": "查询空闲时段、创建会议提醒与论文截稿日程。",
+    "category": "productivity",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@cocal/google-calendar-mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "GOOGLE_OAUTH_CREDENTIALS",
+        "label": "OAuth 凭证 JSON 路径",
+        "required": true,
+        "secret": false,
+        "placeholder": "C:\\path\\to\\gcp-oauth.keys.json",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/nspady/google-calendar-mcp",
+    "docsUrl": "https://github.com/nspady/google-calendar-mcp",
+    "tags": [
+      "日历",
+      "日程",
+      "Google"
+    ],
+    "stars": 4700,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "atlassian",
+    "name": "atlassian",
+    "title": "Jira & Confluence · 企业研发与文档",
+    "description": "统一访问 Jira 工单、Sprint 看板与 Confluence 知识文档。",
+    "category": "productivity",
+    "author": "Sooperset",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "mcp-atlassian"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "CONFLUENCE_URL",
+        "label": "Confluence URL（可选）",
+        "required": false,
+        "secret": false,
+        "placeholder": "https://your-site.atlassian.net/wiki",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "JIRA_URL",
+        "label": "Jira URL（可选）",
+        "required": false,
+        "secret": false,
+        "placeholder": "https://your-site.atlassian.net",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "JIRA_USERNAME",
+        "label": "Atlassian 邮箱",
+        "required": true,
+        "secret": false,
+        "placeholder": "you@company.com",
+        "defaultValue": "",
+        "target": "env"
+      },
+      {
+        "key": "JIRA_API_TOKEN",
+        "label": "Atlassian API Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "ATATT3...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/sooperset/mcp-atlassian",
+    "docsUrl": "https://github.com/sooperset/mcp-atlassian",
+    "tags": [
+      "Jira",
+      "Confluence",
+      "协同"
+    ],
+    "stars": 6900,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "figma",
+    "name": "figma",
+    "title": "Figma · 设计稿结构与样式提取",
+    "description": "读取 Figma 文件节点树、布局参数与设计 Token，精准还原前端界面。",
+    "category": "productivity",
+    "author": "Framelink",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "figma-developer-mcp",
+      "--stdio"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "FIGMA_API_KEY",
+        "label": "Figma Personal Access Token",
+        "required": true,
+        "secret": true,
+        "placeholder": "figd_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/GLips/Figma-Context-MCP",
+    "docsUrl": "https://github.com/GLips/Figma-Context-MCP",
+    "tags": [
+      "Figma",
+      "设计",
+      "前端"
+    ],
+    "stars": 13800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "cloudflare-docs",
+    "name": "cloudflare-docs",
+    "title": "Cloudflare Docs · Workers/R2 官方文档",
+    "description": "Cloudflare 官方免登录远程 MCP，实时检索 Workers、KV、D1、R2 与 AI Gateway 文档。",
+    "category": "cloud",
+    "author": "Cloudflare",
+    "official": true,
+    "verified": true,
+    "transport": "http",
+    "command": "",
+    "args": [],
+    "url": "https://docs.mcp.cloudflare.com/mcp",
+    "envFields": [],
+    "repoUrl": "https://github.com/cloudflare/mcp-server-cloudflare",
+    "docsUrl": "https://github.com/cloudflare/mcp-server-cloudflare",
+    "tags": [
+      "官方",
+      "HTTP",
+      "Cloudflare",
+      "无需密钥"
+    ],
+    "stars": 10800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "aws-docs",
+    "name": "aws-docs",
+    "title": "AWS Documentation · 亚马逊云官方文档",
+    "description": "AWS Labs 官方 MCP，检索 AWS 服务文档、最佳实践与 API 参数。",
+    "category": "cloud",
+    "author": "AWS Labs",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "awslabs.aws-documentation-mcp-server@latest"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/awslabs/mcp",
+    "docsUrl": "https://github.com/awslabs/mcp",
+    "tags": [
+      "官方",
+      "AWS",
+      "云文档",
+      "无需密钥"
+    ],
+    "stars": 9400,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "stripe",
+    "name": "stripe",
+    "title": "Stripe · 支付、订阅与账单 API",
+    "description": "Stripe 官方 Agent Toolkit MCP，管理客户、商品、支付链接与订阅发票。",
+    "category": "cloud",
+    "author": "Stripe",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@stripe/mcp",
+      "--tools=all"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "STRIPE_SECRET_KEY",
+        "label": "Stripe Secret Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "sk_test_... 或 sk_live_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/stripe/agent-toolkit",
+    "docsUrl": "https://github.com/stripe/agent-toolkit",
+    "tags": [
+      "官方",
+      "支付",
+      "SaaS"
+    ],
+    "stars": 8600,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "huggingface",
+    "name": "huggingface",
+    "title": "Hugging Face · 模型、数据集与论文检索",
+    "description": "Hugging Face 官方远程 MCP，搜索开源模型、数据集、Spaces 与每日 AI 论文。",
+    "category": "cloud",
+    "author": "Hugging Face",
+    "official": true,
+    "verified": true,
+    "transport": "http",
+    "command": "",
+    "args": [],
+    "url": "https://huggingface.co/mcp",
+    "envFields": [
+      {
+        "key": "Authorization",
+        "label": "Bearer HF Token（可选，填写 Bearer hf_...）",
+        "required": false,
+        "secret": true,
+        "placeholder": "Bearer hf_...",
+        "defaultValue": "",
+        "target": "header"
+      }
+    ],
+    "repoUrl": "https://huggingface.co/mcp",
+    "docsUrl": "https://huggingface.co/mcp",
+    "tags": [
+      "官方",
+      "HTTP",
+      "AI模型",
+      "科研"
+    ],
+    "stars": 14200,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "youtube-transcript",
+    "name": "youtube-transcript",
+    "title": "YouTube Transcript · 视频字幕与演讲提炼",
+    "description": "提取 YouTube 学术讲座、顶会报告与教程视频字幕，方便 AI 快速总结。",
+    "category": "media",
+    "author": "Community",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "npx",
+    "args": [
+      "-y",
+      "@kimtaeyoon83/mcp-server-youtube-transcript"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/kimtaeyoon83/mcp-server-youtube-transcript",
+    "docsUrl": "https://github.com/kimtaeyoon83/mcp-server-youtube-transcript",
+    "tags": [
+      "视频",
+      "字幕",
+      "科研报告",
+      "无需密钥"
+    ],
+    "stars": 5900,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "blender",
+    "name": "blender",
+    "title": "Blender · 3D 建模与科研场景渲染",
+    "description": "通过 Socket 直连 Blender，AI 自动创建 3D 几何体、材质与科研示意图渲染。",
+    "category": "media",
+    "author": "Ahujasid",
+    "official": false,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "blender-mcp"
+    ],
+    "url": "",
+    "envFields": [],
+    "repoUrl": "https://github.com/ahujasid/blender-mcp",
+    "docsUrl": "https://github.com/ahujasid/blender-mcp",
+    "tags": [
+      "3D",
+      "Blender",
+      "科研制图",
+      "无需密钥"
+    ],
+    "stars": 14800,
+    "source": "curated",
+    "installed": false
+  },
+  {
+    "id": "elevenlabs",
+    "name": "elevenlabs",
+    "title": "ElevenLabs · 超拟真语音合成与播客生成",
+    "description": "ElevenLabs 官方 MCP，将论文摘要或讲稿转换为多语种高拟真音频。",
+    "category": "media",
+    "author": "ElevenLabs",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "uvx",
+    "args": [
+      "elevenlabs-mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "ELEVENLABS_API_KEY",
+        "label": "ElevenLabs API Key",
+        "required": true,
+        "secret": true,
+        "placeholder": "sk_...",
+        "defaultValue": "",
+        "target": "env"
+      }
+    ],
+    "repoUrl": "https://github.com/elevenlabs/elevenlabs-mcp",
+    "docsUrl": "https://github.com/elevenlabs/elevenlabs-mcp",
+    "tags": [
+      "官方",
+      "TTS",
+      "音频"
+    ],
+    "stars": 7100,
+    "source": "curated",
+    "installed": false
+  }
+]

@@ -41,6 +41,210 @@ function releaseNoteNode(node: Node, key: string): ReactNode {
   return createElement(tag, { key }, children);
 }
 
+const RELEASE_NOTE_HTML_TAG_RE =
+  /<\/?(?:p|div|h[1-6]|ul|ol|li|br|hr|strong|b|em|i|del|s|code|pre|blockquote|a)\b[^>]*>/i;
+
+function safeExternalHref(rawHref: string): string | null {
+  try {
+    const href = new URL(rawHref.trim(), window.location.href);
+    return ['http:', 'https:', 'mailto:'].includes(href.protocol) ? href.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function renderReleaseNoteInline(text: string, keyPrefix: string): ReactNode[] {
+  const tokenRe =
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\[([^\]\n]+)\]\(([^)\s]+)\)|\*[^*\s](?:[^*\n]*[^*\s])?\*)/g;
+  const parts: ReactNode[] = [];
+  let last = 0;
+  let idx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > last) {
+      parts.push(text.slice(last, match.index));
+    }
+    const tok = match[0];
+    const key = `${keyPrefix}-i${idx++}`;
+    if (tok.startsWith('`') && tok.endsWith('`')) {
+      parts.push(createElement('code', { key }, tok.slice(1, -1)));
+    } else if ((tok.startsWith('**') && tok.endsWith('**')) || (tok.startsWith('__') && tok.endsWith('__'))) {
+      parts.push(createElement('strong', { key }, renderReleaseNoteInline(tok.slice(2, -2), key)));
+    } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+      parts.push(createElement('del', { key }, renderReleaseNoteInline(tok.slice(2, -2), key)));
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const safeHref = safeExternalHref(match[3]);
+      if (safeHref) {
+        parts.push(
+          createElement(
+            'a',
+            { key, href: safeHref, target: '_blank', rel: 'noopener noreferrer' },
+            renderReleaseNoteInline(match[2], key),
+          ),
+        );
+      } else {
+        parts.push(tok);
+      }
+    } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+      parts.push(createElement('em', { key }, renderReleaseNoteInline(tok.slice(1, -1), key)));
+    } else {
+      parts.push(tok);
+    }
+    last = match.index + tok.length;
+  }
+  if (last < text.length) {
+    parts.push(text.slice(last));
+  }
+  return parts;
+}
+
+function isReleaseNoteBlockStart(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  return (
+    /^```/.test(trimmed) ||
+    /^#{1,4}\s+/.test(trimmed) ||
+    /^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed) ||
+    /^>\s?/.test(trimmed) ||
+    /^[-*+•]\s+/.test(trimmed) ||
+    /^\d+[.)]\s+/.test(trimmed)
+  );
+}
+
+function renderReleaseNoteMarkdown(markdown: string): ReactNode[] {
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  const nodes: ReactNode[] = [];
+  let i = 0;
+  let blockIdx = 0;
+
+  while (i < lines.length) {
+    const rawLine = lines[i] ?? '';
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    const key = `md-b${blockIdx++}`;
+
+    // Fenced code block
+    if (/^```/.test(trimmed)) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^```/.test((lines[i] ?? '').trim())) {
+        codeLines.push(lines[i] ?? '');
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      nodes.push(createElement('pre', { key }, createElement('code', null, codeLines.join('\n'))));
+      continue;
+    }
+
+    // Heading (# .. ####)
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+?)(?:\s+#+)?$/);
+    if (headingMatch) {
+      const level = headingMatch[1]?.length ?? 2;
+      const tag = level === 1 ? 'h1' : level === 2 ? 'h2' : level === 3 ? 'h3' : 'h4';
+      nodes.push(createElement(tag, { key }, renderReleaseNoteInline(headingMatch[2] ?? '', key)));
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      nodes.push(createElement('hr', { key }));
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test((lines[i] ?? '').trim())) {
+        quoteLines.push((lines[i] ?? '').trim().replace(/^>\s?/, ''));
+        i += 1;
+      }
+      nodes.push(createElement('blockquote', { key }, renderReleaseNoteMarkdown(quoteLines.join('\n'))));
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*+•]\s+/.test(rawLine)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i] ?? '';
+        const itemMatch = cur.match(/^\s*[-*+•]\s+(.+)$/);
+        if (itemMatch) {
+          items.push(itemMatch[1] ?? '');
+          i += 1;
+          continue;
+        }
+        if (/^\s{2,}\S/.test(cur) && items.length > 0 && !/^\s*\d+[.)]\s+/.test(cur)) {
+          items[items.length - 1] = `${items[items.length - 1]} ${cur.trim()}`;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      nodes.push(
+        createElement(
+          'ul',
+          { key },
+          items.map((item, liIdx) =>
+            createElement('li', { key: `${key}-li${liIdx}` }, renderReleaseNoteInline(item, `${key}-li${liIdx}`)),
+          ),
+        ),
+      );
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+[.)]\s+/.test(rawLine)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i] ?? '';
+        const itemMatch = cur.match(/^\s*\d+[.)]\s+(.+)$/);
+        if (itemMatch) {
+          items.push(itemMatch[1] ?? '');
+          i += 1;
+          continue;
+        }
+        if (/^\s{2,}\S/.test(cur) && items.length > 0 && !/^\s*[-*+•]\s+/.test(cur)) {
+          items[items.length - 1] = `${items[items.length - 1]} ${cur.trim()}`;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      nodes.push(
+        createElement(
+          'ol',
+          { key },
+          items.map((item, liIdx) =>
+            createElement('li', { key: `${key}-li${liIdx}` }, renderReleaseNoteInline(item, `${key}-li${liIdx}`)),
+          ),
+        ),
+      );
+      continue;
+    }
+
+    // Paragraph (preserve explicit single line breaks)
+    const paraLines: string[] = [];
+    while (i < lines.length && !isReleaseNoteBlockStart(lines[i] ?? '')) {
+      paraLines.push((lines[i] ?? '').trim());
+      i += 1;
+    }
+    const paraChildren: ReactNode[] = [];
+    paraLines.forEach((pLine, pIdx) => {
+      if (pIdx > 0) paraChildren.push(createElement('br', { key: `${key}-br${pIdx}` }));
+      paraChildren.push(...renderReleaseNoteInline(pLine, `${key}-p${pIdx}`));
+    });
+    nodes.push(createElement('p', { key }, paraChildren));
+  }
+
+  return nodes;
+}
+
 export function ReleaseNotesContent({ value }: { value: string }) {
   let source = value.replace(/\\(?=<\/?[a-z][^>]*>)/gi, '');
   for (
@@ -52,12 +256,21 @@ export function ReleaseNotesContent({ value }: { value: string }) {
     decoder.innerHTML = source;
     source = decoder.value;
   }
-  const template = document.createElement('template');
-  template.innerHTML = source;
-  const isHtml = /<\/?[a-z][^>]*>/i.test(source);
+  // Ignore backtick-wrapped inline/fenced code when detecting genuine HTML release notes
+  const withoutCode = source.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]+`/g, '');
+  const isHtml = RELEASE_NOTE_HTML_TAG_RE.test(withoutCode);
+  if (isHtml) {
+    const template = document.createElement('template');
+    template.innerHTML = source;
+    return (
+      <div className="update-release-notes-content is-html">
+        {Array.from(template.content.childNodes).map((node, index) => releaseNoteNode(node, `release-note-${index}`))}
+      </div>
+    );
+  }
   return (
-    <div className={`update-release-notes-content${isHtml ? ' is-html' : ''}`}>
-      {Array.from(template.content.childNodes).map((node, index) => releaseNoteNode(node, `release-note-${index}`))}
+    <div className="update-release-notes-content is-markdown">
+      {renderReleaseNoteMarkdown(source)}
     </div>
   );
 }

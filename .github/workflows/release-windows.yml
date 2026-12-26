@@ -319,10 +319,26 @@ jobs:
           $tag = $env:TAG
           $ver = $env:VERSION
           $out = $env:OUT_DIR
+          $notesFile = "$env:RUNNER_TEMP\release-notes-$tag.md"
+          $hasNotes = $false
+          if (Test-Path "CHANGELOG.md") {
+            $md = Get-Content -Raw -Encoding UTF8 "CHANGELOG.md"
+            $m = [regex]::Match($md, "(?ms)^##\s+$([regex]::Escape($tag))\b.*?(?=^##\s+|\z)")
+            if ($m.Success) {
+              [System.IO.File]::WriteAllText($notesFile, $m.Value.Trim(), (New-Object System.Text.UTF8Encoding($false)))
+              $hasNotes = $true
+            }
+          }
           gh release view $tag >$null 2>&1
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "ReadX $tag" --generate-notes
+            if ($hasNotes) {
+              gh release create $tag --title "ReadX $tag" --notes-file $notesFile
+            } else {
+              gh release create $tag --title "ReadX $tag" --generate-notes
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($hasNotes) {
+            gh release edit $tag --notes-file $notesFile
           }
           gh release upload $tag `
             "$out\ReadX-$ver-windows-x64.zip" `

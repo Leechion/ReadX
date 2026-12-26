@@ -1,9 +1,0 @@
-# The openJiuwen computer-use commit openSkydive is tested with, and where it comes from: the one
-# definition for the development setup (setup-agent.sh, setup-agent.ps1) and the installers'
-# runtime (bundle-runtime.sh, bundle-runtime.ps1). When ref changes, also raise SETUP_VERSION in
-# start.sh, so that development setups move to it, and make the patches in computer-use-patches again for the new
-# commit (see its README.md).
-repo=https://github.com/openJiuwen-ai/computer-use
-ref=a42ba925ad758566959737faf4af3d5f4f3e957c
-# Keep Linux on the driver used by the recorded desktop demos until all five can be recorded again.
-linux_ref=8f79c0b750aa7549c15d9632d83467f9c7c5ea9a

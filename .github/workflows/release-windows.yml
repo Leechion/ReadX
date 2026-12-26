@@ -97,6 +97,9 @@ jobs:
           Copy-Item "target\release\readx.exe" "$stage\ReadX.exe" -Force
           Copy-Item "web-dist" "$stage\web-dist" -Recurse -Force
           Copy-Item "resources" "$stage\resources" -Recurse -Force
+          if (Test-Path "$stage\resources\openskydive") {
+            Remove-Item "$stage\resources\openskydive" -Recurse -Force
+          }
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "__pycache__" -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem -Path "$stage\resources" -Recurse -Force -Include "*.pyc" -File | Remove-Item -Force -ErrorAction SilentlyContinue
 

@@ -35,7 +35,6 @@ export const RAIL_ITEMS: ReadonlyArray<{
   { id: 'lab', label: 'ReadX Lab', icon: 'bot', shortcut: 'Ctrl+8' },
   { id: 'research', label: '研究工作台', icon: 'desk', shortcut: 'Ctrl+9' },
   { id: 'mail', label: '邮箱', icon: 'mail', shortcut: 'Ctrl+E' },
-  { id: 'skydive', label: 'openSkydive', icon: 'target', shortcut: 'Ctrl+J' },
 ];
 
 const THEME_LABELS: Record<ThemeChoice, string> = {

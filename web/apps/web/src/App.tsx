@@ -299,11 +299,6 @@ export default function App() {
           setScreen('mail');
           return;
         }
-        if (lower === 'j') {
-          event.preventDefault();
-          setScreen('skydive');
-          return;
-        }
         if (event.key === '\\') {
           event.preventDefault();
           window.dispatchEvent(new CustomEvent('readx-toggle-sidebar'));

@@ -23,7 +23,8 @@ readx-data/latex-projects/*/build/
 /resources/node_modules/
 /resources/sense-voice-small/
 /resources/whisper-small-quantized/
-/vendor/openskydive/build/
+/resources/openskydive/
+/vendor/openskydive/
 /runs/
 /Microsoft/
 web/Microsoft/

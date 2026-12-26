@@ -40,7 +40,6 @@ const VIEW_ITEMS: ReadonlyArray<{ id: ScreenId; label: string; shortcut: string 
   { id: 'lab', label: 'ReadX Lab', shortcut: 'Ctrl+8' },
   { id: 'research', label: '研究工作台', shortcut: 'Ctrl+9' },
   { id: 'mail', label: '邮箱', shortcut: 'Ctrl+E' },
-  { id: 'skydive', label: 'openSkydive', shortcut: 'Ctrl+J' },
 ];
 
 const THEME_OPTIONS: ReadonlyArray<{ id: ThemeChoice; label: string }> = [

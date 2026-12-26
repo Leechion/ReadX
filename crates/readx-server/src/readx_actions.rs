@@ -1968,6 +1968,9 @@ fn is_blocked_internal_path(path_only: &str) -> Option<&'static str> {
     if lower == "/desktop/quit" {
         return Some("安全限制：禁止智能体直接退出 ReadX 桌面主进程。");
     }
+    if lower.starts_with("/skydive") {
+        return Some("安全限制：openSkydive 功能已在当前版本屏蔽。");
+    }
     if lower.starts_with("/agent/actions/execute") {
         return Some("安全限制：禁止递归调用 /agent/actions/execute。");
     }

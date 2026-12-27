@@ -903,11 +903,98 @@ pub async fn mcp_server_delete(
     Json(json!({ "ok": true, "servers": servers }))
 }
 
+/// GET /v1/researchbot/mcp/servers/{id}/resources — 探测指定 MCP 服务器暴露的 Resources
+pub async fn mcp_server_resources_list(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(server) = load_server_by_id_or_name(&state, &id) else {
+        return api_err(StatusCode::NOT_FOUND, "未找到指定的 MCP 服务器").into_response();
+    };
+    if !server.enabled {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("MCP 服务器 `{}` 当前已禁用", server.name),
+        )
+        .into_response();
+    }
+    match execute_mcp_rpc(&server, "resources/list", json!({})).await {
+        Ok(raw) => {
+            let resources = raw
+                .get("resources")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "serverId": server.id,
+                "name": server.name,
+                "resources": resources,
+            }))
+            .into_response()
+        }
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
+/// POST /v1/researchbot/mcp/servers/{id}/resources/read — 读取指定 MCP 服务器的资源 URI 内容
+pub async fn mcp_server_resource_read(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let Some(server) = load_server_by_id_or_name(&state, &id) else {
+        return api_err(StatusCode::NOT_FOUND, "未找到指定的 MCP 服务器").into_response();
+    };
+    if !server.enabled {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("MCP 服务器 `{}` 当前已禁用", server.name),
+        )
+        .into_response();
+    }
+    let uri = body
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if uri.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "请提供资源 URI").into_response();
+    }
+    match execute_mcp_rpc(&server, "resources/read", json!({ "uri": uri })).await {
+        Ok(raw) => Json(json!({
+            "ok": true,
+            "serverId": server.id,
+            "uri": uri,
+            "contents": raw.get("contents").cloned().unwrap_or_else(|| json!([])),
+            "raw": raw,
+        }))
+        .into_response(),
+        Err(e) => api_err(StatusCode::BAD_GATEWAY, e).into_response(),
+    }
+}
+
 // =========================================================================
-// ReadX Lab 智能体工具桥接（mcp_list_tools / mcp_call_tool）
+// ReadX Lab 智能体工具桥接（mcp_list_tools / mcp_call_tool / mcp_list_resources / mcp_read_resource）
 // =========================================================================
 
-pub fn execute_mcp_list_tools(state: &AppState, args: &Value) -> (bool, String) {
+pub const MCP_NONE_SENTINEL: &str = "__none__";
+
+fn is_server_allowed_for_bot(allowed_ids: &[String], server: &McpServerRow) -> bool {
+    if allowed_ids.iter().any(|id| id == MCP_NONE_SENTINEL) {
+        return false;
+    }
+    if allowed_ids.is_empty() {
+        return true;
+    }
+    allowed_ids.iter().any(|id| {
+        id.eq_ignore_ascii_case(&server.id) || id.eq_ignore_ascii_case(&server.name)
+    })
+}
+
+pub fn execute_mcp_list_tools(state: &AppState, bot_id: &str, args: &Value) -> (bool, String) {
+    let allowed_ids = crate::routes::researchbot::load_bot_allowed_mcp_ids(state, bot_id);
     let filter_server = args
         .get("serverId")
         .or_else(|| args.get("server"))
@@ -917,7 +1004,7 @@ pub fn execute_mcp_list_tools(state: &AppState, args: &Value) -> (bool, String) 
         .to_ascii_lowercase();
     let enabled_servers: Vec<McpServerRow> = load_all_servers(state)
         .into_iter()
-        .filter(|s| s.enabled)
+        .filter(|s| s.enabled && is_server_allowed_for_bot(&allowed_ids, s))
         .filter(|s| {
             filter_server.is_empty()
                 || s.id.to_ascii_lowercase() == filter_server
@@ -930,7 +1017,7 @@ pub fn execute_mcp_list_tools(state: &AppState, args: &Value) -> (bool, String) 
             true,
             json!({
                 "servers": [],
-                "message": "当前 ReadX Lab 尚未启用任何 MCP 服务器。用户可在「设置 → MCP 服务器」中添加并同步外部 MCP 工具。"
+                "message": "当前角色尚未授权或未启用任何可用的 MCP 服务器。可在「设置 → MCP 服务器 / Bot 成员设置」中配置。"
             })
             .to_string(),
         );
@@ -954,7 +1041,7 @@ pub fn execute_mcp_list_tools(state: &AppState, args: &Value) -> (bool, String) 
     )
 }
 
-pub fn execute_mcp_call_tool(state: &AppState, args: &Value) -> (bool, String) {
+pub fn execute_mcp_call_tool(state: &AppState, bot_id: &str, args: &Value) -> (bool, String) {
     let server_ref = args
         .get("serverId")
         .or_else(|| args.get("server"))
@@ -980,6 +1067,13 @@ pub fn execute_mcp_call_tool(state: &AppState, args: &Value) -> (bool, String) {
     if !server.enabled {
         return (false, format!("MCP 服务器 `{}` 当前已禁用", server.name));
     }
+    let allowed_ids = crate::routes::researchbot::load_bot_allowed_mcp_ids(state, bot_id);
+    if !is_server_allowed_for_bot(&allowed_ids, &server) {
+        return (
+            false,
+            format!("权限拦截：当前智能体 `{bot_id}` 未被授权调用 MCP 服务器 `{}`", server.name),
+        );
+    }
     let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => match handle.block_on(execute_mcp_rpc(
@@ -991,6 +1085,101 @@ pub fn execute_mcp_call_tool(state: &AppState, args: &Value) -> (bool, String) {
             Err(e) => (false, e),
         },
         Err(e) => (false, format!("无法获取异步运行时调用 MCP 工具: {e}")),
+    }
+}
+
+pub fn execute_mcp_list_resources(state: &AppState, bot_id: &str, args: &Value) -> (bool, String) {
+    let allowed_ids = crate::routes::researchbot::load_bot_allowed_mcp_ids(state, bot_id);
+    let filter_server = args
+        .get("serverId")
+        .or_else(|| args.get("server"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let targets: Vec<McpServerRow> = load_all_servers(state)
+        .into_iter()
+        .filter(|s| s.enabled && is_server_allowed_for_bot(&allowed_ids, s))
+        .filter(|s| {
+            filter_server.is_empty()
+                || s.id.to_ascii_lowercase() == filter_server
+                || s.name.to_ascii_lowercase().contains(&filter_server)
+        })
+        .collect();
+    if targets.is_empty() {
+        return (true, json!({ "servers": [], "message": "暂无可用的已授权 MCP 服务器" }).to_string());
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return (false, "无法获取异步运行时查询 MCP 资源".into());
+    };
+    let mut results = Vec::new();
+    for srv in targets.iter().take(6) {
+        match handle.block_on(execute_mcp_rpc(srv, "resources/list", json!({}))) {
+            Ok(raw) => {
+                results.push(json!({
+                    "serverId": srv.id,
+                    "name": srv.name,
+                    "resources": raw.get("resources").cloned().unwrap_or_else(|| json!([])),
+                }));
+            }
+            Err(e) => {
+                results.push(json!({
+                    "serverId": srv.id,
+                    "name": srv.name,
+                    "error": e,
+                    "resources": [],
+                }));
+            }
+        }
+    }
+    (
+        true,
+        serde_json::to_string_pretty(&json!({ "servers": results })).unwrap_or_default(),
+    )
+}
+
+pub fn execute_mcp_read_resource(state: &AppState, bot_id: &str, args: &Value) -> (bool, String) {
+    let server_ref = args
+        .get("serverId")
+        .or_else(|| args.get("server"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let uri = args.get("uri").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if server_ref.is_empty() || uri.is_empty() {
+        return (
+            false,
+            "mcp_read_resource 需要提供 serverId（或服务器名称）与 uri；可先调用 mcp_list_resources 查看可用资源。"
+                .into(),
+        );
+    }
+    let Some(server) = load_server_by_id_or_name(state, server_ref) else {
+        return (false, format!("未找到 MCP 服务器: {server_ref}"));
+    };
+    if !server.enabled {
+        return (false, format!("MCP 服务器 `{}` 当前已禁用", server.name));
+    }
+    let allowed_ids = crate::routes::researchbot::load_bot_allowed_mcp_ids(state, bot_id);
+    if !is_server_allowed_for_bot(&allowed_ids, &server) {
+        return (
+            false,
+            format!("权限拦截：当前智能体 `{bot_id}` 未被授权读取 MCP 服务器 `{}` 资源", server.name),
+        );
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => match handle.block_on(execute_mcp_rpc(
+            &server,
+            "resources/read",
+            json!({ "uri": uri }),
+        )) {
+            Ok(raw) => {
+                let text = serde_json::to_string_pretty(&raw).unwrap_or_else(|_| raw.to_string());
+                let clipped: String = text.chars().take(12_000).collect();
+                (true, clipped)
+            }
+            Err(e) => (false, e),
+        },
+        Err(e) => (false, format!("无法获取异步运行时读取 MCP 资源: {e}")),
     }
 }
 
@@ -1118,13 +1307,13 @@ mod tests {
     #[test]
     fn mcp_agent_tools_validate_missing_and_disabled_servers() {
         let (state, dir) = test_state("agent-tools");
-        let (ok, list_msg) = execute_mcp_list_tools(&state, &json!({}));
+        let (ok, list_msg) = execute_mcp_list_tools(&state, "chief", &json!({}));
         assert!(ok);
         let parsed: Value = serde_json::from_str(&list_msg).unwrap();
         assert_eq!(parsed["servers"].as_array().unwrap().len(), 0);
-        assert!(parsed["message"].as_str().unwrap_or("").contains("尚未启用"));
+        assert!(parsed["message"].as_str().unwrap_or("").contains("尚未授权或未启用"));
 
-        let (call_ok, call_msg) = execute_mcp_call_tool(&state, &json!({}));
+        let (call_ok, call_msg) = execute_mcp_call_tool(&state, "chief", &json!({}));
         assert!(!call_ok);
         assert!(call_msg.contains("serverId"));
 
@@ -1141,10 +1330,59 @@ mod tests {
         .unwrap();
         let (dis_ok, dis_msg) = execute_mcp_call_tool(
             &state,
+            "chief",
             &json!({ "serverId": id, "tool": "fetch" }),
         );
         assert!(!dis_ok);
         assert!(dis_msg.contains("已禁用"));
+
+        // Per-Bot authorization isolation check
+        let id2 = upsert_single_server(
+            &state,
+            &json!({
+                "name": "github",
+                "transport": "stdio",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-github"],
+                "enabled": true
+            }),
+        )
+        .unwrap();
+        {
+            let conn = state.db_lock().unwrap();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO researchbot_bots(id, name, created_at, updated_at, mcp_server_ids_json)
+                 VALUES('scout', 'Scout', '2026-01-01', '2026-01-01', ?1)",
+                params![json!([id]).to_string()],
+            );
+        }
+        let (blocked_ok, blocked_msg) = execute_mcp_call_tool(
+            &state,
+            "scout",
+            &json!({ "serverId": id2, "tool": "search_repositories" }),
+        );
+        assert!(!blocked_ok);
+        assert!(blocked_msg.contains("权限拦截"));
+
+        // Explicit zero-permission ("__none__") check
+        {
+            let conn = state.db_lock().unwrap();
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO researchbot_bots(id, name, created_at, updated_at, mcp_server_ids_json)
+                 VALUES('critic', 'Critic', '2026-01-01', '2026-01-01', ?1)",
+                params![json!([MCP_NONE_SENTINEL]).to_string()],
+            );
+        }
+        let (none_ok, none_msg) = execute_mcp_call_tool(
+            &state,
+            "critic",
+            &json!({ "serverId": id2, "tool": "search_repositories" }),
+        );
+        assert!(!none_ok);
+        assert!(none_msg.contains("权限拦截"));
+        let (_, none_list_out) = execute_mcp_list_tools(&state, "critic", &json!({}));
+        let none_list_parsed: Value = serde_json::from_str(&none_list_out).unwrap();
+        assert_eq!(none_list_parsed["servers"].as_array().map(|a| a.len()), Some(0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

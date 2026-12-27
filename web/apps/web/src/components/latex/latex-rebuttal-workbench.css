@@ -1,0 +1,470 @@
+.latex-rebuttal-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.latex-rebuttal-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.latex-rebuttal-head-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.latex-rebuttal-head-title strong {
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.latex-rebuttal-venue-tag {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-sunk);
+  color: var(--color-ink-soft);
+  font-size: 11px;
+}
+
+.latex-rebuttal-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.latex-rebuttal-summary {
+  flex: none;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-sunk);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.latex-rebuttal-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.latex-rebuttal-progress-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--color-line);
+  overflow: hidden;
+}
+
+.latex-rebuttal-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-accent);
+  transition: width 0.2s ease;
+}
+
+.latex-rebuttal-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.latex-rebuttal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--color-line);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.latex-rebuttal-pill:hover {
+  border-color: var(--color-line-strong);
+  color: var(--color-ink);
+}
+
+.latex-rebuttal-pill.active {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.latex-rebuttal-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.latex-rebuttal-ingest {
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-canvas);
+  overflow: hidden;
+}
+
+.latex-rebuttal-ingest-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.latex-rebuttal-ingest-toggle:hover {
+  background: var(--color-surface-hover);
+}
+
+.latex-rebuttal-ingest-body {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.latex-rebuttal-input,
+.latex-rebuttal-textarea,
+.latex-rebuttal-select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--rx-input-border, var(--color-line-strong));
+  border-radius: 7px;
+  background: var(--rx-input-bg, var(--color-surface));
+  color: var(--color-ink);
+  font-size: 12px;
+  line-height: 1.5;
+  transition: border-color 0.14s ease;
+}
+
+.latex-rebuttal-input {
+  height: 30px;
+  padding: 0 8px;
+}
+
+.latex-rebuttal-textarea {
+  padding: 7px 8px;
+  resize: vertical;
+  font-family: var(--font-sans);
+}
+
+.latex-rebuttal-textarea.mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: var(--color-surface-sunk);
+}
+
+.latex-rebuttal-input:focus,
+.latex-rebuttal-textarea:focus,
+.latex-rebuttal-select:focus {
+  outline: none;
+  border-color: var(--color-accent);
+}
+
+.latex-rebuttal-ingest-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.latex-rebuttal-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--color-ink-soft);
+  cursor: pointer;
+}
+
+.latex-rebuttal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 7px;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+}
+
+.latex-rebuttal-btn:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  background: var(--color-surface-hover);
+}
+
+.latex-rebuttal-btn.primary {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.latex-rebuttal-btn.primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--color-accent-hover, var(--color-accent));
+}
+
+.latex-rebuttal-btn.sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.latex-rebuttal-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.latex-rebuttal-card {
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-surface);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.latex-rebuttal-card.status-done {
+  border-color: color-mix(in srgb, var(--color-good) 28%, var(--color-line));
+}
+
+.latex-rebuttal-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.latex-rebuttal-code {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--color-accent-soft);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.latex-rebuttal-cat {
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-sunk);
+  color: var(--color-ink-soft);
+}
+
+.latex-rebuttal-cat.cat-experiment {
+  border-color: color-mix(in srgb, var(--color-warn) 35%, transparent);
+  background: var(--color-warn-soft);
+  color: var(--color-warn);
+}
+
+.latex-rebuttal-cat.cat-citation {
+  border-color: color-mix(in srgb, var(--color-accent) 26%, transparent);
+  background: var(--color-accent-soft);
+  color: var(--color-ink);
+}
+
+.latex-rebuttal-cat.cat-writing {
+  border-color: var(--color-line);
+  background: var(--color-surface-sunk);
+  color: var(--color-ink-faint);
+}
+
+.latex-rebuttal-sev {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--color-ink-faint);
+}
+
+.latex-rebuttal-sev.sev-major {
+  color: var(--color-bad);
+  font-weight: 600;
+}
+
+.latex-rebuttal-card-top-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.latex-rebuttal-select {
+  width: auto;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.latex-rebuttal-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-ink-faint);
+  cursor: pointer;
+}
+
+.latex-rebuttal-icon-btn:hover {
+  border-color: var(--color-line);
+  background: var(--color-surface-sunk);
+  color: var(--color-ink);
+}
+
+.latex-rebuttal-card-title {
+  margin: 0;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.latex-rebuttal-quote {
+  margin: 0;
+  padding: 6px 8px;
+  border-left: 2px solid var(--color-line-strong);
+  border-radius: 0 6px 6px 0;
+  background: var(--color-canvas);
+  color: var(--color-ink-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.latex-rebuttal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.latex-rebuttal-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-ink-faint);
+}
+
+.latex-rebuttal-lab-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-line);
+}
+
+.latex-rebuttal-lab-row .latex-rebuttal-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+}
+
+.latex-rebuttal-lab-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--color-warn);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--color-warn-soft);
+}
+
+.latex-rebuttal-empty {
+  padding: 28px 14px;
+  text-align: center;
+  color: var(--color-ink-faint);
+  font-size: 12px;
+}
+
+.latex-rebuttal-banner {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  border-top: 1px solid var(--color-line);
+}
+
+.latex-rebuttal-banner.error {
+  background: var(--color-bad-soft);
+  color: var(--color-bad);
+}
+
+.latex-rebuttal-banner.notice {
+  background: var(--color-accent-soft);
+  color: var(--color-ink);
+}
+
+.latex-rebuttal-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-top: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.latex-rebuttal-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}

@@ -13,13 +13,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate};
 use readx_ai::{is_config_ready, ChatMessage};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
@@ -989,14 +989,24 @@ pub async fn rebuttal_generate(
 }
 
 // ============================================================================
-// #9 Weekly Group-Meeting Report & One-Click PPT Pipeline
+// #9 Weekly Group-Meeting Report & One-Click PPT / Mail Handoff
 // ============================================================================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WeeklyReportRequest {
     #[serde(default)]
+    pub from_date: Option<String>,
+    #[serde(default)]
+    pub to_date: Option<String>,
+    #[serde(default)]
     pub days: Option<i64>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub include_experiments: Option<bool>,
+    #[serde(default)]
+    pub include_annotations: Option<bool>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -1008,92 +1018,647 @@ pub struct WeeklyReportRequest {
 pub struct WeeklySummaryData {
     pub period_start: String,
     pub period_end: String,
+    pub days: i64,
+    pub total_seconds: i64,
     pub papers_read: Vec<Value>,
     pub annotations: Vec<Value>,
     pub experiments: Vec<Value>,
     pub completed_todos: Vec<String>,
     pub active_todos: Vec<String>,
+    pub next_plan: Vec<String>,
 }
 
-fn collect_weekly_data(state: &AppState, days: i64) -> WeeklySummaryData {
-    let now = Utc::now();
-    let since = now - Duration::days(days.clamp(1, 90));
-    let since_iso = since.to_rfc3339();
-    let period_start = since.format("%Y-%m-%d").to_string();
-    let period_end = now.format("%Y-%m-%d").to_string();
+fn resolve_weekly_date_range(
+    from_date: Option<&str>,
+    to_date: Option<&str>,
+    days: Option<i64>,
+) -> (NaiveDate, NaiveDate, i64) {
+    let today = Local::now().date_naive();
+    let parsed_to = to_date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+    let parsed_from = from_date
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+
+    let (mut start, mut end) = match (parsed_from, parsed_to) {
+        (Some(f), Some(t)) => (f, t),
+        (Some(f), None) => {
+            let span = days.unwrap_or(7).clamp(1, 365);
+            let candidate_end = f + Duration::days(span - 1);
+            (f, candidate_end.min(today))
+        }
+        (None, Some(t)) => {
+            let span = days.unwrap_or(7).clamp(1, 365);
+            (t - Duration::days(span - 1), t)
+        }
+        (None, None) => {
+            let span = days.unwrap_or(7).clamp(1, 365);
+            (today - Duration::days(span - 1), today)
+        }
+    };
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    let span_days = (end - start).num_days().max(0) + 1;
+    (start, end, span_days)
+}
+
+fn timestamp_in_date_range(ts: &str, from: NaiveDate, to: NaiveDate) -> bool {
+    let trimmed = ts.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        let local_day = dt.with_timezone(&Local).date_naive();
+        return local_day >= from && local_day <= to;
+    }
+    if trimmed.len() >= 10 {
+        if let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") {
+            return d >= from && d <= to;
+        }
+    }
+    false
+}
+
+fn format_duration_zh(seconds: i64) -> String {
+    let s = seconds.max(0);
+    if s == 0 {
+        return "0 分钟".into();
+    }
+    if s < 60 {
+        return format!("{s} 秒");
+    }
+    let total_min = s / 60;
+    let h = total_min / 60;
+    let m = total_min % 60;
+    if h == 0 {
+        format!("{m} 分钟")
+    } else if m == 0 {
+        format!("{h} 小时")
+    } else {
+        format!("{h} 小时 {m} 分钟")
+    }
+}
+
+fn parse_metrics_map(raw: &str) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return out;
+    };
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(num) = v.as_f64() {
+                if num.is_finite() {
+                    out.insert(k.clone(), num);
+                }
+            } else if let Some(s) = v.as_str() {
+                if let Ok(num) = s.trim().parse::<f64>() {
+                    if num.is_finite() {
+                        out.insert(k.clone(), num);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn round_4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn format_signed_metric(delta: f64) -> String {
+    let rounded = round_4(delta);
+    let abs = rounded.abs();
+    let formatted = if abs >= 10.0 {
+        format!("{rounded:+.2}")
+    } else if abs >= 1.0 {
+        format!("{rounded:+.3}")
+    } else {
+        format!("{rounded:+.4}")
+    };
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn has_meaningful_deep_reading(raw_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return false;
+    };
+    match val {
+        Value::Object(map) => map.values().any(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            Value::Bool(b) => *b,
+            Value::Number(_) => true,
+        }),
+        Value::Array(a) => !a.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn collect_weekly_data_range(
+    state: &AppState,
+    from: NaiveDate,
+    to: NaiveDate,
+    days: i64,
+    group_id: Option<&str>,
+    include_experiments: bool,
+    include_annotations: bool,
+) -> WeeklySummaryData {
+    let period_start = from.format("%Y-%m-%d").to_string();
+    let period_end = to.format("%Y-%m-%d").to_string();
+    // Coarse SQL prefix bounds (±1 day buffer for UTC vs local RFC3339 timestamps)
+    let coarse_start = (from - Duration::days(1)).format("%Y-%m-%d").to_string();
+    let coarse_end = (to + Duration::days(2)).format("%Y-%m-%d").to_string();
+    let group_filter = group_id.map(str::trim).filter(|s| !s.is_empty());
 
     let mut papers_read = Vec::new();
     let mut annotations = Vec::new();
     let mut experiments = Vec::new();
     let mut completed_todos = Vec::new();
     let mut active_todos = Vec::new();
+    let mut total_seconds: i64 = 0;
 
     if let Ok(conn) = state.db_lock() {
-        // 本周新增或阅读过的论文
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT d.key, d.title, COALESCE(d.translated_title, ''), COALESCE(d.venue, ''), d.updated_at
-             FROM documents d
-             LEFT JOIN reading_locations rl ON rl.document_id = d.id
-             WHERE d.updated_at >= ?1 OR COALESCE(rl.updated_at, '') >= ?1
-             ORDER BY COALESCE(rl.updated_at, d.updated_at) DESC LIMIT 20",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![since_iso], |r| {
-                Ok(json!({
-                    "key": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "translatedTitle": r.get::<_, String>(2)?,
-                    "venue": r.get::<_, String>(3)?,
-                    "updatedAt": r.get::<_, String>(4)?,
-                }))
+        // 1. Deep-reading status per document from `readings`
+        let mut deep_reading_docs: HashSet<String> = HashSet::new();
+        let mut deep_reading_in_range: HashSet<String> = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT document_id, value_json, updated_at FROM readings")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             }) {
-                papers_read.extend(rows.flatten());
+                for (doc_id, val_json, updated_at) in rows.flatten() {
+                    if has_meaningful_deep_reading(&val_json) {
+                        deep_reading_docs.insert(doc_id.clone());
+                        if timestamp_in_date_range(&updated_at, from, to) {
+                            deep_reading_in_range.insert(doc_id);
+                        }
+                    }
+                }
             }
         }
-        // 本周高亮批注
+
+        // 2. Annotation counts & highlights in range
+        let mut ann_count_by_doc: HashMap<String, i64> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT a.document_id, COALESCE(d.title, a.document_id), COALESCE(a.page, 1), a.quote, a.note, a.created_at
+            "SELECT a.id, a.document_id, COALESCE(d.key, ''), COALESCE(d.title, a.document_id),
+                    COALESCE(a.page, 1), a.quote, a.note, COALESCE(a.color, 'amber'),
+                    COALESCE(a.kind, 'highlight'), a.created_at, a.updated_at
              FROM annotations a
              LEFT JOIN documents d ON d.id = a.document_id
-             WHERE a.created_at >= ?1 OR a.updated_at >= ?1
-             ORDER BY a.created_at DESC LIMIT 30",
+             WHERE (a.created_at >= ?1 AND a.created_at <= ?2)
+                OR (a.updated_at >= ?1 AND a.updated_at <= ?2)
+             ORDER BY a.created_at DESC
+             LIMIT 120",
         ) {
-            if let Ok(rows) = stmt.query_map(params![since_iso], |r| {
-                Ok(json!({
-                    "documentKey": r.get::<_, String>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "page": r.get::<_, i64>(2)?,
-                    "quote": truncate_str(&r.get::<_, String>(3)?, 160),
-                    "note": truncate_str(&r.get::<_, String>(4)?, 200),
-                    "createdAt": r.get::<_, String>(5)?,
-                }))
+            if let Ok(rows) = stmt.query_map(params![coarse_start, coarse_end], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                ))
             }) {
-                annotations.extend(rows.flatten());
+                for (
+                    id,
+                    doc_id,
+                    doc_key,
+                    title,
+                    page,
+                    quote,
+                    note,
+                    color,
+                    kind,
+                    created_at,
+                    updated_at,
+                ) in rows.flatten()
+                {
+                    if !timestamp_in_date_range(&created_at, from, to)
+                        && !timestamp_in_date_range(&updated_at, from, to)
+                    {
+                        continue;
+                    }
+                    *ann_count_by_doc.entry(doc_id.clone()).or_insert(0) += 1;
+                    if include_annotations && annotations.len() < 40 {
+                        let eff_key = if doc_key.is_empty() {
+                            doc_id.clone()
+                        } else {
+                            doc_key
+                        };
+                        annotations.push(json!({
+                            "id": id,
+                            "documentId": doc_id,
+                            "documentKey": eff_key,
+                            "title": title,
+                            "page": page,
+                            "quote": truncate_str(&quote, 200),
+                            "note": truncate_str(&note, 260),
+                            "color": color,
+                            "kind": kind,
+                            "createdAt": created_at,
+                        }));
+                    }
+                }
             }
         }
-        // 本周 Lab 实验记录
+
+        // 3. Reading Calendar data: reading_sessions aggregated over [from..=to]
+        struct PaperAgg {
+            doc_id: String,
+            key: String,
+            title: String,
+            translated_title: String,
+            venue: String,
+            year: Option<i64>,
+            status: String,
+            seconds: i64,
+            active_days: i64,
+            updated_at: String,
+        }
+        let mut paper_map: HashMap<String, PaperAgg> = HashMap::new();
+
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, branch, role_tag, command, success, runtime_sec, metrics_json, created_at
-             FROM researchbot_experiment_runs WHERE created_at >= ?1 ORDER BY created_at DESC LIMIT 15",
+            "SELECT d.id, d.key, d.title, COALESCE(d.translated_title, ''), COALESCE(d.venue, ''),
+                    d.year, COALESCE(d.status, ''), SUM(s.duration_sec), COUNT(DISTINCT s.date),
+                    MAX(s.updated_at)
+             FROM reading_sessions s
+             JOIN documents d ON d.id = s.document_id
+             WHERE s.date >= ?1 AND s.date <= ?2 AND s.duration_sec > 0
+             GROUP BY d.id",
         ) {
-            if let Ok(rows) = stmt.query_map(params![since_iso], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "branch": r.get::<_, String>(1)?,
-                    "role": r.get::<_, String>(2)?,
-                    "command": truncate_str(&r.get::<_, String>(3)?, 100),
-                    "success": r.get::<_, i64>(4)? != 0,
-                    "runtimeSec": r.get::<_, f64>(5)?,
-                    "metrics": r.get::<_, String>(6)?,
-                    "createdAt": r.get::<_, String>(7)?,
-                }))
+            if let Ok(rows) = stmt.query_map(params![period_start, period_end], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
             }) {
-                experiments.extend(rows.flatten());
+                for (
+                    doc_id,
+                    doc_key,
+                    title,
+                    translated_title,
+                    venue,
+                    year,
+                    status,
+                    sec,
+                    active_days,
+                    updated_at,
+                ) in rows.flatten()
+                {
+                    if status.eq_ignore_ascii_case("trash") {
+                        continue;
+                    }
+                    let secs = sec.max(0);
+                    total_seconds += secs;
+                    let eff_key = if doc_key.is_empty() {
+                        doc_id.clone()
+                    } else {
+                        doc_key
+                    };
+                    paper_map.insert(
+                        doc_id.clone(),
+                        PaperAgg {
+                            doc_id,
+                            key: eff_key,
+                            title,
+                            translated_title,
+                            venue,
+                            year,
+                            status,
+                            seconds: secs,
+                            active_days,
+                            updated_at,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Merge documents updated or located in range that lack reading_sessions rows
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT d.id, d.key, d.title, COALESCE(d.translated_title, ''), COALESCE(d.venue, ''),
+                    d.year, COALESCE(d.status, ''), COALESCE(rl.updated_at, d.updated_at) AS last_ts
+             FROM documents d
+             LEFT JOIN reading_locations rl ON rl.document_id = d.id
+             WHERE (d.updated_at >= ?1 AND d.updated_at <= ?2)
+                OR (COALESCE(rl.updated_at, '') >= ?1 AND COALESCE(rl.updated_at, '') <= ?2)
+             ORDER BY last_ts DESC
+             LIMIT 60",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![coarse_start, coarse_end], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            }) {
+                for (doc_id, doc_key, title, translated_title, venue, year, status, last_ts) in
+                    rows.flatten()
+                {
+                    if status.eq_ignore_ascii_case("trash")
+                        || paper_map.contains_key(&doc_id)
+                        || !timestamp_in_date_range(&last_ts, from, to)
+                    {
+                        continue;
+                    }
+                    let eff_key = if doc_key.is_empty() {
+                        doc_id.clone()
+                    } else {
+                        doc_key
+                    };
+                    paper_map.insert(
+                        doc_id.clone(),
+                        PaperAgg {
+                            doc_id,
+                            key: eff_key,
+                            title,
+                            translated_title,
+                            venue,
+                            year,
+                            status,
+                            seconds: 0,
+                            active_days: 1,
+                            updated_at: last_ts,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut agg_list: Vec<PaperAgg> = paper_map.into_values().collect();
+        agg_list.sort_by(|a, b| {
+            b.seconds
+                .cmp(&a.seconds)
+                .then_with(|| {
+                    deep_reading_docs
+                        .contains(&b.doc_id)
+                        .cmp(&deep_reading_docs.contains(&a.doc_id))
+                })
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+
+        for p in agg_list.into_iter().take(30) {
+            let has_deep = deep_reading_docs.contains(&p.doc_id);
+            let deep_updated_in_range = deep_reading_in_range.contains(&p.doc_id);
+            let ann_cnt = *ann_count_by_doc.get(&p.doc_id).unwrap_or(&0);
+            let deep_status = if has_deep {
+                "deep"
+            } else if ann_cnt > 0 || p.seconds >= 600 {
+                "active"
+            } else {
+                "skimmed"
+            };
+            papers_read.push(json!({
+                "key": p.key,
+                "documentId": p.doc_id,
+                "title": p.title,
+                "translatedTitle": p.translated_title,
+                "venue": p.venue,
+                "year": p.year,
+                "status": p.status,
+                "seconds": p.seconds,
+                "durationSec": p.seconds,
+                "activeDays": p.active_days,
+                "hasDeepReading": has_deep,
+                "deepReadingUpdated": deep_updated_in_range,
+                "deepReadingStatus": deep_status,
+                "annotationCount": ann_cnt,
+                "updatedAt": p.updated_at,
+            }));
+        }
+
+        // 4. ReadX Lab experiment runs & baseline metric deltas
+        if include_experiments {
+            struct RawExp {
+                id: String,
+                group_id: String,
+                group_name: String,
+                branch: String,
+                role_tag: String,
+                command: String,
+                success: bool,
+                runtime_sec: f64,
+                frozen_intact: bool,
+                metrics_raw: String,
+                review_status: String,
+                created_at: String,
+            }
+            let mut raw_exps: Vec<RawExp> = Vec::new();
+            let sql = if group_filter.is_some() {
+                "SELECT r.id, r.group_id, COALESCE(g.name, ''), r.branch, COALESCE(r.role_tag, 'proposed'),
+                        r.command, r.success, r.runtime_sec, COALESCE(r.frozen_intact, 1),
+                        COALESCE(r.metrics_json, '{}'), COALESCE(r.review_status, 'pending'), r.created_at
+                 FROM researchbot_experiment_runs r
+                 LEFT JOIN researchbot_groups g ON g.id = r.group_id
+                 WHERE r.group_id = ?1 AND r.created_at >= ?2 AND r.created_at <= ?3
+                 ORDER BY r.created_at DESC
+                 LIMIT 60"
+            } else {
+                "SELECT r.id, r.group_id, COALESCE(g.name, ''), r.branch, COALESCE(r.role_tag, 'proposed'),
+                        r.command, r.success, r.runtime_sec, COALESCE(r.frozen_intact, 1),
+                        COALESCE(r.metrics_json, '{}'), COALESCE(r.review_status, 'pending'), r.created_at
+                 FROM researchbot_experiment_runs r
+                 LEFT JOIN researchbot_groups g ON g.id = r.group_id
+                 WHERE r.created_at >= ?1 AND r.created_at <= ?2
+                 ORDER BY r.created_at DESC
+                 LIMIT 60"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let mapper = |r: &rusqlite::Row<'_>| {
+                    Ok(RawExp {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        group_name: r.get(2)?,
+                        branch: r.get(3)?,
+                        role_tag: r.get(4)?,
+                        command: r.get(5)?,
+                        success: r.get::<_, i64>(6)? != 0,
+                        runtime_sec: r.get::<_, f64>(7).unwrap_or(0.0),
+                        frozen_intact: r.get::<_, i64>(8)? != 0,
+                        metrics_raw: r.get(9)?,
+                        review_status: r.get(10)?,
+                        created_at: r.get(11)?,
+                    })
+                };
+                let rows_res = if let Some(gid) = group_filter {
+                    stmt.query_map(params![gid, coarse_start, coarse_end], mapper)
+                } else {
+                    stmt.query_map(params![coarse_start, coarse_end], mapper)
+                };
+                if let Ok(rows) = rows_res {
+                    for exp in rows.flatten() {
+                        if timestamp_in_date_range(&exp.created_at, from, to) {
+                            raw_exps.push(exp);
+                            if raw_exps.len() >= 25 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Look up latest successful baseline per group_id for Δ computation
+            let mut baselines: HashMap<String, (String, String, BTreeMap<String, f64>)> =
+                HashMap::new();
+            let unique_groups: HashSet<String> =
+                raw_exps.iter().map(|e| e.group_id.clone()).collect();
+            for gid in unique_groups {
+                if let Ok(mut bstmt) = conn.prepare(
+                    "SELECT id, branch, metrics_json
+                     FROM researchbot_experiment_runs
+                     WHERE group_id = ?1
+                       AND success != 0
+                       AND (LOWER(role_tag) = 'baseline' OR LOWER(branch) LIKE '%baseline%' OR LOWER(branch) = 'main')
+                     ORDER BY (CASE WHEN LOWER(role_tag) = 'baseline' THEN 0 ELSE 1 END) ASC,
+                              frozen_intact DESC,
+                              created_at DESC
+                     LIMIT 1",
+                ) {
+                    if let Ok(Some((bid, bbranch, bmraw))) = bstmt
+                        .query_row(params![gid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })
+                        .optional()
+                    {
+                        let bmetrics = parse_metrics_map(&bmraw);
+                        if !bmetrics.is_empty() {
+                            baselines.insert(gid, (bid, bbranch, bmetrics));
+                        }
+                    }
+                }
+            }
+
+            for e in raw_exps {
+                let metrics = parse_metrics_map(&e.metrics_raw);
+                let is_baseline = e.role_tag.eq_ignore_ascii_case("baseline");
+                let mut metrics_delta: BTreeMap<String, f64> = BTreeMap::new();
+                let mut baseline_run_id: Option<String> = None;
+                let mut baseline_branch: Option<String> = None;
+
+                if !is_baseline {
+                    if let Some((bid, bbranch, bmetrics)) = baselines.get(&e.group_id) {
+                        if bid != &e.id {
+                            baseline_run_id = Some(bid.clone());
+                            baseline_branch = Some(bbranch.clone());
+                            for (k, v) in &metrics {
+                                if let Some(bv) = bmetrics.get(k) {
+                                    metrics_delta.insert(k.clone(), round_4(v - bv));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let delta_summary = if metrics_delta.is_empty() {
+                    String::new()
+                } else {
+                    metrics_delta
+                        .iter()
+                        .take(5)
+                        .map(|(k, d)| format!("{k} {}", format_signed_metric(*d)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+
+                experiments.push(json!({
+                    "id": e.id,
+                    "groupId": e.group_id,
+                    "groupName": e.group_name,
+                    "branch": e.branch,
+                    "roleTag": e.role_tag,
+                    "role": e.role_tag,
+                    "command": truncate_str(&e.command, 120),
+                    "success": e.success,
+                    "runtimeSec": round_4(e.runtime_sec),
+                    "frozenIntact": e.frozen_intact,
+                    "reviewStatus": e.review_status,
+                    "metrics": metrics,
+                    "metricsDelta": metrics_delta,
+                    "deltaSummary": delta_summary,
+                    "baselineRunId": baseline_run_id,
+                    "baselineBranch": baseline_branch,
+                    "createdAt": e.created_at,
+                }));
+            }
+        }
+
+        // 5. Optional Lab group todos when filtering by group_id
+        if let Some(gid) = group_filter {
+            if let Ok(Some(todos_raw)) = conn
+                .query_row(
+                    "SELECT todos_json FROM researchbot_groups WHERE id = ?1",
+                    params![gid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&todos_raw) {
+                    for td in arr {
+                        let text = td
+                            .get("text")
+                            .or_else(|| td.get("title"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let done = td.get("done").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if done {
+                            completed_todos.push(text.to_string());
+                        } else {
+                            active_todos.push(text.to_string());
+                        }
+                    }
+                }
             }
         }
     }
 
     // 工作台待办（与 personal_agent::WORKBENCH_STATE_KEY 保持一致）
-    for key in [crate::personal_agent::WORKBENCH_STATE_KEY, "workbench-state", "research-workbench"] {
+    for key in [
+        crate::personal_agent::WORKBENCH_STATE_KEY,
+        "workbench-state",
+        "research-workbench",
+    ] {
         if let Ok(Some(v)) = state.load_app_state_value(key) {
             if let Some(todos) = v.get("todos").and_then(|x| x.as_array()) {
                 for td in todos {
@@ -1108,8 +1673,10 @@ fn collect_weekly_data(state: &AppState, days: i64) -> WeeklySummaryData {
                     }
                     let done = td.get("done").and_then(|x| x.as_bool()).unwrap_or(false);
                     if done {
-                        completed_todos.push(text.to_string());
-                    } else {
+                        if !completed_todos.iter().any(|x| x == text) {
+                            completed_todos.push(text.to_string());
+                        }
+                    } else if !active_todos.iter().any(|x| x == text) {
                         active_todos.push(text.to_string());
                     }
                 }
@@ -1118,78 +1685,192 @@ fn collect_weekly_data(state: &AppState, days: i64) -> WeeklySummaryData {
         }
     }
 
+    let next_plan: Vec<String> = if !active_todos.is_empty() {
+        active_todos.iter().take(8).cloned().collect()
+    } else {
+        let mut defaults = Vec::new();
+        if let Some(first_paper) = papers_read
+            .first()
+            .and_then(|p| p.get("title"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            defaults.push(format!(
+                "完成《{}》核心方法对比与精读整理",
+                truncate_str(first_paper, 36)
+            ));
+        } else {
+            defaults.push("推进目标方向核心文献精读与笔记归档".into());
+        }
+        if !experiments.is_empty() {
+            defaults.push("继续跟进 Lab 实验消融与指标稳定性验证".into());
+        } else {
+            defaults.push("完成基线实验脚本验证并记录关键定量指标".into());
+        }
+        defaults.push("整理组会汇报材料并与导师对齐下一阶段目标".into());
+        defaults
+    };
+
     WeeklySummaryData {
         period_start,
         period_end,
+        days,
+        total_seconds,
         papers_read,
         annotations,
         experiments,
         completed_todos,
         active_todos,
+        next_plan,
     }
 }
 
 fn build_deterministic_weekly_markdown(title: &str, data: &WeeklySummaryData) -> String {
     let mut md = format!(
-        "# {title}\n\n> 统计周期：{} ~ {}\n\n",
-        data.period_start, data.period_end
+        "# {title}\n\n> 统计周期：{} ~ {}（{} 天） · 总阅读时长 {} · 文献 {} 篇 · 批注 {} 条 · 实验 {} 轮\n\n",
+        data.period_start,
+        data.period_end,
+        data.days,
+        format_duration_zh(data.total_seconds),
+        data.papers_read.len(),
+        data.annotations.len(),
+        data.experiments.len(),
     );
-    md.push_str(&format!("## 一、本周文献阅读（{} 篇）\n", data.papers_read.len()));
+
+    md.push_str(&format!(
+        "## 一、文献阅读与精读进展（{} 篇，共 {}）\n",
+        data.papers_read.len(),
+        format_duration_zh(data.total_seconds)
+    ));
     if data.papers_read.is_empty() {
         md.push_str("- 本周期暂无新记录文献。\n");
     } else {
         for p in &data.papers_read {
             let t = p.get("title").and_then(|x| x.as_str()).unwrap_or("");
-            let tr = p.get("translatedTitle").and_then(|x| x.as_str()).unwrap_or("");
+            let tr = p
+                .get("translatedTitle")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
             let venue = p.get("venue").and_then(|x| x.as_str()).unwrap_or("");
-            let extra = if !tr.is_empty() { format!("（{tr}）") } else { String::new() };
-            let vtag = if !venue.is_empty() { format!(" `{venue}`") } else { String::new() };
-            md.push_str(&format!("- **{t}**{extra}{vtag}\n"));
+            let secs = p.get("seconds").and_then(|x| x.as_i64()).unwrap_or(0);
+            let deep = p
+                .get("hasDeepReading")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let extra = if !tr.is_empty() {
+                format!("（{tr}）")
+            } else {
+                String::new()
+            };
+            let vtag = if !venue.is_empty() {
+                format!(" `{venue}`")
+            } else {
+                String::new()
+            };
+            let dur_tag = if secs > 0 {
+                format!(" · {}", format_duration_zh(secs))
+            } else {
+                String::new()
+            };
+            let deep_tag = if deep { " · 已精读" } else { "" };
+            md.push_str(&format!("- **{t}**{extra}{vtag}{dur_tag}{deep_tag}\n"));
         }
     }
-    md.push_str(&format!("\n## 二、重点批注与启发（{} 条）\n", data.annotations.len()));
-    for a in data.annotations.iter().take(12) {
-        let t = a.get("title").and_then(|x| x.as_str()).unwrap_or("");
-        let pg = a.get("page").and_then(|x| x.as_i64()).unwrap_or(1);
-        let note = a.get("note").and_then(|x| x.as_str()).unwrap_or("");
-        let quote = a.get("quote").and_then(|x| x.as_str()).unwrap_or("");
-        let body = if !note.is_empty() { note } else { quote };
-        md.push_str(&format!("- *{}* (p.{pg})：{body}\n", truncate_str(t, 40)));
+
+    md.push_str(&format!(
+        "\n## 二、重点批注与启发（{} 条）\n",
+        data.annotations.len()
+    ));
+    if data.annotations.is_empty() {
+        md.push_str("- 本周期暂无新增批注记录。\n");
+    } else {
+        for a in data.annotations.iter().take(15) {
+            let t = a.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            let pg = a.get("page").and_then(|x| x.as_i64()).unwrap_or(1);
+            let note = a.get("note").and_then(|x| x.as_str()).unwrap_or("");
+            let quote = a.get("quote").and_then(|x| x.as_str()).unwrap_or("");
+            let body = if !note.is_empty() && !quote.is_empty() {
+                format!("{note}（摘录：「{}」）", truncate_str(quote, 80))
+            } else if !note.is_empty() {
+                note.to_string()
+            } else {
+                quote.to_string()
+            };
+            md.push_str(&format!("- *{}* (p.{pg})：{body}\n", truncate_str(t, 44)));
+        }
     }
-    md.push_str(&format!("\n## 三、实验与复现进展（{} 次运行）\n", data.experiments.len()));
+
+    md.push_str(&format!(
+        "\n## 三、ReadX Lab 实验与指标变化（{} 轮）\n",
+        data.experiments.len()
+    ));
     if data.experiments.is_empty() {
         md.push_str("- 本周期暂无 Lab 自动实验运行记录。\n");
     } else {
         for e in &data.experiments {
             let br = e.get("branch").and_then(|x| x.as_str()).unwrap_or("main");
+            let role = e
+                .get("roleTag")
+                .and_then(|x| x.as_str())
+                .unwrap_or("proposed");
             let ok = if e.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
-                "成功"
+                "PASS"
             } else {
-                "失败"
+                "FAIL"
             };
-            let cmd = e.get("command").and_then(|x| x.as_str()).unwrap_or("");
-            md.push_str(&format!("- [{ok}] `{br}`: `{cmd}`\n"));
+            let runtime = e.get("runtimeSec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let intact = e
+                .get("frozenIntact")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let delta_summary = e
+                .get("deltaSummary")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let frozen_note = if intact { "" } else { " · Frozen Zone 异常" };
+            let delta_part = if !delta_summary.is_empty() {
+                format!(" · Δ vs baseline: `{delta_summary}`")
+            } else if let Some(metrics) = e.get("metrics").and_then(|m| m.as_object()) {
+                if metrics.is_empty() {
+                    String::new()
+                } else {
+                    let s = metrics
+                        .iter()
+                        .take(4)
+                        .filter_map(|(k, v)| v.as_f64().map(|n| format!("{k}={n:.4}")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if s.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · 指标: `{s}`")
+                    }
+                }
+            } else {
+                String::new()
+            };
+            md.push_str(&format!(
+                "- [{ok}] `{br}` ({role}, {runtime:.1}s{frozen_note}){delta_part}\n"
+            ));
         }
     }
-    md.push_str("\n## 四、待办完成与下周计划\n");
-    md.push_str(&format!(
-        "- **已完成（{} 项）**：{}\n",
-        data.completed_todos.len(),
-        if data.completed_todos.is_empty() {
-            "无".into()
-        } else {
-            data.completed_todos.iter().take(8).cloned().collect::<Vec<_>>().join("；")
-        }
-    ));
-    md.push_str(&format!(
-        "- **下周推进（{} 项）**：{}\n",
-        data.active_todos.len(),
-        if data.active_todos.is_empty() {
-            "继续推进文献精读与实验验证".into()
-        } else {
-            data.active_todos.iter().take(8).cloned().collect::<Vec<_>>().join("；")
-        }
-    ));
+
+    md.push_str("\n## 四、下周计划与待办推进\n");
+    if !data.completed_todos.is_empty() {
+        md.push_str(&format!(
+            "- **已完成（{} 项）**：{}\n",
+            data.completed_todos.len(),
+            data.completed_todos
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("；")
+        ));
+    }
+    for item in &data.next_plan {
+        md.push_str(&format!("- [ ] {item}\n"));
+    }
     md
 }
 
@@ -1200,12 +1881,18 @@ fn build_slides_from_weekly(title: &str, data: &WeeklySummaryData) -> Vec<Value>
         .take(6)
         .map(|p| {
             let t = p.get("title").and_then(|x| x.as_str()).unwrap_or("");
-            let tr = p.get("translatedTitle").and_then(|x| x.as_str()).unwrap_or("");
-            if tr.is_empty() {
-                truncate_str(t, 64)
+            let secs = p.get("seconds").and_then(|x| x.as_i64()).unwrap_or(0);
+            let deep = p
+                .get("hasDeepReading")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let dur = if secs > 0 {
+                format!(" ({})", format_duration_zh(secs))
             } else {
-                format!("{} — {}", truncate_str(t, 40), truncate_str(tr, 26))
-            }
+                String::new()
+            };
+            let tag = if deep { " [精读]" } else { "" };
+            format!("{}{dur}{tag}", truncate_str(t, 56))
         })
         .collect();
     let note_bullets: Vec<String> = data
@@ -1216,7 +1903,10 @@ fn build_slides_from_weekly(title: &str, data: &WeeklySummaryData) -> Vec<Value>
             let note = a.get("note").and_then(|x| x.as_str()).unwrap_or("");
             let quote = a.get("quote").and_then(|x| x.as_str()).unwrap_or("");
             let pg = a.get("page").and_then(|x| x.as_i64()).unwrap_or(1);
-            format!("[p.{pg}] {}", truncate_str(if !note.is_empty() { note } else { quote }, 72))
+            format!(
+                "[p.{pg}] {}",
+                truncate_str(if !note.is_empty() { note } else { quote }, 72)
+            )
         })
         .collect();
     let exp_bullets: Vec<String> = data
@@ -1224,9 +1914,22 @@ fn build_slides_from_weekly(title: &str, data: &WeeklySummaryData) -> Vec<Value>
         .iter()
         .take(5)
         .map(|e| {
-            let ok = if e.get("success").and_then(|x| x.as_bool()).unwrap_or(false) { "PASS" } else { "FAIL" };
-            let cmd = e.get("command").and_then(|x| x.as_str()).unwrap_or("");
-            format!("[{ok}] {}", truncate_str(cmd, 70))
+            let ok = if e.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            let br = e.get("branch").and_then(|x| x.as_str()).unwrap_or("main");
+            let delta = e
+                .get("deltaSummary")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if !delta.is_empty() {
+                format!("[{ok}] {br} | Δ {delta}")
+            } else {
+                let cmd = e.get("command").and_then(|x| x.as_str()).unwrap_or("");
+                format!("[{ok}] {br}: {}", truncate_str(cmd, 56))
+            }
         })
         .collect();
     vec![
@@ -1234,17 +1937,17 @@ fn build_slides_from_weekly(title: &str, data: &WeeklySummaryData) -> Vec<Value>
             "id": "slide-cover",
             "kind": "cover",
             "title": title,
-            "subtitle": format!("科研组会周报 · {} 至 {}", data.period_start, data.period_end),
+            "subtitle": format!("{} 至 {} · 阅读 {}", data.period_start, data.period_end, format_duration_zh(data.total_seconds)),
             "bullets": [
-                format!("精读文献 {} 篇", data.papers_read.len()),
-                format!("关键批注 {} 条", data.annotations.len()),
-                format!("实验运行 {} 次", data.experiments.len()),
+                format!("阅读文献 {} 篇（总计 {}）", data.papers_read.len(), format_duration_zh(data.total_seconds)),
+                format!("精读批注 {} 条", data.annotations.len()),
+                format!("Lab 实验 {} 轮", data.experiments.len()),
             ]
         }),
         json!({
             "id": "slide-papers",
             "kind": "content",
-            "title": "本周文献阅读概览",
+            "title": "文献阅读概览",
             "bullets": if paper_bullets.is_empty() { vec!["本周期聚焦既有论文深读与实验推进".into()] } else { paper_bullets },
         }),
         json!({
@@ -1256,20 +1959,108 @@ fn build_slides_from_weekly(title: &str, data: &WeeklySummaryData) -> Vec<Value>
         json!({
             "id": "slide-experiments",
             "kind": "content",
-            "title": "实验与代码复现进展",
+            "title": "Lab 实验进展与指标 Δ",
             "bullets": if exp_bullets.is_empty() { vec!["当前阶段以方案设计与文献调研为主".into()] } else { exp_bullets },
         }),
         json!({
             "id": "slide-next",
             "kind": "content",
             "title": "下周研究计划",
-            "bullets": if data.active_todos.is_empty() {
-                vec!["完成核心基线对比实验".into(), "推进论文方法章节 LaTeX 撰写".into()]
-            } else {
-                data.active_todos.iter().take(6).cloned().collect()
-            },
+            "bullets": data.next_plan.iter().take(6).cloned().collect::<Vec<_>>(),
         }),
     ]
+}
+
+fn build_mail_draft(title: &str, data: &WeeklySummaryData) -> Value {
+    let subject = format!(
+        "【科研进展汇报】{}（{} ~ {}）",
+        title
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .split('（')
+            .next()
+            .unwrap_or("科研周报")
+            .trim(),
+        data.period_start,
+        data.period_end
+    );
+
+    let mut body = String::new();
+    body.push_str("老师您好：\n\n");
+    body.push_str(&format!(
+        "向您汇报 {} 至 {} 期间（{} 天）的科研与文献阅读进展：\n\n",
+        data.period_start, data.period_end, data.days
+    ));
+    body.push_str(&format!(
+        "一、整体概览\n- 累计阅读时长：{}\n- 涉及文献：{} 篇\n- 新增精读批注：{} 条\n- Lab 实验运行：{} 轮\n\n",
+        format_duration_zh(data.total_seconds),
+        data.papers_read.len(),
+        data.annotations.len(),
+        data.experiments.len(),
+    ));
+
+    body.push_str("二、重点文献阅读\n");
+    if data.papers_read.is_empty() {
+        body.push_str("- 本周期以既有文献复盘与实验为主。\n");
+    } else {
+        for p in data.papers_read.iter().take(8) {
+            let t = p.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            let secs = p.get("seconds").and_then(|x| x.as_i64()).unwrap_or(0);
+            let deep = p
+                .get("hasDeepReading")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let mut tags = Vec::new();
+            if secs > 0 {
+                tags.push(format_duration_zh(secs));
+            }
+            if deep {
+                tags.push("已精读".into());
+            }
+            if tags.is_empty() {
+                body.push_str(&format!("- {t}\n"));
+            } else {
+                body.push_str(&format!("- {t}（{}）\n", tags.join("，")));
+            }
+        }
+    }
+
+    if !data.experiments.is_empty() {
+        body.push_str("\n三、实验与指标进展\n");
+        for e in data.experiments.iter().take(6) {
+            let br = e.get("branch").and_then(|x| x.as_str()).unwrap_or("main");
+            let role = e
+                .get("roleTag")
+                .and_then(|x| x.as_str())
+                .unwrap_or("proposed");
+            let ok = if e.get("success").and_then(|x| x.as_bool()).unwrap_or(false) {
+                "成功"
+            } else {
+                "失败"
+            };
+            let delta = e
+                .get("deltaSummary")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if !delta.is_empty() {
+                body.push_str(&format!("- [{ok}] {br}（{role}）：相对基线 {delta}\n"));
+            } else {
+                body.push_str(&format!("- [{ok}] {br}（{role}）\n"));
+            }
+        }
+    }
+
+    body.push_str("\n四、下周计划\n");
+    for (idx, item) in data.next_plan.iter().take(6).enumerate() {
+        body.push_str(&format!("{}. {item}\n", idx + 1));
+    }
+    body.push_str("\n如有需要调整的方向或建议，请老师随时指导，谢谢！\n");
+
+    json!({
+        "subject": subject,
+        "body": body,
+    })
 }
 
 /// POST /v1/workbench/weekly-report
@@ -1277,10 +2068,33 @@ pub async fn workbench_weekly_report(
     State(state): State<Arc<AppState>>,
     Json(req): Json<WeeklyReportRequest>,
 ) -> impl IntoResponse {
-    let days = req.days.unwrap_or(7).clamp(1, 90);
-    let data = collect_weekly_data(&state, days);
+    let (from_date, to_date, span_days) =
+        resolve_weekly_date_range(req.from_date.as_deref(), req.to_date.as_deref(), req.days);
+    let include_experiments = req.include_experiments.unwrap_or(true);
+    let include_annotations = req.include_annotations.unwrap_or(true);
+
+    let data = collect_weekly_data_range(
+        &state,
+        from_date,
+        to_date,
+        span_days,
+        req.group_id.as_deref(),
+        include_experiments,
+        include_annotations,
+    );
+
+    let default_label = if span_days >= 28 {
+        "科研月度汇报"
+    } else if span_days >= 14 {
+        "科研双周汇报"
+    } else {
+        "科研组会周报"
+    };
     let title = if req.title.trim().is_empty() {
-        format!("科研组会周报（{} ~ {}）", data.period_start, data.period_end)
+        format!(
+            "{default_label}（{} ~ {}）",
+            data.period_start, data.period_end
+        )
     } else {
         req.title.trim().to_string()
     };
@@ -1293,7 +2107,7 @@ pub async fn workbench_weekly_report(
             let messages = vec![
                 ChatMessage {
                     role: "system".into(),
-                    content: "你是学术组会周报润色助手。请将原始周报草稿整理为结构清晰、可直接向导师汇报的中文 Markdown 组会周报（包含：本周核心结论 TL;DR、文献阅读精要、关键思考与问题、实验进展、下周行动计划）。不要虚构输入里没有的实验数字。".into(),
+                    content: "你是学术组会周报润色助手。请将原始周报草稿整理为结构清晰、可直接向导师汇报的中文 Markdown 组会周报（包含：核心结论 TL;DR、文献阅读精要、关键思考与批注、实验进展与指标变化、下周行动计划）。不要虚构输入里没有的实验数字。".into(),
                 },
                 ChatMessage {
                     role: "user".into(),
@@ -1309,18 +2123,35 @@ pub async fn workbench_weekly_report(
         }
     }
 
-    let slides = build_slides_from_weekly(&title, &data);
+    let slides_outline = build_slides_from_weekly(&title, &data);
+    let mail_draft = build_mail_draft(&title, &data);
     let saved = json!({
+        "ok": true,
         "title": title,
-        "markdown": markdown,
-        "slides": slides,
+        "range": {
+            "from": data.period_start,
+            "to": data.period_end,
+            "days": data.days,
+        },
         "stats": {
+            "totalSeconds": data.total_seconds,
+            "paperCount": data.papers_read.len(),
+            "annotationCount": data.annotations.len(),
+            "experimentRunCount": data.experiments.len(),
             "papers": data.papers_read.len(),
             "annotations": data.annotations.len(),
             "experiments": data.experiments.len(),
             "completedTodos": data.completed_todos.len(),
             "activeTodos": data.active_todos.len(),
         },
+        "markdown": markdown,
+        "papers": data.papers_read,
+        "annotations": data.annotations,
+        "experiments": data.experiments,
+        "nextPlan": data.next_plan,
+        "slidesOutline": slides_outline,
+        "slides": slides_outline,
+        "mailDraft": mail_draft,
         "aiEnhanced": ai_enhanced,
         "generatedAt": now_iso(),
     });
@@ -1328,9 +2159,160 @@ pub async fn workbench_weekly_report(
     Json(saved)
 }
 
+/// POST /v1/workbench/weekly-report/mail-draft — 生成或整理导师周报邮件草稿（兼容邮箱发信预填）
+pub async fn workbench_weekly_mail_draft(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let explicit_subject = body
+        .get("subject")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let explicit_body = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (subject, mut draft_body) = if let (Some(sub), Some(b)) = (explicit_subject.clone(), explicit_body.clone()) {
+        (sub, b)
+    } else {
+        let from_date = body.get("fromDate").and_then(|v| v.as_str());
+        let to_date = body.get("toDate").and_then(|v| v.as_str());
+        let days = body.get("days").and_then(|v| v.as_i64());
+        let group_id = body.get("groupId").and_then(|v| v.as_str());
+        let include_experiments = body
+            .get("includeExperiments")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let include_annotations = body
+            .get("includeAnnotations")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let (from, to, span_days) = resolve_weekly_date_range(from_date, to_date, days);
+        let data = collect_weekly_data_range(
+            &state,
+            from,
+            to,
+            span_days,
+            group_id,
+            include_experiments,
+            include_annotations,
+        );
+        let title = body
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("科研组会周报（{} ~ {}）", data.period_start, data.period_end));
+
+        let generated = build_mail_draft(&title, &data);
+        let sub = explicit_subject.unwrap_or_else(|| {
+            generated
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .unwrap_or("科研进展汇报")
+                .to_string()
+        });
+        let b = explicit_body.unwrap_or_else(|| {
+            if let Some(md) = body
+                .get("markdown")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("老师您好：\n\n以下是本周期科研进展汇报：\n\n{md}\n\n请老师指正，谢谢！")
+            } else {
+                generated
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            }
+        });
+        (sub, b)
+    };
+
+    let to_addrs: Vec<String> = body
+        .get("to")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cc_addrs: Vec<String> = body
+        .get("cc")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 查询本地已配置的默认发信邮箱（只读），若存在签名则可附带元信息
+    let mut default_account: Option<Value> = None;
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(Some((id, email, display_name, signature))) = conn
+            .query_row(
+                "SELECT id, email, display_name, signature FROM mail_accounts ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+        {
+            if !signature.trim().is_empty() && !draft_body.contains(signature.trim()) {
+                draft_body.push_str("\n--\n");
+                draft_body.push_str(signature.trim());
+                draft_body.push('\n');
+            }
+            default_account = Some(json!({
+                "id": id,
+                "email": email,
+                "displayName": display_name,
+            }));
+        }
+    }
+
+    let draft_payload = json!({
+        "subject": subject,
+        "body": draft_body,
+        "to": to_addrs,
+        "cc": cc_addrs,
+        "accountId": default_account.as_ref().and_then(|a| a.get("id")).and_then(|v| v.as_str()),
+    });
+    let _ = state.save_app_state_value("weekly-report-mail-draft", &draft_payload);
+
+    Json(json!({
+        "ok": true,
+        "draft": draft_payload,
+        "subject": subject,
+        "body": draft_body,
+        "hasMailAccount": default_account.is_some(),
+        "defaultAccount": default_account,
+        "generatedAt": now_iso(),
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::ServerConfig;
 
     #[test]
     fn detect_research_link_supports_arxiv_openreview_doi_and_github() {
@@ -1358,5 +2340,203 @@ mod tests {
         let text = "Code is at https://github.com/NVlabs/ViT3.git and https://github.com/NVlabs/ViT3.";
         let repos = extract_github_repos_from_text(text);
         assert_eq!(repos, vec!["NVlabs/ViT3".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn weekly_report_aggregates_range_sessions_annotations_and_experiment_deltas() {
+        let base_tmp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        let _ = std::fs::create_dir_all(&base_tmp);
+        let tmp = base_tmp.join(format!("readx-weekly-{}", Uuid::new_v4().simple()));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: tmp.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        };
+        let state = AppState::open(cfg).expect("open test state");
+
+        {
+            let conn = state.db_lock().expect("db lock");
+            // In-range document with reading session + deep reading + 2 annotations
+            conn.execute(
+                "INSERT INTO documents(id, key, title, translated_title, venue, year, status, added_at, updated_at)
+                 VALUES('doc-1', 'cbct-2026', 'Sparse-View CBCT Reconstruction via Diffusion', '基于扩散模型的稀疏视角 CBCT 重建', 'CVPR 2026', 2026, 'reading', '2026-12-20T08:00:00Z', '2026-12-24T10:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO documents(id, key, title, venue, year, status, added_at, updated_at)
+                 VALUES('doc-old', 'old-2025', 'Old Out-Of-Range Paper', 'ICCV 2025', 2025, 'done', '2026-11-01T08:00:00Z', '2026-11-05T10:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reading_sessions(date, document_id, duration_sec, updated_at)
+                 VALUES('2026-12-23', 'doc-1', 1200, '2026-12-23T12:00:00Z'),
+                       ('2026-12-25', 'doc-1', 600, '2026-12-25T15:00:00Z'),
+                       ('2026-11-05', 'doc-old', 3600, '2026-11-05T15:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO readings(document_id, value_json, updated_at)
+                 VALUES('doc-1', '{\"narrative\":{\"summary\":\"core idea\"}}', '2026-12-25T15:05:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO annotations(id, document_id, page, quote, note, color, created_at, updated_at)
+                 VALUES('ann-1', 'doc-1', 4, 'prior consistency loss', '关键正则项可迁移到我们的主干', 'amber', '2026-12-24T10:30:00Z', '2026-12-24T10:30:00Z'),
+                       ('ann-2', 'doc-1', 7, 'ablation table 2', '采样步数降至 16 步时 PSNR 仅掉 0.15dB', 'green', '2026-12-25T11:00:00Z', '2026-12-25T11:00:00Z'),
+                       ('ann-old', 'doc-old', 2, 'old quote', 'old note', 'amber', '2026-11-05T11:00:00Z', '2026-11-05T11:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO researchbot_groups(id, name, created_at, updated_at)
+                 VALUES('grp-cbct', 'CBCT Lab', '2026-12-01T00:00:00Z', '2026-12-25T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            // Earlier baseline run (outside date window, still used for delta comparison)
+            conn.execute(
+                "INSERT INTO researchbot_experiment_runs(
+                    id, group_id, branch, role_tag, command, success, runtime_sec, frozen_intact, metrics_json, created_at
+                 ) VALUES(
+                    'run-base', 'grp-cbct', 'baseline', 'baseline', 'python eval.py --base', 1, 30.0, 1,
+                    '{\"psnr\": 32.5, \"ssim\": 0.91}', '2026-12-10T09:00:00Z'
+                 )",
+                [],
+            )
+            .unwrap();
+            // In-range proposed run
+            conn.execute(
+                "INSERT INTO researchbot_experiment_runs(
+                    id, group_id, branch, role_tag, command, success, runtime_sec, frozen_intact, metrics_json, created_at
+                 ) VALUES(
+                    'run-prop', 'grp-cbct', 'exp/diffusion-prior', 'proposed', 'python eval.py --prior', 1, 42.5, 1,
+                    '{\"psnr\": 33.4, \"ssim\": 0.925}', '2026-12-26T10:00:00Z'
+                 )",
+                [],
+            )
+            .unwrap();
+        }
+
+        let _ = state.save_app_state_value(
+            crate::personal_agent::WORKBENCH_STATE_KEY,
+            &json!({
+                "todos": [
+                    { "text": "完成稀疏视角 32-view 对比实验", "done": false },
+                    { "text": "整理 CVPR 相关工作表格", "done": true }
+                ]
+            }),
+        );
+
+        let resp = workbench_weekly_report(
+            State(state.clone()),
+            Json(WeeklyReportRequest {
+                from_date: Some("2026-12-21".into()),
+                to_date: Some("2026-12-27".into()),
+                days: None,
+                group_id: Some("grp-cbct".into()),
+                include_experiments: Some(true),
+                include_annotations: Some(true),
+                title: String::new(),
+                use_ai: Some(false),
+            }),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["range"]["from"], json!("2026-12-21"));
+        assert_eq!(body["range"]["to"], json!("2026-12-27"));
+        assert_eq!(body["range"]["days"], json!(7));
+        assert_eq!(body["stats"]["totalSeconds"], json!(1800));
+        assert_eq!(body["stats"]["paperCount"], json!(1));
+        assert_eq!(body["stats"]["annotationCount"], json!(2));
+        assert_eq!(body["stats"]["experimentRunCount"], json!(1));
+
+        let paper = &body["papers"][0];
+        assert_eq!(paper["key"], json!("cbct-2026"));
+        assert_eq!(paper["seconds"], json!(1800));
+        assert_eq!(paper["hasDeepReading"], json!(true));
+
+        let exp = &body["experiments"][0];
+        assert_eq!(exp["branch"], json!("exp/diffusion-prior"));
+        assert_eq!(exp["roleTag"], json!("proposed"));
+        assert_eq!(exp["frozenIntact"], json!(true));
+        assert!((exp["metricsDelta"]["psnr"].as_f64().unwrap() - 0.9).abs() < 1e-4);
+        assert!((exp["metricsDelta"]["ssim"].as_f64().unwrap() - 0.015).abs() < 1e-4);
+
+        let md = body["markdown"].as_str().unwrap();
+        assert!(md.contains("Sparse-View CBCT Reconstruction via Diffusion"));
+        assert!(md.contains("30 分钟"));
+        assert!(md.contains("关键正则项可迁移到我们的主干"));
+        assert!(md.contains("psnr +0.9"));
+        assert!(md.contains("完成稀疏视角 32-view 对比实验"));
+
+        assert!(body["slidesOutline"].as_array().unwrap().len() >= 5);
+        assert!(body["mailDraft"]["subject"]
+            .as_str()
+            .unwrap()
+            .contains("2026-12-21 ~ 2026-12-27"));
+        assert!(body["mailDraft"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Sparse-View CBCT Reconstruction via Diffusion"));
+
+        // Verify includeAnnotations=false and includeExperiments=false filtering
+        let filtered_resp = workbench_weekly_report(
+            State(state.clone()),
+            Json(WeeklyReportRequest {
+                from_date: Some("2026-12-21".into()),
+                to_date: Some("2026-12-27".into()),
+                days: None,
+                group_id: None,
+                include_experiments: Some(false),
+                include_annotations: Some(false),
+                title: "精简周报".into(),
+                use_ai: Some(false),
+            }),
+        )
+        .await
+        .into_response();
+        let f_bytes = axum::body::to_bytes(filtered_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let f_body: Value = serde_json::from_slice(&f_bytes).unwrap();
+        assert_eq!(f_body["annotations"].as_array().unwrap().len(), 0);
+        assert_eq!(f_body["experiments"].as_array().unwrap().len(), 0);
+
+        // Verify mail draft endpoint
+        let mail_resp = workbench_weekly_mail_draft(
+            State(state.clone()),
+            Json(json!({
+                "fromDate": "2026-12-21",
+                "toDate": "2026-12-27",
+                "to": ["advisor@univ.edu"]
+            })),
+        )
+        .await;
+        let m_bytes = axum::body::to_bytes(mail_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let m_body: Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_body["ok"], json!(true));
+        assert_eq!(m_body["draft"]["to"], json!(["advisor@univ.edu"]));
+        assert!(m_body["subject"].as_str().unwrap().contains("2026-12-21"));
+        assert!(m_body["body"].as_str().unwrap().contains("30 分钟"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

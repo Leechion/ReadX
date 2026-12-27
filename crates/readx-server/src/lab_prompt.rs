@@ -165,6 +165,7 @@ pub fn build_lab_relay_context_block_with_meta(
         "【评审收敛预算：已打回 0/2 次】同一阶段评审不通过最多打回 2 次，拒绝为次要边角问题反复打回重查文献。\n".to_string()
     };
     let role_extra = match speaker_role {
+        "chief" => "Chief 统筹派活规范：当任务需要多位已入群成员协作时，直接调用 `delegate_work` 给对应成员下发清晰任务单（系统会自动让每位成员先在群内回复收到，并在各自的侧边工作流窗口里开工执行细节）；你在群里只做简洁的分工安排回复，不替队友提前编造结论。\n",
         "architect" => "Architect 交付规范：若处于实验方案阶段，写入 `plan/experiment_plan.md` 的方案须完整包含四章十三节（一、立项定位与科学假设；二、数据与预处理规范；三、核心方法与模型设计；四、实验设计与验证计划：含 SOTA 对比、渐进消融矩阵、机制诊断及供 Engineer 执行的编号步骤）。\n",
         "engineer" => "Engineer 交付规范：通读 `plan/experiment_plan.md` 后，第一步必须先调用 `update_experiment_plan` 创建 4–7 步实验计划进度卡（第 1 步 `in_progress`），每完成一步立即调用 `update_experiment_plan` 标为 `completed` 并推进下一步，严禁跳过进度卡直接改码。\n",
         _ => "",

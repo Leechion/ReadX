@@ -26,7 +26,7 @@ pub(crate) fn load_bots(state: &AppState) -> Vec<Value> {
         "SELECT id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort,
                 instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id,
                 pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at,
-                presence_status, skill_ids_json
+                presence_status, skill_ids_json, mcp_server_ids_json
          FROM researchbot_bots ORDER BY pinned DESC, pin_order ASC, is_main DESC, created_at ASC",
     ) else {
         return vec![];
@@ -58,11 +58,34 @@ pub(crate) fn load_bots(state: &AppState) -> Vec<Value> {
             "updatedAt": r.get::<_, String>(22)?,
             "presenceStatus": r.get::<_, Option<String>>(23)?.unwrap_or_else(|| "online".into()),
             "skillIds": parse_json_or(&r.get::<_, Option<String>>(24)?.unwrap_or_else(|| "[]".into()), json!([])),
+            "mcpServerIds": parse_json_or(&r.get::<_, Option<String>>(25)?.unwrap_or_else(|| "[]".into()), json!([])),
         }))
     }) else {
         return vec![];
     };
     rows.flatten().collect()
+}
+
+/// 返回指定 Bot 被授权访问的 MCP 服务器 ID 白名单；空向量表示允许访问全部已启用的 MCP 服务器。
+pub(crate) fn load_bot_allowed_mcp_ids(state: &AppState, bot_id: &str) -> Vec<String> {
+    let Ok(conn) = state.db_lock() else {
+        return Vec::new();
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(mcp_server_ids_json, '[]') FROM researchbot_bots WHERE id = ?1",
+            params![bot_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub(crate) fn load_groups(state: &AppState) -> Vec<Value> {
@@ -717,11 +740,31 @@ pub async fn bots_post(
     let color = body.get("color").and_then(|v| v.as_str()).unwrap_or("deepseek");
     let instructions = body.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
     let model_ref = body.get("modelRef").and_then(|v| v.as_str()).unwrap_or("");
+    let mcp_ids_json = match body.get("mcpServerIds") {
+        Some(Value::Array(arr)) => {
+            let clean: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let has_none = clean.iter().any(|s| s == "__none__");
+            let real_ids: Vec<String> = clean.into_iter().filter(|s| s != "__none__").collect();
+            let normalized = if !real_ids.is_empty() {
+                real_ids
+            } else if has_none {
+                vec!["__none__".to_string()]
+            } else {
+                Vec::new()
+            };
+            serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".into())
+        }
+        _ => "[]".into(),
+    };
     if let Ok(conn) = state.db_lock() {
         let _ = conn.execute(
-            "INSERT INTO researchbot_bots(id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort, instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id, pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, '', 0, '', ?6, 'medium', ?7, 'workspace', '', '[]', 0, '', 0, 0, 0, 'part_1', '[]', ?8, ?8)",
-            params![id, name, role, shape, color, model_ref, instructions, now],
+            "INSERT INTO researchbot_bots(id, name, role, shape, color, avatar_image, is_main, engine, model_ref, effort, instructions, permission_preset, work_dir, extra_dirs_json, private_mode, section_id, pinned, pin_order, hidden, current_part_id, parts_json, created_at, updated_at, mcp_server_ids_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, '', 0, '', ?6, 'medium', ?7, 'workspace', '', '[]', 0, '', 0, 0, 0, 'part_1', '[]', ?8, ?8, ?9)",
+            params![id, name, role, shape, color, model_ref, instructions, now, mcp_ids_json],
         );
     }
     let snap = build_roster_snapshot(&state);
@@ -756,6 +799,38 @@ pub async fn bot_patch(
             if let Err(e) = conn.execute(&sql, params![v, now, id]) {
                 tracing::error!(target: "readx::db", "bot_patch 更新 {col} 失败: {e}");
                 return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("更新成员失败: {e}")).into_response();
+            }
+        }
+    }
+    if let Some(val) = body.get("mcpServerIds") {
+        let raw_json_opt = match val {
+            Value::Null => Some("[]".to_string()),
+            Value::Array(arr) => {
+                let clean: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let has_none = clean.iter().any(|s| s == "__none__");
+                let real_ids: Vec<String> = clean.into_iter().filter(|s| s != "__none__").collect();
+                let normalized = if !real_ids.is_empty() {
+                    real_ids
+                } else if has_none {
+                    vec!["__none__".to_string()]
+                } else {
+                    Vec::new()
+                };
+                Some(serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".into()))
+            }
+            _ => None,
+        };
+        if let Some(raw_json) = raw_json_opt {
+            if let Err(e) = conn.execute(
+                "UPDATE researchbot_bots SET mcp_server_ids_json=?1, updated_at=?2 WHERE id=?3",
+                params![raw_json, now, id],
+            ) {
+                tracing::error!(target: "readx::db", "bot_patch 更新 mcp_server_ids_json 失败: {e}");
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("更新 MCP 授权失败: {e}")).into_response();
             }
         }
     }
@@ -2389,6 +2464,9 @@ fn load_compute_nodes(conn: &rusqlite::Connection) -> Vec<Value> {
         .ok()
         .and_then(|mut s| {
             s.query_map([], |r| {
+                let auth_kind: String = r.get(7)?;
+                let auth_ref: String = r.get(8)?;
+                let is_secret = auth_kind == "secret_password";
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
@@ -2397,8 +2475,9 @@ fn load_compute_nodes(conn: &rusqlite::Connection) -> Vec<Value> {
                     "port": r.get::<_, i64>(4)?,
                     "sshUser": r.get::<_, String>(5)?,
                     "proxyJump": r.get::<_, String>(6)?,
-                    "authKind": r.get::<_, String>(7)?,
-                    "authRef": r.get::<_, String>(8)?,
+                    "authKind": auth_kind,
+                    "authRef": if is_secret { "" } else { auth_ref.as_str() },
+                    "hasSecret": is_secret && !auth_ref.trim().is_empty(),
                     "hostFingerprint": r.get::<_, String>(9)?,
                     "envInitCmd": r.get::<_, String>(10)?,
                     "experimentRoots": parse_json_or(&r.get::<_, String>(11)?, json!([])),

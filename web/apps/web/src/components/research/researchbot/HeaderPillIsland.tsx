@@ -28,10 +28,12 @@ export function HeaderPillIsland({
   activeGroup,
   drawerOpen,
   sideChatOpen,
+  activeWorkflowBotId,
   connectionState,
   memoryBannerBotId,
   onToggleDrawer,
   onToggleSideChat,
+  onInspectGroupBot,
   onOpenDrawerTab,
   onOpenWorkbenchTab,
   onOpenSettings,
@@ -45,10 +47,12 @@ export function HeaderPillIsland({
   activeGroup: DSGroup | null;
   drawerOpen: boolean;
   sideChatOpen?: boolean;
+  activeWorkflowBotId?: string | null;
   connectionState: string;
   memoryBannerBotId: string;
   onToggleDrawer: () => void;
   onToggleSideChat?: () => void;
+  onInspectGroupBot?: (groupId: string, botId: string) => void;
   onOpenDrawerTab?: (tab: DrawerTabId) => void;
   onOpenWorkbenchTab?: (tab: WorkbenchTabId) => void;
   onOpenSettings?: (page: SettingsPageId, targetId?: string) => void;
@@ -218,6 +222,43 @@ export function HeaderPillIsland({
             </svg>
           </span>
         </button>
+
+        {activeGroup && onInspectGroupBot ? (() => {
+          const orderedIds = Array.from(
+            new Set([
+              ...(activeGroup.adminBotId ? [activeGroup.adminBotId] : []),
+              ...(activeGroup.members ?? []),
+            ]),
+          );
+          const members = orderedIds
+            .map((id) => botsById[id])
+            .filter((b): b is ResearchBot => Boolean(b && !b.hidden && b.id !== 'butler'));
+          if (members.length === 0) return null;
+          return (
+            <div className="dsb-head-members-strip" role="group" aria-label="点击成员头像在侧边展开工作流">
+              {members.map((m) => {
+                const working = (snapshot.activities ?? []).some(
+                  (a) => a.botId === m.id && a.roomId === activeGroup.id && a.state === 'work',
+                );
+                const selected = activeWorkflowBotId === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`dsb-head-member-av${selected ? ' is-selected' : ''}${working ? ' is-working' : ''}`}
+                    onClick={() => onInspectGroupBot(activeGroup.id, m.id)}
+                    title={`在侧边查看 ${m.name} 工作流${working ? '（工作中）' : ''}`}
+                    aria-label={`查看 ${m.name} 工作流`}
+                    aria-pressed={selected}
+                  >
+                    <BotMark bot={m} size={22} badge={false} state={working ? 'work' : 'idle'} />
+                    {working ? <span className="dsb-head-member-dot" aria-hidden="true" /> : null}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })() : null}
 
         <div className="dsb-head-overview-anchor">
           <GlassDropdownMenu
@@ -445,7 +486,7 @@ export function HeaderPillIsland({
             </GlassDropdownMenuContent>
           </GlassDropdownMenu>
 
-          {onToggleSideChat ? (
+          {!activeGroup && onToggleSideChat ? (
             <button
               type="button"
               className={`dsb-overview-trigger${sideChatOpen ? ' is-open' : ''}`}

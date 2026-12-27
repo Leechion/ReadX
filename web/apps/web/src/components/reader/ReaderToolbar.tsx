@@ -4,6 +4,7 @@ import type { DocumentSummary } from '@cbct/shared';
 import type { ReadingMode } from '../../hooks/useReaderLayout';
 import type { AssistantTab } from '../AssistantPanels';
 import { ReaderToolbarMenus, type ReaderToolGroup } from '../ReaderToolbarMenus';
+import { ReaderFocusTimer } from './ReaderFocusTimer';
 import { Icon } from '../ui/Icon';
 import { IconButton, Segmented } from '../ui/Primitives';
 import {
@@ -52,10 +53,12 @@ export interface ReaderToolbarProps {
   onOpenNetwork: () => void;
   onOpenGlossary: () => void;
   onOpenExport: () => void;
+  onDispatchToLab?: () => void;
   onOpenListening: () => void;
   onTogglePodcast: () => void;
   onOpenFlashcards: () => void;
   onToggleAssistant: (next: AssistantTab) => void;
+  onFocusTimerRunningChange?: (running: boolean) => void;
 }
 
 export const ReaderToolbar = memo(function ReaderToolbar({
@@ -89,10 +92,12 @@ export const ReaderToolbar = memo(function ReaderToolbar({
   onOpenNetwork,
   onOpenGlossary,
   onOpenExport,
+  onDispatchToLab,
   onOpenListening,
   onTogglePodcast,
   onOpenFlashcards,
   onToggleAssistant,
+  onFocusTimerRunningChange,
 }: ReaderToolbarProps) {
   const toolGroups = useMemo<ReaderToolGroup[]>(() => {
     const groups: ReaderToolGroup[] = [
@@ -135,6 +140,9 @@ export const ReaderToolbar = memo(function ReaderToolbar({
               { id: 'find', label: '查找', shortcut: 'Ctrl+F', checked: findOpen, disabled: !hasPdfDocument, onSelect: onToggleFind },
               { id: 'citation', label: '引用', title: '导出这篇论文的 BibTeX / RIS 条目', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenCitation },
               { id: 'network', label: '引用网络', title: '查看这篇论文与本库其它论文的引用关系', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenNetwork },
+              ...(onDispatchToLab
+                ? [{ id: 'dispatch-lab', label: '派发给 ReadX Lab', title: '打包本文上下文一键派发给 ReadX Lab 课题群复现或对比', disabled: !documentKey, onSelect: onDispatchToLab }]
+                : []),
               { id: 'glossary', label: '学科术语库', title: '维护翻译与精读保护术语表', onSelect: onOpenGlossary },
               { id: 'export', label: '导出译文 PDF', title: '交给 LeePDF 重新生成整本译文 PDF', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenExport },
               {
@@ -186,6 +194,7 @@ export const ReaderToolbar = memo(function ReaderToolbar({
     hasPdfDocument,
     onOpenCitation,
     onOpenExport,
+    onDispatchToLab,
     onOpenFlashcards,
     onOpenGlossary,
     onOpenListening,
@@ -243,6 +252,10 @@ export const ReaderToolbar = memo(function ReaderToolbar({
           onChange={(c) => onInkColorChange(c as 'rose' | 'sky' | 'amber' | 'green' | 'violet')}
         />
       ) : null}
+      <ReaderFocusTimer
+        docKey={documentKey}
+        onRunningChange={onFocusTimerRunningChange}
+      />
       <ReaderToolbarMenus groups={toolGroups} />
       <IconButton
         size="sm"

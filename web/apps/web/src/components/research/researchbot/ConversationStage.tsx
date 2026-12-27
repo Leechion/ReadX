@@ -13,7 +13,7 @@ import type { DrawerTargetTab } from './autoresearch-ui/PipelineStageBar';
 import { BotMark } from './CharacterMark';
 import { DeepViewCard, ToolActivityGroup } from './DeepViewRenderer';
 import { Icon } from '../../ui/Icon';
-import { api } from '../../../api/client';
+import { api, type CuaStatus, type CuaWindowInfo } from '../../../api/client';
 import { MathText } from '../../FormulaContent';
 import { inkCssText } from './tokens';
 import { type ActiveChatRef, parseScopedBotChatId, scopedBotChatId } from './useResearchBotStore';
@@ -219,13 +219,13 @@ const SmoothThinkingBody = memo(function SmoothThinkingBody({
   );
 });
 
-const RichMarkdownBody = memo(function RichMarkdownBody({
+export const RichMarkdownBody = memo(function RichMarkdownBody({
   content,
-  botsByName,
+  botsByName = {},
   streaming = false,
 }: {
   content: string;
-  botsByName: Record<string, ResearchBot>;
+  botsByName?: Record<string, ResearchBot>;
   streaming?: boolean;
 }) {
   const { text: liveContent, isAnimating } = useSmoothStream(content, streaming);
@@ -577,8 +577,8 @@ export function ConversationStage({
   onAnswerWidget,
   onReaction,
   onNewPart,
-  onSeedResearchTeam,
   onOpenSideChat,
+  onInspectGroupBot,
   onSelectChat,
   onOpenDrawerTab,
   onOpenLatexProject,
@@ -619,8 +619,9 @@ export function ConversationStage({
   onAnswerWidget: (msgId: string, widgetId: string, answer: string) => Promise<void>;
   onReaction: (msgId: string, emoji: string) => void;
   onNewPart: () => void;
-  onSeedResearchTeam: () => void;
+  onSeedResearchTeam?: () => void;
   onOpenSideChat: (quote?: { text: string; senderName?: string } | null) => void;
+  onInspectGroupBot?: (groupId: string, botId: string) => void;
   onSelectChat: (kind: DSChatKind, id: string) => void;
   onOpenDrawerTab?: (tab: DrawerTargetTab, filePath?: string) => void;
   onOpenLatexProject?: (projectId: string) => void;
@@ -925,7 +926,7 @@ export function ConversationStage({
           e.preventDefault();
           handleQuoteFromSelection(cur);
         }
-      } else if (key === 'e') {
+      } else if (key === 'e' && !activeGroup) {
         const cur = readCurrentFeedSelection();
         if (cur || feedRef.current?.contains(document.activeElement) || composerOuterRef.current?.contains(document.activeElement)) {
           e.preventDefault();
@@ -1138,13 +1139,114 @@ export function ConversationStage({
     [documents],
   );
 
+  const [cuaPickerOpen, setCuaPickerOpen] = useState(false);
+  const [cuaStatus, setCuaStatus] = useState<CuaStatus | null>(null);
+  const [cuaWindows, setCuaWindows] = useState<CuaWindowInfo[]>([]);
+  const [cuaLoading, setCuaLoading] = useState(false);
+  const [cuaCapturingId, setCuaCapturingId] = useState<number | 'auto' | null>(null);
+  const [cuaInstalling, setCuaInstalling] = useState(false);
+  const [cuaError, setCuaError] = useState<string | null>(null);
+
+  const loadCuaPicker = useCallback(async () => {
+    setCuaLoading(true);
+    setCuaError(null);
+    try {
+      const st = await api.getCuaStatus();
+      setCuaStatus(st);
+      if (st.installed) {
+        const res = await api.listCuaWindows();
+        const ordered = [
+          ...(res.researchWindows ?? []),
+          ...(res.windows ?? []).filter((w) => !w.isResearchRelevant),
+        ];
+        setCuaWindows(ordered.slice(0, 12));
+      } else {
+        setCuaWindows([]);
+      }
+    } catch (err) {
+      setCuaError(err instanceof Error ? err.message : '读取桌面窗口失败');
+    } finally {
+      setCuaLoading(false);
+    }
+  }, []);
+
+  const handleOpenCuaPicker = useCallback(() => {
+    setCuaPickerOpen(true);
+    void loadCuaPicker();
+  }, [loadCuaPicker]);
+
+  const handleInstallCua = useCallback(async () => {
+    setCuaInstalling(true);
+    setCuaError(null);
+    try {
+      await api.installCuaDriver();
+      await loadCuaPicker();
+    } catch (err) {
+      setCuaError(err instanceof Error ? err.message : '安装 Cua Driver 失败');
+    } finally {
+      setCuaInstalling(false);
+    }
+  }, [loadCuaPicker]);
+
+  const handleCaptureCuaWindow = useCallback(
+    async (win?: CuaWindowInfo) => {
+      setCuaCapturingId(win ? win.windowId : 'auto');
+      setCuaError(null);
+      try {
+        const res = await api.captureCuaResearch(
+          win
+            ? { pid: win.pid, windowId: win.windowId, includeScreenshot: true, maxElements: 180 }
+            : { includeScreenshot: true, maxElements: 180 },
+        );
+        const w = res.window;
+        const label = w ? `${w.title || w.appName} (${w.appName || `pid:${w.pid}`})` : '桌面科研窗口';
+        const excerpt = (res.treeExcerpt || '').trim().slice(0, 3200);
+        const draft = [
+          `已通过 Cua Driver 无焦点捕获桌面窗口「${label}」（pid=${w?.pid ?? '-'}, windowId=${w?.windowId ?? '-'}${res.snapshotId ? `, snapshot=${res.snapshotId}` : ''}）：`,
+          '',
+          '```text',
+          excerpt || '(未提取到可见文本控件)',
+          '```',
+          '',
+          '请分析以上科研窗口内容；如涉及审稿意见、实验指标、论文或待办，请直接帮我整理并同步到 ReadX 研究工作台或实验日志；如需继续后台操控该窗口，可直接调用 cua_driver。',
+        ].join('\n');
+        onPrefillDraft?.(draft);
+        setCuaPickerOpen(false);
+      } catch (err) {
+        setCuaError(err instanceof Error ? err.message : '捕获桌面窗口失败');
+      } finally {
+        setCuaCapturingId(null);
+      }
+    },
+    [onPrefillDraft],
+  );
+
   const composerActions = useMemo<ComposerExtraAction[]>(
     () => [
-      { id: 'new-part', label: '开启新段落 (/new-part)', onSelect: () => onNewPart() },
-      { id: 'side-chat', label: '打开侧边快问 (/side)', onSelect: () => onOpenSideChat() },
-      { id: 'seed-team', label: '一键创建科研实验团队', onSelect: () => onSeedResearchTeam() },
+      {
+        id: 'cua-capture',
+        label: '捕获桌面科研窗口 (Cua)',
+        icon: <Icon name="desk" size={15} />,
+        onSelect: handleOpenCuaPicker,
+      },
+      {
+        id: 'new-part',
+        label: '开启新段落 (/new-part)',
+        icon: <Icon name="filePlus" size={15} />,
+        onSelect: () => onNewPart(),
+      },
+      ...(!activeGroup
+        ? [
+            {
+              id: 'side-chat',
+              label: '打开侧边快问 (/side)',
+              icon: <Icon name="panel" size={15} />,
+              onSelect: () => onOpenSideChat(),
+            },
+          ]
+        : []),
     ],
-    [onNewPart, onOpenSideChat, onSeedResearchTeam],
+    [activeGroup, handleOpenCuaPicker, onNewPart, onOpenSideChat],
   );
 
   const targetName = activeGroup ? activeGroup.name : activeBot?.name ?? 'Chief';
@@ -1323,8 +1425,25 @@ export function ConversationStage({
             }
 
             const sender = botsById[msg.senderId ?? ''] ?? activeBot;
+            const isGroupChat = activeChat.kind === 'group';
             const isAdmin = Boolean(activeGroup && sender && activeGroup.adminBotId === sender.id);
-            const timelineSegments = Array.isArray(msg.timeline) && msg.timeline.length > 0 ? msg.timeline : null;
+            const rawTimeline = Array.isArray(msg.timeline) && msg.timeline.length > 0 ? msg.timeline : null;
+            // 群聊模式只展示最终结果，不展示思考过程、工具调用与中间进度，工作流明细在侧边栏展开查看
+            const timelineSegments = (() => {
+              if (!rawTimeline) return null;
+              if (!isGroupChat) return rawTimeline;
+              const nonInterTexts = rawTimeline.filter(
+                (seg) => seg.kind === 'text' && !seg.intermediate && Boolean(seg.text?.trim()),
+              );
+              if (nonInterTexts.length > 0) return nonInterTexts;
+              if (msg.status !== 'streaming') {
+                const allTexts = rawTimeline.filter(
+                  (seg) => seg.kind === 'text' && Boolean(seg.text?.trim()),
+                );
+                if (allTexts.length > 0) return [allTexts[allTexts.length - 1]!];
+              }
+              return [];
+            })();
             const lastTextSegIdx = timelineSegments
               ? timelineSegments.reduce((acc, seg, si) => (seg.kind === 'text' ? si : acc), -1)
               : -1;
@@ -1337,7 +1456,7 @@ export function ConversationStage({
             const hasTraceActivity = Boolean(
               (showThinking && msg.thinking) ||
                 msg.toolCalls?.length ||
-                (timelineSegments && timelineSegments.length > 0),
+                (rawTimeline && rawTimeline.length > 0),
             );
             const msgShapeIdx = resolveMessageShapeIndex(msg);
             const showReplyBubble =
@@ -1355,6 +1474,11 @@ export function ConversationStage({
                 Boolean(msg.attachments?.length) ||
                 hasPendingApproval ||
                 msg.status === 'error');
+            const openSenderWorkflow = () => {
+              if (activeGroup && sender && onInspectGroupBot) {
+                onInspectGroupBot(activeGroup.id, sender.id);
+              }
+            };
 
             const renderMessageFoot = () => (
               <div className="dsb-msg-foot">
@@ -1421,19 +1545,73 @@ export function ConversationStage({
                     <button
                       type="button"
                       className="bt-lead"
-                      onClick={() => onSelectChat('bot', scopedBotChatId(activeGroup?.id, sender.id))}
-                      title={`打开 ${sender.name} 的私聊`}
+                      onClick={() => {
+                        if (activeGroup && onInspectGroupBot) {
+                          onInspectGroupBot(activeGroup.id, sender.id);
+                        } else {
+                          onSelectChat('bot', scopedBotChatId(activeGroup?.id, sender.id));
+                        }
+                      }}
+                      title={`在侧边展开 ${sender.name} 的工作流`}
                     >
                       <BotMark bot={sender} size={22} badge={false} />
                     </button>
-                    <span style={{ color: inkCssText(sender.color) }}>{sender.name}</span>
+                    <button
+                      type="button"
+                      className="dsb-group-speaker-name"
+                      style={{ color: inkCssText(sender.color) }}
+                      onClick={() => {
+                        if (activeGroup && onInspectGroupBot) {
+                          onInspectGroupBot(activeGroup.id, sender.id);
+                        } else {
+                          onSelectChat('bot', scopedBotChatId(activeGroup?.id, sender.id));
+                        }
+                      }}
+                      title={`在侧边展开 ${sender.name} 的工作流`}
+                    >
+                      {sender.name}
+                    </button>
                     {isAdmin && <span className="bt-tag">管理员</span>}
                     <span className="bt-group-time">{formatClock(msg.createdAt)}</span>
                   </div>
                 ) : null}
 
-                {/* Initial quiet progress line before first thinking/tool/text step arrives */}
-                {msg.status === 'streaming' && !msg.content && !hasTraceActivity && !hasPendingApproval && planWidgets.length === 0 ? (
+                {/* Initial quiet progress line before first reply arrives */}
+                {isGroupChat ? (
+                  msg.status === 'streaming' &&
+                  lastTextSegIdx < 0 &&
+                  !msg.content &&
+                  !hasPendingApproval &&
+                  planWidgets.length === 0 ? (
+                    <div className="dsb-bot-msg-row">
+                      <div className="dsb-bot-lead-spacer" />
+                      <button
+                        type="button"
+                        className="dsb-group-working-pill"
+                        onClick={openSenderWorkflow}
+                        title="在侧边展开该成员的完整工作流"
+                      >
+                        <ThinkingParticleIcon active shapeIndex={msgShapeIdx} />
+                        <span>正在处理中 · 点击查看工作流</span>
+                      </button>
+                    </div>
+                  ) : msg.status !== 'streaming' &&
+                    lastTextSegIdx < 0 &&
+                    !showReplyBubble &&
+                    hasTraceActivity ? (
+                    <div className="dsb-bot-msg-row">
+                      <div className="dsb-bot-lead-spacer" />
+                      <button
+                        type="button"
+                        className="dsb-group-working-pill is-done"
+                        onClick={openSenderWorkflow}
+                        title="在侧边展开该成员的完整工作流"
+                      >
+                        <span>已执行步骤 · 点击查看工作流</span>
+                      </button>
+                    </div>
+                  ) : null
+                ) : msg.status === 'streaming' && !msg.content && !hasTraceActivity && !hasPendingApproval && planWidgets.length === 0 ? (
                   <div className="dsb-thinking-wrap">
                     <div className="dsb-thinking-toggle" style={{ cursor: 'default' }}>
                       <ThinkingParticleIcon active shapeIndex={1} />
@@ -1442,7 +1620,7 @@ export function ConversationStage({
                   </div>
                 ) : null}
 
-                {/* 按真实时间线交错渲染：思考 -> 中间进度回复（永久保留）-> 工具调用 -> 下一段思考 -> 最终回复 */}
+                {/* 1v1 交错时间线；群聊已在 timelineSegments 中仅保留最终结果 */}
                 {timelineSegments ? (
                   <>
                     {timelineSegments.map((seg, si) => {
@@ -1639,7 +1817,7 @@ export function ConversationStage({
                   </>
                 ) : (
                   <>
-                    {showThinking && msg.thinking ? (
+                    {!isGroupChat && showThinking && msg.thinking ? (
                       <div className="dsb-thinking-wrap">
                         <button
                           type="button"
@@ -1666,7 +1844,7 @@ export function ConversationStage({
                       </div>
                     ) : null}
 
-                    {msg.toolCalls?.length ? (
+                    {!isGroupChat && msg.toolCalls?.length ? (
                       <ToolActivityGroup
                         traces={msg.toolCalls}
                         streaming={msg.status === 'streaming'}
@@ -1885,6 +2063,20 @@ export function ConversationStage({
                   <span>设置后台定时桌面提醒</span>
                 </span>
               </button>
+              <button
+                type="button"
+                className="dsb-starter-pill"
+                onClick={() =>
+                  onPrefillDraft?.(
+                    '请调用 cua_driver 无焦点捕获我后台打开的科研窗口（浏览器里的 OpenReview / WandB / 论文页，或 IDE / Zotero / 终端），提取关键信息并同步整理到 ReadX 研究工作台。',
+                  )
+                }
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <Icon name="eye" size={13} />
+                  <span>感知后台科研窗口（Cua）</span>
+                </span>
+              </button>
             </div>
           )}
           <div ref={endRef} />
@@ -1922,16 +2114,118 @@ export function ConversationStage({
             <span>Quote</span>
             <kbd>Ctrl+L</kbd>
           </button>
-          <span className="dsb-sel-sep" />
-          <button type="button" onClick={() => handleSideQuestionFromSelection(selectionPill)}>
-            <span>Side Question</span>
-            <kbd>Ctrl+E</kbd>
-          </button>
+          {!activeGroup ? (
+            <>
+              <span className="dsb-sel-sep" />
+              <button type="button" onClick={() => handleSideQuestionFromSelection(selectionPill)}>
+                <span>Side Question</span>
+                <kbd>Ctrl+E</kbd>
+              </button>
+            </>
+          ) : null}
         </div>
       ) : null}
 
       {/* Bottom Composer Capsule */}
       <div className="dsb-composer-outer" ref={composerOuterRef}>
+        {cuaPickerOpen && (
+          <div className="dsb-cua-bar" role="region" aria-label="Cua 桌面科研窗口捕获">
+            <div className="dsb-cua-bar-head">
+              <div className="dsb-cua-bar-title">
+                <span className={`dsb-cua-dot${cuaStatus?.installed ? ' is-ready' : ''}`} />
+                <span>Cua 桌面科研捕获</span>
+                {cuaStatus?.version && (
+                  <span className="dsb-cua-ver">{cuaStatus.version.replace(/^cua-driver\s*/i, 'v')}</span>
+                )}
+              </div>
+              <div className="dsb-cua-bar-actions">
+                {cuaStatus?.installed && (
+                  <>
+                    <button
+                      type="button"
+                      className="dsb-cua-btn is-primary"
+                      disabled={cuaCapturingId !== null}
+                      onClick={() => void handleCaptureCuaWindow()}
+                    >
+                      {cuaCapturingId === 'auto' ? '捕获中…' : '自动捕获'}
+                    </button>
+                    <button
+                      type="button"
+                      className="dsb-cua-btn"
+                      disabled={cuaLoading}
+                      onClick={() => void loadCuaPicker()}
+                    >
+                      刷新
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="dsb-reply-bar-close"
+                  onClick={() => setCuaPickerOpen(false)}
+                  title="关闭"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            {cuaError && <div className="dsb-cua-error">{cuaError}</div>}
+            {!cuaLoading && cuaStatus && !cuaStatus.installed ? (
+              <div className="dsb-cua-empty">
+                <span>未检测到 Cua Driver</span>
+                <button
+                  type="button"
+                  className="dsb-cua-btn is-primary"
+                  disabled={cuaInstalling}
+                  onClick={() => void handleInstallCua()}
+                >
+                  {cuaInstalling ? '下载安装中…' : '安装 Cua Driver'}
+                </button>
+              </div>
+            ) : cuaLoading ? (
+              <div className="dsb-cua-empty">正在扫描桌面窗口…</div>
+            ) : cuaWindows.length === 0 ? (
+              <div className="dsb-cua-empty">未发现外部窗口</div>
+            ) : (
+              <div className="dsb-cua-list">
+                {cuaWindows.map((win) => {
+                  const catLabel =
+                    win.researchCategory === 'experiment'
+                      ? '实验'
+                      : win.researchCategory === 'paper'
+                        ? '文献'
+                        : win.researchCategory === 'writing'
+                          ? '写作'
+                          : win.researchCategory === 'ide'
+                            ? 'IDE'
+                            : win.researchCategory === 'terminal'
+                              ? '终端'
+                              : win.researchCategory === 'browser'
+                                ? '浏览器'
+                                : '窗口';
+                  return (
+                    <button
+                      key={`${win.pid}-${win.windowId}`}
+                      type="button"
+                      className="dsb-cua-item"
+                      disabled={cuaCapturingId !== null}
+                      onClick={() => void handleCaptureCuaWindow(win)}
+                      title={`${win.title} (${win.appName})`}
+                    >
+                      <span className={`dsb-cua-tag${win.isResearchRelevant ? ' is-research' : ''}`}>
+                        {catLabel}
+                      </span>
+                      <span className="dsb-cua-win-title">{win.title}</span>
+                      <span className="dsb-cua-win-app">
+                        {cuaCapturingId === win.windowId ? '捕获中…' : win.appName}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
         {replyTarget && (
           <div className="dsb-reply-bar">
             <div className="dsb-reply-bar-body">

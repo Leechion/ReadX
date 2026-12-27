@@ -2,9 +2,9 @@ use crate::routes::meta::load_meta_map;
 use crate::state::{api_err, now_iso, AppState};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -89,19 +89,74 @@ pub async fn put_reading(
     .into_response()
 }
 
-// ==================== Calendar (阅读日历) ====================
+// ==================== Calendar & Reading Duration (阅读日历与阅读时长) ====================
 
 fn local_day_key(stamp: &str) -> Option<String> {
     let dt = DateTime::parse_from_rfc3339(stamp.trim()).ok()?;
     Some(dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
 }
 
+/// POST /v1/readings/{key}/heartbeat — 记录论文活跃阅读时长（按自然日累加秒数）
+pub async fn record_reading_heartbeat(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let delta_sec = body
+        .get("deltaSec")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .clamp(0, 14_400);
+    if delta_sec <= 0 {
+        return Json(json!({ "ok": true, "durationSec": 0 })).into_response();
+    }
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let now = now_iso();
+    let Ok(conn) = state.db_lock() else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "数据库锁定失败").into_response();
+    };
+    let doc_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+            params![key.trim()],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some(doc_id) = doc_id else {
+        return api_err(StatusCode::NOT_FOUND, "未找到对应论文").into_response();
+    };
+    let _ = conn.execute(
+        "INSERT INTO reading_sessions(date, document_id, duration_sec, updated_at)
+         VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(date, document_id) DO UPDATE SET
+           duration_sec = duration_sec + excluded.duration_sec,
+           updated_at = excluded.updated_at",
+        params![today, doc_id, delta_sec, now],
+    );
+    let total_today: i64 = conn
+        .query_row(
+            "SELECT duration_sec FROM reading_sessions WHERE date = ?1 AND document_id = ?2",
+            params![today, doc_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(delta_sec);
+    Json(json!({
+        "ok": true,
+        "date": today,
+        "durationSec": total_today,
+    }))
+    .into_response()
+}
+
 pub async fn get_calendar(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let meta = load_meta_map(&state);
-    let mut by_day: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut by_day: HashMap<String, HashMap<String, Value>> = HashMap::new();
     let mut reading_days: HashSet<String> = HashSet::new();
     let mut ann_days: HashSet<String> = HashSet::new();
-    let mut total_papers = 0usize;
+    let mut latest_pages: HashMap<String, i64> = HashMap::new();
+    let mut total_duration_sec: i64 = 0;
 
     if let Ok(conn) = state.db_lock() {
         if let Ok(mut stmt) = conn.prepare("SELECT document_id, updated_at FROM readings") {
@@ -122,8 +177,10 @@ pub async fn get_calendar(State(state): State<Arc<AppState>>) -> impl IntoRespon
                 }
             }
         }
+        // 1. 先加载所有阅读位置（用于页码 + 兼容历史未采集时长的阅读记录）
+        let mut loc_rows_buf: Vec<(String, String, String, String, String, String)> = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT l.document_id, l.location_json, l.updated_at, d.title, d.format
+            "SELECT l.document_id, d.key, l.location_json, l.updated_at, d.title, d.format
              FROM reading_locations l JOIN documents d ON d.id = l.document_id",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
@@ -133,59 +190,338 @@ pub async fn get_calendar(State(state): State<Arc<AppState>>) -> impl IntoRespon
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             }) {
-                for (key, loc_raw, updated_at, title, format) in rows.flatten() {
+                for row in rows.flatten() {
+                    let page = serde_json::from_str::<Value>(&row.2)
+                        .ok()
+                        .filter(|v| v.get("kind").and_then(|k| k.as_str()).unwrap_or("pdf") == "pdf")
+                        .and_then(|v| v.get("page").and_then(|p| p.as_i64()))
+                        .unwrap_or(0);
+                    if page > 0 {
+                        latest_pages.insert(row.0.clone(), page);
+                    }
+                    loc_rows_buf.push(row);
+                }
+            }
+        }
+
+        // 2. 加载真实的每日阅读时长记录（reading_sessions）
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT s.date, s.document_id, d.key, s.duration_sec, s.updated_at, d.title, d.format
+             FROM reading_sessions s JOIN documents d ON d.id = s.document_id
+             WHERE s.duration_sec > 0",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            }) {
+                for (day, doc_id, doc_key, dur_sec, updated_at, title, format) in rows.flatten() {
+                    let eff_key = if doc_key.is_empty() { doc_id.clone() } else { doc_key };
                     if meta
-                        .get(&key)
+                        .get(&eff_key)
+                        .or_else(|| meta.get(&doc_id))
                         .and_then(|v| v.get("deleted"))
                         .and_then(|d| d.as_bool())
                         .unwrap_or(false)
                     {
                         continue;
                     }
-                    let Some(day) = local_day_key(&updated_at) else {
-                        continue;
-                    };
-                    total_papers += 1;
-                    let page = serde_json::from_str::<Value>(&loc_raw)
-                        .ok()
-                        .filter(|v| v.get("kind").and_then(|k| k.as_str()).unwrap_or("pdf") == "pdf")
-                        .and_then(|v| v.get("page").and_then(|p| p.as_i64()))
-                        .unwrap_or(0);
-                    let day_tag = format!("{key}|{day}");
+                    total_duration_sec += dur_sec.max(0);
+                    let day_tag = format!("{doc_id}|{day}");
                     let mut paper = json!({
-                        "key": key,
+                        "key": eff_key,
                         "title": title,
                         "format": format,
                         "updatedAt": updated_at,
+                        "durationSec": dur_sec.max(0),
                         "hasReading": reading_days.contains(&day_tag),
                         "hasAnnotation": ann_days.contains(&day_tag),
                     });
-                    if page > 0 {
-                        paper["page"] = json!(page);
+                    if let Some(&pg) = latest_pages.get(&doc_id) {
+                        paper["page"] = json!(pg);
                     }
-                    by_day.entry(day).or_default().push(paper);
+                    by_day.entry(day).or_default().insert(eff_key, paper);
                 }
             }
         }
+
+        // 3. 合并历史上仅有 reading_locations 但尚无 reading_sessions 的记录
+        for (doc_id, doc_key, _loc_raw, updated_at, title, format) in loc_rows_buf {
+            let eff_key = if doc_key.is_empty() { doc_id.clone() } else { doc_key };
+            if meta
+                .get(&eff_key)
+                .or_else(|| meta.get(&doc_id))
+                .and_then(|v| v.get("deleted"))
+                .and_then(|d| d.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(day) = local_day_key(&updated_at) else {
+                continue;
+            };
+            let day_map = by_day.entry(day.clone()).or_default();
+            if day_map.contains_key(&eff_key) {
+                continue;
+            }
+            let day_tag = format!("{doc_id}|{day}");
+            let mut paper = json!({
+                "key": eff_key,
+                "title": title,
+                "format": format,
+                "updatedAt": updated_at,
+                "durationSec": 0,
+                "hasReading": reading_days.contains(&day_tag),
+                "hasAnnotation": ann_days.contains(&day_tag),
+            });
+            if let Some(&pg) = latest_pages.get(&doc_id) {
+                paper["page"] = json!(pg);
+            }
+            day_map.insert(eff_key, paper);
+        }
     }
 
+    let mut unique_papers: HashSet<String> = HashSet::new();
     let mut days: Vec<Value> = by_day
         .into_iter()
-        .map(|(date, mut papers)| {
-            papers.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+        .map(|(date, paper_map)| {
+            let mut papers: Vec<Value> = paper_map.into_values().collect();
+            for p in &papers {
+                if let Some(k) = p["key"].as_str() {
+                    unique_papers.insert(k.to_string());
+                }
+            }
+            papers.sort_by(|a, b| {
+                let da = a["durationSec"].as_i64().unwrap_or(0);
+                let db = b["durationSec"].as_i64().unwrap_or(0);
+                db.cmp(&da)
+                    .then_with(|| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()))
+            });
+            let day_dur: i64 = papers
+                .iter()
+                .map(|p| p["durationSec"].as_i64().unwrap_or(0))
+                .sum();
             let count = papers.len();
-            json!({ "date": date, "count": count, "papers": papers })
+            json!({
+                "date": date,
+                "count": count,
+                "totalDurationSec": day_dur,
+                "papers": papers,
+            })
         })
         .collect();
     days.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
 
+    let mut daily_activity: HashMap<NaiveDate, (i64, usize)> = HashMap::new();
+    for day in &days {
+        if let Some(date_str) = day["date"].as_str() {
+            if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+                let dur = day["totalDurationSec"].as_i64().unwrap_or(0).max(0);
+                let count = day["count"].as_u64().unwrap_or(0) as usize;
+                daily_activity.insert(date, (dur, count));
+            }
+        }
+    }
+    let today_date = Local::now().date_naive();
+    let daily_goal_minutes = load_daily_goal_minutes(&state);
+    let goals = compute_reading_goals_summary(&daily_activity, today_date, daily_goal_minutes);
+
     Json(json!({
         "days": days,
-        "totalPapers": total_papers,
-        "basis": "按每篇论文最近一次阅读的时间归入当天；数据库只保留最新阅读位置，因此不是完整历史。",
+        "totalPapers": unique_papers.len(),
+        "totalDurationSec": total_duration_sec,
+        "basis": "按自然日统计活跃阅读时长与读过的论文。",
+        "goals": {
+            "dailyGoalMinutes": goals.daily_goal_minutes,
+            "todaySeconds": goals.today_seconds,
+            "currentStreakDays": goals.current_streak_days,
+            "longestStreakDays": goals.longest_streak_days,
+            "thisWeekSeconds": goals.this_week_seconds,
+            "lastWeekSeconds": goals.last_week_seconds,
+            "weekDeltaPct": goals.week_delta_pct,
+        },
     }))
+}
+
+const READING_GOALS_KEY: &str = "reading.goals";
+const DEFAULT_DAILY_GOAL_MINUTES: u32 = 30;
+const MIN_DAILY_GOAL_MINUTES: u32 = 5;
+const MAX_DAILY_GOAL_MINUTES: u32 = 480;
+
+fn parse_daily_goal_minutes(val: Option<&Value>) -> Option<u32> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return Some(
+            n.clamp(MIN_DAILY_GOAL_MINUTES as i64, MAX_DAILY_GOAL_MINUTES as i64) as u32,
+        );
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() {
+            return Some(
+                (f.round() as i64)
+                    .clamp(MIN_DAILY_GOAL_MINUTES as i64, MAX_DAILY_GOAL_MINUTES as i64)
+                    as u32,
+            );
+        }
+    }
+    None
+}
+
+fn load_daily_goal_minutes(state: &AppState) -> u32 {
+    state
+        .load_app_state_value(READING_GOALS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| parse_daily_goal_minutes(v.get("dailyGoalMinutes")))
+        .unwrap_or(DEFAULT_DAILY_GOAL_MINUTES)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadingGoalsSummary {
+    daily_goal_minutes: u32,
+    today_seconds: i64,
+    current_streak_days: u32,
+    longest_streak_days: u32,
+    this_week_seconds: i64,
+    last_week_seconds: i64,
+    week_delta_pct: Option<i64>,
+}
+
+fn compute_week_delta_pct(this_week_seconds: i64, last_week_seconds: i64) -> Option<i64> {
+    if last_week_seconds <= 0 {
+        return if this_week_seconds <= 0 { Some(0) } else { None };
+    }
+    let delta = (this_week_seconds - last_week_seconds) as f64 / last_week_seconds as f64 * 100.0;
+    Some(delta.round() as i64)
+}
+
+fn compute_reading_goals_summary(
+    daily_activity: &HashMap<NaiveDate, (i64, usize)>,
+    today: NaiveDate,
+    daily_goal_minutes: u32,
+) -> ReadingGoalsSummary {
+    let today_seconds = daily_activity
+        .get(&today)
+        .map(|(sec, _)| (*sec).max(0))
+        .unwrap_or(0);
+
+    let mut active_dates: Vec<NaiveDate> = daily_activity
+        .iter()
+        .filter_map(|(&date, &(sec, count))| {
+            if date <= today && (sec > 0 || count > 0) {
+                Some(date)
+            } else {
+                None
+            }
+        })
+        .collect();
+    active_dates.sort_unstable();
+
+    let active_set: HashSet<NaiveDate> = active_dates.iter().copied().collect();
+
+    // Current streak: start from today if active, else give yesterday-active grace
+    let mut current_streak_days: u32 = 0;
+    let start_cursor = if active_set.contains(&today) {
+        Some(today)
+    } else {
+        let yesterday = today - Duration::days(1);
+        if active_set.contains(&yesterday) {
+            Some(yesterday)
+        } else {
+            None
+        }
+    };
+    if let Some(mut cursor) = start_cursor {
+        while active_set.contains(&cursor) {
+            current_streak_days += 1;
+            cursor -= Duration::days(1);
+        }
+    }
+
+    // Longest streak across all active days up to today
+    let mut longest_streak_days: u32 = 0;
+    let mut run: u32 = 0;
+    let mut prev: Option<NaiveDate> = None;
+    for date in active_dates {
+        if let Some(p) = prev {
+            if date == p + Duration::days(1) {
+                run += 1;
+            } else {
+                run = 1;
+            }
+        } else {
+            run = 1;
+        }
+        if run > longest_streak_days {
+            longest_streak_days = run;
+        }
+        prev = Some(date);
+    }
+
+    // Monday-based weekly reading duration comparison
+    let days_from_monday = today.weekday().num_days_from_monday() as i64;
+    let this_week_start = today - Duration::days(days_from_monday);
+    let this_week_end = this_week_start + Duration::days(6);
+    let last_week_start = this_week_start - Duration::days(7);
+    let last_week_end = this_week_start - Duration::days(1);
+
+    let mut this_week_seconds: i64 = 0;
+    let mut last_week_seconds: i64 = 0;
+    for (&date, &(sec, _)) in daily_activity {
+        let s = sec.max(0);
+        if date >= this_week_start && date <= this_week_end && date <= today {
+            this_week_seconds += s;
+        } else if date >= last_week_start && date <= last_week_end {
+            last_week_seconds += s;
+        }
+    }
+    let week_delta_pct = compute_week_delta_pct(this_week_seconds, last_week_seconds);
+
+    ReadingGoalsSummary {
+        daily_goal_minutes: daily_goal_minutes.clamp(MIN_DAILY_GOAL_MINUTES, MAX_DAILY_GOAL_MINUTES),
+        today_seconds,
+        current_streak_days,
+        longest_streak_days,
+        this_week_seconds,
+        last_week_seconds,
+        week_delta_pct,
+    }
+}
+
+/// GET /v1/calendar/goals — 获取每日阅读目标配置
+pub async fn get_reading_goals(State(state): State<Arc<AppState>>) -> Response {
+    let daily_goal_minutes = load_daily_goal_minutes(&state);
+    Json(json!({
+        "dailyGoalMinutes": daily_goal_minutes,
+    }))
+    .into_response()
+}
+
+/// PUT /v1/calendar/goals — 保存每日阅读目标配置（5..=480 分钟）
+pub async fn put_reading_goals(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let daily_goal_minutes =
+        parse_daily_goal_minutes(body.get("dailyGoalMinutes")).unwrap_or(DEFAULT_DAILY_GOAL_MINUTES);
+    let payload = json!({ "dailyGoalMinutes": daily_goal_minutes });
+    if let Err(e) = state.save_app_state_value(READING_GOALS_KEY, &payload) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Json(json!({
+        "dailyGoalMinutes": daily_goal_minutes,
+        "saved": true,
+    }))
+    .into_response()
 }
 
 // ==================== Annotations (批注) ====================
@@ -1137,5 +1473,86 @@ mod tests {
         ]}))
         .is_err());
         assert!(normalize_idea_canvas_state(json!({"boards": [{"id": "b1", "edges": [{"id": "e1", "source": "a"}]}]})).is_err());
+    }
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn daily_goal_clamps_to_supported_range() {
+        assert_eq!(parse_daily_goal_minutes(None), None);
+        assert_eq!(parse_daily_goal_minutes(Some(&json!(0))), Some(5));
+        assert_eq!(parse_daily_goal_minutes(Some(&json!(-20))), Some(5));
+        assert_eq!(parse_daily_goal_minutes(Some(&json!(45))), Some(45));
+        assert_eq!(parse_daily_goal_minutes(Some(&json!(999))), Some(480));
+        assert_eq!(parse_daily_goal_minutes(Some(&json!(29.6))), Some(30));
+    }
+
+    #[test]
+    fn streak_counts_consecutive_days_and_yesterday_grace() {
+        let today = d(2026, 4, 15); // Wednesday
+
+        // 1. Consecutive days including today (with one paper-only day having 0 sec)
+        let mut active = HashMap::new();
+        active.insert(d(2026, 4, 13), (600, 1));
+        active.insert(d(2026, 4, 14), (0, 2)); // papersCount > 0 still counts
+        active.insert(d(2026, 4, 15), (1200, 1));
+        let summary = compute_reading_goals_summary(&active, today, 30);
+        assert_eq!(summary.current_streak_days, 3);
+        assert_eq!(summary.longest_streak_days, 3);
+        assert_eq!(summary.today_seconds, 1200);
+
+        // 2. Today has 0 activity, yesterday active -> grace keeps streak alive
+        let mut grace = HashMap::new();
+        grace.insert(d(2026, 4, 12), (900, 1));
+        grace.insert(d(2026, 4, 13), (900, 1));
+        grace.insert(d(2026, 4, 14), (900, 1));
+        let grace_summary = compute_reading_goals_summary(&grace, today, 30);
+        assert_eq!(grace_summary.current_streak_days, 3);
+        assert_eq!(grace_summary.longest_streak_days, 3);
+        assert_eq!(grace_summary.today_seconds, 0);
+
+        // 3. Gap of 1 day before yesterday breaks current streak, preserves earlier longest streak
+        let mut gapped = HashMap::new();
+        gapped.insert(d(2026, 4, 1), (300, 1));
+        gapped.insert(d(2026, 4, 2), (300, 1));
+        gapped.insert(d(2026, 4, 3), (300, 1));
+        gapped.insert(d(2026, 4, 4), (300, 1));
+        gapped.insert(d(2026, 4, 5), (300, 1));
+        // gap
+        gapped.insert(d(2026, 4, 12), (600, 1));
+        gapped.insert(d(2026, 4, 13), (600, 1));
+        let gap_summary = compute_reading_goals_summary(&gapped, today, 30);
+        assert_eq!(gap_summary.current_streak_days, 0);
+        assert_eq!(gap_summary.longest_streak_days, 5);
+    }
+
+    #[test]
+    fn weekly_delta_computes_monday_based_weeks_accurately() {
+        // 2026-04-15 is Wednesday -> this week starts Mon 2026-04-13, last week is 2026-04-06..=2026-04-12
+        let today = d(2026, 4, 15);
+        let mut activity = HashMap::new();
+        // Earlier week (ignored)
+        activity.insert(d(2026, 4, 5), (3600, 2));
+        // Last week: 600 + 400 = 1000s
+        activity.insert(d(2026, 4, 6), (600, 1));
+        activity.insert(d(2026, 4, 12), (400, 1));
+        // This week: 700 + 480 = 1180s -> +18%
+        activity.insert(d(2026, 4, 13), (700, 1));
+        activity.insert(d(2026, 4, 15), (480, 1));
+
+        let summary = compute_reading_goals_summary(&activity, today, 30);
+        assert_eq!(summary.this_week_seconds, 1180);
+        assert_eq!(summary.last_week_seconds, 1000);
+        assert_eq!(summary.week_delta_pct, Some(18));
+
+        // Negative delta: 950 vs 1000 -> -5%
+        assert_eq!(compute_week_delta_pct(950, 1000), Some(-5));
+        // Flat: equal or both zero -> 0%
+        assert_eq!(compute_week_delta_pct(1000, 1000), Some(0));
+        assert_eq!(compute_week_delta_pct(0, 0), Some(0));
+        // Zero baseline last week with positive reading this week -> None
+        assert_eq!(compute_week_delta_pct(600, 0), None);
     }
 }

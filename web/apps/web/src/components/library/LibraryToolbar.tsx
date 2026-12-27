@@ -35,6 +35,8 @@ export interface LibraryToolbarProps {
   hasTrashItems: boolean;
   onEmptyTrash: () => void;
   onOpenCitation: () => void;
+  onOpenCitationGraph?: () => void;
+  onOpenEvidenceMatrix?: () => void;
   onOpenSyncSettings: () => void;
   onOpenRag: () => void;
   onOpenFlashcards: () => void;
@@ -86,6 +88,8 @@ export const LibraryToolbar = memo(function LibraryToolbar({
   hasTrashItems,
   onEmptyTrash,
   onOpenCitation,
+  onOpenCitationGraph,
+  onOpenEvidenceMatrix,
   onOpenSyncSettings,
   onOpenRag,
   onOpenFlashcards,
@@ -153,6 +157,12 @@ export const LibraryToolbar = memo(function LibraryToolbar({
     ];
 
     const actionItems: GlassSearchItem[] = [
+      ...(onOpenCitationGraph
+        ? [{ value: 'citation-graph', label: '引文图谱', description: '演化脉络与缺失必读发现', keywords: ['引文', '图谱', 'citation', 'graph'] }]
+        : []),
+      ...(onOpenEvidenceMatrix
+        ? [{ value: 'evidence-matrix', label: '对比矩阵', description: '多篇论文结构化对比与页码溯源', keywords: ['对比', '矩阵', 'matrix', 'evidence'] }]
+        : []),
       { value: 'rag', label: '全库智能问答 (RAG)', description: '基于已入库论文语义检索问答', keywords: ['问答', 'rag', 'ai'] },
       { value: 'flashcards', label: '记忆闪卡复习', description: '间隔重复卡片与知识点巩固', keywords: ['闪卡', '复习', 'flashcard'] },
       { value: 'glossary', label: '专业术语表', description: '管理中英术语与译文对照', keywords: ['术语', '词汇', 'glossary'] },
@@ -201,7 +211,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
         items: actionItems,
       },
     ];
-  }, [allDocuments, categories, tags, fulltextQueryMode, categoryFilter, onOpenImport]);
+  }, [allDocuments, categories, tags, fulltextQueryMode, categoryFilter, onOpenImport, onOpenCitationGraph, onOpenEvidenceMatrix]);
 
   const handleGlassLayerChange = useCallback(
     (next: string | null) => {
@@ -237,7 +247,9 @@ export const LibraryToolbar = memo(function LibraryToolbar({
         return;
       }
       if (layer.value === 'actions') {
-        if (item.value === 'rag') onOpenRag();
+        if (item.value === 'citation-graph') onOpenCitationGraph?.();
+        else if (item.value === 'evidence-matrix') onOpenEvidenceMatrix?.();
+        else if (item.value === 'rag') onOpenRag();
         else if (item.value === 'flashcards') onOpenFlashcards();
         else if (item.value === 'glossary') onOpenGlossary();
         else if (item.value === 'citation') onOpenCitation();
@@ -249,7 +261,9 @@ export const LibraryToolbar = memo(function LibraryToolbar({
       input,
       onOpenAtPage,
       onOpenCitation,
+      onOpenCitationGraph,
       onOpenDocument,
+      onOpenEvidenceMatrix,
       onOpenFlashcards,
       onOpenGlossary,
       onOpenImport,
@@ -338,6 +352,26 @@ export const LibraryToolbar = memo(function LibraryToolbar({
           </Button>
         ) : (
           <>
+            {onOpenCitationGraph ? (
+              <Button
+                variant="secondary"
+                glass
+                onClick={onOpenCitationGraph}
+                title={categoryFilter ? `打开书架「${categoryFilter}」引文图谱` : '打开引文图谱'}
+              >
+                <Icon name="compass" size={14} />引文图谱
+              </Button>
+            ) : null}
+            {onOpenEvidenceMatrix ? (
+              <Button
+                variant="secondary"
+                glass
+                onClick={onOpenEvidenceMatrix}
+                title={categoryFilter ? `打开书架「${categoryFilter}」对比矩阵` : '打开对比矩阵'}
+              >
+                <Icon name="table" size={14} />对比矩阵
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               glass

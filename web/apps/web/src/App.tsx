@@ -65,6 +65,11 @@ const EvidenceMatrixModal = lazy(() =>
     default: module.EvidenceMatrixModal,
   })),
 );
+const CalendarWeeklyReportModal = lazy(() =>
+  import('./components/CalendarWeeklyReportModal').then((module) => ({
+    default: module.CalendarWeeklyReportModal,
+  })),
+);
 const ReviewRebuttalModal = lazy(() =>
   import('./components/research/ReviewRebuttalModal').then((module) => ({
     default: module.ReviewRebuttalModal,
@@ -190,6 +195,21 @@ export default function App() {
   const [onboardingReopenNonce, setOnboardingReopenNonce] = useState(0);
   const [commandOpen, setCommandOpen] = useState(false);
   const [evidenceMatrixOpen, setEvidenceMatrixOpen] = useState(false);
+  const [weeklyReportOpen, setWeeklyReportOpen] = useState(false);
+  const [weeklyPresentationPayload, setWeeklyPresentationPayload] = useState<{
+    nonce: number;
+    title: string;
+    markdown: string;
+    slidesOutline: unknown;
+    paperKeys: string[];
+  } | null>(null);
+  const [mailComposePrefill, setMailComposePrefill] = useState<{
+    nonce: number;
+    subject: string;
+    body: string;
+    to?: string;
+    cc?: string;
+  } | null>(null);
   const [reviewRebuttalState, setReviewRebuttalState] = useState<{
     open: boolean;
     mode: 'review' | 'rebuttal';
@@ -1038,6 +1058,8 @@ export default function App() {
                   setFilters={setFilters}
                   selectedId={selectedId}
                   onOpenDocument={openDocument}
+                  onOpenDocumentByKey={openDocumentByKey}
+                  onOpenLatexProject={(projectId) => navigateFromLauncher({ workspace: 'latex', id: projectId })}
                   onRetranslate={setRetranslateDocument}
                   onOpenProcessing={setProcessingDocument}
                   onOpenImport={() => setImportFiles([])}
@@ -1127,6 +1149,7 @@ export default function App() {
                   <MailWorkspace
                     onOpenWorkbench={() => setScreen('research')}
                     onLibraryChanged={reload}
+                    composePrefill={mailComposePrefill}
                     onOpenLabButler={(prefillPrompt) => {
                       setLabActivated(true);
                       setScreen('lab');
@@ -1156,7 +1179,12 @@ export default function App() {
 
             <Suspense fallback={<p className="p-6 text-sm text-ink-soft" role="status">加载中…</p>}>
               {screen === 'presentation' ? (
-                <PresentationWorkspace documents={launcherDocuments} onBack={() => setScreen('library')} launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null} />
+                <PresentationWorkspace
+                  documents={launcherDocuments}
+                  onBack={() => setScreen('library')}
+                  launchRequest={launcherRequest?.workspace === 'presentation' ? launcherRequest : null}
+                  weeklyReport={weeklyPresentationPayload}
+                />
               ) : screen === 'compare' ? (
                 <CompareWorkspace
                   documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
@@ -1172,6 +1200,7 @@ export default function App() {
                   documents={navigationDocuments}
                   onBack={() => setScreen('library')}
                   onOpenDocument={openDocument}
+                  onOpenWeeklyReport={() => setWeeklyReportOpen(true)}
                 />
               ) : screen === 'research' ? (
                 <ResearchWorkbench
@@ -1326,7 +1355,48 @@ export default function App() {
               open={evidenceMatrixOpen}
               onClose={() => setEvidenceMatrixOpen(false)}
               documents={launcherDocuments}
-              onJumpToDocumentPage={(docKey, targetPage) => citeInDocument({ key: docKey, page: targetPage || 1 })}
+              onJumpToDocumentPage={(docKey, targetPage) => {
+                setEvidenceMatrixOpen(false);
+                citeInDocument({ key: docKey, page: targetPage || 1 });
+              }}
+              onJumpToPaperPage={(docKey, targetPage, excerpt) => {
+                setEvidenceMatrixOpen(false);
+                if (excerpt) openSearchHit(docKey, targetPage, excerpt);
+                else citeInDocument({ key: docKey, page: targetPage });
+              }}
+              onOpenLatexProject={(projectId) => {
+                setEvidenceMatrixOpen(false);
+                navigateFromLauncher({ workspace: 'latex', id: projectId });
+              }}
+            />
+          </Suspense>
+        ) : null}
+        {weeklyReportOpen ? (
+          <Suspense fallback={null}>
+            <CalendarWeeklyReportModal
+              open={weeklyReportOpen}
+              onClose={() => setWeeklyReportOpen(false)}
+              onLaunchSlides={(payload) => {
+                setWeeklyReportOpen(false);
+                setWeeklyPresentationPayload({
+                  nonce: Date.now(),
+                  title: payload.title,
+                  markdown: payload.markdown,
+                  slidesOutline: payload.slidesOutline,
+                  paperKeys: payload.paperKeys,
+                });
+                setScreen('presentation');
+              }}
+              onOpenMailDraft={(draft) => {
+                setWeeklyReportOpen(false);
+                setMailActivated(true);
+                setMailComposePrefill({
+                  nonce: Date.now(),
+                  subject: draft.subject,
+                  body: draft.body,
+                });
+                setScreen('mail');
+              }}
             />
           </Suspense>
         ) : null}

@@ -31,6 +31,7 @@ export interface ResearchBot {
   workDir?: string;
   extraDirs?: string[];
   skillIds?: string[];
+  mcpServerIds?: string[];
   privateMode: boolean;
   sectionId?: string;
   pinned: boolean;

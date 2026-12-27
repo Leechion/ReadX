@@ -7,6 +7,7 @@ import type {
   DSRosterSnapshot,
 } from '@cbct/shared';
 import { BotMark } from './CharacterMark';
+import { RichMarkdownBody } from './ConversationStage';
 import { PICKER_SHAPES } from './characters';
 import { CHARACTER_COLORS, paintCss } from './tokens';
 import { api } from '../../../api/client';
@@ -722,9 +723,15 @@ export function SideChatSheet({
               </div>
               <div className="dsb-bot-msg-row">
                 <div className="bt-bubble dsb-side-answer">
-                  <div style={{ whiteSpace: 'pre-wrap' }}>
-                    {t.error ? `错误：${t.error}` : t.answer || '思考中…'}
-                  </div>
+                  {t.error ? (
+                    <div style={{ whiteSpace: 'pre-wrap' }}>错误：{t.error}</div>
+                  ) : t.answer ? (
+                    <div className="dsb-wf-md">
+                      <RichMarkdownBody content={t.answer} />
+                    </div>
+                  ) : (
+                    <div>思考中…</div>
+                  )}
                   {t.answer && !t.error ? (
                     <div className="dsb-side-answer-foot">
                       <button

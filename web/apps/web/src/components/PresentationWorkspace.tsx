@@ -7,7 +7,7 @@ import { usePDF } from './PDFView';
 import { usePaperVisuals } from '../hooks/usePaperVisuals';
 import { visualRevision } from '../lib/readingVisuals';
 import { READING_STEPS, type ReadingKind } from '../lib/readingSteps';
-import { buildCompareDeck, buildReadingDeck, generateCompareDeck, generateReadingDeck, type PresentationPlan, type PresentationTheme } from '../lib/presentation';
+import { buildCompareDeck, buildReadingDeck, buildWeeklyReportDeck, generateCompareDeck, generateReadingDeck, generateWeeklyReportDeck, type PresentationPlan, type PresentationTheme } from '../lib/presentation';
 import { normalizePlannedSlide, DEFAULT_PRESENTATION_THEME } from '../lib/presentationDesign';
 import { PresentationCanvas } from './PresentationCanvas';
 import { listPresentationTemplates, savePresentationTemplate, type PresentationTemplateRecord } from '../lib/presentationTemplateLibrary';
@@ -171,13 +171,42 @@ function firstJSONObject(source: string): string | null {
   return null;
 }
 
-export function PresentationWorkspace({ documents, onBack, launchRequest }: { documents: DocumentSummary[]; onBack: () => void; launchRequest?: LauncherOpenRequest | null }) {
-  const [deckMode, setDeckMode] = useState<'single' | 'compare'>('single');
+export interface WeeklyReportSlidesLaunch {
+  nonce: number;
+  title: string;
+  markdown: string;
+  slidesOutline: unknown;
+  paperKeys: string[];
+}
+
+export function PresentationWorkspace({
+  documents,
+  onBack,
+  launchRequest,
+  weeklyReport,
+}: {
+  documents: DocumentSummary[];
+  onBack: () => void;
+  launchRequest?: LauncherOpenRequest | null;
+  weeklyReport?: WeeklyReportSlidesLaunch | null;
+}) {
+  const [deckMode, setDeckMode] = useState<'single' | 'compare' | 'weekly'>(() => (weeklyReport ? 'weekly' : 'single'));
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<DocumentSummary | null>(null);
   const [compareSelection, setCompareSelection] = useState<string[]>([]);
   const [compareEntriesByKey, setCompareEntriesByKey] = useState<Record<string, Partial<Record<ReadingKind, ReadingEntry>>>>({});
+  const [activeWeeklyReport, setActiveWeeklyReport] = useState<WeeklyReportSlidesLaunch | null>(weeklyReport ?? null);
   const [exporting, setExporting] = useState(false);
+  const handledWeeklyNonce = useRef<number | null>(weeklyReport?.nonce ?? null);
+  useEffect(() => {
+    if (!weeklyReport || handledWeeklyNonce.current === weeklyReport.nonce) return;
+    handledWeeklyNonce.current = weeklyReport.nonce;
+    setActiveWeeklyReport(weeklyReport);
+    setDeckMode('weekly');
+    setLivePlan(null);
+    setLivePreviewIndex(0);
+    setNotice(`已载入组会周报大纲「${weeklyReport.title}」，可直接预览或导出可编辑 PPT。`);
+  }, [weeklyReport]);
   const handledLaunch = useRef<number | null>(null);
   useEffect(() => {
     if (exporting || !launchRequest?.id || handledLaunch.current === launchRequest.nonce) return;
@@ -334,13 +363,21 @@ export function PresentationWorkspace({ documents, onBack, launchRequest }: { do
   };
 
   const scenes = useMemo(() => {
+    if (deckMode === 'weekly' && activeWeeklyReport) {
+      return buildWeeklyReportDeck({
+        title: activeWeeklyReport.title,
+        markdown: activeWeeklyReport.markdown,
+        slidesOutline: activeWeeklyReport.slidesOutline,
+        theme: template?.theme,
+      });
+    }
     if (deckMode === 'compare') {
       return compareDocs.length >= 2
         ? buildCompareDeck({ documents: compareDocs, entriesByKey: compareEntriesByKey, theme: template?.theme, plan: livePlan ?? undefined, plannedOnly: exporting })
         : [];
     }
     return selected ? buildReadingDeck({ document: selected, entries, analyses: readyAnalyses, visuals, theme: template?.theme, plan: livePlan ?? undefined, plannedOnly: exporting }) : [];
-  }, [compareDocs, compareEntriesByKey, deckMode, selected, entries, readyAnalyses, visuals, template?.theme, livePlan, exporting]);
+  }, [activeWeeklyReport, compareDocs, compareEntriesByKey, deckMode, selected, entries, readyAnalyses, visuals, template?.theme, livePlan, exporting]);
   const activeScene = scenes[Math.min(livePreviewIndex, Math.max(0, scenes.length - 1))];
   const generationStageLabel = generationPhase === 'reading' ? '通读全文' : generationPhase === 'planning' ? '设计页面' : generationPhase === 'building' ? '构建 PPT' : generationPhase === 'complete' ? '已生成' : generationPhase === 'error' ? '生成中断' : '准备就绪';
   const readingProgressPercent = generationProgress.total ? Math.round(generationProgress.current / generationProgress.total * 100) : 0;
@@ -385,6 +422,37 @@ export function PresentationWorkspace({ documents, onBack, launchRequest }: { do
     setTemplateReady(true);
     setTemplateStatus(`已选择${item.builtin ? '内置模板' : '模板库模板'}「${item.name}」。`);
     try { localStorage.setItem(STORAGE_KEYS.presentationTemplate, item.id); } catch { /* Storage may be disabled. */ }
+  };
+
+  const generateWeekly = async () => {
+    if (!activeWeeklyReport || exporting) return;
+    const controller = new AbortController();
+    generationAbort.current = controller;
+    setExporting(true);
+    setGenerationPhase('building');
+    setNotice('正在构建组会周报可编辑 PPT…');
+    try {
+      const summary = await generateWeeklyReportDeck({
+        title: activeWeeklyReport.title,
+        markdown: activeWeeklyReport.markdown,
+        slidesOutline: activeWeeklyReport.slidesOutline,
+        theme: template?.theme,
+        signal: controller.signal,
+      });
+      setGenerationPhase('complete');
+      setNotice(`组会周报 PPT 已生成：${summary.slides} 页 · ${summary.fileName}`);
+    } catch (cause) {
+      if (controller.signal.aborted) {
+        setGenerationPhase('idle');
+        setNotice('已取消导出。');
+        return;
+      }
+      setGenerationPhase('error');
+      setNotice(`组会周报 PPT 导出失败：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      generationAbort.current = null;
+      setExporting(false);
+    }
   };
 
   const generateCompare = async () => {
@@ -508,6 +576,9 @@ export function PresentationWorkspace({ documents, onBack, launchRequest }: { do
           <div className="presentation-mode-switch" role="group" aria-label="演示稿模式">
             <button type="button" className={deckMode === 'single' ? 'active' : ''} disabled={exporting} onClick={() => { setDeckMode('single'); setLivePlan(null); }}>单篇精讲</button>
             <button type="button" className={deckMode === 'compare' ? 'active' : ''} disabled={exporting} onClick={() => { setDeckMode('compare'); setLivePlan(null); }}>多篇对比</button>
+            {activeWeeklyReport ? (
+              <button type="button" className={deckMode === 'weekly' ? 'active' : ''} disabled={exporting} onClick={() => { setDeckMode('weekly'); setLivePreviewIndex(0); }}>组会周报</button>
+            ) : null}
           </div>
           <label className="presentation-picker-search"><span aria-hidden="true">⌕</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题或作者" /></label>
           <div className="presentation-paper-grid" role="listbox" aria-label="选择论文" aria-multiselectable={deckMode === 'compare'}>
@@ -539,7 +610,12 @@ export function PresentationWorkspace({ documents, onBack, launchRequest }: { do
         </section>
       </div>
       <footer className="presentation-studio-footer">
-        {deckMode === 'compare' ? (
+        {deckMode === 'weekly' && activeWeeklyReport ? (
+          <button type="button" className="presentation-generate-button" disabled={exporting || learning || scenes.length === 0} onClick={() => void generateWeekly()}>
+            {exporting ? '正在导出组会周报 PPT…' : `导出组会周报 PPT（${scenes.length} 页）`}
+            <span aria-hidden="true">→</span>
+          </button>
+        ) : deckMode === 'compare' ? (
           <button type="button" className="presentation-generate-button" disabled={compareDocs.length < 2 || exporting || learning} onClick={() => void generateCompare()}>
             {exporting ? '正在生成多篇对比…' : `生成 ${compareDocs.length} 篇组会对比 PPT`}
             <span aria-hidden="true">→</span>

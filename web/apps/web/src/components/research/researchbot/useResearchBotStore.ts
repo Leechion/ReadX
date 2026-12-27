@@ -130,6 +130,7 @@ export function useResearchBotStore() {
   const cursorRef = useRef<{ after?: number; boot?: string }>({});
   const activeChatRef = useRef(activeChat);
   activeChatRef.current = activeChat;
+  const secondaryChatRef = useRef<ActiveChatRef | null>(null);
   const snapshotRef = useRef<DSRosterSnapshot | null>(null);
   snapshotRef.current = snapshot;
   const fetchGenerationRef = useRef<Record<string, number>>({});
@@ -254,6 +255,25 @@ export function useResearchBotStore() {
     [loadMessages],
   );
 
+  const setSecondaryChat = useCallback(
+    (next: ActiveChatRef | null) => {
+      secondaryChatRef.current = next;
+      if (!next) return;
+      const nextPart = resolvePartIdFromSnapshot(snapshotRef.current, next.kind, next.id);
+      const nextSk = buildSessionKey(next.kind, next.id, nextPart);
+      const cached = streamCacheRef.current;
+      const matching: Record<string, DSStreamBuffer> = {};
+      for (const [k, v] of Object.entries(cached)) {
+        if (v.sessionKey === nextSk) matching[k] = v;
+      }
+      if (Object.keys(matching).length > 0) {
+        setStreamsByRunId((prev) => ({ ...prev, ...matching }));
+      }
+      void loadMessages(next.kind, next.id);
+    },
+    [loadMessages],
+  );
+
   // Initial load
   useEffect(() => {
     let alive = true;
@@ -355,14 +375,22 @@ export function useResearchBotStore() {
                   };
                   streamCacheRef.current[rKey] = updated;
 
-                  // Only schedule a React state flush when this delta belongs to the currently visible chat.
+                  // Schedule a React state flush when this delta belongs to the visible main chat OR open side workflow pane.
                   const cur = activeChatRef.current;
                   const curSk = buildSessionKey(
                     cur.kind,
                     cur.id,
                     resolvePartIdFromSnapshot(snapshotRef.current, cur.kind, cur.id),
                   );
-                  if (updated.sessionKey === curSk && pendingFlushRef.current === null) {
+                  const sec = secondaryChatRef.current;
+                  const secSk = sec
+                    ? buildSessionKey(
+                        sec.kind,
+                        sec.id,
+                        resolvePartIdFromSnapshot(snapshotRef.current, sec.kind, sec.id),
+                      )
+                    : '';
+                  if ((updated.sessionKey === curSk || (secSk && updated.sessionKey === secSk)) && pendingFlushRef.current === null) {
                     pendingFlushRef.current = window.requestAnimationFrame(() => {
                       pendingFlushRef.current = null;
                       const active = activeChatRef.current;
@@ -371,9 +399,19 @@ export function useResearchBotStore() {
                         active.id,
                         resolvePartIdFromSnapshot(snapshotRef.current, active.kind, active.id),
                       );
+                      const side = secondaryChatRef.current;
+                      const sideSk = side
+                        ? buildSessionKey(
+                            side.kind,
+                            side.id,
+                            resolvePartIdFromSnapshot(snapshotRef.current, side.kind, side.id),
+                          )
+                        : '';
                       const visible: Record<string, DSStreamBuffer> = {};
                       for (const [k, v] of Object.entries(streamCacheRef.current)) {
-                        if (v.sessionKey === activeSk) visible[k] = v;
+                        if (v.sessionKey === activeSk || (sideSk && v.sessionKey === sideSk)) {
+                          visible[k] = v;
+                        }
                       }
                       setStreamsByRunId(visible);
                     });
@@ -677,6 +715,28 @@ export function useResearchBotStore() {
     [loadSnapshot],
   );
 
+  const getSessionMessages = useCallback(
+    (kind: DSChatKind, id: string): DSMessage[] => {
+      const partId = resolvePartIdFromSnapshot(snapshot, kind, id);
+      const sk = buildSessionKey(kind, id, partId);
+      const raw = messagesBySession[sk] ?? [];
+      const streamByMsg: Record<string, string> = {};
+      for (const buf of Object.values(streamsByRunId)) {
+        if (buf.sessionKey === sk) {
+          streamByMsg[buf.messageId] = buf.content;
+        }
+      }
+      return raw.map((m) => {
+        const delta = streamByMsg[m.id];
+        if (m.status === 'streaming' && delta) {
+          return { ...m, content: delta };
+        }
+        return m;
+      });
+    },
+    [snapshot, messagesBySession, streamsByRunId],
+  );
+
   return {
     snapshot,
     botsById,
@@ -698,6 +758,8 @@ export function useResearchBotStore() {
     error,
     setError,
     selectChat,
+    setSecondaryChat,
+    getSessionMessages,
     loadSnapshot,
     loadMessages,
     loadUsage,

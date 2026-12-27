@@ -3,6 +3,7 @@ import type {
   DSExperimentAggregation,
   DSExperimentRun,
   DSGroup,
+  LatexProject,
 } from '@cbct/shared';
 import { api } from '../../../../api/client';
 import { ImageCompare } from '../leibox/image-compare/ImageCompare';
@@ -25,6 +26,13 @@ function formatDelta(d?: number): string {
   return `${sign}${Math.abs(d) >= 100 ? d.toFixed(2) : d.toFixed(4)}`;
 }
 
+const LOWER_IS_BETTER_METRIC_RE =
+  /^(loss|mae|rmse|mse|lpips|fid|cer|wer|latency|time|error|err|perplexity|ppl|nll|brier|flops|params|memory|vram)/i;
+
+function defaultSortDirForMetric(metricKey: string): 'asc' | 'desc' {
+  return LOWER_IS_BETTER_METRIC_RE.test(metricKey.trim()) ? 'asc' : 'desc';
+}
+
 export function ExperimentLedgerPanel({
   group,
   refreshTrigger = 0,
@@ -40,6 +48,14 @@ export function ExperimentLedgerPanel({
   const [error, setError] = useState('');
   const [filter, setFilter] = useState<'all' | 'valid' | 'excluded'>('all');
   const [copiedLatex, setCopiedLatex] = useState(false);
+  const [sortMetric, setSortMetric] = useState<string>('');
+  const [sortDir, setSortDir] = useState<'desc' | 'asc' | null>(null);
+  const [pushOpen, setPushOpen] = useState(false);
+  const [latexProjects, setLatexProjects] = useState<LatexProject[]>([]);
+  const [pushProjectId, setPushProjectId] = useState('');
+  const [pushFilePath, setPushFilePath] = useState('tables/ablation.tex');
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushNotice, setPushNotice] = useState('');
 
   // Artifact comparison state (Bearer Blob -> ObjectURL + LeiBox ImageCompare)
   const [viewMode, setViewMode] = useState<'gallery' | 'compare'>('gallery');
@@ -48,6 +64,11 @@ export function ExperimentLedgerPanel({
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
   const [ratioWarning, setRatioWarning] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
+
+  useEffect(() => {
+    setSortMetric('');
+    setSortDir(null);
+  }, [group.id]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -167,14 +188,71 @@ export function ExperimentLedgerPanel({
     [beforeSrc, afterSrc],
   );
 
-  const visibleRows = useMemo(() => {
-    const rows = agg?.rows ?? [];
-    if (filter === 'valid') return rows.filter((r) => !r.excluded);
-    if (filter === 'excluded') return rows.filter((r) => r.excluded);
-    return rows;
-  }, [agg?.rows, filter]);
-
   const metricKeys = agg?.metricKeys ?? [];
+  const activeMetric = sortMetric || metricKeys[0] || '';
+  const activeSortDir: 'desc' | 'asc' =
+    sortDir ?? (activeMetric ? defaultSortDirForMetric(activeMetric) : 'desc');
+
+  const visibleRows = useMemo(() => {
+    const base = agg?.rows ?? [];
+    const filtered =
+      filter === 'valid'
+        ? base.filter((r) => !r.excluded)
+        : filter === 'excluded'
+          ? base.filter((r) => r.excluded)
+          : [...base];
+    if (!activeMetric) return filtered;
+    return [...filtered].sort((a, b) => {
+      if (a.excluded !== b.excluded) return a.excluded ? 1 : -1;
+      const va = a.metrics?.[activeMetric];
+      const vb = b.metrics?.[activeMetric];
+      const na = typeof va === 'number' && !Number.isNaN(va) ? va : activeSortDir === 'desc' ? -Infinity : Infinity;
+      const nb = typeof vb === 'number' && !Number.isNaN(vb) ? vb : activeSortDir === 'desc' ? -Infinity : Infinity;
+      return activeSortDir === 'desc' ? nb - na : na - nb;
+    });
+  }, [agg?.rows, filter, activeMetric, activeSortDir]);
+
+  const toggleMetricSort = (k: string) => {
+    if (activeMetric === k) {
+      setSortMetric(k);
+      setSortDir(activeSortDir === 'desc' ? 'asc' : 'desc');
+    } else {
+      setSortMetric(k);
+      setSortDir(defaultSortDirForMetric(k));
+    }
+  };
+
+  const openPushLatex = async () => {
+    setPushNotice('');
+    setPushOpen((v) => !v);
+    if (latexProjects.length === 0) {
+      try {
+        const res = await api.latexProjects();
+        const list = res.projects ?? [];
+        setLatexProjects(list);
+        if (list[0] && !pushProjectId) setPushProjectId(list[0].id);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const handlePushLatex = async () => {
+    if (!pushProjectId || pushBusy) return;
+    setPushBusy(true);
+    setPushNotice('');
+    try {
+      const res = await api.researchbotPushExperimentsLatex(group.id, {
+        projectId: pushProjectId,
+        filePath: pushFilePath.trim() || 'tables/ablation.tex',
+      });
+      setPushNotice(`已写入 ${res.filePath}（有效实验 ${res.validCount} 组）`);
+    } catch (e) {
+      setPushNotice(`推送失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const copyLatex = async () => {
     if (!agg?.latexTable) return;
@@ -196,9 +274,14 @@ export function ExperimentLedgerPanel({
             {loading ? '刷新中…' : '刷新'}
           </button>
           {agg?.latexTable && (
-            <button type="button" className="bt-more" onClick={() => void copyLatex()}>
-              {copiedLatex ? '已复制 LaTeX ✓' : '复制 booktabs 表'}
-            </button>
+            <>
+              <button type="button" className="bt-more" onClick={() => void copyLatex()}>
+                {copiedLatex ? '已复制 LaTeX ✓' : '复制 booktabs 表'}
+              </button>
+              <button type="button" className="bt-more" onClick={() => void openPushLatex()}>
+                推送到 LaTeX Studio
+              </button>
+            </>
           )}
           {onOpenCodeBranch && (
             <button type="button" className="bt-more" onClick={onOpenCodeBranch}>
@@ -209,6 +292,55 @@ export function ExperimentLedgerPanel({
       </div>
 
       {error && <div className="bt-note is-warn">{error}</div>}
+
+      {pushOpen && (
+        <div
+          style={{
+            marginBottom: 10,
+            padding: '10px 12px',
+            borderRadius: 10,
+            border: '1px solid var(--bt-line-2)',
+            background: 'var(--bt-card)',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <select
+            className="bt-input"
+            style={{ minWidth: 160, height: 30, fontSize: 12 }}
+            value={pushProjectId}
+            onChange={(e) => setPushProjectId(e.target.value)}
+          >
+            {latexProjects.length === 0 ? (
+              <option value="">暂无 LaTeX 工程</option>
+            ) : (
+              latexProjects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.title}
+                </option>
+              ))
+            )}
+          </select>
+          <input
+            className="bt-input"
+            style={{ width: 170, height: 30, fontSize: 12 }}
+            value={pushFilePath}
+            onChange={(e) => setPushFilePath(e.target.value)}
+            placeholder="tables/ablation.tex"
+          />
+          <button
+            type="button"
+            className="bt-more"
+            disabled={pushBusy || !pushProjectId}
+            onClick={() => void handlePushLatex()}
+          >
+            {pushBusy ? '写入中…' : '确认写入'}
+          </button>
+          {pushNotice && <span style={{ fontSize: 12, opacity: 0.85 }}>{pushNotice}</span>}
+        </div>
+      )}
 
       <div className="dsb-ledger-filters">
         <button
@@ -248,31 +380,59 @@ export function ExperimentLedgerPanel({
           <table className="bt-dv-table dsb-ledger-table">
             <thead>
               <tr>
-                <th>分支 / 角色</th>
-                {metricKeys.map((k) => (
-                  <th key={k}>{k.toUpperCase()}</th>
-                ))}
+                <th>排名 / 分支</th>
+                {metricKeys.map((k) => {
+                  const active = activeMetric === k;
+                  return (
+                    <th
+                      key={k}
+                      style={{ cursor: 'pointer', userSelect: 'none' }}
+                      title={`点击按 ${k.toUpperCase()} 排序排行榜`}
+                      onClick={() => toggleMetricSort(k)}
+                    >
+                      {k.toUpperCase()} {active ? (activeSortDir === 'desc' ? '↓' : '↑') : ''}
+                    </th>
+                  );
+                })}
                 <th>OOM</th>
                 <th>冻结区</th>
                 <th>审稿</th>
               </tr>
             </thead>
             <tbody>
-              {visibleRows.map((row) => (
+              {visibleRows.map((row, rIdx) => (
                 <tr key={row.runId} className={row.excluded ? 'is-excluded' : ''}>
                   <td>
-                    <div className="dsb-ledger-branch">{row.branch}</div>
+                    <div className="dsb-ledger-branch" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      {!row.excluded && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            padding: '0 5px',
+                            borderRadius: 4,
+                            background: rIdx === 0 ? 'rgba(245,158,11,0.18)' : 'rgba(148,163,184,0.16)',
+                            color: rIdx === 0 ? '#b45309' : 'inherit',
+                          }}
+                        >
+                          #{rIdx + 1}
+                        </span>
+                      )}
+                      <span>{row.branch}</span>
+                    </div>
                     <span className="dsb-ledger-role">{row.roleTag}</span>
                   </td>
                   {metricKeys.map((k) => {
                     const val = row.metrics?.[k];
                     const delta = row.deltas?.[k];
                     const isBase = row.branch === agg?.baselineBranch;
+                    const lowerBetter = defaultSortDirForMetric(k) === 'asc';
+                    const isImprovement = typeof delta === 'number' && (lowerBetter ? delta < 0 : delta > 0);
                     return (
                       <td key={k}>
                         <span className="tabular-nums">{formatMetric(val)}</span>
                         {!row.excluded && !isBase && typeof delta === 'number' && delta !== 0 && (
-                          <span className={`dsb-delta-tag ${delta > 0 ? 'is-pos' : 'is-neg'}`}>
+                          <span className={`dsb-delta-tag ${isImprovement ? 'is-pos' : 'is-neg'}`}>
                             {formatDelta(delta)}
                           </span>
                         )}

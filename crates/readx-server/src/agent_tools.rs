@@ -161,7 +161,7 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             direct: true,
             summary: "检索 ReadX 全软件可执行操作接口（书架合集、论文、翻译、批注、术语、闪卡、画布、LaTeX、审稿、工作台、邮箱、GitHub、MCP、Skill、自动化等）",
             guidance: "任何涉及 ReadX 功能或操作的问题，先调用 readx_list_actions 查询对应 actionId 与参数，绝不凭猜测断言无此功能。",
-            schema: json!({ "type": "function", "function": { "name": "readx_list_actions", "description": "检索 ReadX 全软件所有可执行操作接口（覆盖书库/书架合集/标签/翻译/OCR、精读批注/术语/闪卡/灵感画布/复现、公式推导/证据矩阵/PPT/播客、LaTeX/模拟审稿/Rebuttal、学术检索/Zotero、工作台/GitHub、邮箱、Lab/Skills/MCP、Skydive桌面操控、自动化规则与设置）。支持中英文关键词、domain 过滤或空查询看全域总览。", "parameters": { "type": "object", "properties": { "query": { "type": "string", "description": "中英文关键词，如 书架、合集、翻译、批注、术语、LaTeX、审稿、MCP、自动化" }, "domain": { "type": "string", "enum": ["library", "reading", "intelligence", "latex", "scholar", "zotero", "books", "workbench", "github", "mail", "lab", "skills", "mcp", "skydive", "automation", "sync", "settings", "system"] }, "limit": { "type": "integer" } } } } }),
+            schema: json!({ "type": "function", "function": { "name": "readx_list_actions", "description": "检索 ReadX 全软件所有可执行操作接口（覆盖书库/书架合集/标签/翻译/OCR、精读批注/术语/闪卡/灵感画布/复现、公式推导/证据矩阵/PPT/播客、LaTeX/模拟审稿/Rebuttal、学术检索/Zotero、工作台/GitHub、邮箱、Lab/Skills/MCP、Cua桌面感知与无焦点操控、自动化规则与设置）。支持中英文关键词、domain 过滤或空查询看全域总览。", "parameters": { "type": "object", "properties": { "query": { "type": "string", "description": "中英文关键词，如 书架、合集、翻译、批注、术语、LaTeX、审稿、MCP、Cua、桌面" }, "domain": { "type": "string", "enum": ["library", "reading", "intelligence", "latex", "scholar", "zotero", "books", "workbench", "github", "mail", "lab", "skills", "mcp", "cua", "automation", "sync", "settings", "system"] }, "limit": { "type": "integer" } } } } }),
         },
         ToolSpec {
             name: "readx_execute_action",
@@ -269,30 +269,42 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             schema: json!({ "type": "function", "function": { "name": "mail_manage", "description": "管理已接入邮箱与学术邮件：同步邮件、筛选检索、读取正文与arXiv/审稿洞察、PDF附件或arXiv一键导入文献库、一键转研究工作台待办、以及确认后发信", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["list_accounts", "sync", "list_messages", "read_message", "import_to_library", "to_workbench", "mark_read", "send_mail"] }, "accountId": { "type": "string" }, "messageId": { "type": "string" }, "unreadOnly": { "type": "boolean" }, "query": { "type": "string" }, "limit": { "type": "integer" }, "attachmentIndex": { "type": "integer" }, "allPdf": { "type": "boolean" }, "arxivIds": { "type": "array", "items": { "type": "string" } }, "urls": { "type": "array", "items": { "type": "string" } }, "customTitle": { "type": "string" }, "priority": { "type": "string" }, "due": { "type": "string" }, "includeDeadline": { "type": "boolean" }, "to": { "type": "array", "items": { "type": "string" } }, "subject": { "type": "string" }, "bodyText": { "type": "string" }, "confirmSend": { "type": "boolean" } } } } }),
         },
         ToolSpec {
-            name: "skydive",
-            category: "system",
+            name: "cua_driver",
+            category: "personal",
             direct: false,
-            summary: "通过 openSkydive (openJiuwen CUA) 桌面智能体引擎枚举桌面应用、发起受控桌面操作任务、环境自检、管理单应用笔记或紧急停止",
-            guidance: "action 支持 status / apps / start / stop / doctor / notes。建议先调用 apps 查看可见应用或 status/doctor 检查运行环境，再通过 start(goal, mode='act'|'background'|'dry'|'guide', privateApp?) 发起桌面任务，全程支持安全闸门确认与双击 Esc 紧急停止。",
+            summary: "基于 GitHub trycua/cua (cua-driver) 无焦点捕获桌面科研窗口（浏览器/OpenReview/WandB/Zotero/Overleaf/IDE/终端）并在后台静默操控外部应用与浏览器 CDP",
+            guidance: "action 支持 status / doctor / install / stop / list_apps / list_windows / research_capture / inspect_window / inspect_desktop / act。科研场景优先调用 list_windows 或 research_capture 无焦点读取窗口 UIA 树与截图；需交互时用 act + tool(click/type_text/set_value/press_key/scroll/launch_app/run_steps/browser_prepare/get_browser_state/browser_cdp/verify_state/clipboard_read/clipboard_write) 与 params，不抢用户鼠键焦点。",
             schema: json!({
                 "type": "function",
                 "function": {
-                    "name": "skydive",
-                    "description": "调用 ReadX 内置 openSkydive v0.3.1 (ThinkFlowLab/openSkydive + openJiuwen CUA) 桌面引擎：查看状态、列出可见桌面应用、启动 Act/Background/Dry/Guide 桌面任务、停止任务、执行 doctor 自检或读取应用笔记。",
+                    "name": "cua_driver",
+                    "description": "调用 GitHub 官方 trycua/cua (cua-driver) 跨平台无焦点桌面驱动：检查状态或一键安装、枚举科研桌面窗口、一键捕获后台浏览器/OpenReview/WandB/Zotero/Overleaf/IDE/终端的 UIA 控件树与截图（research_capture），或通过 element_token / 浏览器 CDP 在后台静默点击、输入、批量执行步骤而不抢占用户鼠标和焦点。",
                     "parameters": {
                         "type": "object",
                         "required": ["action"],
                         "properties": {
                             "action": {
                                 "type": "string",
-                                "enum": ["status", "apps", "start", "stop", "doctor", "notes"]
+                                "enum": [
+                                    "status", "doctor", "install", "stop",
+                                    "list_apps", "list_windows", "research_capture",
+                                    "inspect_window", "inspect_desktop", "act"
+                                ]
                             },
-                            "goal": { "type": "string", "description": "桌面操作任务目标描述（action=start 时必填）" },
-                            "mode": { "type": "string", "enum": ["act", "background", "dry", "guide"] },
-                            "privateApp": { "type": "string", "description": "Private 单应用绑定的进程名（如 notepad / chrome）" },
-                            "useDemo": { "type": "boolean", "description": "是否使用内置 Demo 脚本演示" },
-                            "confirmationsEnabled": { "type": "boolean", "description": "是否开启高危操作二次确认（默认 true）" },
-                            "ping": { "type": "boolean", "description": "action=doctor 时是否测试连通当前 AI 模型" }
+                            "pid": { "type": "integer", "description": "目标窗口进程 PID（可选，research_capture 留空时自动挑选最相关科研窗口）" },
+                            "windowId": { "type": "integer", "description": "目标窗口 HWND/window_id（来自 list_windows）" },
+                            "query": { "type": "string", "description": "筛选无障碍树控件的关键词（如 Submit / Review / Loss）" },
+                            "includeScreenshot": { "type": "boolean", "description": "是否同时保存窗口截图（默认 true）" },
+                            "maxElements": { "type": "integer", "description": "返回最大控件数（默认 220）" },
+                            "tool": {
+                                "type": "string",
+                                "description": "action=act 时调用的 cua-driver 工具名（click / type_text / set_value / press_key / scroll / drag / invoke_menu / launch_app / bring_to_front / run_steps / verify_state / browser_prepare / get_browser_state / browser_cdp / clipboard_read / clipboard_write / kill_app）"
+                            },
+                            "params": {
+                                "type": "object",
+                                "description": "传给 cua-driver 工具的 JSON 参数对象（如 {\"pid\":123,\"element_token\":\"s1:12\"}）"
+                            },
+                            "confirm": { "type": "boolean", "description": "高危操作（如 kill_app）需用户确认后传 true" }
                         }
                     }
                 }
@@ -502,6 +514,22 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             summary: "调用 ReadX Lab 已配置的外部 MCP（Model Context Protocol）服务器上的指定工具",
             guidance: "传入 serverId（或服务器名称）、tool 名称和 arguments JSON 对象执行外部 MCP 工具。",
             schema: json!({ "type": "function", "function": { "name": "mcp_call_tool", "description": "通过 MCP 协议（stdio 或 Streamable HTTP）调用指定 MCP 服务器上的工具", "parameters": { "type": "object", "required": ["serverId", "tool"], "properties": { "serverId": { "type": "string", "description": "MCP 服务器 ID 或名称" }, "tool": { "type": "string", "description": "要调用的工具名称" }, "arguments": { "type": "object", "description": "传给 MCP 工具的参数对象" } } } } }),
+        },
+        ToolSpec {
+            name: "mcp_list_resources",
+            category: "mcp",
+            direct: false,
+            summary: "列出当前角色已授权的外部 MCP 服务器所暴露的文档与数据资源（resources/list）",
+            guidance: "需要读取外部 MCP 服务器提供的数据集、文档或上下文资源时先调用 mcp_list_resources 获取 uri。",
+            schema: json!({ "type": "function", "function": { "name": "mcp_list_resources", "description": "列出当前角色可访问的外部 MCP Resources 清单", "parameters": { "type": "object", "properties": { "serverId": { "type": "string", "description": "可选，按服务器 ID 或名称过滤" } } } } }),
+        },
+        ToolSpec {
+            name: "mcp_read_resource",
+            category: "mcp",
+            direct: false,
+            summary: "通过 MCP 协议读取指定服务器上的资源内容（resources/read）",
+            guidance: "传入 serverId 和 uri 读取外部 MCP 服务器暴露的资源正文。",
+            schema: json!({ "type": "function", "function": { "name": "mcp_read_resource", "description": "读取指定 MCP 服务器的资源 URI 内容", "parameters": { "type": "object", "required": ["serverId", "uri"], "properties": { "serverId": { "type": "string", "description": "MCP 服务器 ID 或名称" }, "uri": { "type": "string", "description": "要读取的资源 URI" } } } } }),
         },
     ]
 }

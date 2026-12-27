@@ -44,7 +44,8 @@ export function inferShapeForTool(toolName?: string, label?: string, summary?: s
     /^(search_library|read_file|list_files|read_skill|tool_search|tool_describe|readx_list_actions|mcp_list_tools|list_agent_tables|query_agent_data|git_diff|github_explore)$/.test(
       name,
     ) ||
-    /(?:^|[./:\s])(list|get|search|read|overview|status|info|health|preview|lookup|fetch|find|query)(?:$|[./:\s])|检索|搜索|查询|读取|查看|列出|查文献|浏览|获取|核查/.test(
+    (name === 'cua_driver' && /status|doctor|list_|capture|inspect|windows|apps/.test(detail)) ||
+    /(?:^|[./:\s])(list|get|search|read|overview|status|info|health|preview|lookup|fetch|find|query|capture|windows)(?:$|[./:\s])|检索|搜索|查询|读取|查看|列出|查文献|浏览|获取|核查|捕获|感知/.test(
       detail,
     )
   ) {
@@ -75,10 +76,10 @@ export function inferShapeForTool(toolName?: string, label?: string, summary?: s
 
   // 5) 终端、实验、MCP、桌面操控、编译/翻译/同步/发信、委派 -> 机械臂
   if (
-    /^(run_terminal|run_experiment|mcp_call_tool|delegate_work|acp_run|skydive|freefall)$/.test(
+    /^(run_terminal|run_experiment|mcp_call_tool|delegate_work|acp_run|cua_driver|skydive|freefall)$/.test(
       name,
     ) ||
-    /(?:^|[./:\s])(run|exec|compile|translate|ocr|sync|send|export|delete|remove|start|stop|deploy|restart|mcp|desktop|terminal|command)(?:$|[./:\s])|终端|命令|实验|编译|翻译|同步|发送|导出|删除|操控|委派|mcp/.test(
+    /(?:^|[./:\s])(run|exec|compile|translate|ocr|sync|send|export|delete|remove|start|stop|deploy|restart|mcp|cua|desktop|terminal|command)(?:$|[./:\s])|终端|命令|实验|编译|翻译|同步|发送|导出|删除|操控|委派|mcp/.test(
       combined,
     ) ||
     name === 'readx_execute_action'

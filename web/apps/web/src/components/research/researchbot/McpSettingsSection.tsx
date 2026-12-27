@@ -55,7 +55,7 @@ export function McpSettingsSection() {
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'market' | 'installed' | 'manual'>('market');
+  const [activeTab, setActiveTab] = useState<'market' | 'installed' | 'manual' | 'local'>('market');
   const [mode, setMode] = useState<'form' | 'json'>('form');
   const [name, setName] = useState('');
   const [transport, setTransport] = useState<DSMcpTransport>('stdio');
@@ -70,6 +70,60 @@ export function McpSettingsSection() {
   const [callArgsJson, setCallArgsJson] = useState('{}');
   const [callBusy, setCallBusy] = useState(false);
   const [callOutput, setCallOutput] = useState('');
+
+  // Local ReadX MCP Server config (for Cursor / Claude Code / VS Code)
+  const [localCfg, setLocalCfg] = useState<{
+    endpoint: string;
+    tools: Array<{ name: string; description: string }>;
+    resources: Array<{ uri: string; name: string }>;
+    mcpServersConfig: Record<string, unknown>;
+    vscodeConfig: Record<string, unknown>;
+  } | null>(null);
+  const [copiedLocal, setCopiedLocal] = useState<'' | 'mcp' | 'vscode'>('');
+
+  // External MCP Resources inspection state
+  const [resourcesByServer, setResourcesByServer] = useState<
+    Record<string, Array<{ uri: string; name?: string; description?: string; mimeType?: string }>>
+  >({});
+  const [resBusyId, setResBusyId] = useState('');
+  const [resReadOut, setResReadOut] = useState<{ serverId: string; uri: string; text: string } | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'local' && !localCfg) {
+      void api.localMcpClientConfig().then(setLocalCfg).catch(() => {});
+    }
+  }, [activeTab, localCfg]);
+
+  const handleLoadResources = async (srv: DSMcpServer) => {
+    setResBusyId(srv.id);
+    setFeedback(null);
+    try {
+      const res = await api.researchbotMcpServerResources(srv.id);
+      setResourcesByServer((prev) => ({ ...prev, [srv.id]: res.resources ?? [] }));
+      setExpandedId(srv.id);
+      if ((res.resources ?? []).length === 0) {
+        setFeedback({ kind: 'ok', text: `${srv.name} 未声明可列出的 MCP Resources。` });
+      }
+    } catch (e) {
+      setFeedback({ kind: 'err', text: `获取 Resources 失败：${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setResBusyId('');
+    }
+  };
+
+  const handleReadResource = async (serverId: string, uri: string) => {
+    setResReadOut({ serverId, uri, text: '正在读取…' });
+    try {
+      const res = await api.researchbotMcpReadResource(serverId, uri);
+      setResReadOut({ serverId, uri, text: JSON.stringify(res.contents ?? res.raw, null, 2) });
+    } catch (e) {
+      setResReadOut({
+        serverId,
+        uri,
+        text: `读取失败：${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
+  };
 
   const loadServers = async () => {
     setLoading(true);
@@ -207,6 +261,15 @@ export function McpSettingsSection() {
           >
             手动 / JSON
           </button>
+          <button
+            type="button"
+            role="tab"
+            className="rxm-seg-btn"
+            aria-pressed={activeTab === 'local'}
+            onClick={() => setActiveTab('local')}
+          >
+            本机 MCP Server
+          </button>
         </div>
       </div>
 
@@ -222,6 +285,81 @@ export function McpSettingsSection() {
             {feedback.text}
           </span>
         </div>
+      )}
+
+      {activeTab === 'local' && (
+      <div className="bt-set-card dsb-pad-card" style={{ marginBottom: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <div>
+            <strong style={{ fontSize: 13.5 }}>ReadX 本地 MCP Server</strong>
+            <div className="bt-set-hint" style={{ fontFamily: 'monospace', fontSize: 11.5, marginTop: 2 }}>
+              {localCfg?.endpoint ?? 'http://127.0.0.1:18765/v1/mcp'}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <LabTactileButton
+              variant="primary"
+              size="sm"
+              disabled={!localCfg}
+              onClick={async () => {
+                if (!localCfg) return;
+                await navigator.clipboard?.writeText(JSON.stringify(localCfg.mcpServersConfig, null, 2));
+                setCopiedLocal('mcp');
+                window.setTimeout(() => setCopiedLocal(''), 1800);
+              }}
+            >
+              {copiedLocal === 'mcp' ? '已复制 mcpServers ✓' : '复制 Cursor / Claude Code 配置'}
+            </LabTactileButton>
+            <button
+              type="button"
+              className="bt-more"
+              disabled={!localCfg}
+              onClick={async () => {
+                if (!localCfg) return;
+                await navigator.clipboard?.writeText(JSON.stringify(localCfg.vscodeConfig, null, 2));
+                setCopiedLocal('vscode');
+                window.setTimeout(() => setCopiedLocal(''), 1800);
+              }}
+            >
+              {copiedLocal === 'vscode' ? '已复制 VS Code ✓' : '复制 VS Code 配置'}
+            </button>
+          </div>
+        </div>
+
+        {localCfg && (
+          <>
+            <pre
+              style={{
+                margin: 0,
+                padding: 10,
+                borderRadius: 8,
+                background: 'rgba(128,128,128,0.08)',
+                fontSize: 11.5,
+                overflowX: 'auto',
+              }}
+            >
+              {JSON.stringify(localCfg.mcpServersConfig, null, 2)}
+            </pre>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {localCfg.tools.map((t) => (
+                <span
+                  key={t.name}
+                  title={t.description}
+                  style={{
+                    fontSize: 11.5,
+                    fontFamily: 'monospace',
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    background: 'rgba(128,128,128,0.10)',
+                  }}
+                >
+                  {t.name}
+                </span>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
       )}
 
       {activeTab === 'market' && (
@@ -395,6 +533,14 @@ export function McpSettingsSection() {
                     <button
                       type="button"
                       className="bt-more"
+                      disabled={resBusyId === srv.id}
+                      onClick={() => void handleLoadResources(srv)}
+                    >
+                      {resBusyId === srv.id ? '读取中…' : 'Resources'}
+                    </button>
+                    <button
+                      type="button"
+                      className="bt-more"
                       onClick={() => setExpandedId(isExpanded ? '' : srv.id)}
                     >
                       {isExpanded ? '收起' : `工具 (${srv.toolCount})`}
@@ -424,10 +570,57 @@ export function McpSettingsSection() {
 
                 {isExpanded && (
                   <div style={{ padding: '0 14px 12px 14px' }}>
-                    {srv.tools.length === 0 ? (
+                    {srv.tools.length === 0 && !(resourcesByServer[srv.id]?.length) ? (
                       <span className="bt-set-hint">暂无缓存工具，请先点击「同步工具」与 MCP 服务器完成握手。</span>
                     ) : (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {(resourcesByServer[srv.id]?.length ?? 0) > 0 && (
+                          <div style={{ marginBottom: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <strong style={{ fontSize: 12 }}>MCP Resources ({resourcesByServer[srv.id]!.length})</strong>
+                            {resourcesByServer[srv.id]!.map((r) => (
+                              <div
+                                key={r.uri}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  padding: '6px 10px',
+                                  borderRadius: 8,
+                                  background: 'rgba(14,165,233,0.08)',
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <code style={{ fontSize: 11.5 }}>{r.uri}</code>
+                                  {r.name && <span className="bt-set-hint"> · {r.name}</span>}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="bt-more"
+                                  onClick={() => void handleReadResource(srv.id, r.uri)}
+                                >
+                                  读取
+                                </button>
+                              </div>
+                            ))}
+                            {resReadOut && resReadOut.serverId === srv.id && (
+                              <pre
+                                style={{
+                                  margin: '4px 0 0',
+                                  padding: 8,
+                                  borderRadius: 6,
+                                  background: 'rgba(0,0,0,0.22)',
+                                  fontSize: 11,
+                                  maxHeight: 200,
+                                  overflow: 'auto',
+                                  whiteSpace: 'pre-wrap',
+                                }}
+                              >
+                                {`[${resReadOut.uri}]\n${resReadOut.text}`}
+                              </pre>
+                            )}
+                          </div>
+                        )}
                         {srv.tools.map((tool) => {
                           const isTesting = activeCall?.serverId === srv.id && activeCall?.tool === tool.name;
                           return (

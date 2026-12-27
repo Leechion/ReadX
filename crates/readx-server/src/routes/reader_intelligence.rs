@@ -14,6 +14,7 @@ use axum::Json;
 use futures_util::stream::{self, StreamExt};
 use readx_ai::{is_config_ready, ChatMessage};
 use readx_core::models::sha256_hex;
+use readx_core::{resolve_safe_in_dir, validate_rel_path};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1194,19 +1195,57 @@ pub async fn document_math_derive(
 }
 
 // ============================================================================
-// #3 Cross-Paper Structured Evidence Matrix + LaTeX booktabs Export
+// #3 / #5 Cross-Paper Structured Evidence Matrix + Page-Level Provenance + LaTeX Studio Push
 // ============================================================================
 
 const EVIDENCE_MATRICES_KEY: &str = "evidence-matrices-v1";
+const DEFAULT_EVIDENCE_COLUMNS: &[&str] = &["数据集", "核心方法 / 公式", "主要指标", "代码链接"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceCell {
     pub value: String,
     #[serde(default)]
-    pub page: Option<i64>,
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<String>, // "exact" | "inferred" | "missing"
     #[serde(default)]
     pub quote: String,
+}
+
+impl EvidenceCell {
+    fn normalize(mut self) -> Self {
+        self.value = self.value.trim().to_string();
+        self.page = self.page.filter(|p| *p >= 1);
+        let clean_excerpt = self
+            .excerpt
+            .as_deref()
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let q = collapse_ws(&self.quote);
+                if q.is_empty() {
+                    None
+                } else {
+                    Some(q)
+                }
+            })
+            .map(|s| truncate_chars(&s, 160));
+        self.quote = clean_excerpt.clone().unwrap_or_default();
+        self.excerpt = clean_excerpt;
+        if self.confidence.as_deref().unwrap_or("").trim().is_empty() {
+            self.confidence = Some(if is_missing_evidence_value(&self.value) {
+                "missing".to_string()
+            } else if self.page.is_some() && self.excerpt.is_some() {
+                "exact".to_string()
+            } else {
+                "inferred".to_string()
+            });
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1232,12 +1271,20 @@ pub struct EvidenceMatrix {
 }
 
 fn load_matrices(state: &AppState) -> Vec<EvidenceMatrix> {
-    state
+    let mut matrices = state
         .load_app_state_value(EVIDENCE_MATRICES_KEY)
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_value::<Vec<EvidenceMatrix>>(v).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for m in &mut matrices {
+        for row in &mut m.rows {
+            for cell in row.cells.values_mut() {
+                *cell = cell.clone().normalize();
+            }
+        }
+    }
+    matrices
 }
 
 fn save_matrices(state: &AppState, matrices: &[EvidenceMatrix]) {
@@ -1267,7 +1314,10 @@ pub async fn evidence_matrix_delete(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceExtractRequest {
+    #[serde(default)]
     pub document_keys: Vec<String>,
+    #[serde(default)]
+    pub category: Option<String>,
     #[serde(default)]
     pub columns: Vec<String>,
     #[serde(default)]
@@ -1276,35 +1326,168 @@ pub struct EvidenceExtractRequest {
     pub matrix_id: Option<String>,
 }
 
+fn resolve_document_keys_for_category(state: &AppState, category: &str) -> Vec<String> {
+    let target = category.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let meta_map = state
+        .load_app_state_value("documents.meta")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut exact_keys: HashSet<String> = HashSet::new();
+    let mut ci_keys: HashSet<String> = HashSet::new();
+    let target_low = target.to_lowercase();
+
+    for (k, v) in &meta_map {
+        if v.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(cats) = v.get("categories").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        let key_str = v
+            .get("key")
+            .and_then(|kv| kv.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(k.as_str())
+            .to_string();
+        for c in cats {
+            if let Some(cs) = c.as_str() {
+                let ct = cs.trim();
+                if ct == target {
+                    exact_keys.insert(key_str.clone());
+                } else if ct.to_lowercase() == target_low {
+                    ci_keys.insert(key_str.clone());
+                }
+            }
+        }
+    }
+
+    let matched = if !exact_keys.is_empty() {
+        exact_keys
+    } else {
+        ci_keys
+    };
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    // 按文献更新时间降序返回真实存在的文档 key
+    let mut ordered = Vec::new();
+    if let Ok(conn) = state.db_lock() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, key FROM documents ORDER BY updated_at DESC, added_at DESC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (id, key) in rows.flatten() {
+                    let canonical = if key.trim().is_empty() { id.clone() } else { key.clone() };
+                    if matched.contains(&canonical) || matched.contains(&id) {
+                        ordered.push(canonical);
+                    }
+                }
+            }
+        }
+    }
+    if ordered.is_empty() {
+        let mut fallback: Vec<String> = matched.into_iter().collect();
+        fallback.sort();
+        return fallback;
+    }
+    ordered
+}
+
+fn format_page_numbered_context(
+    pages: &[(i64, String)],
+    max_pages: usize,
+    per_page_chars: usize,
+    total_char_budget: usize,
+) -> String {
+    let mut out = String::new();
+    for (pnum, text) in pages.iter().filter(|(p, _)| *p >= 1).take(max_pages) {
+        let clean = collapse_ws(text);
+        if clean.is_empty() {
+            continue;
+        }
+        let chunk = format!(
+            "[Page {pnum}]\n{}\n\n",
+            truncate_chars(&clean, per_page_chars)
+        );
+        if out.chars().count() + chunk.chars().count() > total_char_budget && !out.is_empty() {
+            break;
+        }
+        out.push_str(&chunk);
+    }
+    out
+}
+
 /// POST /v1/evidence-matrix/extract
 pub async fn evidence_matrix_extract(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EvidenceExtractRequest>,
 ) -> Response {
-    if req.document_keys.is_empty() {
-        return api_err(StatusCode::BAD_REQUEST, "请至少选择一篇论文").into_response();
+    let mut resolved_keys: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for k in &req.document_keys {
+        let kt = k.trim();
+        if !kt.is_empty() && seen_keys.insert(kt.to_string()) {
+            resolved_keys.push(kt.to_string());
+        }
     }
+    let category_name = req
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref cat) = category_name {
+        for k in resolve_document_keys_for_category(&state, cat) {
+            if seen_keys.insert(k.clone()) {
+                resolved_keys.push(k);
+            }
+        }
+    }
+    if resolved_keys.is_empty() {
+        let msg = if category_name.is_some() {
+            "该书架分类下暂无论文"
+        } else {
+            "请至少选择一篇论文"
+        };
+        return api_err(StatusCode::BAD_REQUEST, msg).into_response();
+    }
+
     let columns: Vec<String> = if req.columns.is_empty() {
-        vec![
-            "核心方法".into(),
-            "数据集".into(),
-            "主要指标与结果".into(),
-            "时间/显存复杂度".into(),
-            "局限性".into(),
-        ]
+        DEFAULT_EVIDENCE_COLUMNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     } else {
-        req.columns
+        let cleaned: Vec<String> = req
+            .columns
             .iter()
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty())
-            .collect()
+            .collect();
+        if cleaned.is_empty() {
+            DEFAULT_EVIDENCE_COLUMNS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            cleaned
+        }
     };
 
     let cfg = Arc::new(load_cfg(&state));
     let ai_ready = is_config_ready(&cfg);
     let columns_arc = Arc::new(columns.clone());
 
-    // 先批量预读取论文元数据与正文摘录，再并发执行独立 LLM 抽取（并发上限 4，结果严格保序）
+    // 先批量预读取论文元数据与带页码正文，再并发执行独立抽取（并发上限 4，结果严格保序）
     struct ExtractWorkItem {
         idx: usize,
         doc_key: String,
@@ -1312,23 +1495,24 @@ pub async fn evidence_matrix_extract(
         year: Option<i64>,
         venue: String,
         pages: Vec<(i64, String)>,
-        excerpt: String,
+        page_context: String,
     }
 
     let mut work_items = Vec::new();
-    for (idx, doc_key) in req.document_keys.iter().take(20).enumerate() {
-        let (title, year, venue) = state
+    for (idx, doc_key) in resolved_keys.iter().take(20).enumerate() {
+        let (doc_id, title, year, venue) = state
             .db_lock()
             .ok()
             .and_then(|conn| {
                 conn.query_row(
-                    "SELECT title, year, COALESCE(venue, '') FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
+                    "SELECT id, title, year, COALESCE(venue, '') FROM documents WHERE id = ?1 OR key = ?1 LIMIT 1",
                     params![doc_key],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            r.get::<_, Option<i64>>(1)?,
-                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     },
                 )
@@ -1336,16 +1520,13 @@ pub async fn evidence_matrix_extract(
                 .ok()
                 .flatten()
             })
-            .unwrap_or_else(|| (doc_key.clone(), None, String::new()));
+            .unwrap_or_else(|| (doc_key.clone(), doc_key.clone(), None, String::new()));
 
-        let pages = load_doc_pages_ordered(&state, doc_key);
-        let mut excerpt = String::new();
-        for (pnum, text) in pages.iter().take(8) {
-            excerpt.push_str(&format!(
-                "\n--- [Page {pnum}] ---\n{}\n",
-                truncate_chars(&collapse_ws(text), 900)
-            ));
+        let mut pages = load_doc_pages_ordered(&state, &doc_id);
+        if pages.is_empty() && doc_id != *doc_key {
+            pages = load_doc_pages_ordered(&state, doc_key);
         }
+        let page_context = format_page_numbered_context(&pages, 16, 750, 9500);
         work_items.push(ExtractWorkItem {
             idx,
             doc_key: doc_key.clone(),
@@ -1353,7 +1534,7 @@ pub async fn evidence_matrix_extract(
             year,
             venue,
             pages,
-            excerpt,
+            page_context,
         });
     }
 
@@ -1366,19 +1547,19 @@ pub async fn evidence_matrix_extract(
             let cols_json_c = cols_json_arc.clone();
             async move {
                 let mut cells: BTreeMap<String, EvidenceCell> = BTreeMap::new();
-                if ai_ready && !item.excerpt.trim().is_empty() {
+                if ai_ready && !item.page_context.trim().is_empty() {
                     let messages = vec![
                         ChatMessage {
                             role: "system".into(),
-                            content: "你是学术文献证据矩阵抽取引擎。严格输出合法 JSON 对象，键为请求的列名，值为 {\"value\": \"简明中文结论(<=80字)\", \"page\": 整数页码或null, \"quote\": \"原文依据片段(<=100字)\"}。不要输出任何 markdown 代码块或额外解释。".into(),
+                            content: "你是学术文献证据矩阵抽取引擎。根据给定的带 [Page N] 标记的论文正文，为每个请求的维度抽取结构化证据。严格输出合法 JSON 对象，键为请求的列名，值为 {\"value\": \"简明结论(<=80字；若全文确实未提及则填未提及)\", \"page\": 整数页码(>=1)或null, \"excerpt\": \"该页原文逐字依据片段(<=160字)\", \"confidence\": \"exact\"|\"inferred\"|\"missing\"}。严禁编造页码或片段，不要输出任何 markdown 代码块或额外解释。".into(),
                         },
                         ChatMessage {
                             role: "user".into(),
                             content: format!(
-                                "论文标题：{}\n需要抽取的列：{}\n论文带页码摘录：\n{}",
+                                "论文标题：{}\n需要抽取的列：{}\n论文带页码全文摘录：\n{}",
                                 item.title,
                                 cols_json_c,
-                                truncate_chars(&item.excerpt, 6500)
+                                item.page_context
                             ),
                         },
                     ];
@@ -1389,37 +1570,47 @@ pub async fn evidence_matrix_extract(
                                     let val = obj
                                         .get("value")
                                         .and_then(|v| v.as_str())
-                                        .unwrap_or_else(|| obj.as_str().unwrap_or("—"))
+                                        .unwrap_or_else(|| obj.as_str().unwrap_or(""))
                                         .trim()
                                         .to_string();
-                                    let page = obj.get("page").and_then(|v| v.as_i64());
-                                    let quote = obj
-                                        .get("quote")
+                                    let ai_page = obj
+                                        .get("page")
+                                        .and_then(|v| v.as_u64())
+                                        .and_then(|p| u32::try_from(p).ok())
+                                        .filter(|p| *p >= 1);
+                                    let ai_excerpt = obj
+                                        .get("excerpt")
+                                        .or_else(|| obj.get("quote"))
                                         .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .trim()
-                                        .to_string();
-                                    cells.insert(
-                                        col.clone(),
-                                        EvidenceCell {
-                                            value: if val.is_empty() { "未提及".into() } else { val },
-                                            page,
-                                            quote,
-                                        },
+                                        .map(collapse_ws)
+                                        .filter(|s| !s.is_empty());
+                                    let ai_conf = obj
+                                        .get("confidence")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.trim().to_lowercase())
+                                        .filter(|s| matches!(s.as_str(), "exact" | "inferred" | "missing"));
+
+                                    let verified = verify_and_anchor_cell(
+                                        col,
+                                        &val,
+                                        ai_page,
+                                        ai_excerpt.as_deref(),
+                                        ai_conf.as_deref(),
+                                        &item.pages,
                                     );
+                                    cells.insert(col.clone(), verified);
                                 }
                             }
                         }
                     }
                 }
 
-                // 若无 AI 或个别列未抽出，基于正文关键词规则兜底定位页码与摘要
+                // 若无 AI 或个别列未抽出，基于带页码全文启发式精准定位页码与原文摘录
                 for col in cols_c.iter() {
                     if cells.contains_key(col) {
                         continue;
                     }
-                    let (val, page, quote) = heuristic_extract_column(col, &item.pages);
-                    cells.insert(col.clone(), EvidenceCell { value: val, page, quote });
+                    cells.insert(col.clone(), heuristic_extract_column(col, &item.pages));
                 }
 
                 (
@@ -1441,13 +1632,17 @@ pub async fn evidence_matrix_extract(
     indexed_rows.sort_by_key(|(idx, _)| *idx);
     let rows: Vec<EvidenceRow> = indexed_rows.into_iter().map(|(_, row)| row).collect();
 
+    let default_name = match category_name {
+        Some(ref cat) => format!("{cat} 证据矩阵（{} 篇）", rows.len()),
+        None => format!("跨论文证据矩阵（{} 篇）", rows.len()),
+    };
     let matrix = EvidenceMatrix {
         id: req
             .matrix_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("mx-{}", &Uuid::new_v4().simple().to_string()[..12])),
         name: if req.name.trim().is_empty() {
-            format!("跨论文证据矩阵（{} 篇）", rows.len())
+            default_name
         } else {
             req.name.trim().to_string()
         },
@@ -1465,33 +1660,444 @@ pub async fn evidence_matrix_extract(
     Json(json!({ "ok": true, "matrix": matrix })).into_response()
 }
 
-fn heuristic_extract_column(col: &str, pages: &[(i64, String)]) -> (String, Option<i64>, String) {
-    let low_col = col.to_lowercase();
-    let kws: &[&str] = if low_col.contains("数据") || low_col.contains("dataset") {
-        &["dataset", "imagenet", "coco", "benchmark", "cifar", "ade20k", "brats", "数据集"]
-    } else if low_col.contains("指标") || low_col.contains("结果") || low_col.contains("metric") {
-        &["accuracy", "top-1", "psnr", "ssim", "fid", "miou", "dice", "f1", "outperforms"]
-    } else if low_col.contains("复杂") || low_col.contains("cost") || low_col.contains("speed") {
-        &["o(n", "complexity", "flops", "throughput", "latency", "memory", "linear"]
-    } else if low_col.contains("局限") || low_col.contains("limit") {
-        &["limitation", "future work", "drawback", "however", "bottleneck", "局限"]
-    } else {
-        &["propose", "introduce", "method", "architecture", "framework", "approach"]
-    };
-    for (pnum, text) in pages {
-        for sent in text.split(['.', '。', '\n']) {
-            let clean = collapse_ws(sent);
-            if clean.len() < 18 {
-                continue;
+fn is_missing_evidence_value(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let low = t.to_lowercase();
+    matches!(
+        low.as_str(),
+        "—" | "-" | "n/a" | "na" | "none" | "null" | "未提及" | "无" | "暂无" | "not mentioned" | "not specified"
+    )
+}
+
+fn split_evidence_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        let line_clean = collapse_ws(line);
+        if line_clean.is_empty() {
+            continue;
+        }
+        // 避免把 URL 中的点切碎，仅在句末标点后加空格处或中文句号处切分
+        let mut buf = String::new();
+        let chars: Vec<char> = line_clean.chars().collect();
+        for i in 0..chars.len() {
+            let ch = chars[i];
+            buf.push(ch);
+            let is_cn_end = matches!(ch, '。' | '；' | '！' | '？');
+            let is_en_end = matches!(ch, '.' | ';' | '!' | '?')
+                && chars.get(i + 1).map(|n| n.is_whitespace()).unwrap_or(true)
+                && !buf.to_lowercase().ends_with("fig.")
+                && !buf.to_lowercase().ends_with("et al.")
+                && !buf.to_lowercase().ends_with("e.g.")
+                && !buf.to_lowercase().ends_with("i.e.")
+                && !buf.to_lowercase().ends_with("vs.");
+            if is_cn_end || is_en_end {
+                let s = collapse_ws(&buf);
+                if s.chars().count() >= 10 {
+                    out.push(s);
+                }
+                buf.clear();
             }
-            let low = clean.to_lowercase();
-            if kws.iter().any(|k| low.contains(k)) {
-                let s = truncate_chars(&clean, 100);
-                return (s.clone(), Some(*pnum), truncate_chars(&clean, 140));
+        }
+        let rem = collapse_ws(&buf);
+        if rem.chars().count() >= 10 {
+            out.push(rem);
+        }
+    }
+    out
+}
+
+fn extract_search_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '%' {
+            cur.push(ch.to_ascii_lowercase());
+        } else {
+            if cur.len() >= 2 && seen.insert(cur.clone()) {
+                tokens.push(cur.clone());
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 2 && seen.insert(cur.clone()) {
+        tokens.push(cur);
+    }
+    // 中文二元组
+    let cjk: Vec<char> = text
+        .chars()
+        .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+        .collect();
+    for w in cjk.windows(2) {
+        let s: String = w.iter().collect();
+        if seen.insert(s.clone()) {
+            tokens.push(s);
+        }
+    }
+    tokens
+}
+
+fn find_verbatim_anchor_in_page(page_text: &str, needle_terms: &[String], excerpt_hint: Option<&str>) -> Option<(String, bool)> {
+    let sentences = split_evidence_sentences(page_text);
+    if let Some(hint) = excerpt_hint.map(collapse_ws).filter(|s| s.chars().count() >= 8) {
+        let hint_low = hint.to_lowercase();
+        let probe: String = hint_low.chars().take(36).collect();
+        for sent in &sentences {
+            let sl = sent.to_lowercase();
+            if sl.contains(&hint_low) || (!probe.is_empty() && sl.contains(&probe)) {
+                return Some((truncate_chars(sent, 160), true));
+            }
+        }
+        // 退化检查整页文本包含
+        let full_clean = collapse_ws(page_text);
+        if full_clean.to_lowercase().contains(&probe) {
+            return Some((truncate_chars(&hint, 160), true));
+        }
+    }
+    if needle_terms.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, String)> = None;
+    for sent in &sentences {
+        let sl = sent.to_lowercase();
+        let hits = needle_terms.iter().filter(|t| sl.contains(t.as_str())).count();
+        if hits > 0 {
+            let replace = match &best {
+                None => true,
+                Some((bh, bs)) => hits > *bh || (hits == *bh && sent.len() < bs.len()),
+            };
+            if replace {
+                best = Some((hits, truncate_chars(sent, 160)));
             }
         }
     }
-    ("待补充（配置 AI 后可自动精抽）".into(), pages.first().map(|(p, _)| *p), String::new())
+    best.map(|(hits, s)| (s, hits >= 2))
+}
+
+fn verify_and_anchor_cell(
+    col: &str,
+    ai_value: &str,
+    ai_page: Option<u32>,
+    ai_excerpt: Option<&str>,
+    ai_confidence: Option<&str>,
+    pages: &[(i64, String)],
+) -> EvidenceCell {
+    if is_missing_evidence_value(ai_value) {
+        let fallback = heuristic_extract_column(col, pages);
+        if fallback.confidence.as_deref() == Some("exact") {
+            return fallback;
+        }
+        return EvidenceCell {
+            value: "未提及".into(),
+            page: None,
+            excerpt: None,
+            confidence: Some("missing".into()),
+            quote: String::new(),
+        };
+    }
+
+    let valid_pages: Vec<(u32, &str)> = pages
+        .iter()
+        .filter_map(|(p, t)| {
+            if *p >= 1 {
+                u32::try_from(*p).ok().map(|pu| (pu, t.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if valid_pages.is_empty() {
+        let ex = ai_excerpt.map(|s| truncate_chars(&collapse_ws(s), 160));
+        return EvidenceCell {
+            value: ai_value.trim().to_string(),
+            page: ai_page,
+            quote: ex.clone().unwrap_or_default(),
+            excerpt: ex,
+            confidence: Some(ai_confidence.unwrap_or("inferred").to_string()),
+        };
+    }
+
+    let mut terms = extract_search_tokens(ai_value);
+    if let Some(ex) = ai_excerpt {
+        for t in extract_search_tokens(ex) {
+            if !terms.contains(&t) {
+                terms.push(t);
+            }
+        }
+    }
+
+    // 1) 优先在 AI 给出的页码上核验原文依据
+    if let Some(p) = ai_page {
+        if let Some((_, ptext)) = valid_pages.iter().find(|(pn, _)| *pn == p) {
+            if let Some((verbatim, exact)) = find_verbatim_anchor_in_page(ptext, &terms, ai_excerpt) {
+                let conf = if exact || ai_confidence == Some("exact") {
+                    "exact"
+                } else {
+                    "inferred"
+                };
+                return EvidenceCell {
+                    value: ai_value.trim().to_string(),
+                    page: Some(p),
+                    quote: verbatim.clone(),
+                    excerpt: Some(verbatim),
+                    confidence: Some(conf.to_string()),
+                };
+            }
+        }
+    }
+
+    // 2) 若 AI 未给页码或该页未匹配，跨全部页定位真实依据页与逐字摘录
+    let mut best_page: Option<(usize, u32, String, bool)> = None;
+    for (pn, ptext) in &valid_pages {
+        if let Some((verbatim, exact)) = find_verbatim_anchor_in_page(ptext, &terms, ai_excerpt) {
+            let vl = verbatim.to_lowercase();
+            let score = terms.iter().filter(|t| vl.contains(t.as_str())).count()
+                + if exact { 3 } else { 0 };
+            let better = match &best_page {
+                None => true,
+                Some((bs, _, _, _)) => score > *bs,
+            };
+            if better {
+                best_page = Some((score, *pn, verbatim, exact));
+            }
+        }
+    }
+    if let Some((_, pn, verbatim, exact)) = best_page {
+        return EvidenceCell {
+            value: ai_value.trim().to_string(),
+            page: Some(pn),
+            quote: verbatim.clone(),
+            excerpt: Some(verbatim),
+            confidence: Some(if exact { "exact" } else { "inferred" }.to_string()),
+        };
+    }
+
+    // 3) 退回按列启发式定位页码与摘录，确保非空单元格具备真实页码溯源
+    let heur = heuristic_extract_column(col, pages);
+    if let (Some(hp), Some(hex)) = (heur.page, heur.excerpt) {
+        return EvidenceCell {
+            value: ai_value.trim().to_string(),
+            page: Some(hp),
+            quote: hex.clone(),
+            excerpt: Some(hex),
+            confidence: Some("inferred".to_string()),
+        };
+    }
+
+    let (first_p, first_text) = valid_pages[0];
+    let first_excerpt = truncate_chars(&collapse_ws(first_text), 160);
+    EvidenceCell {
+        value: ai_value.trim().to_string(),
+        page: Some(first_p),
+        quote: first_excerpt.clone(),
+        excerpt: if first_excerpt.is_empty() { None } else { Some(first_excerpt) },
+        confidence: Some("inferred".to_string()),
+    }
+}
+
+pub(crate) fn heuristic_extract_column(col: &str, pages: &[(i64, String)]) -> EvidenceCell {
+    static RE_CODE_URL: OnceLock<Regex> = OnceLock::new();
+    let re_code_url = RE_CODE_URL.get_or_init(|| {
+        Regex::new(
+            r#"(?i)https?://(?:github\.com|gitlab\.com|huggingface\.co|gitee\.com|bitbucket\.org|[a-z0-9.-]+\.(?:github\.io|org|com|edu|io))/[^\s),;\]"'>]+"#,
+        )
+        .unwrap()
+    });
+
+    let valid_pages: Vec<(u32, &str)> = pages
+        .iter()
+        .filter_map(|(p, t)| {
+            if *p >= 1 {
+                u32::try_from(*p).ok().map(|pu| (pu, t.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if valid_pages.is_empty() {
+        return EvidenceCell {
+            value: "未提及".into(),
+            page: None,
+            excerpt: None,
+            confidence: Some("missing".into()),
+            quote: String::new(),
+        };
+    }
+
+    let low_col = col.to_lowercase();
+    let is_code_col = low_col.contains("代码")
+        || low_col.contains("链接")
+        || low_col.contains("开源")
+        || low_col.contains("code")
+        || low_col.contains("github")
+        || low_col.contains("repo")
+        || low_col.contains("url");
+
+    // 优先为「代码链接」精确抓取真实 URL 与页码
+    if is_code_col {
+        for (pnum, text) in &valid_pages {
+            for sent in split_evidence_sentences(text) {
+                if let Some(m) = re_code_url.find(&sent) {
+                    let url = m
+                        .as_str()
+                        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '}'))
+                        .to_string();
+                    let excerpt = truncate_chars(&sent, 160);
+                    return EvidenceCell {
+                        value: url,
+                        page: Some(*pnum),
+                        quote: excerpt.clone(),
+                        excerpt: Some(excerpt),
+                        confidence: Some("exact".into()),
+                    };
+                }
+            }
+        }
+    }
+
+    let is_dataset_col = low_col.contains("数据")
+        || low_col.contains("dataset")
+        || low_col.contains("benchmark");
+    let is_metric_col = low_col.contains("指标")
+        || low_col.contains("结果")
+        || low_col.contains("metric")
+        || low_col.contains("result")
+        || low_col.contains("性能");
+    let is_method_col = low_col.contains("方法")
+        || low_col.contains("公式")
+        || low_col.contains("架构")
+        || low_col.contains("method")
+        || low_col.contains("formula")
+        || low_col.contains("architecture");
+    let is_cost_col = low_col.contains("复杂")
+        || low_col.contains("显存")
+        || low_col.contains("速度")
+        || low_col.contains("cost")
+        || low_col.contains("speed")
+        || low_col.contains("flops");
+    let is_limit_col = low_col.contains("局限")
+        || low_col.contains("不足")
+        || low_col.contains("limit")
+        || low_col.contains("weakness");
+
+    let kws: Vec<String> = if is_dataset_col {
+        vec![
+            "dataset", "datasets", "imagenet", "coco", "benchmark", "cifar", "ade20k",
+            "brats", "cityscapes", "kitti", "squad", "mnli", "cbct", "lidc", "luna16",
+            "数据集", "测试集", "训练集",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if is_metric_col {
+        vec![
+            "accuracy", "top-1", "psnr", "ssim", "fid", "miou", "dice", "f1", "auc",
+            "mae", "rmse", "bleu", "rouge", "outperforms", "achieves", "metric",
+            "准确率", "指标", "提升",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if is_code_col {
+        vec![
+            "github", "gitlab", "huggingface", "source code", "code is available",
+            "code will be released", "repository", "open-source", "开源", "代码",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if is_cost_col {
+        vec![
+            "o(n", "complexity", "flops", "gflops", "throughput", "latency", "memory",
+            "gpu", "params", "parameters", "runtime", "复杂度", "显存",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if is_limit_col {
+        vec![
+            "limitation", "limitations", "future work", "drawback", "shortcoming",
+            "bottleneck", "however", "fails to", "局限", "不足",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if is_method_col {
+        vec![
+            "propose", "introduce", "method", "architecture", "framework", "approach",
+            "formula", "equation", "objective", "loss", "attention", "diffusion",
+            "提出", "方法", "公式", "架构",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else {
+        let mut custom = extract_search_tokens(col);
+        if custom.is_empty() {
+            custom.push(low_col.clone());
+        }
+        custom
+    };
+
+    let mut best: Option<(usize, u32, String)> = None;
+    for (pnum, text) in &valid_pages {
+        for sent in split_evidence_sentences(text) {
+            if sent.chars().count() < 16 {
+                continue;
+            }
+            let low = sent.to_lowercase();
+            let mut score: usize = 0;
+            for kw in &kws {
+                if low.contains(kw.as_str()) {
+                    score += 2;
+                }
+            }
+            if score == 0 {
+                continue;
+            }
+            if is_metric_col && sent.chars().any(|c| c.is_ascii_digit()) {
+                score += 2;
+                if sent.contains('%') || low.contains("db") || low.contains("psnr") || low.contains("ssim") {
+                    score += 2;
+                }
+            }
+            if is_method_col && (sent.contains('=') || sent.contains('\\') || low.contains("eq.")) {
+                score += 2;
+            }
+            let replace = match &best {
+                None => true,
+                Some((bs, _, bsent)) => score > *bs || (score == *bs && sent.len() < bsent.len()),
+            };
+            if replace {
+                best = Some((score, *pnum, sent));
+            }
+        }
+    }
+
+    if let Some((score, pnum, sent)) = best {
+        let value = truncate_chars(&sent, 100);
+        let excerpt = truncate_chars(&sent, 160);
+        return EvidenceCell {
+            value,
+            page: Some(pnum),
+            quote: excerpt.clone(),
+            excerpt: Some(excerpt),
+            confidence: Some(if score >= 2 { "exact" } else { "inferred" }.into()),
+        };
+    }
+
+    EvidenceCell {
+        value: "未提及".into(),
+        page: None,
+        excerpt: None,
+        confidence: Some("missing".into()),
+        quote: String::new(),
+    }
 }
 
 pub(crate) fn extract_json_object(raw: &str) -> Option<Value> {
@@ -1511,26 +2117,59 @@ pub(crate) fn extract_json_object(raw: &str) -> Option<Value> {
 }
 
 fn escape_latex_cell(s: &str) -> String {
-    s.replace('\\', "\\textbackslash{}")
-        .replace('&', "\\&")
-        .replace('%', "\\%")
-        .replace('#', "\\#")
-        .replace('_', "\\_")
-        .replace('{', "\\{")
-        .replace('}', "\\}")
-        .replace('^', "\\^{}")
-        .replace('~', "\\~{}")
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '&' => out.push_str("\\&"),
+            '%' => out.push_str("\\%"),
+            '$' => out.push_str("\\$"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '^' => out.push_str("\\^{}"),
+            '~' => out.push_str("\\~{}"),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    collapse_ws(&out)
+}
+
+fn sanitize_latex_label(id: &str) -> String {
+    let s: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "evidence_matrix".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub(crate) fn render_matrix_booktabs_latex(matrix: &EvidenceMatrix) -> String {
-    let col_spec = format!("l{}", "p{3.2cm}".repeat(matrix.columns.len()));
+    let col_count = matrix.columns.len().max(1);
+    let col_width = (12.8 / (col_count as f64)).clamp(2.2, 4.0);
+    let col_spec = format!(
+        "l{}",
+        format!("p{{{col_width:.1}cm}}").repeat(matrix.columns.len())
+    );
     let mut out = String::new();
-    out.push_str("% Requires \\usepackage{booktabs}\n");
+    out.push_str("% Generated by ReadX Evidence Matrix (requires \\usepackage{booktabs})\n");
     out.push_str("\\begin{table*}[t]\n\\centering\n\\small\n");
     out.push_str(&format!(
         "\\caption{{{}}}\n\\label{{tab:{}}}\n",
         escape_latex_cell(&matrix.name),
-        matrix.id.replace('-', "_")
+        sanitize_latex_label(&matrix.id)
     ));
     out.push_str(&format!("\\begin{{tabular}}{{{col_spec}}}\n\\toprule\n"));
     out.push_str("\\textbf{Paper}");
@@ -1541,12 +2180,15 @@ pub(crate) fn render_matrix_booktabs_latex(matrix: &EvidenceMatrix) -> String {
     }
     out.push_str(" \\\\\n\\midrule\n");
     for row in &matrix.rows {
-        let short_title = truncate_chars(&row.title, 36);
+        let short_title = truncate_chars(&row.title, 40);
         let year_sfx = row.year.map(|y| format!(" ({y})")).unwrap_or_default();
         out.push_str(&escape_latex_cell(&format!("{short_title}{year_sfx}")));
         for col in &matrix.columns {
             let cell = row.cells.get(col);
-            let txt = cell.map(|c| c.value.as_str()).unwrap_or("—");
+            let txt = cell
+                .map(|c| c.value.trim())
+                .filter(|v| !v.is_empty())
+                .unwrap_or("—");
             out.push_str(" & ");
             out.push_str(&escape_latex_cell(txt));
         }
@@ -1554,6 +2196,41 @@ pub(crate) fn render_matrix_booktabs_latex(matrix: &EvidenceMatrix) -> String {
     }
     out.push_str("\\bottomrule\n\\end{tabular}\n\\end{table*}\n");
     out
+}
+
+pub(crate) fn write_latex_table_to_project_src(
+    src_dir: &std::path::Path,
+    requested_rel: Option<&str>,
+    latex: &str,
+) -> Result<(String, String), String> {
+    std::fs::create_dir_all(src_dir)
+        .map_err(|e| format!("无法初始化 LaTeX 源码目录: {e}"))?;
+
+    let raw_rel = requested_rel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tables/evidence_matrix.tex");
+    let normalized_rel = raw_rel.replace('\\', "/");
+    let rel_with_ext = if normalized_rel.to_lowercase().ends_with(".tex") {
+        normalized_rel
+    } else {
+        format!("{normalized_rel}.tex")
+    };
+
+    let clean_path = validate_rel_path(&rel_with_ext)
+        .map_err(|e| format!("非法的目标文件路径: {e}"))?;
+    let clean_rel = clean_path.to_string_lossy().replace('\\', "/");
+    let full = resolve_safe_in_dir(src_dir, &clean_rel)
+        .map_err(|e| format!("非法的目标文件路径: {e}"))?;
+
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标目录失败: {e}"))?;
+    }
+    std::fs::write(&full, latex).map_err(|e| format!("写入 LaTeX 表格文件失败: {e}"))?;
+
+    let include_snippet = format!("\\input{{{clean_rel}}}");
+    Ok((clean_rel, include_snippet))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1577,8 +2254,17 @@ pub async fn evidence_matrix_export_latex(
     };
     let latex = render_matrix_booktabs_latex(&matrix);
     let mut written_path: Option<String> = None;
+    let mut include_snippet: Option<String> = None;
 
-    if let Some(proj_id) = req.latex_project_id.filter(|s| !s.trim().is_empty()) {
+    if let Some(proj_id) = req
+        .latex_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if proj_id.contains('/') || proj_id.contains('\\') || proj_id == "." || proj_id == ".." {
+            return api_err(StatusCode::BAD_REQUEST, "非法的 LaTeX 工程编号").into_response();
+        }
         let exists: bool = state
             .db_lock()
             .ok()
@@ -1593,20 +2279,17 @@ pub async fn evidence_matrix_export_latex(
                 .flatten()
             })
             .unwrap_or(false);
-        if exists {
-            let rdir = state.cfg.latex_projects_dir().join(&proj_id);
-            let rel = req
-                .file_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains(".."))
-                .unwrap_or("tables/evidence_matrix.tex");
-            let full = rdir.join(rel);
-            if let Some(p) = full.parent() {
-                let _ = std::fs::create_dir_all(p);
+        if !exists {
+            return api_err(StatusCode::NOT_FOUND, "未找到对应的 LaTeX 工程").into_response();
+        }
+        let sdir = state.cfg.latex_projects_dir().join(proj_id).join("src");
+        match write_latex_table_to_project_src(&sdir, req.file_path.as_deref(), &latex) {
+            Ok((rel, snippet)) => {
+                written_path = Some(rel);
+                include_snippet = Some(snippet);
             }
-            if std::fs::write(&full, &latex).is_ok() {
-                written_path = Some(rel.to_string());
+            Err(msg) => {
+                return api_err(StatusCode::BAD_REQUEST, msg).into_response();
             }
         }
     }
@@ -1615,6 +2298,7 @@ pub async fn evidence_matrix_export_latex(
         "ok": true,
         "latex": latex,
         "writtenPath": written_path,
+        "includeSnippet": include_snippet,
     }))
     .into_response()
 }
@@ -2323,9 +3007,11 @@ mod tests {
         cells.insert(
             "指标".into(),
             EvidenceCell {
-                value: "84.2% Top-1 & O(N)".into(),
+                value: "84.2% Top-1 & O(N) $x_1$ \\alpha".into(),
                 page: Some(5),
-                quote: String::new(),
+                excerpt: Some("Achieves 84.2% Top-1 accuracy on ImageNet.".into()),
+                confidence: Some("exact".into()),
+                quote: "Achieves 84.2% Top-1 accuracy on ImageNet.".into(),
             },
         );
         let mx = EvidenceMatrix {
@@ -2342,9 +3028,126 @@ mod tests {
             updated_at: "2026-01-01".into(),
         };
         let tex = render_matrix_booktabs_latex(&mx);
+        assert!(tex.contains("\\begin{table*}[t]"));
         assert!(tex.contains("\\toprule"));
-        assert!(tex.contains("84.2\\% Top-1 \\& O(N)"));
+        assert!(tex.contains("\\midrule"));
+        assert!(tex.contains("\\bottomrule"));
+        assert!(tex.contains("\\end{table*}"));
+        assert!(tex.contains("84.2\\% Top-1 \\& O(N) \\$x\\_1\\$ \\textbackslash{}alpha"));
         assert!(tex.contains("ViT\\_3 Benchmark"));
+        assert!(!tex.contains("\\textbackslash\\{\\}"));
+    }
+
+    #[test]
+    fn heuristic_extraction_binds_exact_page_and_verbatim_excerpt() {
+        let pages = vec![
+            (
+                1,
+                "Abstract. We propose FastCBCT with a dual-domain loss L = L_img + L_proj. Source code is available at https://github.com/readx-lab/fast-cbct.".to_string(),
+            ),
+            (
+                3,
+                "Experiments are conducted on the ImageNet and LUNA16 CBCT benchmark datasets.".to_string(),
+            ),
+            (
+                5,
+                "Our model achieves 36.4 dB PSNR and 0.942 SSIM, outperforming prior methods by 1.8 dB.".to_string(),
+            ),
+            (
+                7,
+                "Limitations: Our framework still requires paired projections during pretraining.".to_string(),
+            ),
+        ];
+
+        let code_cell = heuristic_extract_column("代码链接", &pages);
+        assert_eq!(code_cell.value, "https://github.com/readx-lab/fast-cbct");
+        assert_eq!(code_cell.page, Some(1));
+        assert_eq!(code_cell.confidence.as_deref(), Some("exact"));
+        assert!(code_cell
+            .excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("https://github.com/readx-lab/fast-cbct"));
+        assert!(code_cell.excerpt.as_deref().unwrap_or("").chars().count() <= 160);
+
+        let ds_cell = heuristic_extract_column("数据集", &pages);
+        assert_eq!(ds_cell.page, Some(3));
+        assert_eq!(ds_cell.confidence.as_deref(), Some("exact"));
+        assert!(ds_cell.excerpt.as_deref().unwrap_or("").contains("LUNA16"));
+
+        let metric_cell = heuristic_extract_column("主要指标", &pages);
+        assert_eq!(metric_cell.page, Some(5));
+        assert_eq!(metric_cell.confidence.as_deref(), Some("exact"));
+        assert!(metric_cell.excerpt.as_deref().unwrap_or("").contains("36.4 dB PSNR"));
+
+        let method_cell = heuristic_extract_column("核心方法 / 公式", &pages);
+        assert_eq!(method_cell.page, Some(1));
+        assert!(method_cell.excerpt.as_deref().unwrap_or("").contains("FastCBCT"));
+
+        let limit_cell = heuristic_extract_column("局限性", &pages);
+        assert_eq!(limit_cell.page, Some(7));
+        assert!(limit_cell
+            .excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("paired projections"));
+    }
+
+    #[test]
+    fn verify_and_anchor_cell_reanchors_missing_page_and_validates_legacy_deser() {
+        let pages = vec![
+            (1, "Introduction to sparse-view reconstruction.".to_string()),
+            (4, "Evaluated on BraTS 2023 dataset with 91.5% Dice score.".to_string()),
+        ];
+
+        let anchored = verify_and_anchor_cell(
+            "主要指标",
+            "91.5% Dice on BraTS 2023",
+            None,
+            None,
+            None,
+            &pages,
+        );
+        assert_eq!(anchored.page, Some(4));
+        assert_eq!(anchored.confidence.as_deref(), Some("exact"));
+        assert!(anchored.excerpt.as_deref().unwrap_or("").contains("BraTS 2023"));
+
+        // Backward-compatible deserialization from legacy JSON without excerpt/confidence
+        let legacy: EvidenceCell = serde_json::from_value(json!({
+            "value": "BraTS 2023",
+            "page": 4,
+            "quote": "Evaluated on BraTS 2023 dataset."
+        }))
+        .expect("legacy EvidenceCell must deserialize");
+        let norm = legacy.normalize();
+        assert_eq!(norm.page, Some(4));
+        assert_eq!(norm.excerpt.as_deref(), Some("Evaluated on BraTS 2023 dataset."));
+        assert_eq!(norm.confidence.as_deref(), Some("exact"));
+    }
+
+    #[test]
+    fn write_latex_table_to_project_src_creates_tables_dir_and_rejects_traversal() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "readx-evidence-latex-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let src_dir = tmp_root.join("src");
+        let sample_tex = "\\begin{table*}[t]\n\\toprule\nA & B \\\\\n\\bottomrule\n\\end{table*}\n";
+
+        let (written, snippet) =
+            write_latex_table_to_project_src(&src_dir, None, sample_tex).expect("default write ok");
+        assert_eq!(written, "tables/evidence_matrix.tex");
+        assert_eq!(snippet, "\\input{tables/evidence_matrix.tex}");
+        assert_eq!(
+            std::fs::read_to_string(src_dir.join("tables/evidence_matrix.tex")).unwrap(),
+            sample_tex
+        );
+
+        // Reject path traversal
+        assert!(write_latex_table_to_project_src(&src_dir, Some("../escape.tex"), sample_tex).is_err());
+        assert!(write_latex_table_to_project_src(&src_dir, Some("C:\\evil.tex"), sample_tex).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
     #[test]

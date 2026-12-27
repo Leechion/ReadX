@@ -148,6 +148,104 @@ export async function generateCompareDeck(input: ComparePresentationInput): Prom
   return exportScenesToPptx(scenes, `组会多篇对比汇报（${input.documents.length} 篇）`, input.signal);
 }
 
+export interface WeeklyReportSlideOutlineItem {
+  id?: string;
+  kind?: string;
+  title: string;
+  subtitle?: string;
+  bullets?: string[];
+}
+
+export interface WeeklyReportPresentationInput {
+  title: string;
+  markdown?: string;
+  slidesOutline?: unknown;
+  theme?: PresentationTheme;
+  signal?: AbortSignal;
+}
+
+function normalizeWeeklySlides(slidesOutline: unknown, markdown?: string): WeeklyReportSlideOutlineItem[] {
+  if (Array.isArray(slidesOutline)) {
+    const parsed = slidesOutline
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : `汇报要点 ${idx + 1}`;
+        const subtitle = typeof item.subtitle === 'string' ? item.subtitle.trim() : undefined;
+        const bullets = Array.isArray(item.bullets)
+          ? item.bullets.filter((b): b is string => typeof b === 'string' && b.trim().length > 0).map((b) => b.trim())
+          : [];
+        return {
+          id: typeof item.id === 'string' ? item.id : `weekly-${idx + 1}`,
+          kind: typeof item.kind === 'string' ? item.kind : undefined,
+          title,
+          subtitle,
+          bullets,
+        };
+      })
+      .filter((s) => s.title || s.bullets.length > 0);
+    if (parsed.length) return parsed;
+  }
+  const text = (markdown ?? '').trim();
+  if (!text) return [];
+  const sections = text.split(/\n(?=##\s+)/);
+  const out: WeeklyReportSlideOutlineItem[] = [];
+  for (const raw of sections) {
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) continue;
+    const heading = lines[0]!.replace(/^#+\s*/, '').trim();
+    const bullets = lines
+      .slice(1)
+      .map((l) => l.replace(/^[-*+]\s+/, '').replace(/^\d+\.\s+/, '').trim())
+      .filter((l) => l && !l.startsWith('---'))
+      .slice(0, 6);
+    if (heading && bullets.length) {
+      out.push({ title: heading, bullets });
+    }
+  }
+  return out;
+}
+
+export function buildWeeklyReportDeck(input: WeeklyReportPresentationInput): PresentationScene[] {
+  const sectionCycle: ReadingKind[] = ['motivation', 'method', 'experiment', 'results', 'reproduction'];
+  const items = normalizeWeeklySlides(input.slidesOutline, input.markdown);
+  const pages: DeckPage[] = [];
+  items.forEach((item, idx) => {
+    const section = sectionCycle[idx % sectionCycle.length] ?? 'motivation';
+    const rawBullets = (item.bullets ?? []).map((b) => latexToText(cleanInline(b))).filter(Boolean);
+    const bullets = rawBullets.length ? rawBullets : (item.subtitle ? [latexToText(cleanInline(item.subtitle))] : ['本节暂无更多明细']);
+    paginatePoints(bullets, 4).forEach((chunk, pageIdx) => {
+      pages.push({
+        section,
+        title: pageIdx ? `${item.title}（续）` : item.title,
+        layout: 'editorial',
+        bullets: chunk,
+        takeaway: pageIdx === 0 ? item.subtitle : undefined,
+        notes: [item.title, item.subtitle, ...bullets].filter(Boolean).join('\n'),
+      });
+    });
+  });
+  const summaryDoc: DocumentSummary = {
+    id: 'weekly-report-deck',
+    key: 'weekly-report-deck',
+    title: input.title || '科研周报组会汇报',
+    authors: [],
+    year: new Date().getFullYear(),
+    venue: 'ReadX 组会周报',
+    doi: '',
+    url: '',
+    status: 'done',
+    pdfPath: '',
+    addedAt: '',
+    updatedAt: '',
+  };
+  return createDeckScenes(summaryDoc, pages, input.theme ?? DEFAULT_PRESENTATION_THEME, true);
+}
+
+export async function generateWeeklyReportDeck(input: WeeklyReportPresentationInput): Promise<PresentationSummary> {
+  const scenes = buildWeeklyReportDeck(input);
+  return exportScenesToPptx(scenes, input.title || '科研周报组会汇报', input.signal);
+}
+
 async function exportScenesToPptx(scenes: PresentationScene[], title: string, signal?: AbortSignal): Promise<PresentationSummary> {
   const { default: Pptx } = await import('pptxgenjs');
   const pptx = new Pptx();

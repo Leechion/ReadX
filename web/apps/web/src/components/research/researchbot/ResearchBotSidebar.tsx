@@ -11,8 +11,29 @@ import {
 import { BotMark, RoomCluster } from './CharacterMark';
 import { StatusPicker, type StatusValue } from './status-picker/StatusPicker';
 import { DropdownPresence } from '../../ui/DropdownMotion';
-import { type ActiveChatRef, parseScopedBotChatId, scopedBotChatId } from './useResearchBotStore';
-import { LabBorderBeam, LabElasticResizer, LabThinkingOrb } from './leibox/LabLeiBoxKit';
+import { type ActiveChatRef, parseScopedBotChatId } from './useResearchBotStore';
+
+const DIRECT_BOT_CHATS_STORAGE_KEY = 'readx.lab.directBotChats.v1';
+
+function readStoredDirectBots(): string[] {
+  try {
+    const raw = localStorage.getItem(DIRECT_BOT_CHATS_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredDirectBots(ids: string[]): void {
+  try {
+    localStorage.setItem(DIRECT_BOT_CHATS_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    /* ignore storage quota */
+  }
+}
+import { LabElasticResizer, LabThinkingOrb } from './leibox/LabLeiBoxKit';
 
 const BOT_STATUS_META: Record<StatusValue, { label: string; desc: string; color: string }> = {
   online: { label: '空闲', desc: '空闲在线（正常响应私聊 / 群广播 / 定时）', color: '#22d44a' },
@@ -111,7 +132,6 @@ export function ResearchBotSidebar({
   onNewPart,
   onDeleteBot,
   onDeleteGroup,
-  onSeedResearchTeam,
 }: {
   snapshot: DSRosterSnapshot;
   botsById: Record<string, ResearchBot>;
@@ -134,12 +154,13 @@ export function ResearchBotSidebar({
   onDeleteBot: (bot: ResearchBot) => void;
   onDeleteGroup: (group: DSGroup) => void;
   onToggleSection: (sec: DSSection) => void;
-  onSeedResearchTeam: () => void;
+  onSeedResearchTeam?: () => void;
 }) {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
-  const [topicMenuOpen, setTopicMenuOpen] = useState(false);
+  const [dmPickerOpen, setDmPickerOpen] = useState(false);
+  const [directBotIds, setDirectBotIds] = useState<string[]>(readStoredDirectBots);
+  const [hiddenDirectBotIds, setHiddenDirectBotIds] = useState<string[]>([]);
   const [selectedTopicId, setSelectedTopicId] = useState<string>('');
-  const [confirmDeleteMenuId, setConfirmDeleteMenuId] = useState<string | null>(null);
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
   const [confirmCtxDeleteId, setConfirmCtxDeleteId] = useState<string | null>(null);
   const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
@@ -153,7 +174,7 @@ export function ResearchBotSidebar({
   const lastCtxMenuRef = useRef(ctxMenu);
   if (ctxMenu) lastCtxMenuRef.current = ctxMenu;
   const plusRef = useRef<HTMLDivElement>(null);
-  const topicMenuRef = useRef<HTMLDivElement>(null);
+  const dmPickerRef = useRef<HTMLDivElement>(null);
   const statusPopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -161,9 +182,8 @@ export function ResearchBotSidebar({
       if (plusMenuOpen && plusRef.current && !plusRef.current.contains(e.target as Node)) {
         setPlusMenuOpen(false);
       }
-      if (topicMenuOpen && topicMenuRef.current && !topicMenuRef.current.contains(e.target as Node)) {
-        setTopicMenuOpen(false);
-        setConfirmDeleteMenuId(null);
+      if (dmPickerOpen && dmPickerRef.current && !dmPickerRef.current.contains(e.target as Node)) {
+        setDmPickerOpen(false);
       }
       if (ctxMenu) {
         setCtxMenu(null);
@@ -172,9 +192,8 @@ export function ResearchBotSidebar({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setTopicMenuOpen(false);
         setPlusMenuOpen(false);
-        setConfirmDeleteMenuId(null);
+        setDmPickerOpen(false);
         setConfirmDeleteRowId(null);
         setConfirmCtxDeleteId(null);
       }
@@ -185,7 +204,7 @@ export function ResearchBotSidebar({
       window.removeEventListener('mousedown', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [plusMenuOpen, topicMenuOpen, ctxMenu]);
+  }, [plusMenuOpen, dmPickerOpen, ctxMenu]);
 
   useEffect(() => {
     if (!pickerPopover) return;
@@ -250,12 +269,8 @@ export function ResearchBotSidebar({
     setDeletingGroupId(g.id);
     try {
       await onDeleteGroup(g);
-      setConfirmDeleteMenuId(null);
       setConfirmDeleteRowId(null);
       setConfirmCtxDeleteId(null);
-      if (groups.length <= 1) {
-        setTopicMenuOpen(false);
-      }
     } finally {
       setDeletingGroupId(null);
     }
@@ -270,6 +285,89 @@ export function ResearchBotSidebar({
     return botsById['butler'] ?? snapshot.bots.find((b) => b.id === 'butler') ?? null;
   }, [botsById, snapshot.bots]);
 
+  const availableDmBots = useMemo<ResearchBot[]>(
+    () => snapshot.bots.filter((b) => !b.hidden && b.id !== 'butler'),
+    [snapshot.bots],
+  );
+
+  // Auto-record any standalone Bot DM (bare botId without groupId:: prefix) when opened
+  useEffect(() => {
+    if (activeChat.kind === 'bot' && !activeChat.id.includes('::') && activeChat.id !== 'butler') {
+      const bid = activeChat.id;
+      setHiddenDirectBotIds((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : prev));
+      setDirectBotIds((prev) => {
+        if (prev.includes(bid)) return prev;
+        const next = [bid, ...prev];
+        writeStoredDirectBots(next);
+        return next;
+      });
+    }
+  }, [activeChat.kind, activeChat.id]);
+
+  const openDirectBotChat = (botId: string) => {
+    setDmPickerOpen(false);
+    setPlusMenuOpen(false);
+    if (botId !== 'butler') {
+      setHiddenDirectBotIds((prev) => prev.filter((x) => x !== botId));
+      setDirectBotIds((prev) => {
+        const next = [botId, ...prev.filter((x) => x !== botId)];
+        writeStoredDirectBots(next);
+        return next;
+      });
+    }
+    onSelectChat('bot', botId);
+  };
+
+  const removeDirectBotChat = (botId: string) => {
+    setDirectBotIds((prev) => {
+      const next = prev.filter((x) => x !== botId);
+      writeStoredDirectBots(next);
+      return next;
+    });
+    setHiddenDirectBotIds((prev) => (prev.includes(botId) ? prev : [...prev, botId]));
+    if (activeChat.kind === 'bot' && activeChat.id === botId) {
+      if (groups[0]) {
+        onSelectChat('group', groups[0].id);
+      } else if (butlerBot) {
+        onSelectChat('bot', butlerBot.id);
+      }
+    }
+  };
+
+  const directChatBots = useMemo<ResearchBot[]>(() => {
+    const hiddenSet = new Set(hiddenDirectBotIds);
+    const idOrder: string[] = [];
+    const add = (id: string) => {
+      if (!id || id === 'butler' || hiddenSet.has(id) || idOrder.includes(id)) return;
+      if (botsById[id] && !botsById[id]!.hidden) idOrder.push(id);
+    };
+    if (activeChat.kind === 'bot' && !activeChat.id.includes('::')) {
+      add(activeChat.id);
+    }
+    for (const id of directBotIds) add(id);
+    for (const b of availableDmBots) {
+      const bareKey = `bot:${b.id}`;
+      const hasStandaloneActivity = (activitiesByBot[b.id] ?? []).some(
+        (a) => !a.roomId && a.chatId === b.id,
+      );
+      if (unreadByKey[bareKey] || hasStandaloneActivity) {
+        add(b.id);
+      }
+    }
+    return idOrder
+      .map((id) => botsById[id])
+      .filter((b): b is ResearchBot => Boolean(b));
+  }, [
+    activeChat.kind,
+    activeChat.id,
+    directBotIds,
+    hiddenDirectBotIds,
+    availableDmBots,
+    botsById,
+    unreadByKey,
+    activitiesByBot,
+  ]);
+
   useEffect(() => {
     const onOpenChat = (ev: Event) => {
       const detail = (ev as CustomEvent<{ kind?: 'bot' | 'group'; id?: string; prefill?: string }>).detail;
@@ -280,46 +378,6 @@ export function ResearchBotSidebar({
     window.addEventListener('readx:open-lab-chat', onOpenChat);
     return () => window.removeEventListener('readx:open-lab-chat', onOpenChat);
   }, [onSelectChat]);
-
-  const topicMembers = useMemo<ResearchBot[]>(() => {
-    if (!currentTopic) {
-      return snapshot.bots.filter((b) => !b.hidden && b.id !== 'butler');
-    }
-    const orderedIds = Array.from(
-      new Set([
-        ...(currentTopic.adminBotId ? [currentTopic.adminBotId] : []),
-        ...(currentTopic.members ?? []),
-      ]),
-    );
-    return orderedIds
-      .map((id) => botsById[id])
-      .filter((b): b is ResearchBot => Boolean(b && !b.hidden && b.id !== 'butler'));
-  }, [currentTopic, botsById, snapshot.bots]);
-
-  const stageLabelForGroup = (g: DSGroup): string => {
-    if (!isDSResearchGroup(g, botsById)) return `${g.members.length} 成员`;
-    if (g.pipelineStage === 'completed') return '已完成';
-    const goal = (g.goalStage || '').toLowerCase();
-    const total =
-      goal === 'ideation' || goal === 'idea' || goal === 'ideas'
-        ? 3
-        : goal === 'survey' || goal === 'survey_and_plan' || goal === 'plan' || goal === 'experiment_plan'
-          ? 4
-          : goal === 'experiment_only' || goal === 'full' || goal === 'full_experiment' || goal === 'code' || goal === 'code_and_sanity' || goal === 'result_synthesis'
-            ? 5
-            : 6;
-    switch (g.pipelineStage) {
-      case 'topic_scoping': return `1/${total} 立项`;
-      case 'literature_survey': return `2/${total} 文献`;
-      case 'hypothesis_ideation': return `3/${total} 构思`;
-      case 'experiment_plan':
-        return total === 4 ? `4/4 方案` : `4/${total} 实验`;
-      case 'experiment_exec': return `4/${total} 实验`;
-      case 'result_synthesis': return `5/${total} 汇总`;
-      case 'manuscript_draft': return `${total}/${total} 初稿`;
-      default: return `1/${total} 立项`;
-    }
-  };
 
   const activeSkillCount = (snapshot.installedSkills ?? []).filter((sk) => sk.enabled).length;
 
@@ -449,17 +507,15 @@ export function ResearchBotSidebar({
   };
 
   const renderBotRow = (b: ResearchBot) => {
-    const memberChatId = scopedBotChatId(currentTopic?.id, b.id);
+    const memberChatId = b.id;
     const selected = activeChat.kind === 'bot' && activeChat.id === memberChatId;
     const unread = Boolean(unreadByKey[`bot:${memberChatId}`]);
     const botActs = activitiesByBot[b.id] ?? [];
-    const scopedActs = currentTopic
-      ? botActs.filter((a) => a.roomId === currentTopic.id || a.chatId === memberChatId)
-      : botActs;
+    const scopedActs = botActs.filter((a) => !a.roomId || a.chatId === memberChatId);
     const anyWorking = scopedActs.find((a) => a.state === 'work');
     const anyAsk = scopedActs.find((a) => a.state === 'ask');
     const botWorks = (snapshot.works ?? []).filter(
-      (w) => w.botId === b.id && (currentTopic ? w.roomId === currentTopic.id : !w.roomId),
+      (w) => w.botId === b.id && !w.roomId,
     );
     const activeWork = botWorks.find((w) => w.status === 'working' || w.status === 'queued' || w.status === 'paused');
     const latestWork = activeWork ?? botWorks[0];
@@ -620,10 +676,10 @@ export function ResearchBotSidebar({
                       role="menuitem"
                       onClick={() => {
                         setPlusMenuOpen(false);
-                        onOpenCreateBot();
+                        setDmPickerOpen(true);
                       }}
                     >
-                      <span>创建新 Bot</span>
+                      <span>发起 Bot 私聊</span>
                     </button>
                     <button
                       type="button"
@@ -635,16 +691,15 @@ export function ResearchBotSidebar({
                     >
                       <span>新建课题群</span>
                     </button>
-                    <div className="bt-menu-sep" />
                     <button
                       type="button"
                       role="menuitem"
                       onClick={() => {
                         setPlusMenuOpen(false);
-                        onSeedResearchTeam();
+                        onOpenCreateBot();
                       }}
                     >
-                      <span>一键生成科研实验团队</span>
+                      <span>创建新 Bot</span>
                     </button>
                   </div>
                 )}
@@ -716,178 +771,63 @@ export function ResearchBotSidebar({
           </div>
         )}
 
-        {/* LeiBox Bouncy Topic Switcher (Non-Glass Solid White) */}
-        {!railMode && (() => {
-          const isTopicWorking = Boolean(
-            currentTopic && (snapshot.activities ?? []).some((a) => a.roomId === currentTopic.id && a.state === 'work'),
-          );
-          const stackedAvatars = topicMembers;
-          const denseAvatarStack = stackedAvatars.length > 3;
-          return (
-            <div ref={topicMenuRef} className={`dsb-topic-switcher ${topicMenuOpen ? 'is-open' : ''}`}>
-              <LabBorderBeam active={isTopicWorking} size="sm" borderRadius={16}>
+        {/* Scrollable Roster: Group Chats + Standalone Direct Bot Chats only */}
+        <div className="bt-list" role="region" aria-label="群聊与私聊列表">
+          {!railMode && groups.length > 0 && (
+            <div className="dsb-roster-divider">
+              <span>课题群聊</span>
+              <span>{groups.length}</span>
+            </div>
+          )}
+          {groups.map(renderGroupRow)}
+
+          {!railMode && (
+            <div className={`dsb-roster-divider dsb-dm-divider${dmPickerOpen ? ' is-open' : ''}`} ref={dmPickerRef}>
+              <span>私聊</span>
+              <span className="dsb-dm-divider-right">
+                {directChatBots.length > 0 ? <span>{directChatBots.length}</span> : null}
                 <button
                   type="button"
-                  className="dsb-topic-trigger"
-                  aria-expanded={topicMenuOpen}
-                  aria-haspopup="listbox"
-                  onClick={() => {
-                    if (groups.length === 0) onOpenCreateGroup();
-                    else setTopicMenuOpen((v) => !v);
-                  }}
+                  className="dsb-dm-add-btn"
+                  title="选择 Bot 发起单独私聊"
+                  aria-label="选择 Bot 发起单独私聊"
+                  onClick={() => setDmPickerOpen((v) => !v)}
                 >
-                  <span className={`dsb-topic-stack ${denseAvatarStack ? 'is-dense' : ''}`} aria-hidden="true">
-                    {stackedAvatars.length > 0 ? (
-                      stackedAvatars.map((member, idx) => (
-                        <span key={member.id} className="dsb-topic-av" style={{ zIndex: idx + 1 }}>
-                          <BotMark
-                            bot={member}
-                            size={denseAvatarStack ? 16 : 24}
-                            badge={false}
-                            state={(activitiesByBot[member.id] ?? []).some((a) => a.state === 'work') ? 'work' : 'idle'}
-                          />
-                        </span>
-                      ))
-                    ) : (
-                      <span className="dsb-topic-av-empty">+</span>
-                    )}
-                  </span>
-                  <span className="dsb-topic-meta">
-                    <span className="dsb-topic-title">{currentTopic ? currentTopic.name : '新建研究课题'}</span>
-                    <span className="dsb-topic-badges">
-                      {currentTopic ? (
-                        <>
-                          <span className="dsb-topic-stage-chip">{stageLabelForGroup(currentTopic)}</span>
-                          <span className="dsb-topic-count-chip">{topicMembers.length} 成员</span>
-                        </>
-                      ) : (
-                        <span className="dsb-topic-stage-chip">点击立项</span>
-                      )}
-                    </span>
-                  </span>
-                  <span className={`dsb-topic-chev ${topicMenuOpen ? 'is-open' : ''}`} aria-hidden="true">
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7">
-                      <path d="M4.5 6.5 8 10l3.5-3.5" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  </span>
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+                    <path d="M6 2v8M2 6h8" strokeLinecap="round" />
+                  </svg>
                 </button>
-              </LabBorderBeam>
-
-              {topicMenuOpen && (
-                <div className="dsb-topic-menu" role="listbox" aria-label="切换课题">
-                  <div className="dsb-topic-menu-list">
-                    {groups.map((group, idx) => {
-                      const isCurrent = currentTopic?.id === group.id;
-                      const groupWorking = (snapshot.activities ?? []).some(
-                        (activity) => activity.roomId === group.id && activity.state === 'work',
-                      );
-                      const isConfirming = confirmDeleteMenuId === group.id;
-                      const isDeleting = deletingGroupId === group.id;
-                      return (
-                        <div
-                          key={group.id}
-                          className={`dsb-topic-opt-row ${isCurrent ? 'is-current' : ''}`}
-                        >
-                          <button
-                            type="button"
-                            role="option"
-                            aria-selected={isCurrent}
-                            className={`dsb-topic-opt ${isCurrent ? 'is-current' : ''}`}
-                            style={{ animationDelay: `${Math.min(idx, 6) * 28}ms` }}
-                            onClick={() => {
-                              setSelectedTopicId(group.id);
-                              setConfirmDeleteMenuId(null);
-                              setTopicMenuOpen(false);
-                              onSelectChat('group', group.id);
-                            }}
-                          >
-                            <RoomCluster group={group} botsById={botsById} size={26} />
-                            <span className="dsb-topic-opt-body">
-                              <span className="dsb-topic-opt-name">{group.name}</span>
-                              <span className="dsb-topic-opt-meta">
-                                <span>{stageLabelForGroup(group)}</span>
-                                <span>·</span>
-                                <span>{group.members.length} 成员</span>
-                              </span>
-                            </span>
-                            {!isConfirming && (
-                              groupWorking ? (
-                                <LabThinkingOrb state="working" size={20} />
-                              ) : isCurrent ? (
-                                <span className="dsb-topic-opt-check" aria-hidden="true">✓</span>
-                              ) : null
-                            )}
-                          </button>
-                          {isConfirming ? (
-                            <div
-                              className="dsb-topic-del-confirm"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                className="dsb-del-cancel-btn"
-                                disabled={isDeleting}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setConfirmDeleteMenuId(null);
-                                }}
-                              >
-                                取消
-                              </button>
-                              <button
-                                type="button"
-                                className="dsb-del-confirm-btn"
-                                disabled={isDeleting}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void executeDeleteGroup(group);
-                                }}
-                              >
-                                {isDeleting ? '删除中…' : '确认删除'}
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              className="dsb-topic-del-btn"
-                              title="删除课题群"
-                              aria-label={`删除课题群 ${group.name}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setConfirmDeleteMenuId(group.id);
-                              }}
-                            >
-                              <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
-                                <path d="M2.8 4.2h10.4M6.2 4.2V2.9c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3M4.3 4.2l.6 8.6c.04.6.54 1 1.14 1h3.92c.6 0 1.1-.4 1.14-1l.6-8.6" strokeLinecap="round" strokeLinejoin="round" />
-                                <path d="M6.7 7v4.2M9.3 7v4.2" strokeLinecap="round" />
-                              </svg>
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+              </span>
+              {dmPickerOpen && (
+                <div className="bt-menu dsb-dm-picker-menu" role="menu" aria-label="选择私聊 Bot">
+                  <div className="dsb-dm-picker-head">选择 Bot 发起私聊</div>
+                  {availableDmBots.length === 0 ? (
+                    <div className="dsb-dm-picker-empty">暂无可选 Bot</div>
+                  ) : (
+                    availableDmBots.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        role="menuitem"
+                        className="dsb-dm-picker-item"
+                        onClick={() => openDirectBotChat(b.id)}
+                      >
+                        <BotMark bot={b} size={20} badge={false} />
+                        <span className="dsb-dm-picker-name">{b.name}</span>
+                        {b.role ? <span className="dsb-dm-picker-role">{b.role}</span> : null}
+                      </button>
+                    ))
+                  )}
                 </div>
               )}
             </div>
-          );
-        })()}
-
-        {/* Scrollable Roster: Row 1 = Current Topic Group Chat, Rows 2..N = Group Members */}
-        <div className="bt-list" role="region" aria-label="课题群聊与成员列表">
-          {currentTopic && renderGroupRow(currentTopic)}
-          {!railMode && currentTopic && topicMembers.length > 0 && (
-            <div className="dsb-roster-divider">
-              <span>课题成员</span>
-              <span>{topicMembers.length}</span>
-            </div>
           )}
-          {topicMembers.map(renderBotRow)}
+          {directChatBots.map(renderBotRow)}
 
-          {!railMode && !currentTopic && topicMembers.length === 0 && (
+          {!railMode && groups.length === 0 && directChatBots.length === 0 && (
             <div className="dsb-side-empty">
-              <button type="button" className="bt-soft bt-soft-sm" onClick={onSeedResearchTeam}>
-                + 一键配置科研团队
+              <button type="button" className="bt-soft bt-soft-sm" onClick={onOpenCreateGroup}>
+                + 新建课题群
               </button>
             </div>
           )}
@@ -950,19 +890,10 @@ export function ResearchBotSidebar({
 
       {pickerPopover && botsById[pickerPopover.botId] && (() => {
         const popBot = botsById[pickerPopover.botId]!;
-        const popMemberChatId = scopedBotChatId(currentTopic?.id, popBot.id);
         const popActs = activitiesByBot[popBot.id] ?? [];
-        const popScopedActs = currentTopic
-          ? popActs.filter((a) => a.roomId === currentTopic.id || a.chatId === popMemberChatId)
-          : popActs;
         const popWorking =
-          popScopedActs.some((a) => a.state === 'work') ||
-          (snapshot.works ?? []).some(
-            (w) =>
-              w.botId === popBot.id &&
-              (currentTopic ? w.roomId === currentTopic.id : !w.roomId) &&
-              w.status === 'working',
-          );
+          popActs.some((a) => a.state === 'work') ||
+          (snapshot.works ?? []).some((w) => w.botId === popBot.id && w.status === 'working');
         return (
           <div
             ref={statusPopoverRef}
@@ -1030,6 +961,11 @@ export function ResearchBotSidebar({
                     <button type="button" onClick={() => { onOpenSettings('bots', b.id); setCtxMenu(null); }}>
                       编辑设置
                     </button>
+                    {b.id !== 'butler' && (
+                      <button type="button" onClick={() => { removeDirectBotChat(b.id); setCtxMenu(null); }}>
+                        移出私聊列表
+                      </button>
+                    )}
                     {!b.isMain && (
                       <>
                         <div className="bt-menu-sep" />

@@ -18,6 +18,7 @@ import { ReaderCanvas } from './reader/ReaderCanvas';
 import { ReaderModals, type ActiveListeningState, type IdeaDraft, type MarginDraft, type SnipDraft } from './reader/ReaderModals';
 import { ReaderSmartOverlays } from './reader/ReaderSmartOverlays';
 import { PaperToCodeModal } from './research/PaperToCodeModal';
+import { DispatchToLabModal, type DispatchToLabContext } from './reader/DispatchToLabModal';
 import { ReaderToolbar } from './reader/ReaderToolbar';
 import { Icon } from './ui/Icon';
 interface Props {
@@ -116,6 +117,80 @@ export function ReaderScreen({
   const [marginDraft, setMarginDraft] = useState<MarginDraft | null>(null);
   const [marginBusy, setMarginBusy] = useState(false);
   const [paperToCodeOpen, setPaperToCodeOpen] = useState(false);
+  const [dispatchLabCtx, setDispatchLabCtx] = useState<DispatchToLabContext | null>(null);
+  const focusTimerRunningRef = useRef(false);
+  const handleFocusTimerRunningChange = useCallback((running: boolean) => {
+    focusTimerRunningRef.current = running;
+  }, []);
+
+  // Active reading duration tracker: flushes real visible reading seconds every 15s & on leave
+  useEffect(() => {
+    if (!documentKey) return;
+    let lastActiveMs = Date.now();
+    let pendingSec = 0;
+
+    const markActive = () => {
+      lastActiveMs = Date.now();
+    };
+    const flush = () => {
+      if (pendingSec <= 0) return;
+      const toSend = Math.min(120, Math.round(pendingSec));
+      pendingSec = 0;
+      if (toSend > 0) {
+        void api.recordReadingHeartbeat(documentKey, toSend).catch(() => {});
+      }
+    };
+
+    const tick = window.setInterval(() => {
+      if (focusTimerRunningRef.current) return;
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastActiveMs > 120_000) return;
+      pendingSec += 1;
+      if (pendingSec >= 15) flush();
+    }, 1000);
+
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        flush();
+      } else {
+        markActive();
+      }
+    };
+
+    window.addEventListener('pointerdown', markActive, { passive: true });
+    window.addEventListener('wheel', markActive, { passive: true });
+    window.addEventListener('keydown', markActive, { passive: true });
+    document.addEventListener('visibilitychange', onVis);
+
+    return () => {
+      window.clearInterval(tick);
+      window.removeEventListener('pointerdown', markActive);
+      window.removeEventListener('wheel', markActive);
+      window.removeEventListener('keydown', markActive);
+      document.removeEventListener('visibilitychange', onVis);
+      flush();
+    };
+  }, [documentKey]);
+
+  useEffect(() => {
+    const onDispatch = (ev: Event) => {
+      const detail = (ev as CustomEvent<Partial<DispatchToLabContext>>).detail;
+      if (!detail && !documentKey) return;
+      setDispatchLabCtx({
+        docKey: detail?.docKey || documentKey || '',
+        title: detail?.title || selected?.title || documentKey || '',
+        authors: detail?.authors ?? selected?.authors ?? [],
+        year: detail?.year ?? selected?.year ?? null,
+        page: detail?.page ?? page ?? 1,
+        excerpt: detail?.excerpt,
+        formulaLatex: detail?.formulaLatex,
+        annotationText: detail?.annotationText,
+        repoUrl: detail?.repoUrl,
+      });
+    };
+    window.addEventListener('readx:dispatch-to-lab', onDispatch);
+    return () => window.removeEventListener('readx:dispatch-to-lab', onDispatch);
+  }, [documentKey, selected, page]);
   const [marginError, setMarginError] = useState('');
   const [podcastOpen, setPodcastOpen] = useState(false);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
@@ -1006,10 +1081,22 @@ export function ReaderScreen({
         onOpenNetwork={() => setNetworkOpen(true)}
         onOpenGlossary={() => setGlossaryOpen(true)}
         onOpenExport={() => setExportOpen(true)}
+        onDispatchToLab={() => {
+          if (!documentKey) return;
+          setDispatchLabCtx({
+            docKey: documentKey,
+            title: selected?.title || documentKey,
+            authors: selected?.authors ?? [],
+            year: selected?.year ?? null,
+            page: current,
+            excerpt: pending?.annotation?.quote || undefined,
+          });
+        }}
         onOpenListening={() => openListening()}
         onTogglePodcast={() => setPodcastOpen((v) => !v)}
         onOpenFlashcards={() => setFlashcardsOpen(true)}
         onToggleAssistant={toggleAssistant}
+        onFocusTimerRunningChange={handleFocusTimerRunningChange}
       />
 
       <ReaderCanvas
@@ -1284,6 +1371,12 @@ export function ReaderScreen({
           documentTitle={selected?.title || documentKey}
         />
       ) : null}
+      <DispatchToLabModal
+        open={Boolean(dispatchLabCtx)}
+        context={dispatchLabCtx}
+        selectedDoc={selected}
+        onClose={() => setDispatchLabCtx(null)}
+      />
     </div>
   );
 }

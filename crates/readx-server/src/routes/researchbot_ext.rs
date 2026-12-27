@@ -43,8 +43,88 @@ pub struct SshNodeConfig {
     pub proxy_jump: String,
     pub auth_kind: String,
     pub auth_ref: String,
+    pub ssh_password: Option<String>,
     pub env_init_cmd: String,
     pub experiment_roots: Vec<String>,
+}
+
+fn decrypt_node_password(data_root: &StdPath, node_id: &str, auth_kind: &str, auth_ref: &str) -> Option<String> {
+    if auth_kind != "secret_password" || auth_ref.trim().is_empty() {
+        return None;
+    }
+    let key = load_or_create_secret_key(data_root).ok()?;
+    let aad = format!("ssh-node:{node_id}");
+    open_secret(&key, &aad, auth_ref.trim())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// 临时 `SSH_ASKPASS` 辅助脚本守护器：密码仅通过子进程环境变量传入、绝不落盘或暴露到命令行参数，Drop 时立即清理脚本。
+pub struct SshAskpassGuard {
+    script_path: Option<PathBuf>,
+}
+
+impl Drop for SshAskpassGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.script_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// 为 `ssh` / `scp` 配置认证参数：
+/// - 存在密码时通过 OpenSSH 原生 `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force` 无交互完成密码认证；
+/// - 否则使用 `BatchMode=yes` + 可选私钥路径。
+pub fn prepare_ssh_auth(
+    cmd: &mut Command,
+    password: Option<&str>,
+    key_path: Option<&str>,
+) -> SshAskpassGuard {
+    if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        let dir = std::env::temp_dir().join("readx-ssh-askpass");
+        let _ = std::fs::create_dir_all(&dir);
+        let uid = Uuid::new_v4().simple();
+        #[cfg(target_os = "windows")]
+        let (path, content) = (
+            dir.join(format!("ask-{uid}.cmd")),
+            "@echo off\r\npowershell -NoProfile -NonInteractive -Command \"[Console]::Out.Write($env:READX_SSH_PW)\"\r\n",
+        );
+        #[cfg(not(target_os = "windows"))]
+        let (path, content) = (
+            dir.join(format!("ask-{uid}.sh")),
+            "#!/bin/sh\nprintf '%s\\n' \"$READX_SSH_PW\"\n",
+        );
+        if std::fs::write(&path, content).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+            cmd.args([
+                "-o",
+                "PreferredAuthentications=password,keyboard-interactive",
+                "-o",
+                "PubkeyAuthentication=no",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+            ]);
+            cmd.env("SSH_ASKPASS", &path);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "readx:0");
+            cmd.env("READX_SSH_PW", pw);
+            return SshAskpassGuard {
+                script_path: Some(path),
+            };
+        }
+    }
+
+    cmd.args(["-o", "BatchMode=yes"]);
+    if let Some(kp) = key_path {
+        if StdPath::new(kp).is_file() {
+            cmd.args(["-i", kp]);
+        }
+    }
+    SshAskpassGuard { script_path: None }
 }
 
 pub fn parse_experiment_roots_value(raw: Option<&Value>) -> Vec<String> {
@@ -118,17 +198,22 @@ pub fn list_all_ssh_nodes(state: &AppState) -> Vec<SshNodeConfig> {
         return Vec::new();
     };
     stmt.query_map([], |r| {
+        let id: String = r.get(0)?;
+        let auth_kind: String = r.get(7)?;
+        let auth_ref: String = r.get(8)?;
         let roots_raw: String = r.get(10)?;
+        let ssh_password = decrypt_node_password(&state.cfg.data_root, &id, &auth_kind, &auth_ref);
         Ok(SshNodeConfig {
-            id: r.get(0)?,
+            id,
             name: r.get(1)?,
             kind: r.get(2)?,
             host: r.get(3)?,
             port: r.get(4)?,
             ssh_user: r.get(5)?,
             proxy_jump: r.get(6)?,
-            auth_kind: r.get(7)?,
-            auth_ref: r.get(8)?,
+            auth_kind,
+            auth_ref,
+            ssh_password,
             env_init_cmd: r.get(9)?,
             experiment_roots: parse_experiment_roots_json(&roots_raw),
         })
@@ -198,6 +283,7 @@ pub fn resolve_ssh_node(state: &AppState, selector: &str) -> Option<SshNodeConfi
         proxy_jump: String::new(),
         auth_kind: "key_path".into(),
         auth_ref: default_local_ssh_key().unwrap_or_default(),
+        ssh_password: None,
         env_init_cmd: String::new(),
         experiment_roots: Vec::new(),
     })
@@ -210,17 +296,23 @@ pub(crate) fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeCon
          FROM researchbot_compute_nodes WHERE id = ?1",
         params![id],
         |r| {
+            let nid: String = r.get(0)?;
+            let auth_kind: String = r.get(7)?;
+            let auth_ref: String = r.get(8)?;
             let roots_raw: String = r.get(10)?;
+            let ssh_password =
+                decrypt_node_password(&state.cfg.data_root, &nid, &auth_kind, &auth_ref);
             Ok(SshNodeConfig {
-                id: r.get(0)?,
+                id: nid,
                 name: r.get(1)?,
                 kind: r.get(2)?,
                 host: r.get(3)?,
                 port: r.get(4)?,
                 ssh_user: r.get(5)?,
                 proxy_jump: r.get(6)?,
-                auth_kind: r.get(7)?,
-                auth_ref: r.get(8)?,
+                auth_kind,
+                auth_ref,
+                ssh_password,
                 env_init_cmd: r.get(9)?,
                 experiment_roots: parse_experiment_roots_json(&roots_raw),
             })
@@ -315,7 +407,6 @@ pub fn run_ssh_command_with_timeout(
     hide_console(&mut cmd);
     // RemoteCommand=none 与 RequestTTY=no 防止 ~/.ssh/config 中针对 VSCode 配置的 RemoteCommand bash 导致远程命令被拒
     cmd.args([
-        "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "RemoteCommand=none",
@@ -333,14 +424,16 @@ pub fn run_ssh_command_with_timeout(
     }
     let expanded_key = if node.auth_kind == "key_path" && !node.auth_ref.trim().is_empty() {
         Some(expand_tilde_path(&node.auth_ref))
-    } else {
+    } else if node.auth_kind != "secret_password" {
         default_local_ssh_key()
+    } else {
+        None
     };
-    if let Some(ref kp) = expanded_key {
-        if StdPath::new(kp).is_file() {
-            cmd.args(["-i", kp]);
-        }
-    }
+    let _askpass_guard = prepare_ssh_auth(
+        &mut cmd,
+        node.ssh_password.as_deref(),
+        expanded_key.as_deref(),
+    );
     let target = if node.ssh_user.trim().is_empty() {
         node.host.trim().to_string()
     } else {
@@ -432,18 +525,43 @@ pub fn save_compute_node_internal(state: &AppState, body: &Value) -> Result<Valu
     let port = body.get("port").and_then(|v| v.as_i64()).unwrap_or(22).clamp(1, 65535);
     let ssh_user = body.get("sshUser").or_else(|| body.get("ssh_user")).and_then(|v| v.as_str()).unwrap_or("").trim();
     let proxy_jump = body.get("proxyJump").or_else(|| body.get("proxy_jump")).and_then(|v| v.as_str()).unwrap_or("").trim();
-    let auth_kind = body.get("authKind").or_else(|| body.get("auth_kind")).and_then(|v| v.as_str()).unwrap_or("key_path");
-    let auth_ref = body.get("authRef").or_else(|| body.get("auth_ref")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let auth_kind = body.get("authKind").or_else(|| body.get("auth_kind")).and_then(|v| v.as_str()).unwrap_or("key_path").trim();
+    let raw_auth_ref = body.get("authRef").or_else(|| body.get("auth_ref")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_secret = body
+        .get("secretValue")
+        .or_else(|| body.get("password"))
+        .or_else(|| body.get("sshPassword"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let env_init = body.get("envInitCmd").or_else(|| body.get("env_init_cmd")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let existing = load_compute_node(state, &id);
     let has_roots_field = body.get("experimentRoots").is_some() || body.get("experiment_roots").is_some();
     let mut experiment_roots = parse_experiment_roots_value(
         body.get("experimentRoots").or_else(|| body.get("experiment_roots")),
     );
     if !has_roots_field {
-        if let Some(existing) = load_compute_node(state, &id) {
-            experiment_roots = existing.experiment_roots;
+        if let Some(ref ex) = existing {
+            experiment_roots = ex.experiment_roots.clone();
         }
     }
+
+    let stored_auth_ref = if auth_kind == "secret_password" {
+        if !raw_secret.is_empty() {
+            let key = load_or_create_secret_key(&state.cfg.data_root)?;
+            seal_secret(&key, &format!("ssh-node:{id}"), raw_secret)?
+        } else if let Some(ref ex) = existing {
+            if ex.auth_kind == "secret_password" && !ex.auth_ref.trim().is_empty() {
+                ex.auth_ref.clone()
+            } else {
+                return Err("密码认证模式下请填写 SSH 登录密码".into());
+            }
+        } else {
+            return Err("密码认证模式下请填写 SSH 登录密码".into());
+        }
+    } else {
+        raw_auth_ref.to_string()
+    };
+
     let roots_json = serde_json::to_string(&experiment_roots).unwrap_or_else(|_| "[]".into());
     let now = now_iso();
 
@@ -455,14 +573,17 @@ pub fn save_compute_node_internal(state: &AppState, body: &Value) -> Result<Valu
            ssh_user=excluded.ssh_user, proxy_jump=excluded.proxy_jump, auth_kind=excluded.auth_kind,
            auth_ref=excluded.auth_ref, env_init_cmd=excluded.env_init_cmd,
            experiment_roots_json=excluded.experiment_roots_json, updated_at=excluded.updated_at",
-        params![id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init, roots_json, now],
+        params![id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, stored_auth_ref, env_init, roots_json, now],
     )
     .map_err(|e| format!("保存服务器节点失败: {e}"))?;
 
+    let is_secret = auth_kind == "secret_password";
     Ok(json!({
         "id": id, "name": name, "kind": kind, "host": host, "port": port,
         "sshUser": ssh_user, "proxyJump": proxy_jump, "authKind": auth_kind,
-        "authRef": auth_ref, "envInitCmd": env_init, "experimentRoots": experiment_roots,
+        "authRef": if is_secret { "" } else { stored_auth_ref.as_str() },
+        "hasSecret": is_secret && !stored_auth_ref.is_empty(),
+        "envInitCmd": env_init, "experimentRoots": experiment_roots,
         "updatedAt": now,
     }))
 }
@@ -752,7 +873,8 @@ pub async fn compute_node_probe(
         "sshUser": node.ssh_user,
         "proxyJump": node.proxy_jump,
         "authKind": node.auth_kind,
-        "authRef": node.auth_ref,
+        "authRef": if node.auth_kind == "secret_password" { "" } else { node.auth_ref.as_str() },
+        "hasSecret": node.auth_kind == "secret_password" && node.ssh_password.is_some(),
         "envInitCmd": node.env_init_cmd,
         "experimentRoots": node.experiment_roots,
         "lastHardware": hw,
@@ -798,6 +920,10 @@ pub async fn compute_nodes_probe_all(
                 "host": node.host,
                 "port": node.port,
                 "sshUser": node.ssh_user,
+                "proxyJump": node.proxy_jump,
+                "authKind": node.auth_kind,
+                "authRef": if node.auth_kind == "secret_password" { "" } else { node.auth_ref.as_str() },
+                "hasSecret": node.auth_kind == "secret_password" && node.ssh_password.is_some(),
                 "experimentRoots": node.experiment_roots,
                 "probedAt": now,
                 "ok": hw["ok"],
@@ -1659,7 +1785,29 @@ fn execute_agent_tool(
             match res {
                 Ok((child_id, child_ref, call_id)) => {
                     state.publish_sse("roster", build_roster_snapshot(state));
-                    (true, format!("已成功委派给 `{effective_callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已写入幂等邮箱并通过成员权限与死锁检测。"))
+                    if let Some(gid) = resolved_group_id {
+                        crate::routes::researchbot_lab::spawn_delegated_group_worker(
+                            state.clone(),
+                            gid.to_string(),
+                            bot_id.to_string(),
+                            effective_callee.clone(),
+                            child_id.clone(),
+                            goal.to_string(),
+                        );
+                        (
+                            true,
+                            format!(
+                                "已成功委派给 `{effective_callee}`（任务 #{child_ref} / {child_id}，call={call_id}），对方已在群里回复收到并在侧边工作流中开始并发执行。"
+                            ),
+                        )
+                    } else {
+                        (
+                            true,
+                            format!(
+                                "已成功委派给 `{effective_callee}`（任务 #{child_ref} / {child_id}，call={call_id}），已写入幂等邮箱并通过成员权限与死锁检测。"
+                            ),
+                        )
+                    }
                 }
                 Err(e) => (false, e.to_string()),
             }
@@ -1712,18 +1860,8 @@ fn execute_agent_tool(
                 Err(e) => (false, e),
             }
         }
-        "skydive" | "freefall" => {
-            let action = args
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("status")
-                .trim();
-            match tokio::runtime::Handle::try_current() {
-                Ok(handle) => handle.block_on(crate::routes::skydive::call_skydive_agent_tool(
-                    state, action, &args,
-                )),
-                Err(e) => (false, format!("无法获取异步运行时调用 openSkydive: {e}")),
-            }
+        "cua_driver" | "skydive" | "freefall" => {
+            crate::cua_driver::execute_cua_agent_tool(state, &args)
         }
         "acp_run_cli" => {
             let driver = args.get("driver").and_then(|v| v.as_str()).unwrap_or("claude");
@@ -1738,8 +1876,10 @@ fn execute_agent_tool(
                 Err(e) => (false, format!("无法获取异步运行时执行 ACP CLI: {e}")),
             }
         }
-        "mcp_list_tools" => crate::routes::researchbot_mcp::execute_mcp_list_tools(state, &args),
-        "mcp_call_tool" => crate::routes::researchbot_mcp::execute_mcp_call_tool(state, &args),
+        "mcp_list_tools" => crate::routes::researchbot_mcp::execute_mcp_list_tools(state, bot_id, &args),
+        "mcp_call_tool" => crate::routes::researchbot_mcp::execute_mcp_call_tool(state, bot_id, &args),
+        "mcp_list_resources" => crate::routes::researchbot_mcp::execute_mcp_list_resources(state, bot_id, &args),
+        "mcp_read_resource" => crate::routes::researchbot_mcp::execute_mcp_read_resource(state, bot_id, &args),
         n if crate::personal_agent::is_personal_agent_tool(n) => {
             crate::personal_agent::execute_personal_agent_tool(state, bot_id, n, &args)
         }
@@ -2076,6 +2216,7 @@ pub async fn run_autonomous_bot_turn_live(
                 "senderKind": "bot",
                 "senderId": bot_id,
                 "senderName": bot_name,
+                "workId": work_id.as_deref().unwrap_or(""),
                 "thinking": thinking_now,
                 "content": content_now,
                 "toolCalls": traces_now,

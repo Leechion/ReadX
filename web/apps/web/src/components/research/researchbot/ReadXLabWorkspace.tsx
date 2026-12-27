@@ -2,13 +2,14 @@ import { Component, useCallback, useEffect, useMemo, useState, type CSSPropertie
 import type { DocumentSummary } from '@cbct/shared';
 import { api } from '../../../api/client';
 import { computeThemeVars } from './tokens';
-import { useResearchBotStore } from './useResearchBotStore';
+import { scopedBotChatId, useResearchBotStore } from './useResearchBotStore';
 import { ResearchBotSidebar, type SettingsPageId } from './ResearchBotSidebar';
 import { HeaderPillIsland } from './HeaderPillIsland';
 import { LabLiveDynamicIsland } from './LabLiveDynamicIsland';
 import { ConversationStage } from './ConversationStage';
 import { DetailsDrawer, type DrawerTabId } from './DetailsDrawer';
 import { WorkbenchPanel, type WorkbenchTabId } from './WorkbenchPanel';
+import { GroupBotWorkflowSheet } from './GroupBotWorkflowSheet';
 import { SettingsConsole } from './SettingsConsole';
 import {
   CreateBotModal,
@@ -115,6 +116,7 @@ export function ReadXLabWorkspace({
 
   const openDrawerTab = (nextTab: DrawerTabId, filePath?: string) => {
     setWorkbenchOpen(false);
+    setWorkflowPanel(null);
     setDrawerTab(nextTab);
     if (nextTab === 'manuscript' && filePath) {
       setManuscriptInitialFile(filePath);
@@ -126,6 +128,7 @@ export function ReadXLabWorkspace({
 
   const openWorkbenchTab = (nextTab: WorkbenchTabId) => {
     setDrawerOpen(false);
+    setWorkflowPanel(null);
     setWorkbenchTab(nextTab);
     setWorkbenchOpen(true);
   };
@@ -140,6 +143,8 @@ export function ReadXLabWorkspace({
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [sideChatOpen, setSideChatOpen] = useState(false);
   const [sideChatQuote, setSideChatQuote] = useState<{ text: string; senderName?: string } | null>(null);
+  const [workflowPanel, setWorkflowPanel] = useState<{ groupId: string; botId: string } | null>(null);
+  const [workflowWidth, setWorkflowWidth] = useState(430);
 
   const openSideChat = useCallback((quote?: { text: string; senderName?: string } | null) => {
     if (quote?.text?.trim()) {
@@ -147,8 +152,43 @@ export function ReadXLabWorkspace({
     }
     setDrawerOpen(false);
     setWorkbenchOpen(false);
+    setWorkflowPanel(null);
     setSideChatOpen(true);
   }, []);
+
+  const inspectGroupBot = useCallback(
+    (groupId: string, botId: string, toggle = false) => {
+      if (!groupId || !botId) return;
+      setDrawerOpen(false);
+      setWorkbenchOpen(false);
+      setSideChatOpen(false);
+      setWorkflowPanel((prev) => {
+        if (toggle && prev && prev.groupId === groupId && prev.botId === botId) {
+          return null;
+        }
+        return { groupId, botId };
+      });
+    },
+    [],
+  );
+
+  // Sync live SSE streaming + message fetch for the right-side group bot workflow panel
+  const { setSecondaryChat } = store;
+  useEffect(() => {
+    if (!workflowPanel) {
+      setSecondaryChat(null);
+      return;
+    }
+    if (store.activeChat.kind !== 'group' || store.activeChat.id !== workflowPanel.groupId) {
+      setWorkflowPanel(null);
+      setSecondaryChat(null);
+      return;
+    }
+    setSecondaryChat({
+      kind: 'bot',
+      id: scopedBotChatId(workflowPanel.groupId, workflowPanel.botId),
+    });
+  }, [workflowPanel, store.activeChat.kind, store.activeChat.id, setSecondaryChat]);
   const [liveIslandVisible, setLiveIslandVisible] = useState(false);
   const [memoryModal, setMemoryModal] = useState<{
     scope: 'team' | 'group' | 'bot';
@@ -336,11 +376,17 @@ export function ReadXLabWorkspace({
           activeGroup={store.activeGroup}
           drawerOpen={drawerOpen}
           sideChatOpen={sideChatOpen}
+          activeWorkflowBotId={
+            workflowPanel && store.activeGroup?.id === workflowPanel.groupId
+              ? workflowPanel.botId
+              : null
+          }
           connectionState={store.connectionState}
           memoryBannerBotId={store.memoryBannerBotId}
           onToggleDrawer={() => {
             setWorkbenchOpen(false);
             setSideChatOpen(false);
+            setWorkflowPanel(null);
             setDrawerOpen((v) => !v);
           }}
           onToggleSideChat={() => {
@@ -349,10 +395,12 @@ export function ReadXLabWorkspace({
               if (next) {
                 setDrawerOpen(false);
                 setWorkbenchOpen(false);
+                setWorkflowPanel(null);
               }
               return next;
             });
           }}
+          onInspectGroupBot={(gid, bid) => inspectGroupBot(gid, bid, true)}
           onOpenDrawerTab={(tab) => openDrawerTab(tab)}
           onOpenWorkbenchTab={(tab) => openWorkbenchTab(tab)}
           onOpenSettings={(page, targetId) => setSettingsState({ page, targetId })}
@@ -394,6 +442,7 @@ export function ReadXLabWorkspace({
           }}
           onSeedResearchTeam={() => void handleSeedResearchTeam()}
           onOpenSideChat={(quote) => openSideChat(quote)}
+          onInspectGroupBot={(gid, bid) => inspectGroupBot(gid, bid, false)}
           onSelectChat={store.selectChat}
           onOpenDrawerTab={openDrawerTab}
           onOpenLatexProject={onOpenLatexProject}
@@ -403,10 +452,59 @@ export function ReadXLabWorkspace({
         </ResearchBotDrawerErrorBoundary>
       </div>
 
-      {sideChatOpen && (store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0]) && (
+      {workflowPanel &&
+        store.activeGroup &&
+        store.activeGroup.id === workflowPanel.groupId &&
+        store.botsById[workflowPanel.botId] && (() => {
+          const grp = store.activeGroup;
+          const targetBot = store.botsById[workflowPanel.botId]!;
+          const memberIds = Array.from(
+            new Set([
+              ...(grp.adminBotId ? [grp.adminBotId] : []),
+              ...(grp.members ?? []),
+            ]),
+          );
+          const groupMembers = memberIds
+            .map((id) => store.botsById[id])
+            .filter((b): b is NonNullable<typeof b> => Boolean(b && !b.hidden && b.id !== 'butler'));
+          const scopedId = scopedBotChatId(grp.id, targetBot.id);
+          const scopedMsgs = store.getSessionMessages('bot', scopedId);
+          return (
+            <ResearchBotDrawerErrorBoundary onReset={() => setWorkflowPanel(null)}>
+              <GroupBotWorkflowSheet
+                group={grp}
+                bot={targetBot}
+                groupMembers={groupMembers}
+                snapshot={snap}
+                groupMessages={store.activeMessages}
+                scopedMessages={scopedMsgs}
+                documents={documents}
+                width={workflowWidth}
+                onResizeWidth={setWorkflowWidth}
+                onSelectBot={(nextBotId) => inspectGroupBot(grp.id, nextBotId, false)}
+                onOpenDirectChat={(nextBotId) => {
+                  setWorkflowPanel(null);
+                  store.selectChat('bot', nextBotId);
+                }}
+                onSendMessage={(text, attachments) =>
+                  store.sendMessage(text, { kind: 'bot', chatId: scopedId, attachments })
+                }
+                onStopBot={() =>
+                  store.stopBotScoped(targetBot.id, { chatKind: 'bot', chatId: scopedId })
+                }
+                onAnswerWidget={async (msgId, widgetId, answer) => {
+                  await api.researchbotAnswerWidget(msgId, widgetId, answer);
+                }}
+                onClose={() => setWorkflowPanel(null)}
+              />
+            </ResearchBotDrawerErrorBoundary>
+          );
+        })()}
+
+      {sideChatOpen && !store.activeGroup && (store.activeBot ?? snap.bots[0]) && (
         <ResearchBotDrawerErrorBoundary onReset={() => setSideChatOpen(false)}>
           <SideChatSheet
-            bot={(store.activeBot ?? store.botsById[store.activeGroup?.adminBotId ?? 'chief'] ?? snap.bots[0])!}
+            bot={(store.activeBot ?? snap.bots[0])!}
             chatKind={store.activeChat?.kind ?? 'bot'}
             chatId={store.activeChat?.id}
             partId={store.activePartId || 'main'}
@@ -436,6 +534,7 @@ export function ReadXLabWorkspace({
             onOpenLatexProject={onOpenLatexProject}
             onClose={() => setDrawerOpen(false)}
             onSelectChat={store.selectChat}
+            onInspectGroupBot={(gid, bid) => inspectGroupBot(gid, bid, false)}
             onOpenSettings={(page = 'bots', targetId) => setSettingsState({ page, targetId })}
             onOpenMemoryModal={(scope, ownerId, title) => setMemoryModal({ scope, ownerId, title })}
             onUpdateBotPermission={(botId, permissionPreset) => store.updateBotPermission(botId, permissionPreset)}

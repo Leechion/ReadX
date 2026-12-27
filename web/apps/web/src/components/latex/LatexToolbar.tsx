@@ -30,8 +30,11 @@ export function LatexToolbar({
   onImportZip,
   onOpenGit,
   onOpenRebuttalDiff,
+  onOpenCitationGuard,
   onDownloadPdf,
   onReloadToolchains,
+  onToggleRebuttal,
+  rebuttalOpen,
   onToggleAI,
   aiOpen,
   onBack,
@@ -55,8 +58,11 @@ export function LatexToolbar({
   onImportZip: (file: File) => void;
   onOpenGit: () => void;
   onOpenRebuttalDiff: () => void;
+  onOpenCitationGuard?: () => void;
   onDownloadPdf: () => void;
   onReloadToolchains: () => void;
+  onToggleRebuttal?: () => void;
+  rebuttalOpen?: boolean;
   onToggleAI: () => void;
   aiOpen: boolean;
   onBack: () => void;
@@ -162,6 +168,18 @@ export function LatexToolbar({
           <span>模拟审稿</span>
         </button>
 
+        {onOpenCitationGuard ? (
+          <button
+            type="button"
+            className="latex-more-btn"
+            onClick={onOpenCitationGuard}
+            title="交叉核验引用防幻觉并一键补全 BibTeX"
+          >
+            <Icon name="check" size={13} />
+            <span>引用体检</span>
+          </button>
+        ) : null}
+
         <button
           type="button"
           className="latex-more-btn"
@@ -171,6 +189,19 @@ export function LatexToolbar({
           <Icon name="compare" size={13} />
           <span>Rebuttal & Diff</span>
         </button>
+
+        {onToggleRebuttal ? (
+          <button
+            type="button"
+            className={`latex-ai-toggle-btn${rebuttalOpen ? ' active' : ''}`}
+            aria-expanded={Boolean(rebuttalOpen)}
+            onClick={onToggleRebuttal}
+            title="打开或收起审稿回复工作台"
+          >
+            <Icon name="reply" size={13} />
+            <span>审稿回复</span>
+          </button>
+        ) : null}
 
         <button
           type="button"

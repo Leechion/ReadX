@@ -223,6 +223,56 @@ export function experimentLogAssetUrl(file: string): string {
   return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
+export interface CuaStatus {
+  engine: string;
+  repo?: string;
+  installed: boolean;
+  binaryPath?: string | null;
+  version?: string | null;
+  daemonRunning?: boolean;
+  socket?: string;
+  platform?: string;
+  arch?: string;
+}
+
+export interface CuaWindowInfo {
+  pid: number;
+  windowId: number;
+  appName: string;
+  title: string;
+  minimized?: boolean;
+  isOnScreen?: boolean;
+  researchCategory?: 'experiment' | 'paper' | 'writing' | 'ide' | 'terminal' | 'browser' | null;
+  isResearchRelevant?: boolean;
+}
+
+export interface CuaWindowsResponse {
+  ok: boolean;
+  totalCount: number;
+  researchCount: number;
+  researchWindows: CuaWindowInfo[];
+  windows: CuaWindowInfo[];
+  error?: string;
+}
+
+export interface CuaCaptureResponse {
+  ok: boolean;
+  engine?: string;
+  window?: {
+    pid: number;
+    windowId: number;
+    appName: string;
+    title: string;
+    researchCategory?: string | null;
+  };
+  snapshotId?: string | null;
+  captureId?: string | null;
+  screenshotUrl?: string | null;
+  screenshotPath?: string | null;
+  treeExcerpt?: string;
+  error?: string;
+}
+
 export interface RuntimeSelfCheckItem {
   id: string;
   label: string;
@@ -1028,6 +1078,7 @@ export interface CalendarPaper {
   format: string;
   page?: number;
   updatedAt: string;
+  durationSec?: number;
   hasReading?: boolean;
   hasAnnotation?: boolean;
 }
@@ -1035,12 +1086,14 @@ export interface CalendarPaper {
 export interface CalendarDay {
   date: string;
   count: number;
+  totalDurationSec?: number;
   papers: CalendarPaper[];
 }
 
 export interface CalendarResponse {
   days: CalendarDay[];
   totalPapers: number;
+  totalDurationSec?: number;
   /** 数据口径说明，直接展示给用户，避免误解为完整阅读历史。 */
   basis: string;
 }
@@ -2218,6 +2271,11 @@ export const api = {
   /** 阅读日历：按"每篇最近一次阅读"聚合，覆盖面见 basis。 */
   calendar: (signal?: AbortSignal) =>
     request<CalendarResponse>('/v1/calendar', { signal }),
+  recordReadingHeartbeat: (key: string, deltaSec: number) =>
+    request<{ ok: boolean; date?: string; durationSec: number }>(
+      `/v1/readings/${encodeURIComponent(key)}/heartbeat`,
+      { method: 'POST', body: { deltaSec } },
+    ),
   /** 书库与阅读统计（口径随响应一起返回，界面照实展示）。 */
   stats: (signal?: AbortSignal) =>
     request<StatsResponse>('/v1/stats', { signal }),
@@ -2414,6 +2472,32 @@ export const api = {
     request<LatexCiteLibraryResult>(`/v1/latex/projects/${encodeURIComponent(projectId)}/cite-library`, {
       method: 'POST',
       body: bibFile ? { keys, bibFile } : { keys },
+    }),
+  latexCitationsAudit: (projectId: string, payload: { checkRemote?: boolean } = {}) =>
+    request<import('../components/latex/LatexCitationGuardDialog').CitationAuditReport>(
+      `/v1/latex/projects/${encodeURIComponent(projectId)}/citations/audit`,
+      { method: 'POST', body: payload },
+    ),
+  latexCitationsAutofill: (
+    projectId: string,
+    payload: {
+      citeKey?: string;
+      docKey?: string;
+      doi?: string;
+      title?: string;
+      bibFile?: string;
+      replaceExisting?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      bibFile: string;
+      citeKey: string;
+      bibtex: string;
+      meta: Record<string, unknown>;
+    }>(`/v1/latex/projects/${encodeURIComponent(projectId)}/citations/autofill`, {
+      method: 'POST',
+      body: payload,
     }),
 
   /** SyncTeX 正向跳转：源码 file:line -> PDF 页与高亮矩形框。 */
@@ -2760,6 +2844,51 @@ export const api = {
       `/v1/researchbot/groups/${encodeURIComponent(id)}/runs`,
       { signal },
     ),
+  researchbotPushExperimentsLatex: (
+    groupId: string,
+    payload: { projectId: string; filePath?: string; caption?: string; label?: string },
+  ) =>
+    request<{
+      ok: boolean;
+      projectId: string;
+      filePath: string;
+      validCount: number;
+      latexTable: string;
+    }>(`/v1/researchbot/groups/${encodeURIComponent(groupId)}/experiments/push-latex`, {
+      method: 'POST',
+      body: payload,
+    }),
+  researchbotDispatchPaper: (
+    groupId: string,
+    payload: {
+      docKey: string;
+      title: string;
+      authors?: string[];
+      year?: number | null;
+      venue?: string;
+      doi?: string;
+      page?: number;
+      excerpt?: string;
+      formulaLatex?: string;
+      annotationText?: string;
+      repoUrl?: string;
+      taskKind?: 'reproduce' | 'baseline_compare' | 'deep_analysis';
+      targetRole?: string;
+      customNote?: string;
+      groupName?: string;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      groupId: string;
+      groupName: string;
+      partId: string;
+      targetRole: string;
+      messageId: string;
+    }>(`/v1/researchbot/groups/${encodeURIComponent(groupId)}/dispatch-paper`, {
+      method: 'POST',
+      body: payload,
+    }),
   researchbotGroupTerminal: (id: string, body: { command: string; cwd?: string }) =>
     request<{ stdout: string; stderr: string; exitCode: number; cwd: string; durationMs: number }>(
       `/v1/researchbot/groups/${encodeURIComponent(id)}/terminal`,
@@ -3059,6 +3188,33 @@ export const api = {
       `/v1/researchbot/mcp/servers/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),
+  researchbotMcpServerResources: (id: string) =>
+    request<{
+      ok: boolean;
+      serverId: string;
+      name: string;
+      resources: Array<{ uri: string; name?: string; description?: string; mimeType?: string }>;
+    }>(`/v1/researchbot/mcp/servers/${encodeURIComponent(id)}/resources`),
+  researchbotMcpReadResource: (id: string, uri: string) =>
+    request<{
+      ok: boolean;
+      serverId: string;
+      uri: string;
+      contents: unknown;
+      raw: unknown;
+    }>(`/v1/researchbot/mcp/servers/${encodeURIComponent(id)}/resources/read`, {
+      method: 'POST',
+      body: { uri },
+    }),
+  localMcpClientConfig: () =>
+    request<{
+      endpoint: string;
+      protocolVersion: string;
+      tools: Array<{ name: string; description: string }>;
+      resources: Array<{ uri: string; name: string; description?: string }>;
+      mcpServersConfig: Record<string, unknown>;
+      vscodeConfig: Record<string, unknown>;
+    }>('/v1/mcp/client-config'),
   researchbotAttentionQueue: (signal?: AbortSignal) =>
     request<{
       count: number;
@@ -3191,7 +3347,13 @@ export const api = {
         updatedAt: string;
       }>;
     }>('/v1/evidence-matrix', { signal }),
-  evidenceMatrixExtract: (body: { documentKeys: string[]; columns: string[]; name?: string; matrixId?: string }) =>
+  evidenceMatrixExtract: (body: {
+    documentKeys?: string[];
+    category?: string;
+    columns?: string[];
+    name?: string;
+    matrixId?: string;
+  }) =>
     request<{ ok: boolean; matrix: {
       id: string;
       name: string;
@@ -3201,14 +3363,20 @@ export const api = {
         title: string;
         year?: number | null;
         venue?: string;
-        cells: Record<string, { value: string; page?: number | null; quote?: string }>;
+        cells: Record<string, {
+          value: string;
+          page?: number | null;
+          excerpt?: string | null;
+          confidence?: string | null;
+          quote?: string;
+        }>;
       }>;
       updatedAt: string;
     } }>('/v1/evidence-matrix/extract', { method: 'POST', body }),
   evidenceMatrixDelete: (id: string) =>
     request<{ deleted: boolean }>(`/v1/evidence-matrix/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   evidenceMatrixExportLatex: (body: { matrixId: string; latexProjectId?: string; filePath?: string }) =>
-    request<{ ok: boolean; latex: string; writtenPath?: string | null }>('/v1/evidence-matrix/export-latex', {
+    request<{ ok: boolean; latex: string; writtenPath?: string | null; includeSnippet?: string | null }>('/v1/evidence-matrix/export-latex', {
       method: 'POST',
       body,
     }),
@@ -3280,12 +3448,33 @@ export const api = {
       };
       model: string;
     }>('/v1/rebuttal/generate', { method: 'POST', body }),
-  workbenchWeeklyReport: (body: { days?: number; title?: string; useAi?: boolean }) =>
+  workbenchWeeklyReport: (body: {
+    days?: number;
+    fromDate?: string;
+    toDate?: string;
+    groupId?: string;
+    includeExperiments?: boolean;
+    includeAnnotations?: boolean;
+    title?: string;
+    useAi?: boolean;
+  }) =>
     request<{
       title: string;
       markdown: string;
       slides: Array<{ id: string; kind: string; title: string; subtitle?: string; bullets: string[] }>;
-      stats: { papers: number; annotations: number; experiments: number; completedTodos: number; activeTodos: number };
+      slidesOutline?: unknown;
+      mailDraft?: { subject: string; body: string };
+      stats: {
+        papers: number;
+        annotations: number;
+        experiments: number;
+        completedTodos: number;
+        activeTodos: number;
+        totalSeconds?: number;
+        paperCount?: number;
+        annotationCount?: number;
+        experimentRunCount?: number;
+      };
       aiEnhanced: boolean;
       generatedAt: string;
     }>('/v1/workbench/weekly-report', { method: 'POST', body }),
@@ -3407,6 +3596,23 @@ export const api = {
     ),
   offlineModePut: (cfg: { enabled: boolean; engine: string; baseUrl: string; model: string; allowCloudFallback: boolean }) =>
     request<{ ok: boolean; config: typeof cfg }>('/v1/ai/offline-mode', { method: 'PUT', body: cfg }),
+  getCuaStatus: (signal?: AbortSignal) =>
+    request<CuaStatus>('/v1/cua/status', { signal }),
+  installCuaDriver: () =>
+    request<{ ok: boolean; version?: string; message?: string; error?: string }>('/v1/cua/install', { method: 'POST' }),
+  listCuaWindows: (signal?: AbortSignal) =>
+    request<CuaWindowsResponse>('/v1/cua/windows', { signal }),
+  captureCuaResearch: (body?: {
+    pid?: number;
+    windowId?: number;
+    query?: string;
+    includeScreenshot?: boolean;
+    maxElements?: number;
+  }) =>
+    request<CuaCaptureResponse>('/v1/cua/capture-research', {
+      method: 'POST',
+      body: JSON.stringify(body ?? { includeScreenshot: true }),
+    }),
   getRuntimeSelfCheck: (signal?: AbortSignal) =>
     request<RuntimeSelfCheckSnapshot>('/v1/runtime/selfcheck', { signal }),
   recheckRuntimeSelfCheck: () =>

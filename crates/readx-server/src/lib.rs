@@ -13,6 +13,7 @@ pub mod cjk_pdf;
 pub mod compaction;
 pub mod conference_deadlines;
 pub mod crypto;
+pub mod cua_driver;
 pub mod finish_check;
 pub mod http_client;
 pub mod lab_prompt;
@@ -355,6 +356,9 @@ pub async fn start_server(
     let router = build_router(state.clone());
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let addr = listener.local_addr()?;
+    state
+        .bound_port
+        .store(addr.port(), std::sync::atomic::Ordering::Relaxed);
     let handle = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, router).await {
             tracing::error!("readx-server stopped with error: {err}");

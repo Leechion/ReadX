@@ -45,6 +45,7 @@ export function DetailsDrawer({
   onOpenLatexProject,
   onClose,
   onSelectChat,
+  onInspectGroupBot,
   onOpenSettings,
   onOpenMemoryModal,
   onUpdateBotPermission,
@@ -66,6 +67,7 @@ export function DetailsDrawer({
   onOpenLatexProject?: (projectId: string) => void;
   onClose: () => void;
   onSelectChat: (kind: DSChatKind, id: string) => void;
+  onInspectGroupBot?: (groupId: string, botId: string) => void;
   onOpenSettings: (page?: SettingsPageId, targetId?: string) => void;
   onOpenMemoryModal: (scope: 'team' | 'group' | 'bot', ownerId: string, title: string) => void;
   onUpdateBotPermission?: (botId: string, permissionPreset: string) => void | Promise<void>;
@@ -1350,7 +1352,13 @@ export function DetailsDrawer({
                       <button
                         type="button"
                         className="dsb-member-btn"
-                        onClick={() => onSelectChat('bot', scopedBotChatId(activeGroup.id, m.id))}
+                        onClick={() => {
+                          if (onInspectGroupBot) {
+                            onInspectGroupBot(activeGroup.id, m.id);
+                          } else {
+                            onSelectChat('bot', scopedBotChatId(activeGroup.id, m.id));
+                          }
+                        }}
                       >
                         <span className="dsb-member-avatar-wrap">
                           <BotMark

@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
@@ -139,6 +139,7 @@ pub struct ResearchBotSseEvent {
 
 pub struct AppState {
     pub cfg: ServerConfig,
+    pub bound_port: AtomicU16,
     pub conn: Arc<Mutex<Connection>>,
     pub started_at: String,
     pub boot_id: String,
@@ -179,8 +180,10 @@ impl AppState {
         ensure_performance_indexes(&conn);
 
         let (sse_tx, _) = broadcast::channel(512);
+        let initial_port = cfg.port;
         Ok(Arc::new(Self {
             cfg,
+            bound_port: AtomicU16::new(initial_port),
             conn: Arc::new(Mutex::new(conn)),
             started_at: Utc::now().to_rfc3339(),
             boot_id: Uuid::new_v4().to_string(),
@@ -195,6 +198,17 @@ impl AppState {
             book_downloads: Mutex::new(HashMap::new()),
             realtime_sessions: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn effective_port(&self) -> u16 {
+        let p = self.bound_port.load(Ordering::Relaxed);
+        if p != 0 {
+            p
+        } else if self.cfg.port != 0 {
+            self.cfg.port
+        } else {
+            18765
+        }
     }
 
     pub fn publish_sse(&self, kind: &str, payload: Value) {
@@ -869,7 +883,8 @@ CREATE TABLE IF NOT EXISTS researchbot_bots (
     work_dir TEXT NOT NULL DEFAULT '', extra_dirs_json TEXT NOT NULL DEFAULT '[]', private_mode INTEGER NOT NULL DEFAULT 0,
     section_id TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0, pin_order INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0, current_part_id TEXT NOT NULL DEFAULT 'part_1', parts_json TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, presence_status TEXT NOT NULL DEFAULT 'online', skill_ids_json TEXT NOT NULL DEFAULT '[]'
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, presence_status TEXT NOT NULL DEFAULT 'online', skill_ids_json TEXT NOT NULL DEFAULT '[]',
+    mcp_server_ids_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS researchbot_groups (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, named INTEGER NOT NULL DEFAULT 1, notice TEXT NOT NULL DEFAULT '',
@@ -1082,6 +1097,15 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_exp_logs_date
             ON workbench_experiment_logs(pinned DESC, experiment_date DESC, updated_at DESC);
+        CREATE TABLE IF NOT EXISTS reading_sessions (
+            date TEXT NOT NULL,
+            document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            duration_sec INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (date, document_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_reading_sessions_date
+            ON reading_sessions(date DESC, updated_at DESC);
         "#,
     )?;
     let has_oauth_col: bool = conn
@@ -1120,6 +1144,19 @@ fn ensure_mail_schema(conn: &Connection) -> Result<()> {
     if !has_exp_roots_col {
         let _ = conn.execute(
             "ALTER TABLE researchbot_compute_nodes ADD COLUMN experiment_roots_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+    }
+    let has_bot_mcp_col: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('researchbot_bots') WHERE name = 'mcp_server_ids_json'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_bot_mcp_col {
+        let _ = conn.execute(
+            "ALTER TABLE researchbot_bots ADD COLUMN mcp_server_ids_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
     }

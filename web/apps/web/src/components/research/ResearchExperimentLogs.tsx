@@ -15,13 +15,6 @@ import {
   GlassButtonGroupItem,
   GlassButtonGroupSeparator,
   GlassCard,
-  GlassDialog,
-  GlassDialogClose,
-  GlassDialogContent,
-  GlassDialogDescription,
-  GlassDialogFooter,
-  GlassDialogTitle,
-  GlassInput,
   GlassSelect,
   GlassSwap,
   GlassTabs,
@@ -32,9 +25,11 @@ import {
   RxStackedPills,
   RxThinkingOrb,
 } from '../leibox';
+import { AppDialog } from '../AppDialog';
 import { LabElasticResizer } from './researchbot/leibox/LabLeiBoxKit';
 import { MathText } from '../FormulaContent';
 import { Icon } from '../ui/Icon';
+import { Select } from '../ui/Primitives';
 import './experiment-logs.css';
 
 const STATUS_LABELS: Record<ExperimentStatus, string> = {
@@ -73,7 +68,10 @@ type ServerFormDraft = {
   host: string;
   port: string;
   sshUser: string;
+  authKind: 'key_path' | 'secret_password';
   authRef: string;
+  secretValue: string;
+  hasSecret: boolean;
   proxyJump: string;
   experimentRootsText: string;
 };
@@ -86,6 +84,10 @@ type ProbedServerCard = {
   host: string;
   port?: number;
   sshUser: string;
+  authKind?: string;
+  authRef?: string;
+  hasSecret?: boolean;
+  proxyJump?: string;
   experimentRoots?: string[];
   probedAt: string;
   ok: boolean;
@@ -127,7 +129,10 @@ function emptyServerForm(): ServerFormDraft {
     host: '',
     port: '22',
     sshUser: '',
+    authKind: 'key_path',
     authRef: '',
+    secretValue: '',
+    hasSecret: false,
     proxyJump: '',
     experimentRootsText: '',
   };
@@ -426,6 +431,7 @@ export function ResearchExperimentLogs() {
   const [probedServers, setProbedServers] = useState<ProbedServerCard[]>([]);
   const [probeError, setProbeError] = useState('');
   const [serverForm, setServerForm] = useState<ServerFormDraft>(emptyServerForm);
+  const [showServerPassword, setShowServerPassword] = useState(false);
   const [savingServer, setSavingServer] = useState(false);
   const [sshConfigPath, setSshConfigPath] = useState('');
   const [sshConfigItems, setSshConfigItems] = useState<SshConfigCandidate[]>([]);
@@ -473,6 +479,10 @@ export function ResearchExperimentLogs() {
           host: n.host ?? '',
           port: n.port ?? 22,
           sshUser: n.sshUser ?? '',
+          authKind: n.authKind ?? 'key_path',
+          authRef: n.authRef ?? '',
+          hasSecret: Boolean(n.hasSecret),
+          proxyJump: n.proxyJump ?? '',
           experimentRoots: n.experimentRoots ?? [],
           probedAt: n.lastProbedAt ?? '',
           ok: Boolean(n.lastHardware && (n.lastHardware as { ok?: boolean }).ok !== false),
@@ -663,6 +673,10 @@ export function ResearchExperimentLogs() {
       setProbeError('请填写服务器 Host 或 IP');
       return;
     }
+    if (serverForm.authKind === 'secret_password' && !serverForm.secretValue && !serverForm.hasSecret) {
+      setProbeError('密码连接模式下请填写 SSH 登录密码');
+      return;
+    }
     setSavingServer(true);
     setProbeError('');
     try {
@@ -673,12 +687,17 @@ export function ResearchExperimentLogs() {
         host,
         port: Number(serverForm.port) || 22,
         sshUser: serverForm.sshUser.trim(),
-        authKind: 'key_path',
-        authRef: serverForm.authRef.trim(),
+        authKind: serverForm.authKind,
+        authRef: serverForm.authKind === 'key_path' ? serverForm.authRef.trim() : '',
+        secretValue:
+          serverForm.authKind === 'secret_password' && serverForm.secretValue
+            ? serverForm.secretValue
+            : undefined,
         proxyJump: serverForm.proxyJump.trim(),
         experimentRoots: parseRootsInput(serverForm.experimentRootsText),
       });
       setServerForm(emptyServerForm());
+      setShowServerPassword(false);
       setServerModalTab('nodes');
       if (saved.node?.id) {
         await api.researchbotProbeComputeNode(saved.node.id).catch(() => undefined);
@@ -903,58 +922,92 @@ export function ResearchExperimentLogs() {
     <div className="exp-root">
       <div className="exp-toolbar">
         <div className="exp-toolbar-search">
-          <GlassInput
-            size="sm"
-            value={query}
-            onValueChange={setQuery}
-            placeholder="搜索实验、模型或路径…"
-            clearLabel="清除搜索"
-            start={<Icon name="search" size={14} />}
-            className="w-full"
-          />
+          <div className="exp-search-box">
+            <Icon name="search" size={14} />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索实验、模型或路径…"
+              aria-label="搜索实验、模型或路径"
+            />
+            {query ? (
+              <button
+                type="button"
+                className="exp-search-clear"
+                onClick={() => setQuery('')}
+                aria-label="清除搜索"
+                title="清除搜索"
+              >
+                ×
+              </button>
+            ) : null}
+          </div>
         </div>
 
         {serverTabOptions.length > 1 && serverTabOptions.length <= 5 ? (
-          <GlassTabs<ServerFilter>
-            aria-label="服务器筛选"
-            size="sm"
-            value={serverFilter}
-            onValueChange={(v) => {
-              setServerFilter(v);
-              setProjectFilter('all');
-            }}
-            options={serverTabOptions}
-          />
+          <div className="exp-seg" role="tablist" aria-label="服务器筛选">
+            {serverTabOptions.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                role="tab"
+                aria-selected={serverFilter === opt.value}
+                className={`exp-seg-item${serverFilter === opt.value ? ' is-active' : ''}`}
+                onClick={() => {
+                  setServerFilter(opt.value);
+                  setProjectFilter('all');
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         ) : serverTabOptions.length > 5 ? (
-          <GlassSelect
-            label="服务器筛选"
+          <Select
+            aria-label="服务器筛选"
             value={serverFilter}
-            onValueChange={(v) => {
-              setServerFilter(v || 'all');
+            onChange={(e) => {
+              setServerFilter(e.target.value || 'all');
               setProjectFilter('all');
             }}
-            options={serverTabOptions}
-            tempo="quick"
             className="exp-toolbar-select"
-          />
+          >
+            {serverTabOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </Select>
         ) : null}
 
-        <GlassSelect
-          label="项目筛选"
+        <Select
+          aria-label="项目筛选"
           value={projectFilter}
-          onValueChange={(v) => setProjectFilter(v || 'all')}
-          options={projectOptions}
-          tempo="quick"
+          onChange={(e) => setProjectFilter(e.target.value || 'all')}
           className="exp-toolbar-select"
-        />
+        >
+          {projectOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </Select>
 
-        <GlassTabs<'all' | ExperimentStatus>
-          aria-label="实验状态筛选"
-          size="sm"
-          value={statusFilter}
-          onValueChange={setStatusFilter}
-          options={STATUS_TAB_OPTIONS}
-        />
+        <div className="exp-seg" role="tablist" aria-label="实验状态筛选">
+          {STATUS_TAB_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === opt.value}
+              className={`exp-seg-item${statusFilter === opt.value ? ' is-active' : ''}`}
+              onClick={() => setStatusFilter(opt.value)}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
 
         <span className="rx-spacer" />
 
@@ -969,25 +1022,20 @@ export function ResearchExperimentLogs() {
           ) : null}
         </div>
 
-        <GlassButton
-          size="sm"
-          material="clear"
-          tempo="quick"
-          icon={<Icon name="layers" size={14} />}
-          iconPosition="start"
+        <button
+          type="button"
+          className="exp-tool-btn"
           onClick={() => openServerMonitor('nodes')}
           title="管理远程 SSH 服务器与实时 GPU 状态"
         >
-          服务器{probedServers.length > 0 ? ` (${probedServers.length})` : ''}
-        </GlassButton>
+          <Icon name="layers" size={14} />
+          <span>服务器{probedServers.length > 0 ? ` (${probedServers.length})` : ''}</span>
+        </button>
 
-        <GlassButton
-          size="sm"
-          material="clear"
-          tempo="quick"
+        <button
+          type="button"
+          className="exp-tool-btn"
           disabled={syncing}
-          icon={syncing ? <RxThinkingOrb state="working" size={20} label="正在同步" /> : <Icon name="sync" size={14} />}
-          iconPosition="start"
           onClick={() => void handleSyncServers()}
           title={
             probedServers.length === 0
@@ -997,22 +1045,21 @@ export function ResearchExperimentLogs() {
                 : '同步全部已配置 SSH 服务器的实验目录'
           }
         >
-          {syncing
-            ? '同步中…'
-            : probedServers.length === 0
-              ? '接入服务器'
-              : serverFilter !== 'all'
-                ? `同步 ${serverLabel(serverFilter)}`
-                : '同步服务器'}
-        </GlassButton>
+          {syncing ? <RxThinkingOrb state="working" size={20} label="正在同步" /> : <Icon name="sync" size={14} />}
+          <span>
+            {syncing
+              ? '同步中…'
+              : probedServers.length === 0
+                ? '接入服务器'
+                : serverFilter !== 'all'
+                  ? `同步 ${serverLabel(serverFilter)}`
+                  : '同步服务器'}
+          </span>
+        </button>
 
-        <GlassButton
-          size="sm"
-          material="tinted"
-          tempo="quick"
-          className="bg-neutral-900 text-white dark:bg-white dark:text-neutral-900"
-          icon={<Icon name="plus" size={14} />}
-          iconPosition="start"
+        <button
+          type="button"
+          className="exp-tool-btn is-primary"
           onClick={() => {
             const targetHost =
               serverFilter !== 'all'
@@ -1023,8 +1070,9 @@ export function ResearchExperimentLogs() {
             setEditor(itemToDraft(null, targetHost, targetRoot));
           }}
         >
-          新建日志
-        </GlassButton>
+          <Icon name="plus" size={14} />
+          <span>新建日志</span>
+        </button>
       </div>
 
       {syncNotice ? (
@@ -1540,557 +1588,649 @@ export function ResearchExperimentLogs() {
         </div>
       ) : null}
 
-      {/* 编辑 / 新建：LeiBox GlassDialog */}
-      <GlassDialog
+      {/* 编辑 / 新建实验日志弹窗 */}
+      <AppDialog
         open={Boolean(editor)}
-        onOpenChange={(open) => {
-          if (!open) setEditor(null);
-        }}
+        onClose={() => setEditor(null)}
+        closeOnBackdrop
+        className="exp-flat-dialog exp-editor-dialog"
+        aria-labelledby="exp-editor-dialog-title"
       >
-        <GlassDialogContent className="exp-editor-dialog">
-          <GlassDialogTitle>{editor?.id ? '编辑实验日志' : '新建实验日志'}</GlassDialogTitle>
-          {editor ? (
-            <div className="exp-editor-scroll">
-              <div className="exp-form-grid">
-                <div className="exp-field">
-                  <label>项目名称</label>
-                  <GlassInput
-                    size="sm"
-                    value={editor.project}
-                    onValueChange={(v) => setEditor({ ...editor, project: v })}
-                    placeholder="maskCBCT / DualMaskDiff"
-                    className="w-full"
-                  />
-                </div>
-                <div className="exp-field">
-                  <label>实验分类</label>
-                  <GlassInput
-                    size="sm"
-                    value={editor.category}
-                    onValueChange={(v) => setEditor({ ...editor, category: v })}
-                    placeholder="核心模型 / 扩散重建"
-                    className="w-full"
-                  />
-                </div>
-              </div>
-
+        <div className="exp-server-dialog-head">
+          <h2 id="exp-editor-dialog-title" className="exp-dialog-title">
+            {editor?.id ? '编辑实验日志' : '新建实验日志'}
+          </h2>
+          <button
+            type="button"
+            className="exp-dialog-close-x"
+            onClick={() => setEditor(null)}
+            aria-label="关闭"
+          >
+            ×
+          </button>
+        </div>
+        {editor ? (
+          <div className="exp-editor-scroll">
+            <div className="exp-form-grid">
               <div className="exp-field">
-                <label>实验标题</label>
-                <GlassInput
-                  size="sm"
-                  value={editor.title}
-                  onValueChange={(v) => setEditor({ ...editor, title: v })}
-                  placeholder="实验标题"
-                  className="w-full"
+                <label>项目名称</label>
+                <input
+                  type="text"
+                  className="exp-input"
+                  value={editor.project}
+                  onChange={(e) => setEditor({ ...editor, project: e.target.value })}
+                  placeholder="maskCBCT / DualMaskDiff"
                 />
               </div>
-
-              <div className="exp-form-grid">
-                <div className="exp-field">
-                  <label>状态</label>
-                  <GlassSelect
-                    label="状态"
-                    value={editor.status}
-                    onValueChange={(v) =>
-                      setEditor({ ...editor, status: (v as ExperimentStatus) || 'running' })
-                    }
-                    options={[
-                      { value: 'completed', label: '已完成' },
-                      { value: 'running', label: '运行中' },
-                      { value: 'planned', label: '规划中' },
-                      { value: 'archived', label: '已归档' },
-                      { value: 'failed', label: '失败' },
-                    ]}
-                    tempo="quick"
-                    className="exp-toolbar-select w-full!"
-                  />
-                </div>
-                <div className="exp-field">
-                  <label>实验日期</label>
-                  <GlassInput
-                    size="sm"
-                    type="date"
-                    clearable={false}
-                    value={editor.date}
-                    onValueChange={(v) => setEditor({ ...editor, date: v })}
-                    className="w-full"
-                  />
-                </div>
-              </div>
-
-              <div className="exp-form-grid">
-                <div className="exp-field">
-                  <label>服务器地址</label>
-                  <GlassInput
-                    size="sm"
-                    value={editor.serverHost}
-                    onValueChange={(v) => setEditor({ ...editor, serverHost: v })}
-                    className="w-full"
-                  />
-                </div>
-                <div className="exp-field">
-                  <label>远端目录路径</label>
-                  <GlassInput
-                    size="sm"
-                    value={editor.remotePath}
-                    onValueChange={(v) => setEditor({ ...editor, remotePath: v })}
-                    className="w-full"
-                  />
-                </div>
-              </div>
-
               <div className="exp-field">
-                <label>核心结论摘要</label>
-                <textarea
-                  value={editor.summary}
-                  onChange={(e) => setEditor({ ...editor, summary: e.target.value })}
-                  rows={2}
-                />
-              </div>
-
-              <div className="exp-field">
-                <label>标签（逗号分隔）</label>
-                <GlassInput
-                  size="sm"
-                  value={editor.tagsText}
-                  onValueChange={(v) => setEditor({ ...editor, tagsText: v })}
-                  placeholder="CBCT, VitalBeam, COBRA2026"
-                  className="w-full"
-                />
-              </div>
-
-              <div className="exp-field">
-                <label>关键指标（每行：指标名 | 数值 | 单位 | 变化幅度）</label>
-                <textarea
-                  value={editor.metricsText}
-                  onChange={(e) => setEditor({ ...editor, metricsText: e.target.value })}
-                  placeholder="2D PSNR | 50.48 | dB | +32.46 dB"
-                  rows={3}
-                />
-              </div>
-
-              <div className="exp-field">
-                <label>详细记录（Markdown / LaTeX）</label>
-                <textarea
-                  className="mono"
-                  value={editor.bodyMd}
-                  onChange={(e) => setEditor({ ...editor, bodyMd: e.target.value })}
+                <label>实验分类</label>
+                <input
+                  type="text"
+                  className="exp-input"
+                  value={editor.category}
+                  onChange={(e) => setEditor({ ...editor, category: e.target.value })}
+                  placeholder="核心模型 / 扩散重建"
                 />
               </div>
             </div>
-          ) : null}
-          <GlassDialogFooter>
-            <GlassDialogClose variant="quiet">取消</GlassDialogClose>
-            <GlassButton
-              size="md"
-              material="tinted"
-              disabled={saving || !editor?.title.trim()}
-              className="bg-blue-600 text-white"
-              onClick={() => void handleSaveEditor()}
-            >
-              {saving ? '保存中…' : '保存日志'}
-            </GlassButton>
-          </GlassDialogFooter>
-        </GlassDialogContent>
-      </GlassDialog>
 
-      {/* 通用服务器管理与算力监控面板：LeiBox GlassDialog */}
-      <GlassDialog
+            <div className="exp-field">
+              <label>实验标题</label>
+              <input
+                type="text"
+                className="exp-input"
+                value={editor.title}
+                onChange={(e) => setEditor({ ...editor, title: e.target.value })}
+                placeholder="实验标题"
+              />
+            </div>
+
+            <div className="exp-form-grid">
+              <div className="exp-field">
+                <label>状态</label>
+                <Select
+                  aria-label="状态"
+                  value={editor.status}
+                  onChange={(e) =>
+                    setEditor({ ...editor, status: (e.target.value as ExperimentStatus) || 'running' })
+                  }
+                  className="exp-toolbar-select exp-full-select"
+                >
+                  <option value="completed">已完成</option>
+                  <option value="running">运行中</option>
+                  <option value="planned">规划中</option>
+                  <option value="archived">已归档</option>
+                  <option value="failed">失败</option>
+                </Select>
+              </div>
+              <div className="exp-field">
+                <label>实验日期</label>
+                <input
+                  type="date"
+                  className="exp-input"
+                  value={editor.date}
+                  onChange={(e) => setEditor({ ...editor, date: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="exp-form-grid">
+              <div className="exp-field">
+                <label>服务器地址</label>
+                <input
+                  type="text"
+                  className="exp-input"
+                  value={editor.serverHost}
+                  onChange={(e) => setEditor({ ...editor, serverHost: e.target.value })}
+                />
+              </div>
+              <div className="exp-field">
+                <label>远端目录路径</label>
+                <input
+                  type="text"
+                  className="exp-input"
+                  value={editor.remotePath}
+                  onChange={(e) => setEditor({ ...editor, remotePath: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="exp-field">
+              <label>核心结论摘要</label>
+              <textarea
+                value={editor.summary}
+                onChange={(e) => setEditor({ ...editor, summary: e.target.value })}
+                rows={2}
+              />
+            </div>
+
+            <div className="exp-field">
+              <label>标签（逗号分隔）</label>
+              <input
+                type="text"
+                className="exp-input"
+                value={editor.tagsText}
+                onChange={(e) => setEditor({ ...editor, tagsText: e.target.value })}
+                placeholder="CBCT, VitalBeam, COBRA2026"
+              />
+            </div>
+
+            <div className="exp-field">
+              <label>关键指标（每行：指标名 | 数值 | 单位 | 变化幅度）</label>
+              <textarea
+                value={editor.metricsText}
+                onChange={(e) => setEditor({ ...editor, metricsText: e.target.value })}
+                placeholder="2D PSNR | 50.48 | dB | +32.46 dB"
+                rows={3}
+              />
+            </div>
+
+            <div className="exp-field">
+              <label>详细记录（Markdown / LaTeX）</label>
+              <textarea
+                className="mono"
+                value={editor.bodyMd}
+                onChange={(e) => setEditor({ ...editor, bodyMd: e.target.value })}
+              />
+            </div>
+          </div>
+        ) : null}
+        <footer className="exp-dialog-footer">
+          <button type="button" className="exp-tool-btn" onClick={() => setEditor(null)}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="exp-tool-btn is-accent"
+            disabled={saving || !editor?.title.trim()}
+            onClick={() => void handleSaveEditor()}
+          >
+            {saving ? '保存中…' : '保存日志'}
+          </button>
+        </footer>
+      </AppDialog>
+
+      {/* 服务器管理与算力监控弹窗（扁平原生样式，支持密钥与密码连接） */}
+      <AppDialog
         open={serverModalOpen}
-        onOpenChange={(open) => setServerModalOpen(open)}
+        onClose={() => setServerModalOpen(false)}
+        closeOnBackdrop
+        className="exp-flat-dialog exp-server-dialog"
+        aria-labelledby="exp-server-dialog-title"
       >
-        <GlassDialogContent className="exp-server-dialog">
-          <div className="exp-server-dialog-head">
-            <GlassDialogTitle>服务器管理与算力</GlassDialogTitle>
-            <GlassTabs<ServerModalTab>
-              aria-label="服务器管理视图"
-              size="sm"
-              value={serverModalTab}
-              onValueChange={(v) => {
-                setServerModalTab(v);
-                setProbeError('');
-                if (v === 'import') void loadSshConfigCandidates();
-              }}
-              options={[
+        <div className="exp-server-dialog-head">
+          <h2 id="exp-server-dialog-title" className="exp-dialog-title">
+            服务器管理与算力
+          </h2>
+          <div className="exp-seg" role="tablist" aria-label="服务器管理视图">
+            {(
+              [
                 { value: 'nodes', label: `已连接 (${probedServers.length})` },
                 { value: 'form', label: serverForm.id ? '编辑节点' : '添加服务器' },
                 { value: 'import', label: 'SSH Config 导入' },
-              ]}
-            />
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                role="tab"
+                aria-selected={serverModalTab === opt.value}
+                className={`exp-seg-item${serverModalTab === opt.value ? ' is-active' : ''}`}
+                onClick={() => {
+                  setServerModalTab(opt.value);
+                  setProbeError('');
+                  if (opt.value === 'import') void loadSshConfigCandidates();
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
+        </div>
 
-          {probeError ? <div className="exp-server-err-banner">{probeError}</div> : null}
+        {probeError ? <div className="exp-server-err-banner">{probeError}</div> : null}
 
-          <div className="exp-server-modal-body">
-            {serverModalTab === 'nodes' ? (
-              probingServers && probedServers.length === 0 ? (
-                <div className="exp-empty">
-                  <RxThinkingOrb state="working" size={32} label="探测服务器算力" />
-                  <span>正在连接已配置服务器…</span>
+        <div className="exp-server-modal-body">
+          {serverModalTab === 'nodes' ? (
+            probingServers && probedServers.length === 0 ? (
+              <div className="exp-empty">
+                <RxThinkingOrb state="working" size={32} label="探测服务器算力" />
+                <span>正在连接已配置服务器…</span>
+              </div>
+            ) : probedServers.length === 0 ? (
+              <div className="exp-empty">
+                <Icon name="layers" size={26} />
+                <span>尚未添加远程 SSH 服务器</span>
+                <div className="exp-empty-actions">
+                  <button
+                    type="button"
+                    className="exp-tool-btn is-accent"
+                    onClick={() => {
+                      setServerModalTab('import');
+                      void loadSshConfigCandidates();
+                    }}
+                  >
+                    从 ~/.ssh/config 导入
+                  </button>
+                  <button
+                    type="button"
+                    className="exp-tool-btn"
+                    onClick={() => {
+                      setServerForm(emptyServerForm());
+                      setShowServerPassword(false);
+                      setServerModalTab('form');
+                    }}
+                  >
+                    手动添加
+                  </button>
                 </div>
-              ) : probedServers.length === 0 ? (
-                <div className="exp-empty">
-                  <Icon name="layers" size={26} />
-                  <span>尚未添加远程 SSH 服务器</span>
-                  <div className="exp-empty-actions">
-                    <GlassButton
-                      size="sm"
-                      material="tinted"
-                      className="bg-blue-600 text-white"
-                      onClick={() => {
-                        setServerModalTab('import');
-                        void loadSshConfigCandidates();
-                      }}
-                    >
-                      从 ~/.ssh/config 导入
-                    </GlassButton>
-                    <GlassButton
-                      size="sm"
-                      material="clear"
-                      onClick={() => {
-                        setServerForm(emptyServerForm());
-                        setServerModalTab('form');
-                      }}
-                    >
-                      手动添加
-                    </GlassButton>
-                  </div>
-                </div>
-              ) : (
-                <div className="exp-server-cards">
-                  {probedServers.map((srv) => {
-                    const hw = srv.hardware || {};
-                    const gpus = hw.gpus ?? [];
-                    const roots = srv.experimentRoots ?? [];
-                    return (
-                      <GlassCard key={srv.id || srv.host} className="exp-server-card">
-                        <div className="exp-server-card-hd">
-                          <div className="exp-server-card-title">
-                            <RxDotStatus connected={Boolean(srv.ok)} />
-                            <strong>{srv.name || srv.host}</strong>
-                            <span className="exp-server-host-mono">
-                              {srv.sshUser ? `${srv.sshUser}@` : ''}
-                              {srv.host}
-                              {srv.port && srv.port !== 22 ? `:${srv.port}` : ''}
-                            </span>
-                          </div>
-                          <GlassButtonGroup size="sm" material="clear" tempo="quick">
-                            <GlassButtonGroupItem
-                              reveal="编辑"
-                              onClick={() => {
-                                setServerForm({
-                                  id: srv.id,
-                                  name: srv.name,
-                                  host: srv.host,
-                                  port: String(srv.port || 22),
-                                  sshUser: srv.sshUser || '',
-                                  authRef: '',
-                                  proxyJump: '',
-                                  experimentRootsText: roots.join(', '),
-                                });
-                                setServerModalTab('form');
-                              }}
-                            >
-                              <Icon name="pen" size={13} />
-                            </GlassButtonGroupItem>
-                            <GlassButtonGroupItem
-                              reveal="同步日志"
-                              onClick={() => {
-                                setServerModalOpen(false);
-                                void handleSyncServers(srv.id || srv.host);
-                              }}
-                            >
-                              <Icon name="sync" size={13} />
-                            </GlassButtonGroupItem>
-                            <GlassButtonGroupItem
-                              reveal="灵枢巡检"
-                              onClick={() => {
-                                setServerModalOpen(false);
-                                askLingshuFromWorkbench(
-                                  `请调用 server_manage 巡检服务器「${srv.name || srv.host}」（${srv.host}）当前 GPU 显存占用、活跃训练进程和磁盘空间，并汇总正在运行的实验状态。`,
-                                );
-                              }}
-                            >
-                              <Icon name="sparkles" size={13} />
-                            </GlassButtonGroupItem>
-                            <GlassButtonGroupSeparator />
-                            <GlassButtonGroupItem
-                              reveal="移除"
-                              className="text-red-600 dark:text-red-400"
-                              onClick={() => void handleDeleteServerNode(srv.id)}
-                            >
-                              <Icon name="trash" size={13} />
-                            </GlassButtonGroupItem>
-                          </GlassButtonGroup>
+              </div>
+            ) : (
+              <div className="exp-server-cards">
+                {probedServers.map((srv) => {
+                  const hw = srv.hardware || {};
+                  const gpus = hw.gpus ?? [];
+                  const roots = srv.experimentRoots ?? [];
+                  return (
+                    <div key={srv.id || srv.host} className="exp-server-card">
+                      <div className="exp-server-card-hd">
+                        <div className="exp-server-card-title">
+                          <RxDotStatus connected={Boolean(srv.ok)} />
+                          <strong>{srv.name || srv.host}</strong>
+                          <span className="exp-server-host-mono">
+                            {srv.sshUser ? `${srv.sshUser}@` : ''}
+                            {srv.host}
+                            {srv.port && srv.port !== 22 ? `:${srv.port}` : ''}
+                          </span>
+                          {srv.authKind === 'secret_password' ? (
+                            <span className="exp-cat-pill">密码连接</span>
+                          ) : null}
                         </div>
+                        <div className="exp-icon-actions">
+                          <button
+                            type="button"
+                            className="exp-icon-btn"
+                            title="编辑"
+                            onClick={() => {
+                              setServerForm({
+                                id: srv.id,
+                                name: srv.name,
+                                host: srv.host,
+                                port: String(srv.port || 22),
+                                sshUser: srv.sshUser || '',
+                                authKind: srv.authKind === 'secret_password' ? 'secret_password' : 'key_path',
+                                authRef: srv.authKind === 'secret_password' ? '' : (srv.authRef || ''),
+                                secretValue: '',
+                                hasSecret: Boolean(srv.hasSecret),
+                                proxyJump: srv.proxyJump || '',
+                                experimentRootsText: roots.join(', '),
+                              });
+                              setShowServerPassword(false);
+                              setServerModalTab('form');
+                            }}
+                          >
+                            <Icon name="pen" size={13} />
+                            <span>编辑</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="exp-icon-btn"
+                            title="同步日志"
+                            onClick={() => {
+                              setServerModalOpen(false);
+                              void handleSyncServers(srv.id || srv.host);
+                            }}
+                          >
+                            <Icon name="sync" size={13} />
+                            <span>同步</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="exp-icon-btn"
+                            title="灵枢巡检"
+                            onClick={() => {
+                              setServerModalOpen(false);
+                              askLingshuFromWorkbench(
+                                `请调用 server_manage 巡检服务器「${srv.name || srv.host}」（${srv.host}）当前 GPU 显存占用、活跃训练进程和磁盘空间，并汇总正在运行的实验状态。`,
+                              );
+                            }}
+                          >
+                            <Icon name="sparkles" size={13} />
+                            <span>巡检</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="exp-icon-btn is-danger"
+                            title="移除"
+                            onClick={() => void handleDeleteServerNode(srv.id)}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        </div>
+                      </div>
 
-                        {roots.length > 0 ? (
-                          <div className="exp-server-roots-row">
-                            {roots.map((r) => (
-                              <span key={r} className="exp-cat-pill">{r}</span>
-                            ))}
+                      {roots.length > 0 ? (
+                        <div className="exp-server-roots-row">
+                          {roots.map((r) => (
+                            <span key={r} className="exp-cat-pill">{r}</span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {!srv.ok && hw.error ? (
+                        <div className="exp-server-err">{hw.error}</div>
+                      ) : (
+                        <>
+                          <div className="exp-server-sys-row">
+                            {hw.hostname ? <span>主机 {hw.hostname}</span> : null}
+                            {hw.cpuCores ? <span>{hw.cpuCores} 核 CPU</span> : null}
+                            {(() => {
+                              const totalMb = hw.ramTotalMb ?? hw.ramMb ?? (hw.ramGb ? hw.ramGb * 1024 : 0);
+                              const availMb = hw.ramAvailableMb ?? hw.ramAvailMb ?? 0;
+                              return totalMb > 0 ? (
+                                <span>
+                                  内存 {Math.round(availMb / 1024)} / {Math.round(totalMb / 1024)} GB 可用
+                                </span>
+                              ) : null;
+                            })()}
                           </div>
-                        ) : null}
-
-                        {!srv.ok && hw.error ? (
-                          <div className="exp-server-err">{hw.error}</div>
-                        ) : (
-                          <>
-                            <div className="exp-server-sys-row">
-                              {hw.hostname ? <span>主机 {hw.hostname}</span> : null}
-                              {hw.cpuCores ? <span>{hw.cpuCores} 核 CPU</span> : null}
-                              {(() => {
-                                const totalMb = hw.ramTotalMb ?? hw.ramMb ?? (hw.ramGb ? hw.ramGb * 1024 : 0);
-                                const availMb = hw.ramAvailableMb ?? hw.ramAvailMb ?? 0;
-                                return totalMb > 0 ? (
-                                  <span>
-                                    内存 {Math.round(availMb / 1024)} / {Math.round(totalMb / 1024)} GB 可用
-                                  </span>
-                                ) : null;
-                              })()}
-                            </div>
-                            {gpus.length > 0 ? (
-                              <div className="exp-gpu-grid">
-                                {gpus.map((g) => {
-                                  const usedMb = Math.max(0, g.memoryTotalMb - g.memoryFreeMb);
-                                  const pct = g.memoryTotalMb > 0 ? Math.min(100, Math.round((usedMb / g.memoryTotalMb) * 100)) : 0;
-                                  return (
-                                    <div key={g.index} className="exp-gpu-item">
-                                      <div className="exp-gpu-top">
-                                        <span>GPU {g.index} · {g.name.replace(/^NVIDIA GeForce\s+/i, '')}</span>
-                                        <span className="tabular-nums">利用率 {g.utilizationPct}%</span>
-                                      </div>
-                                      <div className="exp-gpu-bar">
-                                        <span style={{ width: `${pct}%` }} />
-                                      </div>
-                                      <div className="exp-gpu-sub tabular-nums">
-                                        显存 {(usedMb / 1024).toFixed(1)} / {(g.memoryTotalMb / 1024).toFixed(1)} GB（剩余 {(g.memoryFreeMb / 1024).toFixed(1)} GB）
-                                      </div>
+                          {gpus.length > 0 ? (
+                            <div className="exp-gpu-grid">
+                              {gpus.map((g) => {
+                                const usedMb = Math.max(0, g.memoryTotalMb - g.memoryFreeMb);
+                                const pct = g.memoryTotalMb > 0 ? Math.min(100, Math.round((usedMb / g.memoryTotalMb) * 100)) : 0;
+                                return (
+                                  <div key={g.index} className="exp-gpu-item">
+                                    <div className="exp-gpu-top">
+                                      <span>GPU {g.index} · {g.name.replace(/^NVIDIA GeForce\s+/i, '')}</span>
+                                      <span className="tabular-nums">利用率 {g.utilizationPct}%</span>
                                     </div>
-                                  );
-                                })}
-                              </div>
-                            ) : null}
-                          </>
-                        )}
-                      </GlassCard>
-                    );
-                  })}
-                </div>
-              )
-            ) : serverModalTab === 'form' ? (
-              <div className="exp-editor-scroll">
-                <div className="exp-form-grid">
-                  <div className="exp-field">
-                    <label>服务器别名</label>
-                    <GlassInput
-                      size="sm"
-                      value={serverForm.name}
-                      onValueChange={(v) => setServerForm({ ...serverForm, name: v })}
-                      placeholder="如 lab-A100 / 3090"
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="exp-field">
-                    <label>主机地址 (IP 或域名)</label>
-                    <GlassInput
-                      size="sm"
-                      value={serverForm.host}
-                      onValueChange={(v) => setServerForm({ ...serverForm, host: v })}
-                      placeholder="192.168.1.100"
-                      className="w-full"
-                    />
-                  </div>
-                </div>
-                <div className="exp-form-grid">
-                  <div className="exp-field">
-                    <label>SSH 用户名</label>
-                    <GlassInput
-                      size="sm"
-                      value={serverForm.sshUser}
-                      onValueChange={(v) => setServerForm({ ...serverForm, sshUser: v })}
-                      placeholder="留空则沿用 SSH Config"
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="exp-field">
-                    <label>端口</label>
-                    <GlassInput
-                      size="sm"
-                      value={serverForm.port}
-                      onValueChange={(v) => setServerForm({ ...serverForm, port: v })}
-                      placeholder="22"
-                      className="w-full"
-                    />
-                  </div>
-                </div>
-                <div className="exp-form-grid">
-                  <div className="exp-field">
-                    <label>私钥路径（可选）</label>
-                    <GlassInput
-                      size="sm"
-                      value={serverForm.authRef}
-                      onValueChange={(v) => setServerForm({ ...serverForm, authRef: v })}
-                      placeholder="~/.ssh/id_ed25519"
-                      className="w-full"
-                    />
-                  </div>
-                  <div className="exp-field">
-                    <label>跳板机 ProxyJump（可选）</label>
-                    <GlassInput
-                      size="sm"
-                      value={serverForm.proxyJump}
-                      onValueChange={(v) => setServerForm({ ...serverForm, proxyJump: v })}
-                      placeholder="user@bastion"
-                      className="w-full"
-                    />
-                  </div>
+                                    <div className="exp-gpu-bar">
+                                      <span style={{ width: `${pct}%` }} />
+                                    </div>
+                                    <div className="exp-gpu-sub tabular-nums">
+                                      显存 {(usedMb / 1024).toFixed(1)} / {(g.memoryTotalMb / 1024).toFixed(1)} GB（剩余 {(g.memoryFreeMb / 1024).toFixed(1)} GB）
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : serverModalTab === 'form' ? (
+            <div className="exp-editor-scroll">
+              <div className="exp-form-grid">
+                <div className="exp-field">
+                  <label>服务器别名</label>
+                  <input
+                    type="text"
+                    className="exp-input"
+                    value={serverForm.name}
+                    onChange={(e) => setServerForm({ ...serverForm, name: e.target.value })}
+                    placeholder="如 lab-A100 / 3090"
+                  />
                 </div>
                 <div className="exp-field">
-                  <label>实验扫描根目录（逗号或换行分隔，留空默认远端 ~）</label>
-                  <textarea
-                    value={serverForm.experimentRootsText}
-                    onChange={(e) => setServerForm({ ...serverForm, experimentRootsText: e.target.value })}
-                    placeholder="/home/user/projects, /data/experiments"
-                    rows={2}
+                  <label>主机地址 (IP 或域名)</label>
+                  <input
+                    type="text"
+                    className="exp-input"
+                    value={serverForm.host}
+                    onChange={(e) => setServerForm({ ...serverForm, host: e.target.value })}
+                    placeholder="192.168.1.100"
                   />
                 </div>
               </div>
-            ) : (
-              <div className="exp-ssh-import-list">
-                {loadingSshConfig ? (
-                  <div className="exp-empty">
-                    <RxThinkingOrb state="working" size={32} label="解析 SSH Config" />
-                    <span>正在读取本机 SSH 配置…</span>
-                  </div>
-                ) : sshConfigItems.length === 0 ? (
-                  <div className="exp-empty">
-                    <span>未在 {sshConfigPath || '~/.ssh/config'} 中发现可用主机</span>
-                    <GlassButton
-                      size="sm"
-                      material="clear"
-                      onClick={() => {
-                        setServerForm(emptyServerForm());
-                        setServerModalTab('form');
-                      }}
-                    >
-                      改为手动添加
-                    </GlassButton>
+              <div className="exp-form-grid">
+                <div className="exp-field">
+                  <label>SSH 用户名</label>
+                  <input
+                    type="text"
+                    className="exp-input"
+                    value={serverForm.sshUser}
+                    onChange={(e) => setServerForm({ ...serverForm, sshUser: e.target.value })}
+                    placeholder="留空则沿用 SSH Config"
+                  />
+                </div>
+                <div className="exp-field">
+                  <label>端口</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    className="exp-input"
+                    value={serverForm.port}
+                    onChange={(e) => setServerForm({ ...serverForm, port: e.target.value })}
+                    placeholder="22"
+                  />
+                </div>
+              </div>
+
+              <div className="exp-field">
+                <label>认证方式</label>
+                <div className="exp-seg exp-auth-seg" role="tablist" aria-label="SSH 认证方式">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={serverForm.authKind === 'key_path'}
+                    className={`exp-seg-item${serverForm.authKind === 'key_path' ? ' is-active' : ''}`}
+                    onClick={() => setServerForm({ ...serverForm, authKind: 'key_path' })}
+                  >
+                    密钥 / SSH Config
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={serverForm.authKind === 'secret_password'}
+                    className={`exp-seg-item${serverForm.authKind === 'secret_password' ? ' is-active' : ''}`}
+                    onClick={() => setServerForm({ ...serverForm, authKind: 'secret_password' })}
+                  >
+                    密码连接
+                  </button>
+                </div>
+              </div>
+
+              <div className="exp-form-grid">
+                {serverForm.authKind === 'secret_password' ? (
+                  <div className="exp-field">
+                    <label>SSH 密码</label>
+                    <div className="exp-password-wrap">
+                      <input
+                        type={showServerPassword ? 'text' : 'password'}
+                        className="exp-input"
+                        autoComplete="new-password"
+                        value={serverForm.secretValue}
+                        onChange={(e) => setServerForm({ ...serverForm, secretValue: e.target.value })}
+                        placeholder={
+                          serverForm.hasSecret ? '已保存密码，留空保持不变' : '输入 SSH 登录密码'
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="exp-password-toggle"
+                        onClick={() => setShowServerPassword((v) => !v)}
+                        aria-label={showServerPassword ? '隐藏密码' : '显示密码'}
+                      >
+                        <Icon name={showServerPassword ? 'eyeOff' : 'eye'} size={14} />
+                      </button>
+                    </div>
                   </div>
                 ) : (
-                  sshConfigItems.map((cand) => (
-                    <GlassCard key={`${cand.alias}-${cand.host}`} className="exp-ssh-import-item">
-                      <div className="exp-ssh-import-meta">
-                        <strong>{cand.alias}</strong>
-                        <span className="exp-server-host-mono">
-                          {cand.sshUser ? `${cand.sshUser}@` : ''}
-                          {cand.host}
-                          {cand.port !== 22 ? `:${cand.port}` : ''}
-                        </span>
-                        {cand.proxyJump ? (
-                          <span className="exp-cat-pill">Jump: {cand.proxyJump}</span>
-                        ) : null}
-                      </div>
-                      {cand.alreadyAdded ? (
-                        <span className="exp-status-badge completed">已接入</span>
-                      ) : (
-                        <GlassButton
-                          size="sm"
-                          material="tinted"
-                          className="bg-blue-600 text-white"
-                          disabled={importingHost === (cand.alias || cand.host)}
-                          onClick={() => void handleImportSshCandidate(cand)}
-                        >
-                          {importingHost === (cand.alias || cand.host) ? '导入中…' : '导入'}
-                        </GlassButton>
-                      )}
-                    </GlassCard>
-                  ))
+                  <div className="exp-field">
+                    <label>私钥路径（可选）</label>
+                    <input
+                      type="text"
+                      className="exp-input"
+                      value={serverForm.authRef}
+                      onChange={(e) => setServerForm({ ...serverForm, authRef: e.target.value })}
+                      placeholder="~/.ssh/id_ed25519"
+                    />
+                  </div>
                 )}
+                <div className="exp-field">
+                  <label>跳板机 ProxyJump（可选）</label>
+                  <input
+                    type="text"
+                    className="exp-input"
+                    value={serverForm.proxyJump}
+                    onChange={(e) => setServerForm({ ...serverForm, proxyJump: e.target.value })}
+                    placeholder="user@bastion"
+                  />
+                </div>
               </div>
-            )}
-          </div>
-
-          <GlassDialogFooter>
-            {serverModalTab === 'nodes' ? (
-              <>
-                <GlassButton
-                  size="sm"
-                  material="clear"
-                  tempo="quick"
-                  disabled={probingServers || probedServers.length === 0}
-                  icon={probingServers ? <RxThinkingOrb state="working" size={20} label="刷新中" /> : <Icon name="sync" size={13} />}
-                  iconPosition="start"
-                  onClick={() => void handleProbeServers()}
-                >
-                  {probingServers ? '探测中…' : '刷新探测'}
-                </GlassButton>
-                {probedServers.length > 0 ? (
-                  <GlassButton
-                    size="sm"
-                    material="tinted"
-                    tempo="quick"
-                    className="bg-blue-600 text-white"
-                    icon={<Icon name="sparkles" size={13} />}
-                    iconPosition="start"
+              <div className="exp-field">
+                <label>实验扫描根目录（逗号或换行分隔，留空默认远端 ~）</label>
+                <textarea
+                  value={serverForm.experimentRootsText}
+                  onChange={(e) => setServerForm({ ...serverForm, experimentRootsText: e.target.value })}
+                  placeholder="/home/user/projects, /data/experiments"
+                  rows={2}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="exp-ssh-import-list">
+              {loadingSshConfig ? (
+                <div className="exp-empty">
+                  <RxThinkingOrb state="working" size={32} label="解析 SSH Config" />
+                  <span>正在读取本机 SSH 配置…</span>
+                </div>
+              ) : sshConfigItems.length === 0 ? (
+                <div className="exp-empty">
+                  <span>未在 {sshConfigPath || '~/.ssh/config'} 中发现可用主机</span>
+                  <button
+                    type="button"
+                    className="exp-tool-btn"
                     onClick={() => {
-                      setServerModalOpen(false);
-                      askLingshuFromWorkbench(
-                        '请调用 server_manage(action="list_servers")、probe_all 与 active_jobs，帮我全面巡检全部已接入服务器的 GPU 空闲卡、活跃训练进程和磁盘空间。',
-                      );
+                      setServerForm(emptyServerForm());
+                      setShowServerPassword(false);
+                      setServerModalTab('form');
                     }}
                   >
-                    灵枢全机巡检
-                  </GlassButton>
-                ) : null}
-              </>
-            ) : serverModalTab === 'form' ? (
-              <GlassButton
-                size="sm"
-                material="tinted"
-                tempo="quick"
-                className="bg-blue-600 text-white"
-                disabled={savingServer || !serverForm.host.trim()}
-                onClick={() => void handleSaveServerNode()}
-              >
-                {savingServer ? '保存中…' : '保存并探测'}
-              </GlassButton>
-            ) : (
-              <GlassButton
-                size="sm"
-                material="clear"
-                tempo="quick"
-                onClick={() => void loadSshConfigCandidates()}
-              >
-                重新扫描
-              </GlassButton>
-            )}
-            <GlassDialogClose variant="quiet">关闭</GlassDialogClose>
-          </GlassDialogFooter>
-        </GlassDialogContent>
-      </GlassDialog>
+                    改为手动添加
+                  </button>
+                </div>
+              ) : (
+                sshConfigItems.map((cand) => (
+                  <div key={`${cand.alias}-${cand.host}`} className="exp-ssh-import-item">
+                    <div className="exp-ssh-import-meta">
+                      <strong>{cand.alias}</strong>
+                      <span className="exp-server-host-mono">
+                        {cand.sshUser ? `${cand.sshUser}@` : ''}
+                        {cand.host}
+                        {cand.port !== 22 ? `:${cand.port}` : ''}
+                      </span>
+                      {cand.proxyJump ? (
+                        <span className="exp-cat-pill">Jump: {cand.proxyJump}</span>
+                      ) : null}
+                    </div>
+                    {cand.alreadyAdded ? (
+                      <span className="exp-status-badge completed">已接入</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="exp-tool-btn is-accent"
+                        disabled={importingHost === (cand.alias || cand.host)}
+                        onClick={() => void handleImportSshCandidate(cand)}
+                      >
+                        {importingHost === (cand.alias || cand.host) ? '导入中…' : '导入'}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
 
-      {/* 删除确认：LeiBox Alert GlassDialog */}
-      <GlassDialog
-        alert
+        <footer className="exp-dialog-footer">
+          {serverModalTab === 'nodes' ? (
+            <>
+              <button
+                type="button"
+                className="exp-tool-btn"
+                disabled={probingServers || probedServers.length === 0}
+                onClick={() => void handleProbeServers()}
+              >
+                {probingServers ? <RxThinkingOrb state="working" size={20} label="刷新中" /> : <Icon name="sync" size={13} />}
+                <span>{probingServers ? '探测中…' : '刷新探测'}</span>
+              </button>
+              {probedServers.length > 0 ? (
+                <button
+                  type="button"
+                  className="exp-tool-btn is-accent"
+                  onClick={() => {
+                    setServerModalOpen(false);
+                    askLingshuFromWorkbench(
+                      '请调用 server_manage(action="list_servers")、probe_all 与 active_jobs，帮我全面巡检全部已接入服务器的 GPU 空闲卡、活跃训练进程和磁盘空间。',
+                    );
+                  }}
+                >
+                  <Icon name="sparkles" size={13} />
+                  <span>灵枢全机巡检</span>
+                </button>
+              ) : null}
+            </>
+          ) : serverModalTab === 'form' ? (
+            <button
+              type="button"
+              className="exp-tool-btn is-accent"
+              disabled={savingServer || !serverForm.host.trim()}
+              onClick={() => void handleSaveServerNode()}
+            >
+              {savingServer ? '保存中…' : '保存并探测'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="exp-tool-btn"
+              onClick={() => void loadSshConfigCandidates()}
+            >
+              重新扫描
+            </button>
+          )}
+          <button
+            type="button"
+            className="exp-tool-btn"
+            onClick={() => setServerModalOpen(false)}
+          >
+            关闭
+          </button>
+        </footer>
+      </AppDialog>
+
+      {/* 删除确认弹窗 */}
+      <AppDialog
         open={Boolean(pendingDelete)}
-        onOpenChange={(open) => {
-          if (!open) setPendingDelete(null);
-        }}
+        onClose={() => setPendingDelete(null)}
+        closeOnBackdrop
+        className="exp-flat-dialog exp-confirm-dialog"
+        aria-labelledby="exp-delete-dialog-title"
       >
-        <GlassDialogContent>
-          <GlassDialogTitle>删除这条实验日志？</GlassDialogTitle>
-          <GlassDialogDescription>
-            {pendingDelete ? `「${pendingDelete.title}」将从本地实验档案中移除。` : ''}
-          </GlassDialogDescription>
-          <GlassDialogFooter>
-            <GlassDialogClose variant="quiet">取消</GlassDialogClose>
-            <GlassDialogClose variant="destructive" onClick={() => void confirmDelete()}>
-              删除
-            </GlassDialogClose>
-          </GlassDialogFooter>
-        </GlassDialogContent>
-      </GlassDialog>
+        <h2 id="exp-delete-dialog-title" className="exp-dialog-title">
+          删除这条实验日志？
+        </h2>
+        <p className="exp-confirm-desc">
+          {pendingDelete ? `「${pendingDelete.title}」将从本地实验档案中移除。` : ''}
+        </p>
+        <footer className="exp-dialog-footer">
+          <button type="button" className="exp-tool-btn" onClick={() => setPendingDelete(null)}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="exp-tool-btn is-danger"
+            onClick={() => void confirmDelete()}
+          >
+            删除
+          </button>
+        </footer>
+      </AppDialog>
     </div>
   );
 }

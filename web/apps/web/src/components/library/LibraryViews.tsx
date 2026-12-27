@@ -13,7 +13,7 @@ import { Button, Chip, EmptyState, IconButton, ProgressBar, Skeleton } from '../
 import { DEFAULT_TABLE_COLUMNS, type GridDensity, type Layout, type SortKey, type TableColumn, type ViewId } from './types';
 
 function ShelfOverview({
-  documents, categories, meta, selectedId, onSelect, onOpenProcessing, onRetranslate, onOpenReproduction, onToggleTrash, onSetShelves,
+  documents, categories, meta, selectedId, onSelect, onOpenProcessing, onRetranslate, onOpenReproduction, onToggleTrash, onSetShelves, onOpenShelfCitationGraph, onOpenShelfEvidenceMatrix,
 }: {
   documents: DocumentSummary[];
   categories: Category[];
@@ -25,6 +25,8 @@ function ShelfOverview({
   onOpenReproduction: (key: string) => void;
   onToggleTrash: (key: string) => Promise<unknown>;
   onSetShelves: (key: string, categories: string[]) => Promise<unknown>;
+  onOpenShelfCitationGraph?: (shelfName: string) => void;
+  onOpenShelfEvidenceMatrix?: (shelfName: string) => void;
 }) {
   const [openShelfName, setOpenShelfName] = useState<string | null>(null);
 
@@ -75,6 +77,20 @@ function ShelfOverview({
             <h3 className="rx-shelf-expanded__title">{activeGroup.name}</h3>
             <span className="rx-shelf-expanded__count">{activeGroup.docs.length} 篇</span>
           </div>
+          {(onOpenShelfCitationGraph || onOpenShelfEvidenceMatrix) ? (
+            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+              {onOpenShelfCitationGraph ? (
+                <Button size="sm" variant="secondary" onClick={() => onOpenShelfCitationGraph(activeGroup.name)}>
+                  <Icon name="compass" size={13} />引文图谱
+                </Button>
+              ) : null}
+              {onOpenShelfEvidenceMatrix ? (
+                <Button size="sm" variant="secondary" onClick={() => onOpenShelfEvidenceMatrix(activeGroup.name)}>
+                  <Icon name="table" size={13} />对比矩阵
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         {activeGroup.docs.length ? (
           <div className="book-grid p-0">
@@ -398,6 +414,8 @@ export interface LibraryViewsProps {
   onSort: (key: SortKey) => void;
   onToggleColumn: (column: TableColumn) => void;
   onOpenAtPage: (key: string, page: number, query: string) => void;
+  onOpenShelfCitationGraph?: (shelfName: string) => void;
+  onOpenShelfEvidenceMatrix?: (shelfName: string) => void;
 }
 
 export const LibraryViews = memo(function LibraryViews({
@@ -435,6 +453,8 @@ export const LibraryViews = memo(function LibraryViews({
   onSort,
   onToggleColumn,
   onOpenAtPage,
+  onOpenShelfCitationGraph,
+  onOpenShelfEvidenceMatrix,
 }: LibraryViewsProps) {
   const activeHighlightId = inspectedDocId ?? selectedId;
 
@@ -543,6 +563,8 @@ export const LibraryViews = memo(function LibraryViews({
             onOpenReproduction={onOpenReproduction}
             onToggleTrash={onToggleTrash}
             onSetShelves={onSetShelves}
+            onOpenShelfCitationGraph={onOpenShelfCitationGraph}
+            onOpenShelfEvidenceMatrix={onOpenShelfEvidenceMatrix}
           />
         </div>
       ) : null}

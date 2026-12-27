@@ -10,11 +10,13 @@ import { LATEX_BUILD_STATUS_LABEL, LatexBuildPanel } from './LatexBuildPanel';
 import { LatexAIAssistant } from './LatexAIAssistant';
 import { LatexAssetPreview } from './LatexAssetPreview';
 import { LatexCiteDialog } from './LatexCiteDialog';
+import { LatexCitationGuardDialog } from './LatexCitationGuardDialog';
 import { LatexEditor } from './LatexEditor';
 import { LatexFileTree } from './LatexFileTree';
 import { LatexGitDialog } from './LatexGitDialog';
 import { LatexPdfPreview } from './LatexPdfPreview';
 import { LatexRebuttalDiffDialog } from './LatexRebuttalDiffDialog';
+import { LatexRebuttalWorkbench } from './LatexRebuttalWorkbench';
 import { LatexToolbar } from './LatexToolbar';
 import { LatexRealtimePreview } from './LatexRealtimePreview';
 import { STORAGE_KEYS } from '../../lib/storage';
@@ -49,6 +51,7 @@ export function LatexWorkspace({
   const [logLoading, setLogLoading] = useState(false);
   const [reveal, setReveal] = useState<{ path: string; line: number; nonce: number } | null>(null);
   const [citeDialogOpen, setCiteDialogOpen] = useState(false);
+  const [citationGuardOpen, setCitationGuardOpen] = useState(false);
   const [gitDialogOpen, setGitDialogOpen] = useState(false);
   const [rebuttalDiffOpen, setRebuttalDiffOpen] = useState(false);
   const [pendingCiteInsert, setPendingCiteInsert] = useState<{ keys: string[]; nonce: number } | null>(null);
@@ -58,7 +61,10 @@ export function LatexWorkspace({
   const [assetPreview, setAssetPreview] = useState<{ path: string; url: string; contentType: string; size: number } | null>(null);
   const [assetLoading, setAssetLoading] = useState(false);
   const [assetError, setAssetError] = useState('');
-  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [rightPanel, setRightPanel] = useState<'none' | 'ai' | 'rebuttal'>('none');
+  const assistantOpen = rightPanel === 'ai';
+  const rebuttalOpen = rightPanel === 'rebuttal';
+  const rightPanelOpen = rightPanel !== 'none';
   const [paneWeights, setPaneWeights] = useState<[number, number, number]>([0.5, 0.5, 0]);
   const [treeWidth, setTreeWidth] = useState(() => {
     if (typeof window === 'undefined') return 250;
@@ -70,8 +76,8 @@ export function LatexWorkspace({
   const treeResizeGesture = useRef<{ startX: number; startWidth: number } | null>(null);
   const treeWidthRef = useRef(treeWidth);
   treeWidthRef.current = treeWidth;
-  const assistantOpenRef = useRef(assistantOpen);
-  assistantOpenRef.current = assistantOpen;
+  const rightPanelOpenRef = useRef(rightPanelOpen);
+  rightPanelOpenRef.current = rightPanelOpen;
   const assetRequest = useRef(0);
   const lastCompiledSignature = useRef('');
   const assetUrl = assetPreview?.url;
@@ -79,13 +85,13 @@ export function LatexWorkspace({
   useEffect(() => () => { if (assetUrl) URL.revokeObjectURL(assetUrl); }, [assetUrl]);
   useEffect(() => () => { assetRequest.current += 1; }, []);
 
-  const setAssistantVisibility = useCallback((open: boolean) => {
-    setAssistantOpen(open);
+  const setRightPanelVisibility = useCallback((next: 'none' | 'ai' | 'rebuttal') => {
+    setRightPanel(next);
     setPaneWeights((weights) => {
-      if (open) {
+      if (next !== 'none') {
         if (weights[2] > 0) return weights;
         const editorPdfTotal = weights[0] + weights[1] || 1;
-        return [weights[0] / editorPdfTotal * 0.72, weights[1] / editorPdfTotal * 0.72, 0.28];
+        return [weights[0] / editorPdfTotal * 0.7, weights[1] / editorPdfTotal * 0.7, 0.3];
       }
       const editorPdfTotal = weights[0] + weights[1] || 1;
       return [weights[0] / editorPdfTotal, weights[1] / editorPdfTotal, 0];
@@ -104,8 +110,8 @@ export function LatexWorkspace({
     if (!gesture || !panesRef.current) return;
     const bounds = panesRef.current.getBoundingClientRect();
     const contentWidth = Math.max(bounds.width, panesRef.current.scrollWidth);
-    const isAssistantOpen = assistantOpenRef.current;
-    const fixedWidth = treeWidthRef.current + 6 * (isAssistantOpen ? 2 : 1) + 260 + 300 + (isAssistantOpen ? 320 : 0);
+    const isRightPanelOpen = rightPanelOpenRef.current;
+    const fixedWidth = treeWidthRef.current + 6 * (isRightPanelOpen ? 2 : 1) + 260 + 300 + (isRightPanelOpen ? 320 : 0);
     const flexibleWidth = Math.max(1, contentWidth - fixedWidth);
     const left = gesture.divider;
     const pairTotal = gesture.weights[left]! + gesture.weights[left + 1]!;
@@ -161,7 +167,7 @@ export function LatexWorkspace({
       const pairTotal = weights[divider]! + weights[divider + 1]!;
       const bounds = panesRef.current?.getBoundingClientRect();
       const contentWidth = Math.max(bounds?.width ?? 1200, panesRef.current?.scrollWidth ?? 0);
-      const fixedWidth = treeWidth + 6 * (assistantOpen ? 2 : 1) + 260 + 300 + (assistantOpen ? 320 : 0);
+      const fixedWidth = treeWidth + 6 * (rightPanelOpen ? 2 : 1) + 260 + 300 + (rightPanelOpen ? 320 : 0);
       const flexibleWidth = Math.max(1, contentWidth - fixedWidth);
       const step = Math.min(pairTotal / 2, 18 / flexibleWidth);
       next[divider] = Math.max(0, Math.min(pairTotal, weights[divider]! + direction * step));
@@ -486,6 +492,75 @@ export function LatexWorkspace({
     [state],
   );
 
+  const insertTexSnippet = useCallback(
+    async (snippet: string, label?: string, preferredFile?: string) => {
+      const trimmed = snippet.trim();
+      if (!trimmed) return;
+      const targetPath =
+        (state.active && /\.tex$/i.test(state.active.path) ? state.active.path : null)
+        ?? (preferredFile && state.nodes.some((n) => n.path === preferredFile) ? preferredFile : null)
+        ?? current.mainFile;
+      if (!targetPath) {
+        state.setError('请先打开或指定一个 .tex 文件');
+        return;
+      }
+      let sourceText: string;
+      const openExisting = state.files.find((file) => file.path === targetPath);
+      if (openExisting) {
+        sourceText = openExisting.content;
+        openTextFile(targetPath);
+      } else {
+        const opened = await state.openFile(targetPath);
+        if (!opened) return;
+        try {
+          const fetched = await api.latexFile(project.id, targetPath);
+          sourceText = fetched.content;
+        } catch (cause) {
+          state.setError(cause instanceof Error ? cause.message : String(cause));
+          return;
+        }
+        setActiveAssetPath(null);
+      }
+
+      const marker = label ? `% [Rebuttal ${label}]\n` : '';
+      const block = `${marker}${trimmed}`;
+      const endDocIdx = sourceText.lastIndexOf('\\end{document}');
+      let nextContent: string;
+      let insertedLine: number;
+      if (endDocIdx >= 0) {
+        const before = sourceText.slice(0, endDocIdx).replace(/\s*$/, '');
+        const after = sourceText.slice(endDocIdx);
+        const prefix = before ? `${before}\n\n` : '';
+        insertedLine = prefix.split('\n').length;
+        nextContent = `${prefix}${block}\n\n${after}`;
+      } else {
+        const base = sourceText.replace(/\s*$/, '');
+        const prefix = base ? `${base}\n\n` : '';
+        insertedLine = prefix.split('\n').length;
+        nextContent = `${prefix}${block}\n`;
+      }
+      state.updateContent(targetPath, nextContent);
+      setReveal({ path: targetPath, line: insertedLine, nonce: Date.now() });
+      state.setStatus(`已插入修订片段到 ${targetPath}:${insertedLine}`);
+    },
+    [current.mainFile, openTextFile, project.id, state],
+  );
+
+  const handleRebuttalExported = useCallback(
+    async (filePath: string) => {
+      await state.refreshTree().catch(() => undefined);
+      if (state.files.some((file) => file.path === filePath)) {
+        await state.reloadFile(filePath).catch(() => undefined);
+      } else {
+        await state.openFile(filePath).catch(() => undefined);
+      }
+      openTextFile(filePath);
+      await state.refreshIndex().catch(() => undefined);
+      state.setStatus(`已生成并打开 ${filePath}`);
+    },
+    [openTextFile, state],
+  );
+
   const syncToPdf = useCallback(
     async (path: string, line: number) => {
       if (!activeBuild || !activeBuild.hasPdf) {
@@ -549,6 +624,7 @@ export function LatexWorkspace({
         onExportZip={() => void exportZip()}
         onImportZip={(file) => void importZip(file)}
         onOpenGit={() => setGitDialogOpen(true)}
+        onOpenCitationGuard={() => setCitationGuardOpen(true)}
         onOpenRebuttalDiff={() => {
           void refreshSnapshots();
           setRebuttalDiffOpen(true);
@@ -558,7 +634,9 @@ export function LatexWorkspace({
           void api.latexDownloadPdf(activeBuild.id, `${current.title || 'document'}.pdf`);
         }}
         onReloadToolchains={() => void compiler.reloadToolchains()}
-        onToggleAI={() => setAssistantVisibility(!assistantOpen)}
+        onToggleRebuttal={() => setRightPanelVisibility(rebuttalOpen ? 'none' : 'rebuttal')}
+        rebuttalOpen={rebuttalOpen}
+        onToggleAI={() => setRightPanelVisibility(assistantOpen ? 'none' : 'ai')}
         aiOpen={assistantOpen}
         onBack={() => {
           void state.flushAll().then((saved) => { if (saved) onClose(); });
@@ -568,7 +646,7 @@ export function LatexWorkspace({
         className="latex-panes"
         ref={panesRef}
         style={{
-          gridTemplateColumns: assistantOpen
+          gridTemplateColumns: rightPanelOpen
             ? `${treeWidth}px 6px minmax(260px, ${(paneWeights[0] * 1000).toFixed(2)}fr) 6px minmax(300px, ${(paneWeights[1] * 1000).toFixed(2)}fr) 6px minmax(320px, ${(paneWeights[2] * 1000).toFixed(2)}fr)`
             : `${treeWidth}px 6px minmax(260px, ${(paneWeights[0] * 1000).toFixed(2)}fr) 6px minmax(300px, ${(paneWeights[1] * 1000).toFixed(2)}fr)`,
         }}
@@ -755,12 +833,12 @@ export function LatexWorkspace({
             </>
           )}
         </aside>
-        {assistantOpen ? (
+        {rightPanelOpen ? (
           <>
             <div
               className="latex-pane-resizer"
               role="separator"
-              aria-label="调整 PDF 预览区和 AI 助手宽度"
+              aria-label={rebuttalOpen ? '调整 PDF 预览区和审稿回复工作台宽度' : '调整 PDF 预览区和 AI 助手宽度'}
               aria-orientation="vertical"
               aria-valuenow={Math.round(paneWeights[1] * 100)}
               tabIndex={0}
@@ -772,29 +850,40 @@ export function LatexWorkspace({
                 }
               }}
             />
-            <LatexAIAssistant
-              projectId={current.id}
-              projectTitle={current.title}
-              filePath={activeAssetPath ?? state.active?.path ?? current.mainFile}
-              source={state.active?.content ?? ''}
-              build={activeBuild}
-              documents={documents}
-              aiAutoFix={current.aiAutoFix}
-              autoFixRunning={autoFixRunning}
-              autoFixStages={autoFixStages}
-              autoFixResult={autoFixResult}
-              autoFixError={autoFixError}
-              snapshots={snapshots}
-              onClose={() => setAssistantVisibility(false)}
-              onApplyFix={applyAIFix}
-              onAutoFix={(question) => void runAutoFix(question)}
-              onRollbackSnapshot={(snapshotId) => void rollbackSnapshot(snapshotId)}
-              onRefreshSnapshots={() => void refreshSnapshots()}
-              onAgentDirectApplied={handleAgentDirectApplied}
-              onOpenFile={openTextFile}
-              onCompile={() => { if (!compiler.running && !compiler.starting) void compile(); }}
-              compiling={compiler.running || compiler.starting}
-            />
+            {assistantOpen ? (
+              <LatexAIAssistant
+                projectId={current.id}
+                projectTitle={current.title}
+                filePath={activeAssetPath ?? state.active?.path ?? current.mainFile}
+                source={state.active?.content ?? ''}
+                build={activeBuild}
+                documents={documents}
+                aiAutoFix={current.aiAutoFix}
+                autoFixRunning={autoFixRunning}
+                autoFixStages={autoFixStages}
+                autoFixResult={autoFixResult}
+                autoFixError={autoFixError}
+                snapshots={snapshots}
+                onClose={() => setRightPanelVisibility('none')}
+                onApplyFix={applyAIFix}
+                onAutoFix={(question) => void runAutoFix(question)}
+                onRollbackSnapshot={(snapshotId) => void rollbackSnapshot(snapshotId)}
+                onRefreshSnapshots={() => void refreshSnapshots()}
+                onAgentDirectApplied={handleAgentDirectApplied}
+                onOpenFile={openTextFile}
+                onCompile={() => { if (!compiler.running && !compiler.starting) void compile(); }}
+                compiling={compiler.running || compiler.starting}
+              />
+            ) : (
+              <LatexRebuttalWorkbench
+                projectId={current.id}
+                projectTitle={current.title}
+                activeFilePath={activeAssetPath ?? state.active?.path ?? current.mainFile}
+                onClose={() => setRightPanelVisibility('none')}
+                onInsertTex={insertTexSnippet}
+                onExportedTex={handleRebuttalExported}
+              />
+            )}
           </>
         ) : null}
       </div>
@@ -805,6 +894,18 @@ export function LatexWorkspace({
         nodes={state.nodes}
         onClose={() => setCiteDialogOpen(false)}
         onInserted={handleLibraryCited}
+      />
+      <LatexCitationGuardDialog
+        open={citationGuardOpen}
+        projectId={current.id}
+        onClose={() => setCitationGuardOpen(false)}
+        onOpenFileAtLine={(filePath, line) => {
+          openTextFile(filePath);
+          if (line) setReveal({ path: filePath, line, nonce: Date.now() });
+        }}
+        onBibUpdated={() => {
+          void state.reload();
+        }}
       />
       {gitDialogOpen ? (
         <LatexGitDialog

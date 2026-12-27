@@ -75,6 +75,7 @@ export interface ComposerDocument {
 export interface ComposerExtraAction {
   id: string;
   label: string;
+  icon?: React.ReactNode;
   onSelect: () => void;
   disabled?: boolean;
 }
@@ -1634,18 +1635,19 @@ export function DeepAgentComposer({
                       >
                         <FileText size={15} strokeWidth={1.8} aria-hidden="true" />
                         <span>引用 ReadX 文献库 ({documents.length})</span>
-                        <span className="da-menu-check" aria-hidden="true">
+                        <span className={`da-menu-check${docsOpen ? ' is-open' : ''}`} aria-hidden="true">
                           <ChevronDown size={13} strokeWidth={2} />
                         </span>
                       </button>
                       {docsOpen ? (
                         <div className="da-attach-docs">
-                          {documents.slice(0, 8).map((doc) => (
+                          {documents.map((doc) => (
                             <button
                               key={doc.id}
                               type="button"
                               role="menuitem"
                               className="da-attach-doc"
+                              title={doc.title}
                               onClick={() => {
                                 addPaperAttachment(doc);
                                 setAttachMenuOpen(false);
@@ -1675,6 +1677,11 @@ export function DeepAgentComposer({
                             action.onSelect();
                           }}
                         >
+                          {action.icon ? (
+                            <span className="da-menu-icon" aria-hidden="true">
+                              {action.icon}
+                            </span>
+                          ) : null}
                           <span>{action.label}</span>
                         </button>
                       ))}

@@ -844,6 +844,7 @@ struct SyncServerPlan {
     proxy_jump: String,
     dirs: Vec<String>,
     key_path: Option<String>,
+    password: Option<String>,
 }
 
 fn dirs_for_node(node_roots: &[String]) -> Vec<String> {
@@ -884,10 +885,12 @@ fn resolve_sync_plans(state: &AppState, req: &SyncSshRequest) -> Vec<SyncServerP
             .map(str::to_string)
             .unwrap_or_else(|| node.ssh_user.trim().to_string());
         let port = req.port.unwrap_or(node.port.max(1) as u16);
-        let kp = if !node.auth_ref.trim().is_empty() {
+        let kp = if node.auth_kind != "secret_password" && !node.auth_ref.trim().is_empty() {
             Some(expand_tilde_path(&node.auth_ref))
-        } else {
+        } else if node.auth_kind != "secret_password" {
             explicit_key.clone()
+        } else {
+            None
         };
         let dirs = explicit_dirs
             .clone()
@@ -900,6 +903,7 @@ fn resolve_sync_plans(state: &AppState, req: &SyncSshRequest) -> Vec<SyncServerP
             proxy_jump: node.proxy_jump,
             dirs,
             key_path: kp,
+            password: node.ssh_password,
         }
     };
 
@@ -917,6 +921,7 @@ fn resolve_sync_plans(state: &AppState, req: &SyncSshRequest) -> Vec<SyncServerP
                 proxy_jump: String::new(),
                 dirs,
                 key_path: explicit_key,
+                password: None,
             }];
         }
     }
@@ -1053,12 +1058,12 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
         let jump_c = plan.proxy_jump.clone();
         let dirs_c = plan.dirs.clone();
         let key_c = plan.key_path.clone();
+        let pass_c = plan.password.clone();
 
         let scan_res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
             let mut cmd = Command::new("ssh");
             hide_console(&mut cmd);
             cmd.args([
-                "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=10",
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", "RemoteCommand=none",
@@ -1069,11 +1074,11 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
             if !jump_c.trim().is_empty() {
                 cmd.args(["-J", jump_c.trim()]);
             }
-            if let Some(ref kp) = key_c {
-                if StdPath::new(kp).is_file() {
-                    cmd.args(["-i", kp]);
-                }
-            }
+            let _askpass = crate::routes::researchbot_ext::prepare_ssh_auth(
+                &mut cmd,
+                pass_c.as_deref(),
+                key_c.as_deref(),
+            );
             let target_spec = if user_c.trim().is_empty() {
                 host_c.clone()
             } else {
@@ -1274,6 +1279,7 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
             let user_f = plan.user.clone();
             let jump_f = plan.proxy_jump.clone();
             let key_f = plan.key_path.clone();
+            let pass_f = plan.password.clone();
             let assets_f = assets_root.clone();
             let fetched = tokio::task::spawn_blocking(move || -> usize {
                 let mut ok_n = 0usize;
@@ -1286,7 +1292,6 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                     let mut scp = Command::new("scp");
                     hide_console(&mut scp);
                     scp.args([
-                        "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=10",
                         "-o", "StrictHostKeyChecking=accept-new",
                         "-o", "RemoteCommand=none",
@@ -1296,11 +1301,11 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                     if !jump_f.trim().is_empty() {
                         scp.args(["-J", jump_f.trim()]);
                     }
-                    if let Some(ref kp) = key_f {
-                        if StdPath::new(kp).is_file() {
-                            scp.args(["-i", kp]);
-                        }
-                    }
+                    let _askpass = crate::routes::researchbot_ext::prepare_ssh_auth(
+                        &mut scp,
+                        pass_f.as_deref(),
+                        key_f.as_deref(),
+                    );
                     let remote_spec = if user_f.trim().is_empty() {
                         format!("{host_f}:{remote_file}")
                     } else {

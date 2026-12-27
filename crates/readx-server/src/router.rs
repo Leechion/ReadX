@@ -1,10 +1,11 @@
 //! ReadX `/v1` API 路由按领域拆分注册，供 `lib.rs::build_router` 统一装配与挂接中间件。
 
 use crate::routes::{
-    ai, automation_ecosystem, documents, experiment_logs, external, latex, latex_ext,
-    mail as mail_routes, meta, ocr as ocr_routes, reader_intelligence, reading, reproduction,
-    research_workflows, researchbot, researchbot_ext, researchbot_lab, researchbot_market,
-    researchbot_mcp, researchbot_skills, skydive, translate, voice_zotero,
+    ai, automation_ecosystem, citation_graph, cua, documents, experiment_logs, external, latex,
+    latex_citations, latex_ext, mail as mail_routes, mcp_server, meta, ocr as ocr_routes,
+    reader_intelligence, reading, rebuttal_workbench, reproduction, research_workflows,
+    researchbot, researchbot_ext, researchbot_lab, researchbot_market, researchbot_mcp,
+    researchbot_skills, skydive, translate, voice_zotero,
 };
 use crate::state::AppState;
 use axum::routing::{delete, get, patch, post, put};
@@ -17,6 +18,7 @@ pub fn build_api_v1_router() -> Router<Arc<AppState>> {
         .merge(meta_and_external_routes())
         .merge(library_and_reading_routes())
         .merge(ai_and_media_routes())
+        .merge(cua_routes())
         .merge(skydive_routes())
         .merge(latex_routes())
         .merge(researchbot_routes())
@@ -68,6 +70,11 @@ fn meta_and_external_routes() -> Router<Arc<AppState>> {
         .route("/duplicates", get(meta::duplicates))
         .route("/citations", get(meta::citations_export))
         .route("/citations/preview", get(meta::citations_preview))
+        .route("/citations/graph", post(citation_graph::build_citation_graph))
+        .route(
+            "/citations/graph/import",
+            post(citation_graph::import_missing_citation),
+        )
         // ---- Scholar (OpenAlex / CrossRef / PubMed) ----
         .route("/scholar/search", post(external::scholar_search))
         .route("/scholar/history", get(external::scholar_history))
@@ -256,8 +263,13 @@ fn library_and_reading_routes() -> Router<Arc<AppState>> {
         .route("/search", get(documents::fulltext_search))
         // ---- Reading / Calendar / Annotations / Glossary / Flashcards / Reproduction / Ideas ----
         .route("/readings/{key}", get(reading::get_reading))
+        .route("/readings/{key}/heartbeat", post(reading::record_reading_heartbeat))
         .route("/readings/{key}/{kind}", put(reading::put_reading))
         .route("/calendar", get(reading::get_calendar))
+        .route(
+            "/calendar/goals",
+            get(reading::get_reading_goals).put(reading::put_reading_goals),
+        )
         .route(
             "/annotations/{key}",
             get(reading::list_annotations).post(reading::create_annotation),
@@ -371,6 +383,20 @@ fn ai_and_media_routes() -> Router<Arc<AppState>> {
 }
 
 /// openSkydive (Verbatim ThinkFlowLab/openSkydive v0.3.1 + openJiuwen CUA Engine)
+/// GitHub `trycua/cua` (`cua-driver`) 桌面科研感知与无焦点后台操控路由
+fn cua_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/cua/status", get(cua::cua_status))
+        .route("/cua/doctor", get(cua::cua_doctor))
+        .route("/cua/install", post(cua::cua_install))
+        .route("/cua/stop", post(cua::cua_stop))
+        .route("/cua/windows", get(cua::cua_windows))
+        .route("/cua/apps", get(cua::cua_apps))
+        .route("/cua/capture-research", post(cua::cua_capture_research))
+        .route("/cua/call", post(cua::cua_call))
+        .route("/cua/captures/{name}", get(cua::cua_capture_image))
+}
+
 fn skydive_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/skydive/status", get(skydive::skydive_status))
@@ -461,6 +487,30 @@ fn latex_routes() -> Router<Arc<AppState>> {
         .route(
             "/latex/projects/{id}/cite-library",
             post(latex_ext::cite_library),
+        )
+        .route(
+            "/latex/projects/{id}/citations/audit",
+            post(latex_citations::citations_audit),
+        )
+        .route(
+            "/latex/projects/{id}/citations/autofill",
+            post(latex_citations::citations_autofill),
+        )
+        .route(
+            "/latex/projects/{id}/rebuttal",
+            get(rebuttal_workbench::rebuttal_get).put(rebuttal_workbench::rebuttal_put),
+        )
+        .route(
+            "/latex/projects/{id}/rebuttal/parse",
+            post(rebuttal_workbench::rebuttal_parse),
+        )
+        .route(
+            "/latex/projects/{id}/rebuttal/dispatch-lab",
+            post(rebuttal_workbench::rebuttal_dispatch_lab),
+        )
+        .route(
+            "/latex/projects/{id}/rebuttal/export-tex",
+            post(rebuttal_workbench::rebuttal_export_tex),
         )
         .route("/latex/toolchains", get(latex::toolchains))
         .route("/lee/runtime", get(translate::lee_runtime_status))
@@ -573,6 +623,14 @@ fn researchbot_routes() -> Router<Arc<AppState>> {
         .route(
             "/researchbot/groups/{id}/runs",
             get(researchbot_lab::group_runs_v2),
+        )
+        .route(
+            "/researchbot/groups/{id}/experiments/push-latex",
+            post(researchbot_lab::experiments_push_latex_v2),
+        )
+        .route(
+            "/researchbot/groups/{id}/dispatch-paper",
+            post(researchbot_lab::dispatch_paper_to_group_v2),
         )
         .route(
             "/researchbot/groups/{id}/manuscript",
@@ -764,6 +822,14 @@ fn researchbot_routes() -> Router<Arc<AppState>> {
             post(researchbot_market::skills_github_download_handler),
         )
         .route(
+            "/mcp",
+            post(mcp_server::mcp_jsonrpc_endpoint),
+        )
+        .route(
+            "/mcp/client-config",
+            get(mcp_server::mcp_client_config_get),
+        )
+        .route(
             "/researchbot/mcp/market",
             get(researchbot_market::mcp_market_handler),
         )
@@ -786,6 +852,14 @@ fn researchbot_routes() -> Router<Arc<AppState>> {
         .route(
             "/researchbot/mcp/servers/{id}/call",
             post(researchbot_mcp::mcp_server_call),
+        )
+        .route(
+            "/researchbot/mcp/servers/{id}/resources",
+            get(researchbot_mcp::mcp_server_resources_list),
+        )
+        .route(
+            "/researchbot/mcp/servers/{id}/resources/read",
+            post(researchbot_mcp::mcp_server_resource_read),
         )
         .route(
             "/researchbot/context-budget",
@@ -1092,6 +1166,10 @@ fn intelligence_and_workflows_routes() -> Router<Arc<AppState>> {
         .route(
             "/workbench/weekly-report",
             post(research_workflows::workbench_weekly_report),
+        )
+        .route(
+            "/workbench/weekly-report/mail-draft",
+            post(research_workflows::workbench_weekly_mail_draft),
         )
         .route(
             "/automation/rules",

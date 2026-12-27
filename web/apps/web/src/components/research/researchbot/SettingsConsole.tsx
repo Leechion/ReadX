@@ -177,6 +177,15 @@ export function SettingsConsole({
   const [inspectFile, setInspectFile] = useState<string>('SKILL.md');
   const [inspectContent, setInspectContent] = useState<string>('');
   const [inspectLoading, setInspectLoading] = useState<boolean>(false);
+  const [mcpServers, setMcpServers] = useState<Array<{ id: string; name: string; enabled: boolean }>>([]);
+
+  useEffect(() => {
+    if (page !== 'bots') return;
+    void api
+      .researchbotMcpServers()
+      .then((res) => setMcpServers((res.servers ?? []).map((s) => ({ id: s.id, name: s.name, enabled: s.enabled }))))
+      .catch(() => {});
+  }, [page]);
 
   useEffect(() => {
     if (!assignPopSkillId) return;
@@ -1819,6 +1828,80 @@ export function SettingsConsole({
                           />
                         </div>
                       )}
+                      {mcpServers.length > 0 && (() => {
+                        const rawIds = editingBot.mcpServerIds ?? [];
+                        const isNone = rawIds.includes('__none__');
+                        const activeIds = rawIds.filter((id) => id !== '__none__');
+                        const isAll = !isNone && activeIds.length === 0;
+                        const statusLabel = isNone
+                          ? '已禁用全部'
+                          : isAll
+                            ? '全部已启用'
+                            : `已限定 ${activeIds.length} 个`;
+                        return (
+                          <div className="bt-field">
+                            <span className="bt-field-label">
+                              MCP 服务器授权（{statusLabel}）
+                            </span>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="bt-more"
+                                style={{
+                                  fontWeight: isAll ? 600 : 400,
+                                  borderColor: isAll ? 'var(--bt-accent, #2563eb)' : undefined,
+                                }}
+                                onClick={async () => {
+                                  await api.researchbotUpdateBot(editingBot.id, { mcpServerIds: [] });
+                                  onRefresh();
+                                }}
+                              >
+                                全部已启用
+                              </button>
+                              <button
+                                type="button"
+                                className="bt-more"
+                                style={{
+                                  fontWeight: isNone ? 600 : 400,
+                                  borderColor: isNone ? 'var(--bt-danger, #dc2626)' : undefined,
+                                  color: isNone ? 'var(--bt-danger, #dc2626)' : undefined,
+                                }}
+                                onClick={async () => {
+                                  await api.researchbotUpdateBot(editingBot.id, { mcpServerIds: ['__none__'] });
+                                  onRefresh();
+                                }}
+                              >
+                                禁用全部
+                              </button>
+                              {mcpServers.filter((s) => s.enabled).map((srv) => {
+                                const checked = activeIds.includes(srv.id);
+                                return (
+                                  <button
+                                    key={srv.id}
+                                    type="button"
+                                    className="bt-more"
+                                    style={{
+                                      fontWeight: checked ? 600 : 400,
+                                      borderColor: checked ? 'var(--bt-accent, #2563eb)' : undefined,
+                                      background: checked ? 'rgba(37,99,235,0.10)' : undefined,
+                                    }}
+                                    onClick={async () => {
+                                      const filtered = checked
+                                        ? activeIds.filter((id) => id !== srv.id)
+                                        : [...activeIds, srv.id];
+                                      const next = filtered.length === 0 ? ['__none__'] : filtered;
+                                      await api.researchbotUpdateBot(editingBot.id, { mcpServerIds: next });
+                                      onRefresh();
+                                    }}
+                                  >
+                                    {checked ? '✓ ' : ''}{srv.name}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
                       <label className="bt-field">
                         <span className="bt-field-label">角色说明</span>
                         <textarea

@@ -145,6 +145,24 @@ export function PaperToCodeModal({
                     <button type="button" className="rx-sp-btn is-primary" onClick={() => void handleAudit(r.fullName)}>
                       对照审计
                     </button>
+                    <button
+                      type="button"
+                      className="rx-sp-btn"
+                      onClick={() => {
+                        window.dispatchEvent(
+                          new CustomEvent('readx:dispatch-to-lab', {
+                            detail: {
+                              docKey: documentKey,
+                              title: documentTitle,
+                              repoUrl: r.url,
+                            },
+                          }),
+                        );
+                        onClose();
+                      }}
+                    >
+                      派发给 Lab
+                    </button>
                     <a href={r.url} target="_blank" rel="noreferrer" className="rx-sp-btn" style={{ textDecoration: 'none' }}>
                       GitHub ↗
                     </a>

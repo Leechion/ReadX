@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DocumentSummary } from '@cbct/shared';
 import { isSectionFormat } from '@cbct/shared';
 import { api, type DocumentProcessingJob, type SearchHit, type SearchResponse } from '../api/client';
@@ -23,6 +23,13 @@ import { LibraryToolbar } from './library/LibraryToolbar';
 import { LibraryViews } from './library/LibraryViews';
 import { LibraryInspector } from './library/LibraryInspector';
 import { LibraryModals } from './library/LibraryModals';
+
+const CitationGraphModal = lazy(() =>
+  import('./CitationGraphModal').then((module) => ({ default: module.CitationGraphModal })),
+);
+const EvidenceMatrixModal = lazy(() =>
+  import('./research/EvidenceMatrixModal').then((module) => ({ default: module.EvidenceMatrixModal })),
+);
 
 export { ReleaseNotesContent, UpdateControl };
 
@@ -105,6 +112,8 @@ interface Props {
   setFilters: (next: Partial<Filters>) => void;
   selectedId: string | null;
   onOpenDocument: (id: string) => void;
+  onOpenDocumentByKey?: (key: string) => void;
+  onOpenLatexProject?: (projectId: string, filePath?: string) => void;
   onOpenProcessing: (doc: DocumentSummary) => void;
   onRetranslate: (doc: DocumentSummary) => void;
   onOpenImport: () => void;
@@ -127,6 +136,8 @@ export function LibraryScreen({
   setFilters,
   selectedId,
   onOpenDocument,
+  onOpenDocumentByKey,
+  onOpenLatexProject,
   onOpenProcessing,
   onRetranslate,
   onOpenImport,
@@ -162,6 +173,17 @@ export function LibraryScreen({
   const [arxivProgress, setArxivProgress] = useState('');
   const [arxivSummary, setArxivSummary] = useState('');
   const [citationOpen, setCitationOpen] = useState(false);
+  const [citationGraphTarget, setCitationGraphTarget] = useState<{
+    open: boolean;
+    category?: string;
+    seedDocumentKeys?: string[];
+    scopeLabel?: string;
+  }>({ open: false });
+  const [evidenceMatrixTarget, setEvidenceMatrixTarget] = useState<{
+    open: boolean;
+    category?: string;
+    documentKeys?: string[];
+  }>({ open: false });
   const [ragOpen, setRagOpen] = useState(false);
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
   const [glossaryOpen, setGlossaryOpen] = useState(false);
@@ -463,6 +485,61 @@ export function LibraryScreen({
     setEmptyTrashKeys(Object.values(meta.items).filter((item) => item.deleted).map((item) => item.key));
   }, [meta.items]);
 
+  const nonDeletedDocs = useMemo(
+    () => allDocuments.filter((doc) => !meta.items[doc.key]?.deleted),
+    [allDocuments, meta.items],
+  );
+
+  const openCitationGraph = useCallback(
+    (shelfOverride?: string) => {
+      const cat = shelfOverride ?? (categoryFilter || undefined);
+      if (cat) {
+        setCitationGraphTarget({ open: true, category: cat, scopeLabel: `书架：${cat}` });
+        return;
+      }
+      const isFilteredSubset =
+        view === 'favorite' || Boolean(statusFilter) || Boolean(tagFilter) || Boolean(input.trim());
+      if (isFilteredSubset && documents.length > 0) {
+        setCitationGraphTarget({
+          open: true,
+          seedDocumentKeys: documents.map((d) => d.key),
+          scopeLabel: titleLabel,
+        });
+        return;
+      }
+      setCitationGraphTarget({ open: true, scopeLabel: '全部文献' });
+    },
+    [categoryFilter, documents, input, statusFilter, tagFilter, titleLabel, view],
+  );
+
+  const openEvidenceMatrix = useCallback(
+    (shelfOverride?: string) => {
+      const cat = shelfOverride ?? (categoryFilter || undefined);
+      if (cat) {
+        setEvidenceMatrixTarget({ open: true, category: cat });
+        return;
+      }
+      const seedKeys = documents.slice(0, 6).map((d) => d.key);
+      setEvidenceMatrixTarget({
+        open: true,
+        documentKeys: seedKeys.length > 0 ? seedKeys : undefined,
+      });
+    },
+    [categoryFilter, documents],
+  );
+
+  const handleOpenDocKey = useCallback(
+    (docKey: string) => {
+      if (onOpenDocumentByKey) {
+        onOpenDocumentByKey(docKey);
+        return;
+      }
+      const found = allDocuments.find((doc) => doc.key === docKey);
+      if (found) onOpenDocument(found.id);
+    },
+    [allDocuments, onOpenDocument, onOpenDocumentByKey],
+  );
+
   return (
     <div className="flex flex-1 min-w-0 min-h-0 relative overflow-hidden">
       <LibrarySidebar
@@ -519,6 +596,8 @@ export function LibraryScreen({
           hasTrashItems={hasTrashItems}
           onEmptyTrash={handleEmptyTrash}
           onOpenCitation={() => setCitationOpen(true)}
+          onOpenCitationGraph={() => openCitationGraph()}
+          onOpenEvidenceMatrix={() => openEvidenceMatrix()}
           onOpenSyncSettings={() => setSyncSettingsOpen(true)}
           onOpenRag={() => setRagOpen(true)}
           onOpenFlashcards={() => setFlashcardsOpen(true)}
@@ -576,6 +655,8 @@ export function LibraryScreen({
           onSort={toggleSort}
           onToggleColumn={toggleTableColumn}
           onOpenAtPage={onOpenAtPage}
+          onOpenShelfCitationGraph={(shelfName) => openCitationGraph(shelfName)}
+          onOpenShelfEvidenceMatrix={(shelfName) => openEvidenceMatrix(shelfName)}
         />
      </main>
 
@@ -626,6 +707,54 @@ export function LibraryScreen({
         onCloseShare={() => setShareOpen(false)}
         onOpenAtPage={onOpenAtPage}
       />
+
+      {citationGraphTarget.open ? (
+        <Suspense fallback={null}>
+          <CitationGraphModal
+            open={citationGraphTarget.open}
+            onClose={() => setCitationGraphTarget({ open: false })}
+            seedDocumentKeys={citationGraphTarget.seedDocumentKeys}
+            category={citationGraphTarget.category}
+            scopeLabel={citationGraphTarget.scopeLabel}
+            onOpenDocument={(docKey) => {
+              setCitationGraphTarget({ open: false });
+              handleOpenDocKey(docKey);
+            }}
+            onLibraryChanged={() => {
+              onReload();
+              void meta.reload();
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {evidenceMatrixTarget.open ? (
+        <Suspense fallback={null}>
+          <EvidenceMatrixModal
+            open={evidenceMatrixTarget.open}
+            onClose={() => setEvidenceMatrixTarget({ open: false })}
+            documents={nonDeletedDocs}
+            initialCategory={evidenceMatrixTarget.category}
+            initialDocumentKeys={evidenceMatrixTarget.documentKeys}
+            onJumpToPaperPage={(docKey, targetPage, excerpt) => {
+              setEvidenceMatrixTarget({ open: false });
+              onOpenAtPage(docKey, targetPage, excerpt || '');
+            }}
+            onJumpToDocumentPage={(docKey, targetPage) => {
+              setEvidenceMatrixTarget({ open: false });
+              onOpenAtPage(docKey, targetPage || 1, '');
+            }}
+            onOpenLatexProject={
+              onOpenLatexProject
+                ? (projectId, filePath) => {
+                    setEvidenceMatrixTarget({ open: false });
+                    onOpenLatexProject(projectId, filePath);
+                  }
+                : undefined
+            }
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

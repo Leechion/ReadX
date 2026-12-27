@@ -322,14 +322,24 @@ interface ComposeDraft {
   references?: string;
 }
 
+export interface MailComposePrefill {
+  nonce: number;
+  subject: string;
+  body: string;
+  to?: string;
+  cc?: string;
+}
+
 export function MailWorkspace({
   onOpenWorkbench,
   onLibraryChanged,
   onOpenLabButler,
+  composePrefill,
 }: {
   onOpenWorkbench?: () => void;
   onLibraryChanged?: () => void;
   onOpenLabButler?: (prefillPrompt?: string) => void;
+  composePrefill?: MailComposePrefill | null;
 } = {}) {
   const [presets, setPresets] = useState<MailProviderPreset[]>([]);
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
@@ -361,6 +371,28 @@ export function MailWorkspace({
 
   // Compose Modal state
   const [composeDraft, setComposeDraft] = useState<ComposeDraft | null>(null);
+  const handledPrefillNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!composePrefill || handledPrefillNonceRef.current === composePrefill.nonce) return;
+    handledPrefillNonceRef.current = composePrefill.nonce;
+    setComposeDraft({
+      accountId:
+        (selectedAccountId !== 'all' ? selectedAccountId : '') ||
+        accounts[0]?.id ||
+        '',
+      to: composePrefill.to ?? '',
+      cc: composePrefill.cc ?? '',
+      bcc: '',
+      subject: composePrefill.subject,
+      bodyText: composePrefill.body,
+    });
+  }, [composePrefill, accounts, selectedAccountId]);
+
+  useEffect(() => {
+    if (!composeDraft || composeDraft.accountId || !accounts[0]) return;
+    setComposeDraft((prev) => (prev && !prev.accountId ? { ...prev, accountId: accounts[0]!.id } : prev));
+  }, [accounts, composeDraft]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);

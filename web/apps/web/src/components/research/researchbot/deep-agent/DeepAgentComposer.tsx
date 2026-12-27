@@ -50,6 +50,14 @@ import type { RemoveReason, UploadFile, UploadFn } from '../leibox/upload-tile/U
 import './DeepAgentComposer.css';
 import { ModelBrandIcon } from '../../../ModelBrandIcon';
 import type { ModelBrand } from '../../../../modelCatalog';
+import {
+  detectSlashTrigger,
+  filterSlashCommands,
+  type SlashCommandItem,
+  type SlashTab,
+  type SlashTriggerState,
+} from '../useSlashCommands';
+import { SlashCommandMenu } from '../SlashCommandMenu';
 
 export type { EffortValue };
 export type PermissionValue = 'ask' | 'auto' | 'full';
@@ -130,6 +138,7 @@ export interface DeepAgentComposerProps {
   reducedMotion?: boolean;
   enterToSend?: boolean;
   mentions?: MentionTarget[];
+  slashCommands?: SlashCommandItem[];
   documents?: ComposerDocument[];
   extraActions?: ComposerExtraAction[];
   skills?: string[];
@@ -973,6 +982,7 @@ export function DeepAgentComposer({
   reducedMotion,
   enterToSend = true,
   mentions = [],
+  slashCommands = [],
   documents = [],
   extraActions = [],
   skills = [],
@@ -999,6 +1009,9 @@ export function DeepAgentComposer({
   const [contextOpen, setContextOpen] = useState(false);
   const [mentionState, setMentionState] = useState<{ start: number; query: string } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [slashState, setSlashState] = useState<SlashTriggerState | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashTab, setSlashTab] = useState<SlashTab>('all');
   const [systemReduced, setSystemReduced] = useState(false);
   const reduced = reducedMotion ?? systemReduced;
 
@@ -1127,10 +1140,13 @@ export function DeepAgentComposer({
         setAttachMenuOpen(false);
         setDocsOpen(false);
       }
+      if (slashState && !isInsideAnchor(composerRootRef.current, 'slash', target)) {
+        setSlashState(null);
+      }
     };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [permissionOpen, contextOpen, attachMenuOpen]);
+  }, [permissionOpen, contextOpen, attachMenuOpen, slashState]);
 
   // Escape closes permission/context/attach menus.
   useEffect(() => {
@@ -1160,17 +1176,45 @@ export function DeepAgentComposer({
     setMentionIndex(0);
   }, [mentionState?.query]);
 
-  const updateMentionState = useCallback((nextText: string, caret: number) => {
-    const before = nextText.slice(0, caret);
-    const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
-    if (match) {
-      const query = match[1] ?? '';
-      const atIndex = before.lastIndexOf('@');
-      setMentionState({ start: atIndex, query });
-    } else {
+  const slashCandidates = useMemo(
+    () => (slashState ? filterSlashCommands(slashCommands, slashState.query, slashTab) : []),
+    [slashState, slashCommands, slashTab],
+  );
+
+  const slashOpen = Boolean(
+    slashState &&
+      slashCommands.length > 0 &&
+      (slashCandidates.length > 0 || (slashState.query === '' && slashTab !== 'all')),
+  );
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashState?.query, slashTab]);
+
+  useEffect(() => {
+    if (!slashState) setSlashTab('all');
+  }, [slashState]);
+
+  const updateTriggerStates = useCallback(
+    (nextText: string, caret: number) => {
+      const before = nextText.slice(0, caret);
+      const match = /(?:^|\s)@([^\s@]*)$/.exec(before);
+      if (match) {
+        const query = match[1] ?? '';
+        const atIndex = before.lastIndexOf('@');
+        setMentionState({ start: atIndex, query });
+        setSlashState(null);
+        return;
+      }
       setMentionState(null);
-    }
-  }, []);
+      if (slashCommands.length > 0) {
+        setSlashState(detectSlashTrigger(nextText, caret));
+      } else {
+        setSlashState(null);
+      }
+    },
+    [slashCommands.length],
+  );
 
   const insertMention = useCallback(
     (target: MentionTarget) => {
@@ -1195,10 +1239,33 @@ export function DeepAgentComposer({
     [mentionState],
   );
 
+  const insertSlashCommand = useCallback(
+    (item: SlashCommandItem) => {
+      if (!slashState) return;
+      const el = textareaRef.current;
+      const current = textRef.current;
+      const caret = el?.selectionStart ?? current.length;
+      const before = current.slice(0, slashState.start);
+      const after = current.slice(caret);
+      const inserted = `${item.command} `;
+      const next = `${before}${inserted}${after}`;
+      setText(next);
+      setSlashState(null);
+      const nextCaret = before.length + inserted.length;
+      requestAnimationFrame(() => {
+        const node = textareaRef.current;
+        if (!node) return;
+        node.focus();
+        node.setSelectionRange(nextCaret, nextCaret);
+      });
+    },
+    [slashState],
+  );
+
   const handleTextareaChange = (next: string) => {
     setText(next);
     const caret = textareaRef.current?.selectionStart ?? next.length;
-    updateMentionState(next, caret);
+    updateTriggerStates(next, caret);
   };
 
   const handleFilePick = (files: FileList | File[] | null) => {
@@ -1368,6 +1435,7 @@ export function DeepAgentComposer({
       await onSubmit(payload);
       setText('');
       setMentionState(null);
+      setSlashState(null);
       for (const a of attachments) {
         if (a.url) {
           URL.revokeObjectURL(a.url);
@@ -1405,6 +1473,31 @@ export function DeepAgentComposer({
       if (e.key === 'Escape') {
         e.preventDefault();
         setMentionState(null);
+        return;
+      }
+    }
+    if (slashOpen) {
+      if (slashCandidates.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setSlashIndex((i) => (i + 1) % slashCandidates.length);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setSlashIndex((i) => (i - 1 + slashCandidates.length) % slashCandidates.length);
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const target = slashCandidates[slashIndex] ?? slashCandidates[0];
+          if (target) insertSlashCommand(target);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashState(null);
         return;
       }
     }
@@ -1511,7 +1604,7 @@ export function DeepAgentComposer({
           onCompositionEnd={(e) => {
             composingRef.current = false;
             const el = e.currentTarget;
-            updateMentionState(el.value, el.selectionStart ?? el.value.length);
+            updateTriggerStates(el.value, el.selectionStart ?? el.value.length);
           }}
           placeholder={placeholder}
           disabled={disabled}
@@ -1898,6 +1991,19 @@ export function DeepAgentComposer({
               </button>
             ))}
           </div>
+        </AnchoredPortal>
+      ) : null}
+
+      {slashOpen ? (
+        <AnchoredPortal anchorRef={composerRootRef} name="slash" zIndex={1001}>
+          <SlashCommandMenu
+            items={slashCandidates}
+            activeIndex={slashIndex}
+            tab={slashTab}
+            onTabChange={setSlashTab}
+            onSelect={insertSlashCommand}
+            onHoverIndex={setSlashIndex}
+          />
         </AnchoredPortal>
       ) : null}
 

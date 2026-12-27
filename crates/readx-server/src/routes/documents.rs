@@ -779,6 +779,7 @@ pub async fn put_page(
          ON CONFLICT(document_id, page) DO UPDATE SET text = excluded.text, hash = excluded.hash, updated_at = excluded.updated_at",
         params![key, page, text, hash, now],
     );
+    let _ = crate::search_index::sync_cjk_page_writable(&conn, &key, page, text);
     Json(json!({ "page": page, "chars": text.chars().count(), "hash": hash, "updatedAt": now })).into_response()
 }
 
@@ -1900,9 +1901,13 @@ fn import_single_file_sync(
         for (i, text) in pages.iter().enumerate() {
             let h = sha256_hex(text);
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO document_pages(document_id, page, text, hash, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO document_pages(document_id, page, text, hash, updated_at) VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(document_id, page) DO UPDATE SET text = excluded.text, hash = excluded.hash, updated_at = excluded.updated_at",
                 params![doc_id, (i + 1) as i64, text, h, now],
             );
+        }
+        if !pages.is_empty() {
+            let _ = crate::search_index::sync_missing_cjk_pages_writable(&conn, pages.len());
         }
         for (i, (sec_title, sec_text)) in sections.iter().enumerate() {
             let _ = conn.execute(
@@ -2835,7 +2840,23 @@ pub async fn fulltext_search(
                 )
                 .unwrap_or(0) as usize;
 
-            // 1) 优先尝试 FTS5 倒排索引检索
+            // 0) 优先尝试 CJK 双流分词 FTS5 + 多信号重排（移植自 GenOffice file-index）
+            // 仅在只读探测发现缺失索引页时，通过可写连接做有界同步，绝不在只读连接上写库
+            if crate::search_index::cjk_index_needs_sync(conn) {
+                if conn_guard.is_some() {
+                    let _ = crate::search_index::sync_missing_cjk_pages_writable(conn, 600);
+                } else if let Ok(wconn) = st_bg.db_lock() {
+                    let _ = crate::search_index::sync_missing_cjk_pages_writable(&wconn, 600);
+                }
+            }
+            // 返回 Some((hits, doc_count)) 表示索引已就绪并得出权威结果（含 -exclude 过滤后为空的情况），不再回退旧引擎
+            if let Some((cjk_hits, cjk_doc_count)) =
+                crate::search_index::search_pages_cjk_fts(conn, &q_bg, limit)
+            {
+                return (cjk_hits, cjk_doc_count, indexed_doc_count, indexed_pages, total_docs);
+            }
+
+            // 1) 回退旧版 FTS5 倒排索引检索
             let fts_query = terms_bg
                 .iter()
                 .filter(|t| !t.is_empty())

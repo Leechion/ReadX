@@ -3,15 +3,35 @@ import type { DocumentSummary } from '@cbct/shared';
 import type { ReadingEntry, ReadingVisualAnalysis } from '../api/client';
 import type { PaperVisual } from '../hooks/usePaperVisuals';
 import { READING_STEPS, type ReadingKind, type ReadingStep } from './readingSteps';
-import { createDeckScenes, paginatePoints, paginateTable, DEFAULT_PRESENTATION_THEME, TEXT_FONT, NUMBER_FONT, NUMBER_PATTERN, type DeckPage, type DeckVisual, type PresentationScene, type PresentationPlan, type PresentationTheme } from './presentationDesign';
+import { createDeckScenes, paginatePoints, paginateTable, DEFAULT_PRESENTATION_THEME, TEXT_FONT, NUMBER_FONT, NUMBER_PATTERN, type DeckPage, type DeckTable, type DeckVisual, type PresentationScene, type PresentationPlan, type PresentationTheme } from './presentationDesign';
+import { autoFixDeckLayout } from './presentationLayoutAudit';
+import { extractFormulasForPptx, injectOmmlIntoPptxBuffer, type FormulaTokenEntry } from './presentationOmml';
 export type { PresentationPlan, PresentationTheme } from './presentationDesign';
 
 const MAX_BULLET_CHARS = 170;
 type Slide = ReturnType<PptxGenJS['addSlide']>;
 type TextRun = Exclude<Parameters<Slide['addText']>[0], string>[number];
 
-function splitFontRuns(text: string): TextRun[] {
-  return text.split(NUMBER_PATTERN).filter(Boolean).map((part) => ({ text: part, options: { fontFace: /^[0-9０-９⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]/.test(part) ? NUMBER_FONT : TEXT_FONT } }));
+const OMML_TOKEN_SPLIT = /(⟦OMML_\d+⟧)/g;
+const OMML_TOKEN_EXACT = /^⟦OMML_\d+⟧$/;
+
+export function splitFontRuns(text: string): TextRun[] {
+  const runs: TextRun[] = [];
+  for (const segment of text.split(OMML_TOKEN_SPLIT)) {
+    if (!segment) continue;
+    if (OMML_TOKEN_EXACT.test(segment)) {
+      runs.push({ text: segment, options: { fontFace: TEXT_FONT } });
+      continue;
+    }
+    for (const part of segment.split(NUMBER_PATTERN)) {
+      if (!part) continue;
+      runs.push({
+        text: part,
+        options: { fontFace: /^[0-9０-９⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]/.test(part) ? NUMBER_FONT : TEXT_FONT },
+      });
+    }
+  }
+  return runs;
 }
 export interface PresentationInput {
   document?: DocumentSummary | null;
@@ -22,21 +42,24 @@ export interface PresentationInput {
   plan?: PresentationPlan;
   /** Streamed previews contain only the pages actually planned so far. */
   plannedOnly?: boolean;
+  /** Preserve raw `$...$` / `$$...$$` LaTeX delimiters for native PPTX OMML export. */
+  preserveLatex?: boolean;
   signal?: AbortSignal;
 }
-export interface PresentationSummary { slides: number; figures: number; fileName: string }
+export interface PresentationSummary { slides: number; figures: number; fileName: string; equations?: number; layoutFixed?: number }
 interface DeckSection { title: string; body: string; status: 'ready' | 'partial' | 'reviewing' }
 type BodyBlock = { kind: 'bullets'; items: string[] } | { kind: 'table'; header: string[]; rows: string[][] } | { kind: 'figure'; id: string };
 
 /** The preview and the exported file consume this exact page list and geometry. */
 export function buildReadingDeck(input: PresentationInput): PresentationScene[] {
+  const preserveLatex = Boolean(input.preserveLatex);
   const pages: DeckPage[] = [];
   const visualById = new Map(input.visuals.filter((v) => v.imageURL && v.extractionStatus === 'ready' && v.reviewStatus !== 'needs-review').map((v) => [v.id, v]));
   const evidence = new Map<string, DeckVisual>();
   for (const analysis of input.analyses) {
     const visual = visualById.get(analysis.id);
     if (!visual?.imageURL) continue;
-    evidence.set(analysis.id, { id: analysis.id, section: analysis.step, page: analysis.page, caption: analysis.caption, imageURL: visual.imageURL, points: figureBullets(analysis), notes: figureNotes(analysis) });
+    evidence.set(analysis.id, { id: analysis.id, section: analysis.step, page: analysis.page, caption: analysis.caption, imageURL: visual.imageURL, points: figureBullets(analysis, preserveLatex), notes: figureNotes(analysis) });
   }
   const used = new Set<string>();
   const addEvidence = (visual: DeckVisual, title?: string) => {
@@ -53,25 +76,29 @@ export function buildReadingDeck(input: PresentationInput): PresentationScene[] 
     if (planned.length) {
       for (const spec of planned) {
         const linked = (spec.visualIds ?? []).map((id) => evidence.get(id)).filter((v): v is DeckVisual => Boolean(v && v.section === step.kind && !used.has(v.id)));
-        const chunks = paginatePoints(spec.bullets.map((p) => latexToText(cleanInline(p))), linked.length ? 2 : spec.layout === 'process' ? 4 : 3);
+        const title = formatSlideText(spec.title, preserveLatex) || spec.title;
+        const takeaway = spec.takeaway ? formatSlideText(spec.takeaway, preserveLatex) : undefined;
+        const table = spec.table ? formatDeckTable(spec.table, preserveLatex) : undefined;
+        const chunks = paginatePoints(spec.bullets.map((p) => formatSlideText(p, preserveLatex)), linked.length ? 2 : spec.layout === 'process' ? 4 : 3);
         chunks.forEach((bullets, i) => {
           const visual = i === 0 ? linked[0] : undefined;
           if (visual) used.add(visual.id);
-          pages.push({ ...spec, title: i ? `${spec.title}（续）` : spec.title, bullets, visualIds: visual ? [visual.id] : [], visual,
+          pages.push({ ...spec, title: i ? `${title}（续）` : title, takeaway, table: i === 0 ? table : undefined, bullets, visualIds: visual ? [visual.id] : [], visual,
             notes: [sourceNotes, visual?.notes].filter(Boolean).join('\n\n') });
         });
         for (const visual of linked.slice(1)) addEvidence(visual);
       }
     } else if (!input.plannedOnly) {
       for (const section of sections) {
-        for (const block of markdownBlocks(section.body)) {
+        const sectionTitle = formatSlideText(section.title, preserveLatex) || section.title;
+        for (const block of markdownBlocks(section.body, preserveLatex)) {
           if (block.kind === 'bullets') {
-            paginatePoints(block.items).forEach((bullets, i) => pages.push({ section: step.kind, title: i ? `${section.title}（续）` : section.title, bullets, notes: section.body }));
+            paginatePoints(block.items).forEach((bullets, i) => pages.push({ section: step.kind, title: i ? `${sectionTitle}（续）` : sectionTitle, bullets, notes: section.body }));
           } else if (block.kind === 'figure') {
             const visual = evidence.get(block.id);
             if (visual?.section === step.kind) addEvidence(visual);
           } else {
-            for (const table of paginateTable(block)) pages.push({ section: step.kind, title: section.title, bullets: [], notes: section.body, table });
+            for (const table of paginateTable(block)) pages.push({ section: step.kind, title: sectionTitle, bullets: [], notes: section.body, table });
           }
         }
       }
@@ -83,7 +110,7 @@ export function buildReadingDeck(input: PresentationInput): PresentationScene[] 
 
 /** Build fully editable native text, tables and original, proportionally fitted images. */
 export async function generateReadingDeck(input: PresentationInput): Promise<PresentationSummary> {
-  const scenes = buildReadingDeck(input);
+  const scenes = buildReadingDeck({ ...input, preserveLatex: true });
   return exportScenesToPptx(scenes, input.document?.title || '论文精读报告', input.signal);
 }
 
@@ -93,20 +120,24 @@ export interface ComparePresentationInput {
   theme?: PresentationTheme;
   plan?: PresentationPlan;
   plannedOnly?: boolean;
+  preserveLatex?: boolean;
   signal?: AbortSignal;
 }
 
 /** Multi-paper group-meeting comparison deck: builds preview scenes from AI plan or local readings. */
 export function buildCompareDeck(input: ComparePresentationInput): PresentationScene[] {
+  const preserveLatex = Boolean(input.preserveLatex);
   const pages: DeckPage[] = [];
   if (input.plan?.slides.length) {
     for (const spec of input.plan.slides) {
-      const bullets = spec.bullets.map((p) => latexToText(cleanInline(p)));
+      const title = formatSlideText(spec.title, preserveLatex) || spec.title;
+      const takeaway = spec.takeaway ? formatSlideText(spec.takeaway, preserveLatex) : undefined;
+      const bullets = spec.bullets.map((p) => formatSlideText(p, preserveLatex));
       if (spec.table) {
-        pages.push({ ...spec, bullets, table: spec.table });
+        pages.push({ ...spec, title, takeaway, bullets, table: formatDeckTable(spec.table, preserveLatex) });
       } else {
         paginatePoints(bullets, spec.layout === 'process' ? 4 : 3).forEach((chunk, i) => {
-          pages.push({ ...spec, title: i ? `${spec.title}（续）` : spec.title, bullets: chunk });
+          pages.push({ ...spec, title: i ? `${title}（续）` : title, takeaway, bullets: chunk });
         });
       }
     }
@@ -144,7 +175,7 @@ export function buildCompareDeck(input: ComparePresentationInput): PresentationS
 }
 
 export async function generateCompareDeck(input: ComparePresentationInput): Promise<PresentationSummary> {
-  const scenes = buildCompareDeck(input);
+  const scenes = buildCompareDeck({ ...input, preserveLatex: true });
   return exportScenesToPptx(scenes, `组会多篇对比汇报（${input.documents.length} 篇）`, input.signal);
 }
 
@@ -161,6 +192,7 @@ export interface WeeklyReportPresentationInput {
   markdown?: string;
   slidesOutline?: unknown;
   theme?: PresentationTheme;
+  preserveLatex?: boolean;
   signal?: AbortSignal;
 }
 
@@ -206,20 +238,23 @@ function normalizeWeeklySlides(slidesOutline: unknown, markdown?: string): Weekl
 }
 
 export function buildWeeklyReportDeck(input: WeeklyReportPresentationInput): PresentationScene[] {
+  const preserveLatex = Boolean(input.preserveLatex);
   const sectionCycle: ReadingKind[] = ['motivation', 'method', 'experiment', 'results', 'reproduction'];
   const items = normalizeWeeklySlides(input.slidesOutline, input.markdown);
   const pages: DeckPage[] = [];
   items.forEach((item, idx) => {
     const section = sectionCycle[idx % sectionCycle.length] ?? 'motivation';
-    const rawBullets = (item.bullets ?? []).map((b) => latexToText(cleanInline(b))).filter(Boolean);
-    const bullets = rawBullets.length ? rawBullets : (item.subtitle ? [latexToText(cleanInline(item.subtitle))] : ['本节暂无更多明细']);
+    const title = formatSlideText(item.title, preserveLatex) || item.title;
+    const subtitle = item.subtitle ? formatSlideText(item.subtitle, preserveLatex) : undefined;
+    const rawBullets = (item.bullets ?? []).map((b) => formatSlideText(b, preserveLatex)).filter(Boolean);
+    const bullets = rawBullets.length ? rawBullets : (subtitle ? [subtitle] : ['本节暂无更多明细']);
     paginatePoints(bullets, 4).forEach((chunk, pageIdx) => {
       pages.push({
         section,
-        title: pageIdx ? `${item.title}（续）` : item.title,
+        title: pageIdx ? `${title}（续）` : title,
         layout: 'editorial',
         bullets: chunk,
-        takeaway: pageIdx === 0 ? item.subtitle : undefined,
+        takeaway: pageIdx === 0 ? subtitle : undefined,
         notes: [item.title, item.subtitle, ...bullets].filter(Boolean).join('\n'),
       });
     });
@@ -242,11 +277,14 @@ export function buildWeeklyReportDeck(input: WeeklyReportPresentationInput): Pre
 }
 
 export async function generateWeeklyReportDeck(input: WeeklyReportPresentationInput): Promise<PresentationSummary> {
-  const scenes = buildWeeklyReportDeck(input);
+  const scenes = buildWeeklyReportDeck({ ...input, preserveLatex: true });
   return exportScenesToPptx(scenes, input.title || '科研周报组会汇报', input.signal);
 }
 
-async function exportScenesToPptx(scenes: PresentationScene[], title: string, signal?: AbortSignal): Promise<PresentationSummary> {
+async function exportScenesToPptx(rawScenes: PresentationScene[], title: string, signal?: AbortSignal): Promise<PresentationSummary> {
+  const { scenes, fixedCount } = autoFixDeckLayout(rawScenes);
+  const formulaRegistry: FormulaTokenEntry[] = [];
+  const withOmml = (text: string) => extractFormulasForPptx(text, formulaRegistry, (raw) => latexToText(raw, true));
   const { default: Pptx } = await import('pptxgenjs');
   const pptx = new Pptx();
   pptx.layout = 'LAYOUT_WIDE';
@@ -261,7 +299,9 @@ async function exportScenesToPptx(scenes: PresentationScene[], title: string, si
     slide.background = { color: scene.background };
     for (const node of scene.nodes) {
       if (node.kind === 'text') {
-        slide.addText(splitFontRuns(node.lines.join('\n')), { x: node.x, y: node.y, w: node.w, h: node.h, fontSize: node.fontSize, fontFace: TEXT_FONT, bold: node.bold, color: node.color, align: node.align, valign: 'top', margin: 0, lineSpacingMultiple: 1.18, paraSpaceAfter: 0, fit: 'shrink' });
+        const sourceText = node.text.includes('$') ? node.text : node.lines.join('\n');
+        const tokenized = withOmml(sourceText);
+        slide.addText(splitFontRuns(tokenized), { x: node.x, y: node.y, w: node.w, h: node.h, fontSize: node.fontSize, fontFace: TEXT_FONT, bold: node.bold, color: node.color, align: node.align, valign: 'top', margin: 0, lineSpacingMultiple: 1.18, paraSpaceAfter: 0, fit: 'shrink' });
       } else if (node.kind === 'rect') {
         const box = { x: node.x, y: node.y, w: node.w, h: node.h, fill: { color: node.color }, line: { color: node.color, transparency: 100 } };
         if (node.radius) slide.addShape(pptx.ShapeType.roundRect, { ...box, rectRadius: node.radius });
@@ -269,9 +309,10 @@ async function exportScenesToPptx(scenes: PresentationScene[], title: string, si
       } else if (node.kind === 'line') {
         slide.addShape(pptx.ShapeType.line, { x: node.x, y: node.y, w: node.w, h: 0, line: { color: node.color, width: node.width } });
       } else if (node.kind === 'table') {
+        const normalizeCell = (value: string) => (value.includes('$') ? value.replace(/\n+/g, ' ') : value);
         const table: Parameters<Slide['addTable']>[0] = [
-          node.header.map((value) => ({ text: splitFontRuns(value), options: { bold: true, color: node.headerInk, fill: { color: node.accent } } })),
-          ...node.rows.map((row, i) => row.map((value) => ({ text: splitFontRuns(value), options: { color: node.ink, fill: { color: i % 2 ? node.canvas : node.paper } } }))),
+          node.header.map((value) => ({ text: splitFontRuns(withOmml(normalizeCell(value))), options: { bold: true, color: node.headerInk, fill: { color: node.accent } } })),
+          ...node.rows.map((row, i) => row.map((value) => ({ text: splitFontRuns(withOmml(normalizeCell(value))), options: { color: node.ink, fill: { color: i % 2 ? node.canvas : node.paper } } }))),
         ];
         slide.addTable(table, { x: node.x, y: node.y, w: node.w, h: node.h, colW: node.header.map(() => node.w / node.header.length), rowH: node.rowHeights, fontFace: TEXT_FONT, fontSize: node.fontSize, border: { type: 'solid', pt: .5, color: node.line }, margin: [.12, .14, .12, .14], valign: 'middle', autoPage: false });
       } else {
@@ -291,8 +332,24 @@ async function exportScenesToPptx(scenes: PresentationScene[], title: string, si
   }
   const fileName = `${safeFileName(title)} · ReadX.pptx`;
   signal?.throwIfAborted();
-  await pptx.writeFile({ fileName });
-  return { slides: scenes.length, figures, fileName };
+  if (formulaRegistry.length > 0) {
+    const rawOut = await pptx.write({ outputType: 'arraybuffer' });
+    signal?.throwIfAborted();
+    const buf = rawOut instanceof ArrayBuffer ? rawOut : new Uint8Array(rawOut as Uint8Array).buffer;
+    const patchedBlob = await injectOmmlIntoPptxBuffer(buf, formulaRegistry);
+    signal?.throwIfAborted();
+    const url = URL.createObjectURL(patchedBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  } else {
+    await pptx.writeFile({ fileName });
+  }
+  return { slides: scenes.length, figures, fileName, equations: formulaRegistry.length, layoutFixed: fixedCount };
 }
 
 function imageDimensions(data: string): Promise<{ width: number; height: number }> {
@@ -304,10 +361,10 @@ function imageDimensions(data: string): Promise<{ width: number; height: number 
   });
 }
 
-function figureBullets(analysis: ReadingVisualAnalysis): string[] {
+function figureBullets(analysis: ReadingVisualAnalysis, preserveLatex = false): string[] {
   const source = analysis.analysis?.trim() || analysis.observation?.trim() || '';
   if (!source) return [];
-  return markdownBlocks(source).flatMap((block) => (block.kind === 'bullets' ? block.items : []));
+  return markdownBlocks(source, preserveLatex).flatMap((block) => (block.kind === 'bullets' ? block.items : []));
 }
 
 function figureNotes(analysis: ReadingVisualAnalysis): string {
@@ -353,7 +410,7 @@ function splitNarrative(markdown: string, fallbackTitle: string): DeckSection[] 
   return sections;
 }
 
-function markdownBlocks(markdown: string): BodyBlock[] {
+function markdownBlocks(markdown: string, preserveLatex = false): BodyBlock[] {
   const blocks: BodyBlock[] = [];
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   let pending: string[] = [];
@@ -377,11 +434,11 @@ function markdownBlocks(markdown: string): BodyBlock[] {
     }
     if (line.startsWith('|') && isTableSeparator(lines[index + 1])) {
       flush();
-      const header = tableCells(line);
+      const header = tableCells(line, preserveLatex);
       const rows: string[][] = [];
       index += 2;
       while (index < lines.length && (lines[index] ?? '').trim().startsWith('|')) {
-        rows.push(tableCells(lines[index] ?? ''));
+        rows.push(tableCells(lines[index] ?? '', preserveLatex));
         index += 1;
       }
       index -= 1;
@@ -394,19 +451,19 @@ function markdownBlocks(markdown: string): BodyBlock[] {
     }
     const heading = /^#{1,6}\s+(.+)$/.exec(line);
     if (heading) {
-      pushBullet(pending, cleanInline(heading[1] ?? ''));
+      pushBullet(pending, heading[1] ?? '', preserveLatex);
       continue;
     }
     const list = /^(?:[-*+]|\d+[.)、])\s+(.+)$/.exec(line);
     if (list) {
-      pushBullet(pending, cleanInline(list[1] ?? ''));
+      pushBullet(pending, list[1] ?? '', preserveLatex);
       continue;
     }
     if (line.startsWith('>')) {
-      pushSentences(pending, cleanInline(line.replace(/^>+\s?/, '')));
+      pushSentences(pending, line.replace(/^>+\s?/, ''), preserveLatex);
       continue;
     }
-    pushSentences(pending, cleanInline(line));
+    pushSentences(pending, line, preserveLatex);
   }
   flush();
   return blocks;
@@ -417,35 +474,71 @@ function isTableSeparator(line: string | undefined) {
   return /^\s*\|?[:\-\s|]*-[:\-\s|]*\|?\s*$/.test(line) && line.includes('|');
 }
 
-function tableCells(line: string): string[] {
-  return line.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((cell) => latexToText(cleanInline(cell)).replace(/\|/g, '/'));
+function tableCells(line: string, preserveLatex = false): string[] {
+  return line
+    .replace(/^\s*\|/, '')
+    .replace(/\|\s*$/, '')
+    .split('|')
+    .map((cell) => formatSlideText(cell, preserveLatex).replace(/\|/g, '/'));
 }
 
-function pushBullet(target: string[], text: string) {
-  const value = latexToText(text);
+function formatDeckTable(table: DeckTable, preserveLatex: boolean): DeckTable {
+  return {
+    header: table.header.map((cell) => formatSlideText(cell, preserveLatex)),
+    rows: table.rows.map((row) => row.map((cell) => formatSlideText(cell, preserveLatex))),
+  };
+}
+
+function pushBullet(target: string[], text: string, preserveLatex = false) {
+  const value = formatSlideText(text, preserveLatex);
   if (value) target.push(...chunkText(value, MAX_BULLET_CHARS));
 }
 
-function pushSentences(target: string[], text: string) {
-  const value = latexToText(text);
+function pushSentences(target: string[], text: string, preserveLatex = false) {
+  const value = formatSlideText(text, preserveLatex);
   if (!value) return;
-  for (const sentence of value.split(/(?<=[。！？；!?;])\s*/)) {
+  for (const sentence of splitPreservingMath(value, /(?<=[。！？；!?;])\s*/)) {
     const trimmed = sentence.trim();
     if (!trimmed) continue;
     target.push(...chunkText(trimmed, MAX_BULLET_CHARS));
   }
 }
 
+const MATH_GUARD_PATTERN = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([^\n]+?\\\)|\$(?!\s)[^$\n]*?[^\s\\]\$(?!\d)/g;
+
+function maskMathSpans(text: string): { masked: string; spans: string[] } {
+  const spans: string[] = [];
+  const masked = text.replace(MATH_GUARD_PATTERN, (match) => {
+    const id = spans.length;
+    spans.push(match);
+    return `\uE000M${id}\uE001`;
+  });
+  return { masked, spans };
+}
+
+function unmaskMathSpans(text: string, spans: string[]): string {
+  if (!spans.length) return text;
+  return text.replace(/\uE000M(\d+)\uE001/g, (_m, idx: string) => spans[Number(idx)] ?? '');
+}
+
+function splitPreservingMath(text: string, splitter: RegExp): string[] {
+  if (!text.includes('$') && !text.includes('\\')) return text.split(splitter);
+  const { masked, spans } = maskMathSpans(text);
+  return masked.split(splitter).map((part) => unmaskMathSpans(part, spans));
+}
+
 function chunkText(text: string, limit: number): string[] {
   if (text.length <= limit) return [text];
+  const { masked, spans } = maskMathSpans(text);
   const chunks: string[] = [];
   let current = '';
-  for (const part of text.split(/(?<=[，,、：:；;])\s*/)) {
+  for (const rawPart of masked.split(/(?<=[，,、：:；;])\s*/)) {
+    const part = unmaskMathSpans(rawPart, spans);
     if (current && current.length + part.length > limit) {
       chunks.push(current.trim());
       current = '';
     }
-    if (part.length > limit) {
+    if (part.length > limit && !part.includes('$')) {
       for (let index = 0; index < part.length; index += limit) chunks.push(part.slice(index, index + limit).trim());
       continue;
     }
@@ -456,7 +549,8 @@ function chunkText(text: string, limit: number): string[] {
 }
 
 function cleanInline(text: string): string {
-  return text
+  const { masked, spans } = maskMathSpans(text);
+  const cleaned = masked
     .replace(/\[\[visual:[^\]]+\]\]/g, '')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
@@ -464,9 +558,36 @@ function cleanInline(text: string): string {
     .replace(/(\*\*)(.*?)\1/g, '$2')
     .replace(/\*([^*\s][^*]*?)\*/g, '$1')
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  return unmaskMathSpans(cleaned, spans);
+}
+
+function normalizeLatexDelimiters(text: string): string {
+  return text
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_m, inner: string) => `$$${inner}$$`)
+    .replace(/\\\(([^\n]+?)\\\)/g, (_m, inner: string) => `$${inner}$`);
+}
+
+function formatSlideText(text: string, preserveLatex: boolean): string {
+  const cleaned = normalizeLatexDelimiters(cleanInline(text));
+  if (!cleaned) return '';
+  if (preserveLatex) return cleaned;
+
+  let rendered = cleaned;
+  if (rendered.includes('$')) {
+    const entries: FormulaTokenEntry[] = [];
+    const tokenized = extractFormulasForPptx(rendered, entries, (raw) => latexToText(raw, true));
+    if (entries.length > 0) {
+      const lookup = new Map(entries.map((entry) => [entry.marker, entry.fallback]));
+      rendered = tokenized.replace(/⟦OMML_\d+⟧/g, (marker) => lookup.get(marker) ?? '');
+    }
+  }
+  if (/\\[a-zA-Z]+/.test(rendered)) {
+    rendered = latexToText(rendered);
+  }
+  return rendered.replace(/\s+([，。；：、！？）】》])/g, '$1').replace(/\s+/g, ' ').trim();
 }
 
 const LATEX_SYMBOLS: Record<string, string> = {
@@ -485,8 +606,8 @@ const LATEX_SYMBOLS: Record<string, string> = {
 const SUBSCRIPTS: Record<string, string> = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋', '=': '₌', '(': '₍', ')': '₎', n: 'ₙ', i: 'ᵢ', j: 'ⱼ' };
 const SUPERSCRIPTS: Record<string, string> = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻', '=': '⁼', '(': '⁽', ')': '⁾', n: 'ⁿ', i: 'ⁱ' };
 
-function latexToText(source: string): string {
-  const isLatex = /[$\\]/.test(source);
+export function latexToText(source: string, assumeMath = false): string {
+  const isLatex = assumeMath || /[$\\]/.test(source);
   let text = source;
   text = text.replace(/\$\$?/g, ' ').replace(/\\\[/g, ' ').replace(/\\\]/g, ' ').replace(/\\\(/g, ' ').replace(/\\\)/g, ' ');
   text = text.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)');

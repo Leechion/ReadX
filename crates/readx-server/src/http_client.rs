@@ -282,6 +282,24 @@ pub fn local_client(timeout: Duration) -> reqwest::Client {
     client
 }
 
+fn public_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_hops {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "重定向次数超过上限",
+            ));
+        }
+        if let Err(reason) = is_safe_public_url(attempt.url().as_str()) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ));
+        }
+        attempt.follow()
+    })
+}
+
 fn get_or_build_client(
     proxy_slot: Option<String>,
     timeout: Duration,
@@ -301,7 +319,8 @@ fn get_or_build_client(
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(8)))
-        .user_agent(user_agent);
+        .user_agent(user_agent)
+        .redirect(public_redirect_policy(5));
 
     match proxy_slot.as_deref() {
         Some("__DIRECT__") => {
@@ -404,26 +423,11 @@ pub fn is_loopback_http_url(url: &str) -> bool {
 /// 针对用户可控外部 URL 的防 SSRF 客户端：每一跳 HTTP 重定向都会重新执行公网地址校验。
 pub fn safe_redirect_http_client(timeout_secs: u64, user_agent: &str) -> reqwest::Client {
     let timeout = Duration::from_secs(timeout_secs);
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 8 {
-            return attempt.error(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "重定向次数超过上限",
-            ));
-        }
-        if let Err(reason) = is_safe_public_url(attempt.url().as_str()) {
-            return attempt.error(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            ));
-        }
-        attempt.follow()
-    });
     let builder = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout.min(Duration::from_secs(8)))
         .user_agent(user_agent)
-        .redirect(policy);
+        .redirect(public_redirect_policy(8));
     let (builder, _) = apply_system_proxy(builder);
     builder
         .build()
@@ -554,5 +558,34 @@ mod tests {
         assert!(safe_mcp_http_client("http://127.0.0.1:3456/mcp", 10, "t").is_ok());
         assert!(safe_mcp_http_client("http://localhost:3456/mcp", 10, "t").is_ok());
         assert!(safe_mcp_http_client("https://1.1.1.1/mcp", 10, "t").is_ok());
+    }
+
+    #[tokio::test]
+    async fn public_client_blocks_redirect_to_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/secret\r\nContent-Length: 0\r\n\r\n",
+                    addr.port()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = direct_client(Duration::from_secs(3), "ReadX-Test/1.0");
+        let err = client
+            .get(format!("http://127.0.0.1:{}/start", addr.port()))
+            .send()
+            .await
+            .expect_err("redirect to loopback must be rejected");
+        assert!(err.is_redirect(), "expected redirect error, got: {err}");
+        let _ = server.await;
     }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   api,
+  downloadExperimentLogsXlsx,
   experimentLogAssetUrl,
   type ExperimentFigure,
   type ExperimentLogItem,
@@ -422,6 +423,7 @@ export function ResearchExperimentLogs() {
   const [compareAfterIdx, setCompareAfterIdx] = useState(1);
 
   const [syncing, setSyncing] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
   const [syncNotice, setSyncNotice] = useState<{ text: string; isError?: boolean } | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
 
@@ -443,6 +445,28 @@ export function ResearchExperimentLogs() {
   const [saving, setSaving] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ExperimentLogItem | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleExportXlsx = useCallback(async () => {
+    if (exportingXlsx) return;
+    setExportingXlsx(true);
+    setSyncNotice(null);
+    try {
+      const filename = await downloadExperimentLogsXlsx({
+        project: projectFilter,
+        status: statusFilter,
+        server: serverFilter,
+        q: query,
+      });
+      setSyncNotice({ text: `已导出 ${filename}` });
+    } catch (err) {
+      setSyncNotice({
+        text: err instanceof Error ? err.message : '导出 Excel 失败',
+        isError: true,
+      });
+    } finally {
+      setExportingXlsx(false);
+    }
+  }, [exportingXlsx, projectFilter, statusFilter, serverFilter, query]);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -1021,6 +1045,17 @@ export function ResearchExperimentLogs() {
             </span>
           ) : null}
         </div>
+
+        <button
+          type="button"
+          className="exp-tool-btn"
+          disabled={exportingXlsx}
+          onClick={() => void handleExportXlsx()}
+          title="导出为 Excel (.xlsx)"
+        >
+          {exportingXlsx ? <RxThinkingOrb state="working" size={20} label="正在导出" /> : <Icon name="table" size={14} />}
+          <span>{exportingXlsx ? '导出中…' : '导出 Excel'}</span>
+        </button>
 
         <button
           type="button"

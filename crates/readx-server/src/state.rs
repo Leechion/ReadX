@@ -800,6 +800,7 @@ fn ensure_schema_if_fresh(conn: &Connection) -> Result<()> {
         )
         .unwrap_or(false);
     if has_docs {
+        let _ = conn.execute_batch(CJK_FTS_SCHEMA_SQL);
         return Ok(());
     }
     conn.execute_batch(FRESH_V25_SCHEMA_SQL)?;
@@ -1010,6 +1011,35 @@ END;
 CREATE TRIGGER IF NOT EXISTS document_pages_au AFTER UPDATE ON document_pages BEGIN
     INSERT INTO document_pages_fts(document_pages_fts, rowid, document_id, page, text) VALUES ('delete', old.rowid, old.document_id, old.page, old.text);
     INSERT INTO document_pages_fts(rowid, document_id, page, text) VALUES (new.rowid, new.document_id, new.page, new.text);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS document_pages_cjk_fts USING fts5(
+    document_id UNINDEXED,
+    page UNINDEXED,
+    text_bi,
+    text_uni,
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS document_pages_cjk_ad AFTER DELETE ON document_pages BEGIN
+    DELETE FROM document_pages_cjk_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS document_pages_cjk_au AFTER UPDATE ON document_pages BEGIN
+    DELETE FROM document_pages_cjk_fts WHERE rowid = old.rowid;
+END;
+"#;
+
+const CJK_FTS_SCHEMA_SQL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS document_pages_cjk_fts USING fts5(
+    document_id UNINDEXED,
+    page UNINDEXED,
+    text_bi,
+    text_uni,
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS document_pages_cjk_ad AFTER DELETE ON document_pages BEGIN
+    DELETE FROM document_pages_cjk_fts WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS document_pages_cjk_au AFTER UPDATE ON document_pages BEGIN
+    DELETE FROM document_pages_cjk_fts WHERE rowid = old.rowid;
 END;
 "#;
 

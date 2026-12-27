@@ -9,6 +9,7 @@ import { visualRevision } from '../lib/readingVisuals';
 import { READING_STEPS, type ReadingKind } from '../lib/readingSteps';
 import { buildCompareDeck, buildReadingDeck, buildWeeklyReportDeck, generateCompareDeck, generateReadingDeck, generateWeeklyReportDeck, type PresentationPlan, type PresentationTheme } from '../lib/presentation';
 import { normalizePlannedSlide, DEFAULT_PRESENTATION_THEME } from '../lib/presentationDesign';
+import { auditDeckLayout, autoFixDeckLayout } from '../lib/presentationLayoutAudit';
 import { PresentationCanvas } from './PresentationCanvas';
 import { listPresentationTemplates, savePresentationTemplate, type PresentationTemplateRecord } from '../lib/presentationTemplateLibrary';
 import { STORAGE_KEYS } from '../lib/storage';
@@ -362,7 +363,7 @@ export function PresentationWorkspace({
     setLivePlan(null);
   };
 
-  const scenes = useMemo(() => {
+  const rawScenes = useMemo(() => {
     if (deckMode === 'weekly' && activeWeeklyReport) {
       return buildWeeklyReportDeck({
         title: activeWeeklyReport.title,
@@ -378,6 +379,10 @@ export function PresentationWorkspace({
     }
     return selected ? buildReadingDeck({ document: selected, entries, analyses: readyAnalyses, visuals, theme: template?.theme, plan: livePlan ?? undefined, plannedOnly: exporting }) : [];
   }, [activeWeeklyReport, compareDocs, compareEntriesByKey, deckMode, selected, entries, readyAnalyses, visuals, template?.theme, livePlan, exporting]);
+  const { scenes, deckAudit } = useMemo(() => {
+    const fixed = autoFixDeckLayout(rawScenes);
+    return { scenes: fixed.scenes, deckAudit: auditDeckLayout(fixed.scenes) };
+  }, [rawScenes]);
   const activeScene = scenes[Math.min(livePreviewIndex, Math.max(0, scenes.length - 1))];
   const generationStageLabel = generationPhase === 'reading' ? '通读全文' : generationPhase === 'planning' ? '设计页面' : generationPhase === 'building' ? '构建 PPT' : generationPhase === 'complete' ? '已生成' : generationPhase === 'error' ? '生成中断' : '准备就绪';
   const readingProgressPercent = generationProgress.total ? Math.round(generationProgress.current / generationProgress.total * 100) : 0;
@@ -596,7 +601,18 @@ export function PresentationWorkspace({
         <section className="presentation-preview-panel" aria-label="PPT 实时预览">
           <div className="presentation-preview-toolbar">
             <div><span className="section-eyebrow">SLIDE STUDIO</span><h2>{activeScene?.label || '演示稿预览'}</h2></div>
-            <div className="presentation-preview-toolbar-right"><span className={`presentation-preview-state${exporting ? ' is-generating' : ''}`}><i />{generationStageLabel}</span><span className="presentation-page-count">{scenes.length ? `${livePreviewIndex + 1} / ${scenes.length}` : '16 : 9'}</span></div>
+            <div className="presentation-preview-toolbar-right">
+              {scenes.length > 0 && (
+                <span
+                  className="presentation-preview-state"
+                  title={deckAudit.issues.map((i) => i.message).join('\n') || '版面正常'}
+                >
+                  {deckAudit.passed ? '✓ 版面正常' : `⚠ ${deckAudit.errorCount} 处待调整`}
+                </span>
+              )}
+              <span className={`presentation-preview-state${exporting ? ' is-generating' : ''}`}><i />{generationStageLabel}</span>
+              <span className="presentation-page-count">{scenes.length ? `${livePreviewIndex + 1} / ${scenes.length}` : '16 : 9'}</span>
+            </div>
           </div>
           {templateStatus && <p className={`presentation-template-status${templateStatus.includes('失败') || templateStatus.includes('不可用') ? ' warning' : ''}`} role="status">{templateStatus}</p>}
           <div className="presentation-slide-stage presentation-scene-stage">

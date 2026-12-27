@@ -17,6 +17,8 @@ import {
   inferShapeForTraces,
 } from './thinking-particles/ThinkingParticles';
 import { scopedBotChatId } from './useResearchBotStore';
+import { useSlashCommands, useSlashMenuController } from './useSlashCommands';
+import { SlashCommandMenu } from './SlashCommandMenu';
 
 function formatTime(iso: string): string {
   const d = new Date(iso);
@@ -126,9 +128,37 @@ export function GroupBotWorkflowSheet({
   const [openThinking, setOpenThinking] = useState<Record<string, boolean>>({});
   const logRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
   const attachWrapRef = useRef<HTMLDivElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const slashCommands = useSlashCommands({
+    botMcpServerIds: bot.mcpServerIds,
+    botSkillIds: bot.skillIds,
+  });
+
+  const slashMenu = useSlashMenuController({
+    commands: slashCommands,
+    value: draft,
+    setValue: setDraft,
+    textareaRef: inputRef,
+  });
+
+  useEffect(() => {
+    slashMenu.close();
+  }, [bot.id, slashMenu.close]);
+
+  useEffect(() => {
+    if (!slashMenu.open) return;
+    const onDown = (e: MouseEvent) => {
+      if (composerWrapRef.current && !composerWrapRef.current.contains(e.target as Node)) {
+        slashMenu.close();
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [slashMenu.open, slashMenu.close]);
 
   useEffect(() => {
     if (!attachMenuOpen) return;
@@ -291,6 +321,7 @@ export function GroupBotWorkflowSheet({
     const text = draft.trim() || (attachments.length > 0 ? '请查看附件' : '');
     if (!text || sending) return;
     const outgoingAtts = attachments.length > 0 ? [...attachments] : undefined;
+    slashMenu.close();
     setDraft('');
     setAttachments([]);
     setAttachMenuOpen(false);
@@ -648,7 +679,9 @@ export function GroupBotWorkflowSheet({
           }}
         />
         <div
+          ref={composerWrapRef}
           className={`dsb-wf-composer-wrap${dragOver ? ' is-drag-over' : ''}`}
+          style={{ position: 'relative' }}
           onDragOver={(e) => {
             e.preventDefault();
             if (!dragOver) setDragOver(true);
@@ -662,6 +695,18 @@ export function GroupBotWorkflowSheet({
             }
           }}
         >
+          {slashMenu.open ? (
+            <SlashCommandMenu
+              items={slashMenu.candidates}
+              activeIndex={slashMenu.activeIndex}
+              tab={slashMenu.tab}
+              onTabChange={slashMenu.setTab}
+              onSelect={slashMenu.selectItem}
+              onHoverIndex={slashMenu.setActiveIndex}
+              inline
+              compact
+            />
+          ) : null}
           {attachments.length > 0 ? (
             <div className="dsb-wf-att-strip">
               {attachments.map((att, idx) => (
@@ -777,7 +822,13 @@ export function GroupBotWorkflowSheet({
               value={draft}
               disabled={sending}
               placeholder={`在侧边给 ${bot.name} 发补充指令或追问细节…`}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDraft(next);
+                slashMenu.updateFromInput(next, e.target.selectionStart ?? next.length);
+              }}
+              onCompositionStart={slashMenu.handleCompositionStart}
+              onCompositionEnd={(e) => slashMenu.handleCompositionEnd(e.currentTarget)}
               onPaste={(e) => {
                 const items = e.clipboardData?.items;
                 if (!items) return;
@@ -795,6 +846,7 @@ export function GroupBotWorkflowSheet({
                 }
               }}
               onKeyDown={(e) => {
+                if (slashMenu.handleKeyDown(e)) return;
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSend();

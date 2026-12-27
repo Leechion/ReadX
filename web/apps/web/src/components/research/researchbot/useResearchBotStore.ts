@@ -11,7 +11,195 @@ import {
   type DSTeamPrefs,
   type DSUsageSummary,
 } from '@cbct/shared';
-import { api } from '../../../api/client';
+import { api, request } from '../../../api/client';
+
+export interface DocxRun {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  color?: string;
+  ins?: boolean;
+  del?: boolean;
+}
+
+export interface DocxBlock {
+  id: string;
+  kind: 'heading' | 'paragraph' | 'table' | 'image';
+  level?: number;
+  align?: string;
+  listKind?: string;
+  text: string;
+  runs?: DocxRun[];
+  rows?: string[][];
+  imageDataUrl?: string;
+}
+
+export interface DocxPreview {
+  blocks: DocxBlock[];
+  blockCount: number;
+  truncated?: boolean;
+}
+
+export interface PptxRun {
+  text: string;
+  fontSizePt?: number;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+}
+
+export interface PptxParagraph {
+  align?: string;
+  bullet?: boolean;
+  runs: PptxRun[];
+}
+
+export interface PptxElement {
+  id: string;
+  kind: 'text' | 'shape' | 'table' | 'image';
+  xPct: number;
+  yPct: number;
+  wPct: number;
+  hPct: number;
+  fillColor?: string;
+  borderColor?: string;
+  paragraphs?: PptxParagraph[];
+  tableRows?: string[][];
+  imageDataUrl?: string;
+}
+
+export interface PptxSlide {
+  index: number;
+  bgColor?: string;
+  elements: PptxElement[];
+  plainText: string;
+}
+
+export interface PptxPreview {
+  widthIn: number;
+  heightIn: number;
+  slideCount: number;
+  slides: PptxSlide[];
+  truncated?: boolean;
+}
+
+export interface XlsxSheetPreview {
+  name: string;
+  headers: string[];
+  rows: string[][];
+  truncated?: boolean;
+  totalRows?: number;
+  totalCols?: number;
+}
+
+export interface XlsxPreview {
+  sheetCount: number;
+  sheets: XlsxSheetPreview[];
+}
+
+export interface OfficePreviewPayload {
+  kind: 'docx' | 'pptx' | 'xlsx';
+  filePath: string;
+  fileName: string;
+  fileSizeBytes?: number;
+  modifiedMs?: number;
+  docx?: DocxPreview;
+  pptx?: PptxPreview;
+  xlsx?: XlsxPreview;
+}
+
+export interface OfficePreviewSseEvent {
+  phase: 'editing' | 'updated' | 'error';
+  ok?: boolean;
+  filePath: string;
+  fileName: string;
+  ext: 'docx' | 'pptx' | 'xlsx';
+  toolName: string;
+  serverName?: string;
+  botId?: string;
+  opSummary?: string;
+  revision?: number;
+  error?: string;
+  timestamp: string;
+  preview?: OfficePreviewPayload | null;
+}
+
+export interface OfficeLiveHistoryStep {
+  revision: number;
+  toolName: string;
+  opSummary?: string;
+  phase: 'editing' | 'updated' | 'error';
+  timestamp: string;
+}
+
+export interface OfficeLiveSession {
+  filePath: string;
+  fileName: string;
+  ext: 'docx' | 'pptx' | 'xlsx';
+  phase: 'editing' | 'updated' | 'error';
+  toolName: string;
+  serverName?: string;
+  botId?: string;
+  opSummary?: string;
+  revision: number;
+  error?: string;
+  updatedAt: string;
+  preview: OfficePreviewPayload | null;
+  prevPreview: OfficePreviewPayload | null;
+  history: OfficeLiveHistoryStep[];
+}
+
+function officePreviewEquals(
+  a: OfficePreviewPayload | null | undefined,
+  b: OfficePreviewPayload | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.kind !== b.kind || a.filePath !== b.filePath) return false;
+  if (
+    a.modifiedMs !== undefined &&
+    b.modifiedMs !== undefined &&
+    a.modifiedMs !== b.modifiedMs
+  ) {
+    return false;
+  }
+  if (
+    a.fileSizeBytes !== undefined &&
+    b.fileSizeBytes !== undefined &&
+    a.fileSizeBytes !== b.fileSizeBytes
+  ) {
+    return false;
+  }
+  try {
+    return (
+      JSON.stringify(a.docx ?? null) === JSON.stringify(b.docx ?? null) &&
+      JSON.stringify(a.pptx ?? null) === JSON.stringify(b.pptx ?? null) &&
+      JSON.stringify(a.xlsx ?? null) === JSON.stringify(b.xlsx ?? null)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function inferOfficeExt(
+  rawExt: string | undefined,
+  filePath: string,
+  previewKind?: OfficePreviewPayload['kind'],
+): 'docx' | 'pptx' | 'xlsx' {
+  const norm = (rawExt || previewKind || '').toLowerCase().replace(/^\./, '');
+  if (norm === 'docx' || norm === 'pptx' || norm === 'xlsx') return norm;
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.pptx')) return 'pptx';
+  if (lower.endsWith('.xlsx')) return 'xlsx';
+  return 'docx';
+}
+
+function baseFileName(filePath: string): string {
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
 
 export interface ActiveChatRef {
   kind: DSChatKind; // 'bot' | 'group'
@@ -126,6 +314,9 @@ export function useResearchBotStore() {
   const [usageSummary, setUsageSummary] = useState<DSUsageSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [officePreviewSessions, setOfficePreviewSessions] = useState<Record<string, OfficeLiveSession>>({});
+  const [activeOfficeFile, setActiveOfficeFile] = useState<string | null>(null);
+  const [officePreviewAutoOpenSeq, setOfficePreviewAutoOpenSeq] = useState(0);
 
   const cursorRef = useRef<{ after?: number; boot?: string }>({});
   const activeChatRef = useRef(activeChat);
@@ -491,6 +682,82 @@ export function useResearchBotStore() {
                 }
                 return;
               }
+              if (ev.type === 'office.preview' && ev.payload) {
+                const p = ev.payload as OfficePreviewSseEvent;
+                const filePath = typeof p?.filePath === 'string' ? p.filePath.trim() : '';
+                if (!filePath) return;
+                const ts = p.timestamp || ev.timestamp || new Date().toISOString();
+                const ext = inferOfficeExt(p.ext, filePath, p.preview?.kind);
+                const fileName = (p.fileName || p.preview?.fileName || baseFileName(filePath)).trim();
+                const phase: 'editing' | 'updated' | 'error' =
+                  p.phase === 'editing' || p.phase === 'error' ? p.phase : 'updated';
+
+                setOfficePreviewSessions((prev) => {
+                  const existing = prev[filePath];
+                  const nextRev =
+                    typeof p.revision === 'number' && p.revision > 0
+                      ? p.revision
+                      : existing
+                        ? phase === 'updated'
+                          ? existing.revision + 1
+                          : Math.max(1, existing.revision)
+                        : 1;
+
+                  let nextPreview: OfficePreviewPayload | null = existing?.preview ?? null;
+                  let nextPrevPreview: OfficePreviewPayload | null = existing?.prevPreview ?? null;
+
+                  if (phase === 'updated' && p.preview) {
+                    if (existing?.preview && !officePreviewEquals(existing.preview, p.preview)) {
+                      nextPrevPreview = existing.preview;
+                    }
+                    nextPreview = p.preview;
+                  } else if (p.preview) {
+                    nextPreview = p.preview;
+                  }
+
+                  const prevHistory = existing?.history ?? [];
+                  const step: OfficeLiveHistoryStep = {
+                    revision: nextRev,
+                    toolName: p.toolName || existing?.toolName || 'office',
+                    opSummary: p.opSummary,
+                    phase,
+                    timestamp: ts,
+                  };
+                  const last = prevHistory[prevHistory.length - 1];
+                  const isDupStep =
+                    Boolean(last) &&
+                    last!.revision === step.revision &&
+                    last!.phase === step.phase &&
+                    last!.toolName === step.toolName &&
+                    (last!.opSummary ?? '') === (step.opSummary ?? '');
+                  const nextHistory = isDupStep
+                    ? prevHistory
+                    : [...prevHistory, step].slice(-20);
+
+                  return {
+                    ...prev,
+                    [filePath]: {
+                      filePath,
+                      fileName,
+                      ext,
+                      phase,
+                      toolName: p.toolName || existing?.toolName || 'office',
+                      serverName: p.serverName ?? existing?.serverName,
+                      botId: p.botId ?? ev.botId ?? existing?.botId,
+                      opSummary: p.opSummary ?? existing?.opSummary,
+                      revision: nextRev,
+                      error: phase === 'error' ? (p.error || '文档处理失败') : undefined,
+                      updatedAt: ts,
+                      preview: nextPreview,
+                      prevPreview: nextPrevPreview,
+                      history: nextHistory,
+                    },
+                  };
+                });
+                setActiveOfficeFile(filePath);
+                setOfficePreviewAutoOpenSeq((n) => n + 1);
+                return;
+              }
               if (ev.type === 'usage') {
                 if (usageTimerRef.current !== null) window.clearTimeout(usageTimerRef.current);
                 usageTimerRef.current = window.setTimeout(() => {
@@ -737,6 +1004,97 @@ export function useResearchBotStore() {
     [snapshot, messagesBySession, streamsByRunId],
   );
 
+  const refreshOfficePreview = useCallback(async (filePath: string) => {
+    const trimmed = filePath.trim();
+    if (!trimmed) return null;
+    try {
+      const res = await request<{
+        ok?: boolean;
+        preview?: OfficePreviewPayload | null;
+        error?: string;
+      }>('/v1/office/live-preview', {
+        method: 'POST',
+        body: { filePath: trimmed },
+      });
+      if (res?.preview) {
+        const preview = res.preview;
+        const ts = new Date().toISOString();
+        setOfficePreviewSessions((prev) => {
+          const existing = prev[trimmed];
+          const changed = Boolean(existing?.preview && !officePreviewEquals(existing.preview, preview));
+          const nextRev = existing
+            ? changed
+              ? existing.revision + 1
+              : Math.max(1, existing.revision)
+            : 1;
+          const nextPrevPreview = changed
+            ? (existing?.preview ?? null)
+            : (existing?.prevPreview ?? null);
+          const step: OfficeLiveHistoryStep = {
+            revision: nextRev,
+            toolName: 'refresh',
+            opSummary: changed ? '手动刷新同步' : '已重新读取文档',
+            phase: 'updated',
+            timestamp: ts,
+          };
+          const nextHistory = [...(existing?.history ?? []), step].slice(-20);
+          return {
+            ...prev,
+            [trimmed]: {
+              filePath: trimmed,
+              fileName: preview.fileName || existing?.fileName || baseFileName(trimmed),
+              ext: inferOfficeExt(existing?.ext, trimmed, preview.kind),
+              phase: 'updated',
+              toolName: existing?.toolName || 'refresh',
+              serverName: existing?.serverName,
+              botId: existing?.botId,
+              opSummary: changed ? '手动刷新同步' : existing?.opSummary,
+              revision: nextRev,
+              error: undefined,
+              updatedAt: ts,
+              preview,
+              prevPreview: nextPrevPreview,
+              history: nextHistory,
+            },
+          };
+        });
+        return res.preview;
+      }
+      if (res?.error) {
+        setOfficePreviewSessions((prev) => {
+          const existing = prev[trimmed];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [trimmed]: {
+              ...existing,
+              phase: 'error',
+              error: res.error,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        });
+      }
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '刷新预览失败';
+      setOfficePreviewSessions((prev) => {
+        const existing = prev[trimmed];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [trimmed]: {
+            ...existing,
+            phase: 'error',
+            error: message,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      });
+      return null;
+    }
+  }, []);
+
   return {
     snapshot,
     botsById,
@@ -770,5 +1128,10 @@ export function useResearchBotStore() {
     updateBotModel,
     updateBotPermission,
     updateBotStatus,
+    officePreviewSessions,
+    activeOfficeFile,
+    officePreviewAutoOpenSeq,
+    setActiveOfficeFile,
+    refreshOfficePreview,
   };
 }

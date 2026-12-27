@@ -197,6 +197,9 @@ pub(crate) async fn enrich_items_with_readme_covers(items: &mut [Value]) {
 pub(crate) fn is_valid_gh_seg(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }

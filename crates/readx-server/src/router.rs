@@ -958,6 +958,14 @@ fn researchbot_routes() -> Router<Arc<AppState>> {
             "/researchbot/recovery/status",
             get(crate::boot_recovery::recovery_status_get),
         )
+        .route(
+            "/office/live-preview",
+            post(crate::office_preview::office_live_preview_post),
+        )
+        .route(
+            "/office/live-preview/open",
+            post(crate::office_preview::office_live_preview_open_post),
+        )
         .route("/themes", get(crate::themes::themes_list_get))
 }
 
@@ -1018,6 +1026,18 @@ fn mail_and_butler_routes() -> Router<Arc<AppState>> {
         .route(
             "/workbench/experiment-logs/sync-ssh",
             post(experiment_logs::experiment_logs_sync_ssh),
+        )
+        .route(
+            "/workbench/experiment-logs/export.xlsx",
+            get(crate::xlsx_engine::experiment_logs_export_xlsx_get),
+        )
+        .route(
+            "/xlsx/parse",
+            post(crate::xlsx_engine::xlsx_parse_post),
+        )
+        .route(
+            "/library/search/rebuild-cjk",
+            post(crate::search_index::rebuild_cjk_index_post),
         )
         .route(
             "/workbench/experiment-logs/assets/{file}",
@@ -1102,6 +1122,22 @@ fn mail_and_butler_routes() -> Router<Arc<AppState>> {
         )
         .route("/github/user", get(crate::routes::github_feed::github_user_repos_get))
         .route("/github/starred", get(crate::routes::github_feed::github_starred_get))
+        .route("/github/inspect", get(crate::routes::github_feed_pro::github_inspect_get))
+        .route("/github/file", get(crate::routes::github_feed_pro::github_file_get))
+        .route(
+            "/github/library-match",
+            post(crate::routes::github_feed_pro::github_library_match_post),
+        )
+        .route("/github/for-you", get(crate::routes::github_feed_pro::github_for_you_get))
+        .route(
+            "/github/state",
+            get(crate::routes::github_feed_pro::github_pro_state_get)
+                .put(crate::routes::github_feed_pro::github_pro_state_put),
+        )
+        .route(
+            "/github/compare-ai",
+            post(crate::routes::github_feed_pro::github_compare_ai_post),
+        )
 }
 
 /// Features #1-#12: Reader Intelligence, Matrix, Spotlight, Workflows, Automation, Offline AI

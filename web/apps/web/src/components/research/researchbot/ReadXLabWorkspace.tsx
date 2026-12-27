@@ -1,4 +1,5 @@
-import { Component, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { FileText } from 'lucide-react';
 import type { DocumentSummary } from '@cbct/shared';
 import { api } from '../../../api/client';
 import { computeThemeVars } from './tokens';
@@ -10,6 +11,7 @@ import { ConversationStage } from './ConversationStage';
 import { DetailsDrawer, type DrawerTabId } from './DetailsDrawer';
 import { WorkbenchPanel, type WorkbenchTabId } from './WorkbenchPanel';
 import { GroupBotWorkflowSheet } from './GroupBotWorkflowSheet';
+import { OfficeLivePreviewSheet } from './OfficeLivePreviewSheet';
 import { SettingsConsole } from './SettingsConsole';
 import {
   CreateBotModal,
@@ -110,6 +112,8 @@ export function ReadXLabWorkspace({
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabId>('files');
   const [workbenchWidth, setWorkbenchWidth] = useState(480);
+  const [officePreviewOpen, setOfficePreviewOpen] = useState(false);
+  const [officePreviewWidth, setOfficePreviewWidth] = useState(540);
   const [manuscriptInitialFile, setManuscriptInitialFile] = useState('');
   const [workspaceInitialFile, setWorkspaceInitialFile] = useState<{ path: string; seq: number } | null>(null);
   const [quickPromptDraft, setQuickPromptDraft] = useState<{ text: string; seq: number } | null>(null);
@@ -117,6 +121,7 @@ export function ReadXLabWorkspace({
   const openDrawerTab = (nextTab: DrawerTabId, filePath?: string) => {
     setWorkbenchOpen(false);
     setWorkflowPanel(null);
+    setOfficePreviewOpen(false);
     setDrawerTab(nextTab);
     if (nextTab === 'manuscript' && filePath) {
       setManuscriptInitialFile(filePath);
@@ -129,6 +134,7 @@ export function ReadXLabWorkspace({
   const openWorkbenchTab = (nextTab: WorkbenchTabId) => {
     setDrawerOpen(false);
     setWorkflowPanel(null);
+    setOfficePreviewOpen(false);
     setWorkbenchTab(nextTab);
     setWorkbenchOpen(true);
   };
@@ -153,6 +159,7 @@ export function ReadXLabWorkspace({
     setDrawerOpen(false);
     setWorkbenchOpen(false);
     setWorkflowPanel(null);
+    setOfficePreviewOpen(false);
     setSideChatOpen(true);
   }, []);
 
@@ -162,6 +169,7 @@ export function ReadXLabWorkspace({
       setDrawerOpen(false);
       setWorkbenchOpen(false);
       setSideChatOpen(false);
+      setOfficePreviewOpen(false);
       setWorkflowPanel((prev) => {
         if (toggle && prev && prev.groupId === groupId && prev.botId === botId) {
           return null;
@@ -171,6 +179,37 @@ export function ReadXLabWorkspace({
     },
     [],
   );
+
+  const openOfficePreview = useCallback(() => {
+    setDrawerOpen(false);
+    setWorkbenchOpen(false);
+    setSideChatOpen(false);
+    setWorkflowPanel(null);
+    setOfficePreviewOpen(true);
+  }, []);
+
+  const lastOfficeAutoOpenSeqRef = useRef(0);
+  useEffect(() => {
+    if (
+      store.officePreviewAutoOpenSeq > 0 &&
+      store.officePreviewAutoOpenSeq !== lastOfficeAutoOpenSeqRef.current &&
+      store.activeOfficeFile
+    ) {
+      lastOfficeAutoOpenSeqRef.current = store.officePreviewAutoOpenSeq;
+      openOfficePreview();
+    }
+  }, [store.officePreviewAutoOpenSeq, store.activeOfficeFile, openOfficePreview]);
+
+  const officeSessionList = useMemo(
+    () =>
+      Object.values(store.officePreviewSessions).sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || ''),
+      ),
+    [store.officePreviewSessions],
+  );
+  const activeOfficeSession = store.activeOfficeFile
+    ? store.officePreviewSessions[store.activeOfficeFile] ?? officeSessionList[0] ?? null
+    : null;
 
   // Sync live SSE streaming + message fetch for the right-side group bot workflow panel
   const { setSecondaryChat } = store;
@@ -366,9 +405,26 @@ export function ReadXLabWorkspace({
           onVisibilityChange={setLiveIslandVisible}
           onOpenDetails={() => {
             setWorkbenchOpen(false);
+            setOfficePreviewOpen(false);
             setDrawerOpen(true);
           }}
         />
+        {activeOfficeSession && !officePreviewOpen && (
+          <button
+            type="button"
+            className="olp-reopen-pill"
+            onClick={openOfficePreview}
+            title={activeOfficeSession.filePath}
+          >
+            <span
+              className={`olp-ext-dot is-${activeOfficeSession.ext}${activeOfficeSession.phase === 'editing' ? ' is-pulsing' : ''}`}
+            />
+            <FileText size={13} />
+            <span className="olp-reopen-pill-name">
+              实时文档预览 · {activeOfficeSession.fileName}
+            </span>
+          </button>
+        )}
         <HeaderPillIsland
           snapshot={snap}
           botsById={store.botsById}
@@ -387,6 +443,7 @@ export function ReadXLabWorkspace({
             setWorkbenchOpen(false);
             setSideChatOpen(false);
             setWorkflowPanel(null);
+            setOfficePreviewOpen(false);
             setDrawerOpen((v) => !v);
           }}
           onToggleSideChat={() => {
@@ -396,6 +453,7 @@ export function ReadXLabWorkspace({
                 setDrawerOpen(false);
                 setWorkbenchOpen(false);
                 setWorkflowPanel(null);
+                setOfficePreviewOpen(false);
               }
               return next;
             });
@@ -451,6 +509,20 @@ export function ReadXLabWorkspace({
         />
         </ResearchBotDrawerErrorBoundary>
       </div>
+
+      {officePreviewOpen && officeSessionList.length > 0 && (
+        <ResearchBotDrawerErrorBoundary onReset={() => setOfficePreviewOpen(false)}>
+          <OfficeLivePreviewSheet
+            sessions={officeSessionList}
+            activeFilePath={store.activeOfficeFile}
+            width={officePreviewWidth}
+            onResizeWidth={setOfficePreviewWidth}
+            onSelectFile={(fp) => store.setActiveOfficeFile(fp)}
+            onRefresh={(fp) => store.refreshOfficePreview(fp)}
+            onClose={() => setOfficePreviewOpen(false)}
+          />
+        </ResearchBotDrawerErrorBoundary>
+      )}
 
       {workflowPanel &&
         store.activeGroup &&

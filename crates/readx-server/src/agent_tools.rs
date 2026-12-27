@@ -543,6 +543,14 @@ pub fn direct_tool_definitions() -> Vec<Value> {
         .collect()
 }
 
+/// 按精确工具名返回对应工具的 Function Calling Schema（用于斜杠命令等场景按需提前注入）。
+pub fn tool_definition_by_name(name: &str) -> Option<Value> {
+    full_tool_catalog()
+        .into_iter()
+        .find(|t| t.name == name)
+        .map(|t| t.schema)
+}
+
 /// 生成附带在 System Prompt 里的精简延迟工具目录索引（仅名称+一句话，不含 Schema）。
 pub fn deferred_catalog_prompt_summary() -> String {
     let mut out = String::from(
@@ -738,5 +746,8 @@ mod tests {
         let catalog = full_tool_catalog();
         assert!(catalog.iter().any(|t| t.name == "server_manage"));
         assert!(catalog.iter().any(|t| t.name == "workbench_manage"));
+        assert!(tool_definition_by_name("mcp_list_tools").is_some());
+        assert!(tool_definition_by_name("mcp_call_tool").is_some());
+        assert!(tool_definition_by_name("nonexistent_tool_xyz").is_none());
     }
 }

@@ -1,5 +1,46 @@
 [
   {
+    "id": "genoffice-mcp",
+    "name": "genoffice",
+    "title": "GenOffice · AI 原生办公三件套引擎 (Word / PPT / Excel)",
+    "description": "无头 GenOffice CLI MCP 服务器，支持字节保真读写 .docx/.pptx/.xlsx、LaTeX 原生公式、幻灯片版面溢出质检与公式重算，直接供 ReadX Lab 智能体产出科研综述、组会 PPT 与消融实验表。",
+    "category": "research",
+    "author": "GenOffice (Apache-2.0)",
+    "official": true,
+    "verified": true,
+    "transport": "stdio",
+    "command": "node",
+    "args": [
+      "{{GENOFFICE_CLI_PATH}}",
+      "mcp"
+    ],
+    "url": "",
+    "envFields": [
+      {
+        "key": "GENOFFICE_CLI_PATH",
+        "label": "GenOffice CLI 入口路径",
+        "required": true,
+        "secret": false,
+        "placeholder": "/path/to/genoffice/cli.mjs",
+        "defaultValue": "",
+        "target": "arg"
+      }
+    ],
+    "repoUrl": "https://github.com/genspark-ai/genoffice",
+    "docsUrl": "https://github.com/genspark-ai/genoffice/tree/main/packages/cli",
+    "tags": [
+      "Office",
+      "Word",
+      "PPT",
+      "Excel",
+      "科研汇报",
+      "stdio"
+    ],
+    "stars": 12000,
+    "source": "curated",
+    "installed": false
+  },
+  {
     "id": "filesystem",
     "name": "filesystem",
     "title": "Filesystem · 本地文件系统",

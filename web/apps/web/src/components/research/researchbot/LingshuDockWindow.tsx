@@ -10,6 +10,8 @@ import {
 import { api } from '../../../api/client';
 import { BotMark } from './CharacterMark';
 import { useSmoothStream } from './useSmoothStream';
+import { useSlashCommands, useSlashMenuController } from './useSlashCommands';
+import { SlashCommandMenu } from './SlashCommandMenu';
 import {
   ThinkingParticleIcon,
   inferShapeForThinkingText,
@@ -408,6 +410,7 @@ export function LingshuDockWindow() {
   const flushTimerRef = useRef<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
   const dragRafRef = useRef<number | null>(null);
 
   snapshotRef.current = snapshot;
@@ -444,6 +447,42 @@ export function LingshuDockWindow() {
 
   const activePartId = activeBot ? resolveBotPartId(activeBot, selectedPartByBot[activeBot.id]) : 'main';
   const activeSessionKey = activeBot ? buildSessionKey('bot', activeBot.id, activePartId) : '';
+
+  const slashCommands = useSlashCommands({
+    botMcpServerIds: activeBot?.mcpServerIds,
+    botSkillIds: activeBot?.skillIds,
+    enabled: Boolean(activeBot),
+  });
+
+  const resizeDockInput = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(104, el.scrollHeight)}px`;
+  }, []);
+
+  const slashMenu = useSlashMenuController({
+    commands: slashCommands,
+    value: draft,
+    setValue: setDraft,
+    textareaRef: inputRef,
+    onInserted: resizeDockInput,
+  });
+
+  useEffect(() => {
+    slashMenu.close();
+  }, [activeBotId, slashMenu.close]);
+
+  useEffect(() => {
+    if (!slashMenu.open) return;
+    const onDown = (e: MouseEvent) => {
+      if (composerWrapRef.current && !composerWrapRef.current.contains(e.target as Node)) {
+        slashMenu.close();
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [slashMenu.open, slashMenu.close]);
 
   const activeMessages = useMemo(() => {
     if (!activeSessionKey) return [];
@@ -789,7 +828,9 @@ export function LingshuDockWindow() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (threadMenuOpen || moreMenuOpen || pickerOpen) {
+        if (slashMenu.open) {
+          slashMenu.close();
+        } else if (threadMenuOpen || moreMenuOpen || pickerOpen) {
           setThreadMenuOpen(false);
           setMoreMenuOpen(false);
           setPickerOpen(false);
@@ -800,7 +841,7 @@ export function LingshuDockWindow() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [threadMenuOpen, moreMenuOpen, pickerOpen, activeBotId]);
+  }, [slashMenu.open, slashMenu.close, threadMenuOpen, moreMenuOpen, pickerOpen, activeBotId]);
 
   const handleToggleSeat = (botId: string) => {
     setPickerOpen(false);
@@ -830,6 +871,7 @@ export function LingshuDockWindow() {
     const text = draft.trim();
     if (!text || !activeBot || sending) return;
     const quoted = replyTarget;
+    slashMenu.close();
     setDraft('');
     setReplyTarget(null);
     setErrorText('');
@@ -1638,7 +1680,19 @@ export function LingshuDockWindow() {
           ) : null}
 
           {/* Pill Composer */}
-          <div className="rx-dock-composer-wrap">
+          <div className="rx-dock-composer-wrap" ref={composerWrapRef} style={{ position: 'relative' }}>
+            {slashMenu.open ? (
+              <SlashCommandMenu
+                items={slashMenu.candidates}
+                activeIndex={slashMenu.activeIndex}
+                tab={slashMenu.tab}
+                onTabChange={slashMenu.setTab}
+                onSelect={slashMenu.selectItem}
+                onHoverIndex={slashMenu.setActiveIndex}
+                inline
+                compact
+              />
+            ) : null}
             {replyTarget ? (
               <div className="rx-dock-reply-bar">
                 <div className="rx-dock-reply-bar-text">
@@ -1671,11 +1725,16 @@ export function LingshuDockWindow() {
                 value={draft}
                 placeholder={`给 ${activeBot.name} 发消息`}
                 onChange={(e) => {
-                  setDraft(e.target.value);
+                  const next = e.target.value;
+                  setDraft(next);
+                  slashMenu.updateFromInput(next, e.target.selectionStart ?? next.length);
                   e.target.style.height = 'auto';
                   e.target.style.height = `${Math.min(104, e.target.scrollHeight)}px`;
                 }}
+                onCompositionStart={slashMenu.handleCompositionStart}
+                onCompositionEnd={(e) => slashMenu.handleCompositionEnd(e.currentTarget)}
                 onKeyDown={(e) => {
+                  if (slashMenu.handleKeyDown(e)) return;
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSend();

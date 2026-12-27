@@ -31,6 +31,23 @@ import {
   type RepoHealthData,
   type RepoPaperLink,
 } from './GitHubFeedExtras';
+import {
+  DispatchToLabModal,
+  type DispatchToLabContext,
+} from '../reader/DispatchToLabModal';
+import {
+  PRESET_SAVED_TAGS,
+  RepoCompareModal,
+  RepoCompareTray,
+  RepoInspectPanel,
+  SavedMetaEditor,
+  computeStarVelocity,
+  isResearchCodeRepo,
+  type GitHubProState,
+  type LibraryMatchInfo,
+  type RepoInspectData,
+  type SavedRepoMeta,
+} from './GitHubFeedPro';
 import './github-feed.css';
 
 export interface GitHubRepoCard {
@@ -73,11 +90,12 @@ export interface GitHubUserProfile {
   type?: string;
 }
 
-type CategoryKey = 'discover' | 'ai' | 'cv' | 'rust' | 'python' | 'tools' | 'skills' | 'saved' | 'starred';
+type CategoryKey = 'discover' | 'for_you' | 'ai' | 'cv' | 'rust' | 'python' | 'tools' | 'skills' | 'saved' | 'starred';
 type TimeWindow = 'week' | 'month' | 'all';
 
 const CATEGORIES: ReadonlyArray<{ key: CategoryKey; label: string }> = [
   { key: 'discover', label: '发现' },
+  { key: 'for_you', label: '为你推荐' },
   { key: 'ai', label: 'AI / 大模型' },
   { key: 'cv', label: '视觉 / 医学' },
   { key: 'rust', label: 'Rust' },
@@ -111,6 +129,10 @@ function pickAspectRatio(id: number): string {
 
 function isSafeHref(raw: string): boolean {
   return /^(https?:|mailto:)/i.test(raw.trim());
+}
+
+function isSafeHttpUrl(raw?: string): boolean {
+  return Boolean(raw && /^https?:\/\//i.test(raw.trim()));
 }
 
 function resolveReadmeAsset(raw: string, fullName: string, branch: string): string {
@@ -476,25 +498,37 @@ const RepoWaterfallCard = memo(function RepoWaterfallCard({
   repo,
   saved,
   focused = false,
+  seen = false,
+  compared = false,
+  velocity,
+  libraryMatch,
+  savedMeta,
   onOpen,
   onOpenAuthor,
   onToggleSave,
   onAskLingshu,
   onMuteRepo,
+  onToggleCompare,
 }: {
   repo: GitHubRepoCard;
   saved: boolean;
   focused?: boolean;
+  seen?: boolean;
+  compared?: boolean;
+  velocity?: { perDay: number; label: string; isDarkHorse: boolean };
+  libraryMatch?: LibraryMatchInfo;
+  savedMeta?: SavedRepoMeta;
   onOpen: (repo: GitHubRepoCard) => void;
   onOpenAuthor: (login: string, avatar?: string) => void;
   onToggleSave: (repo: GitHubRepoCard) => void;
   onAskLingshu?: (repo: GitHubRepoCard) => void;
   onMuteRepo?: (repo: GitHubRepoCard) => void;
+  onToggleCompare?: (repo: GitHubRepoCard) => void;
 }) {
   const ratio = pickAspectRatio(repo.id);
   return (
     <article
-      className={`ghf-card ${focused ? 'is-kbd-focused' : ''}`}
+      className={`ghf-card ${focused ? 'is-kbd-focused' : ''} ${seen ? 'is-seen' : ''}`}
       data-repo-id={repo.id}
       style={{ position: 'relative' }}
       onClick={() => onOpen(repo)}
@@ -515,8 +549,38 @@ const RepoWaterfallCard = memo(function RepoWaterfallCard({
       )}
       <RepoCover repo={repo} ratio={ratio} />
       <div className="ghf-card-body">
+        {(velocity?.label || velocity?.isDarkHorse || libraryMatch || seen) && (
+          <div className="ghf-card-signals">
+            {velocity?.isDarkHorse ? (
+              <span className="ghf-vel-badge is-hot" title={`日均增速约 ${Math.round(velocity.perDay)} Stars/天`}>
+                🔥 新晋黑马 {velocity.label}
+              </span>
+            ) : velocity?.label ? (
+              <span className="ghf-vel-badge" title={`日均增速约 ${Math.round(velocity.perDay)} Stars/天`}>
+                🔥 {velocity.label}
+              </span>
+            ) : null}
+            {libraryMatch && (
+              <span
+                className="ghf-lib-badge"
+                title={`已关联本地书库论文：${libraryMatch.title}`}
+              >
+                📚 书库关联
+              </span>
+            )}
+            {seen && <span className="ghf-seen-pill">已读</span>}
+          </div>
+        )}
         <h3 className="ghf-card-title">{repo.name}</h3>
         {repo.description ? <p className="ghf-card-desc">{repo.description}</p> : null}
+        {savedMeta && (savedMeta.tags.length > 0 || savedMeta.note) && (
+          <div className="ghf-card-saved-meta">
+            {savedMeta.tags.slice(0, 3).map((t) => (
+              <span key={t} className="ghf-saved-mini-tag">{t}</span>
+            ))}
+            {savedMeta.note && <p className="ghf-saved-mini-note">“{savedMeta.note}”</p>}
+          </div>
+        )}
         {repo.topics.length > 0 && (
           <div className="ghf-card-tags">
             {repo.topics.slice(0, 3).map((t) => (
@@ -537,7 +601,21 @@ const RepoWaterfallCard = memo(function RepoWaterfallCard({
             <RepoAvatar src={repo.ownerAvatar} name={repo.owner} size={20} />
             <span className="ghf-author-name">{repo.owner}</span>
           </button>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            {onToggleCompare && (
+              <button
+                type="button"
+                className={`ghf-like-btn ${compared ? 'is-saved' : ''}`}
+                title={compared ? '移出横向对比篮' : '加入横向对比篮（最多 4 个）'}
+                aria-label={`对比仓库 ${repo.fullName}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCompare(repo);
+                }}
+              >
+                <Icon name="compare" size={12} />
+              </button>
+            )}
             {onAskLingshu ? (
               <button
                 type="button"
@@ -657,15 +735,139 @@ export function GitHubFeedView({
 
   const [kbdIndex, setKbdIndex] = useState(-1);
 
+  // Pro 5 项增强状态
+  const [proState, setProState] = useState<GitHubProState>({ seenIds: [], savedMeta: {}, starHistory: {} });
+  const [libraryMatches, setLibraryMatches] = useState<Record<string, LibraryMatchInfo>>({});
+  const [inspectData, setInspectData] = useState<RepoInspectData | null>(null);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [compareRepos, setCompareRepos] = useState<GitHubRepoCard[]>([]);
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [researchOnly, setResearchOnly] = useState(false);
+  const [hideSeen, setHideSeen] = useState(false);
+  const [savedTagFilter, setSavedTagFilter] = useState<string>('');
+  const [derivedTopics, setDerivedTopics] = useState<string[]>([]);
+  const [dispatchCtx, setDispatchCtx] = useState<DispatchToLabContext | null>(null);
+  const [exportedMdNotice, setExportedMdNotice] = useState(false);
+  const matchedRepoIdsRef = useRef<Set<number>>(new Set());
+  const matchingInFlightIdsRef = useRef<Set<number>>(new Set());
+  const mountedRef = useRef(true);
+  const proStateRef = useRef<GitHubProState>({ seenIds: [], savedMeta: {}, starHistory: {} });
+  const proStateLoadedRef = useRef(false);
+  const proStatePendingWriteRef = useRef(false);
+  const proStateSaveTimerRef = useRef<number | null>(null);
+  const exportedMdTimerRef = useRef<number | null>(null);
+  const copiedCloneTimerRef = useRef<number | null>(null);
+
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const reqGenRef = useRef(0);
   const authMenuRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const savedIdSet = useMemo(() => new Set(savedItems.map((x) => x.id)), [savedItems]);
+  const seenIdSet = useMemo(() => new Set(proState.seenIds), [proState.seenIds]);
+  const compareIdSet = useMemo(() => new Set(compareRepos.map((x) => x.id)), [compareRepos]);
 
-  // 加载持久化收藏 & 账号授权状态
+  const flushPersistProState = useCallback(() => {
+    if (!proStateLoadedRef.current) {
+      proStatePendingWriteRef.current = true;
+      return;
+    }
+    proStatePendingWriteRef.current = false;
+    if (proStateSaveTimerRef.current !== null) {
+      window.clearTimeout(proStateSaveTimerRef.current);
+    }
+    proStateSaveTimerRef.current = window.setTimeout(() => {
+      proStateSaveTimerRef.current = null;
+      if (!proStateLoadedRef.current) return;
+      void request('/v1/github/state', {
+        method: 'PUT',
+        body: proStateRef.current,
+      }).catch(() => {});
+    }, 250);
+  }, []);
+
+  const updateProState = useCallback(
+    (updater: (prev: GitHubProState) => GitHubProState | null) => {
+      const next = updater(proStateRef.current);
+      if (!next || next === proStateRef.current) return;
+      proStateRef.current = next;
+      setProState(next);
+      flushPersistProState();
+    },
+    [flushPersistProState],
+  );
+
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (proStateSaveTimerRef.current !== null) {
+        window.clearTimeout(proStateSaveTimerRef.current);
+        proStateSaveTimerRef.current = null;
+      }
+      if (exportedMdTimerRef.current !== null) {
+        window.clearTimeout(exportedMdTimerRef.current);
+        exportedMdTimerRef.current = null;
+      }
+      if (copiedCloneTimerRef.current !== null) {
+        window.clearTimeout(copiedCloneTimerRef.current);
+        copiedCloneTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // 加载持久化收藏、Pro 状态 & 账号授权状态
+  useEffect(() => {
+    let alive = true;
+    void request<GitHubProState>('/v1/github/state')
+      .then((res) => {
+        if (!alive) return;
+        const serverSeen = Array.isArray(res?.seenIds) ? res.seenIds : [];
+        const serverMeta =
+          res?.savedMeta && typeof res.savedMeta === 'object' ? res.savedMeta : {};
+        const serverHist =
+          res?.starHistory && typeof res.starHistory === 'object' ? res.starHistory : {};
+
+        const local = proStateRef.current;
+        const mergedSeen: number[] = [];
+        const seenDup = new Set<number>();
+        for (const id of [...local.seenIds, ...serverSeen]) {
+          if (!seenDup.has(id)) {
+            seenDup.add(id);
+            mergedSeen.push(id);
+            if (mergedSeen.length >= 500) break;
+          }
+        }
+        const mergedMeta: Record<string, SavedRepoMeta> = {
+          ...serverMeta,
+          ...local.savedMeta,
+        };
+        const mergedHist: GitHubProState['starHistory'] = { ...serverHist };
+        for (const [k, snap] of Object.entries(local.starHistory)) {
+          const cur = mergedHist[k];
+          if (!cur) {
+            mergedHist[k] = snap;
+          } else if (snap.lastAt > cur.lastAt) {
+            mergedHist[k] = {
+              ...cur,
+              lastStars: snap.lastStars,
+              lastAt: snap.lastAt,
+            };
+          }
+        }
+        const merged: GitHubProState = {
+          seenIds: mergedSeen,
+          savedMeta: mergedMeta,
+          starHistory: mergedHist,
+        };
+        proStateRef.current = merged;
+        proStateLoadedRef.current = true;
+        setProState(merged);
+        if (proStatePendingWriteRef.current) {
+          flushPersistProState();
+        }
+      })
+      .catch(() => {});
     void request<{ items: GitHubRepoCard[] }>('/v1/github/saved')
       .then((res) => {
         if (Array.isArray(res?.items)) setSavedItems(res.items);
@@ -704,8 +906,11 @@ export function GitHubFeedView({
       }
     };
     window.addEventListener('readx:github-saved-updated', onRemoteSaved);
-    return () => window.removeEventListener('readx:github-saved-updated', onRemoteSaved);
-  }, []);
+    return () => {
+      alive = false;
+      window.removeEventListener('readx:github-saved-updated', onRemoteSaved);
+    };
+  }, [flushPersistProState]);
 
   useEffect(() => {
     if (!authMenuOpen) return;
@@ -899,12 +1104,17 @@ export function GitHubFeedView({
           hasMore: boolean;
           note?: string;
           error?: string;
+          derivedTopics?: string[];
         };
         if (category === 'starred' && !activeCustomChannel) {
           res = await request(`/v1/github/starred?page=${opts.targetPage}`);
+        } else if (category === 'for_you' && !activeCustomChannel && !activeQuery) {
+          const qs = new URLSearchParams({ page: String(opts.targetPage) });
+          if (opts.refresh) qs.set('refresh', 'true');
+          res = await request(`/v1/github/for-you?${qs.toString()}`);
         } else {
           const qs = new URLSearchParams({
-            category: activeCustomChannel ? 'discover' : category,
+            category: activeCustomChannel || category === 'for_you' ? 'discover' : category,
             window: timeWindow,
             page: String(opts.targetPage),
           });
@@ -916,6 +1126,8 @@ export function GitHubFeedView({
 
         if (gen !== reqGenRef.current) return;
         const incoming = Array.isArray(res?.items) ? res.items : [];
+        if (Array.isArray(res?.derivedTopics)) setDerivedTopics(res.derivedTopics);
+        else if (category !== 'for_you') setDerivedTopics([]);
         if (res?.note) setNoteText(res.note);
         setPage(opts.targetPage);
         setHasMore(Boolean(res?.hasMore));
@@ -924,6 +1136,26 @@ export function GitHubFeedView({
           const seen = new Set(prev.map((x) => x.id));
           return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
         });
+        if (incoming.length > 0) {
+          updateProState((prev) => {
+            const now = Date.now();
+            let changed = false;
+            const nextHist = { ...prev.starHistory };
+            for (const r of incoming) {
+              const k = String(r.id);
+              const cur = nextHist[k];
+              if (!cur) {
+                nextHist[k] = { firstStars: r.stars, firstAt: now, lastStars: r.stars, lastAt: now };
+                changed = true;
+              } else if (r.stars !== cur.lastStars || now - cur.lastAt > 6 * 3600_000) {
+                nextHist[k] = { ...cur, lastStars: r.stars, lastAt: now };
+                changed = true;
+              }
+            }
+            if (!changed) return null;
+            return { ...prev, starHistory: nextHist };
+          });
+        }
       } catch (err) {
         if (gen !== reqGenRef.current) return;
         setErrorText(err instanceof Error ? err.message : '加载 GitHub 瀑布流失败');
@@ -936,7 +1168,7 @@ export function GitHubFeedView({
         }
       }
     },
-    [category, timeWindow, activeQuery, activeCustomChannel],
+    [category, timeWindow, activeQuery, activeCustomChannel, updateProState],
   );
 
   useEffect(() => {
@@ -1014,7 +1246,13 @@ export function GitHubFeedView({
 
   // 打开卡片详情时并发拉取 README（含论文/多图/多语言）、健康度、相似推荐、社交状态
   useEffect(() => {
-    if (!selected) return;
+    if (!selected) {
+      setDigest(null);
+      setDigestError('');
+      setInspectData(null);
+      setInspectLoading(false);
+      return;
+    }
     setCopiedClone(false);
     setTodoAdded(false);
     setReadme('');
@@ -1045,9 +1283,31 @@ export function GitHubFeedView({
     setSocialStarred(false);
     setSocialFollowing(false);
     setSocialError('');
+    setInspectData(null);
+    setInspectLoading(true);
+
+    updateProState((prev) => {
+      if (prev.seenIds.includes(selected.id)) return null;
+      const nextSeen = [selected.id, ...prev.seenIds].slice(0, 500);
+      return { ...prev, seenIds: nextSeen };
+    });
 
     const aliveRef = { current: true };
     void loadRepoReadme(selected, undefined, aliveRef);
+
+    const insQs = new URLSearchParams({
+      owner: selected.owner,
+      repo: selected.name,
+      branch: selected.defaultBranch || 'main',
+    });
+    void request<RepoInspectData>(`/v1/github/inspect?${insQs.toString()}`)
+      .then((res) => {
+        if (aliveRef.current && res) setInspectData(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (aliveRef.current) setInspectLoading(false);
+      });
 
     // #10 健康度与 Release
     void request<RepoHealthData>(
@@ -1093,7 +1353,7 @@ export function GitHubFeedView({
     return () => {
       aliveRef.current = false;
     };
-  }, [selected, authorized, loadRepoReadme]);
+  }, [selected, authorized, loadRepoReadme, updateProState]);
 
   const handleTranslateReadme = useCallback(
     async (targetCode: string) => {
@@ -1223,10 +1483,17 @@ export function GitHubFeedView({
   const displayedItems = useMemo(() => {
     if (category === 'saved' && !activeCustomChannel) {
       const q = activeQuery.trim().toLowerCase();
-      if (!q) return savedItems;
-      return savedItems.filter((r) =>
-        `${r.fullName} ${r.description} ${r.language} ${r.topics.join(' ')}`.toLowerCase().includes(q),
-      );
+      return savedItems.filter((r) => {
+        if (savedTagFilter) {
+          const tags = proState.savedMeta[String(r.id)]?.tags ?? [];
+          if (!tags.includes(savedTagFilter)) return false;
+        }
+        if (researchOnly && !isResearchCodeRepo(r)) return false;
+        if (!q) return true;
+        const meta = proState.savedMeta[String(r.id)];
+        const hay = `${r.fullName} ${r.description} ${r.language} ${r.topics.join(' ')} ${meta?.tags.join(' ') ?? ''} ${meta?.note ?? ''}`.toLowerCase();
+        return hay.includes(q);
+      });
     }
     const mutedRepoSet = new Set(prefs.mutedRepos.map((x) => x.toLowerCase()));
     const mutedLangSet = new Set(prefs.mutedLanguages.map((x) => x.toLowerCase()));
@@ -1238,13 +1505,153 @@ export function GitHubFeedView({
         const hay = `${r.fullName} ${r.description} ${r.topics.join(' ')}`.toLowerCase();
         if (mutedTerms.some((t) => hay.includes(t))) return false;
       }
+      if (researchOnly && !isResearchCodeRepo(r)) return false;
+      if (hideSeen && seenIdSet.has(r.id)) return false;
       return true;
     });
-  }, [category, activeCustomChannel, items, savedItems, activeQuery, prefs]);
+  }, [category, activeCustomChannel, items, savedItems, activeQuery, prefs, researchOnly, hideSeen, seenIdSet, savedTagFilter, proState.savedMeta]);
+
+  useEffect(() => {
+    const source = authorView ? authorRepos : displayedItems;
+    if (source.length === 0) return;
+    const unmatched = source.filter(
+      (r) => !matchedRepoIdsRef.current.has(r.id) && !matchingInFlightIdsRef.current.has(r.id),
+    );
+    if (unmatched.length === 0) return;
+
+    const BATCH_SIZE = 60;
+    for (let i = 0; i < unmatched.length; i += BATCH_SIZE) {
+      const batch = unmatched.slice(i, i + BATCH_SIZE);
+      for (const r of batch) matchingInFlightIdsRef.current.add(r.id);
+      void request<{ matches?: Record<string, LibraryMatchInfo> }>('/v1/github/library-match', {
+        method: 'POST',
+        body: {
+          repos: batch.map((r) => ({
+            id: r.id,
+            fullName: r.fullName,
+            name: r.name,
+            description: r.description,
+            htmlUrl: r.htmlUrl,
+            homepage: r.homepage,
+            topics: r.topics,
+          })),
+        },
+      })
+        .then((res) => {
+          for (const r of batch) matchedRepoIdsRef.current.add(r.id);
+          if (mountedRef.current && res?.matches) {
+            setLibraryMatches((prev) => ({ ...prev, ...res.matches }));
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          for (const r of batch) matchingInFlightIdsRef.current.delete(r.id);
+        });
+    }
+  }, [displayedItems, authorView, authorRepos]);
+
+  const velocityById = useMemo(() => {
+    const map = new Map<number, ReturnType<typeof computeStarVelocity>>();
+    const list = authorView ? authorRepos : displayedItems;
+    for (const r of list) {
+      map.set(r.id, computeStarVelocity(r, proState.starHistory[String(r.id)]));
+    }
+    return map;
+  }, [authorView, authorRepos, displayedItems, proState.starHistory]);
+
+  const handleToggleCompare = useCallback((repo: GitHubRepoCard) => {
+    setCompareRepos((prev) => {
+      if (prev.some((r) => r.id === repo.id)) return prev.filter((r) => r.id !== repo.id);
+      if (prev.length >= 4) return [...prev.slice(1), repo];
+      return [...prev, repo];
+    });
+  }, []);
+
+  const handleSaveRepoMeta = useCallback(
+    (repoId: number, meta: SavedRepoMeta) => {
+      updateProState((prev) => ({
+        ...prev,
+        savedMeta: { ...prev.savedMeta, [String(repoId)]: meta },
+      }));
+    },
+    [updateProState],
+  );
+
+  const handleOpenDispatchLab = useCallback(
+    (repo: GitHubRepoCard, overrideInspect?: RepoInspectData | null) => {
+      const lib = libraryMatches[String(repo.id)];
+      const isSelectedRepo = selected?.id === repo.id;
+      const activeDigest = isSelectedRepo ? digest : null;
+      const activeInspect =
+        overrideInspect !== undefined
+          ? overrideInspect
+          : isSelectedRepo
+            ? inspectData
+            : null;
+      const extraNote = [
+        repo.description ? `仓库简介：${repo.description}` : '',
+        activeDigest?.reproduceTips ? `AI 复现提示：${activeDigest.reproduceTips}` : '',
+        activeInspect?.verdictLabel
+          ? `环境体检：${activeInspect.verdictLabel}（${activeInspect.frameworks.join(', ') || repo.language || '未知框架'}）`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      setDispatchCtx({
+        docKey: lib?.docKey || `github:${repo.fullName}`,
+        title: lib?.title || repo.fullName,
+        year: lib?.year ?? null,
+        repoUrl: repo.htmlUrl,
+        annotationText: extraNote || undefined,
+      });
+    },
+    [libraryMatches, selected?.id, digest, inspectData],
+  );
+
+  const allSavedTags = useMemo(() => {
+    const set = new Set<string>(PRESET_SAVED_TAGS);
+    Object.values(proState.savedMeta).forEach((m) => m.tags?.forEach((t) => set.add(t)));
+    return Array.from(set);
+  }, [proState.savedMeta]);
+
+  const handleExportSavedMarkdown = useCallback(() => {
+    const rows = displayedItems.map((r, i) => {
+      const meta = proState.savedMeta[String(r.id)];
+      const tags = meta?.tags?.length ? ` [${meta.tags.join(', ')}]` : '';
+      const note = meta?.note ? `\n  - 短评：${meta.note}` : '';
+      return `${i + 1}. **[${r.fullName}](${r.htmlUrl})** (★ ${r.stars}${r.language ? ` · ${r.language}` : ''})${tags}\n  - ${r.description || '暂无简介'}${note}`;
+    });
+    const md = `# GitHub 科研收藏清单 (${localDay()})\n\n${rows.join('\n\n')}\n`;
+    void navigator.clipboard
+      ?.writeText(md)
+      .then(() => {
+        setExportedMdNotice(true);
+        if (exportedMdTimerRef.current !== null) window.clearTimeout(exportedMdTimerRef.current);
+        exportedMdTimerRef.current = window.setTimeout(() => {
+          exportedMdTimerRef.current = null;
+          setExportedMdNotice(false);
+        }, 2000);
+      })
+      .catch(() => {});
+  }, [displayedItems, proState.savedMeta]);
 
   // #7 键盘快捷刷屏：列表 J/K/Enter/S 与 `/` 搜索；详情弹窗 ←/→ 切图、J/K 切仓库、S 收藏、G Star、Esc 关闭
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (dispatchCtx) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setDispatchCtx(null);
+        }
+        return;
+      }
+      if (compareModalOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setCompareModalOpen(false);
+        }
+        return;
+      }
       if (authModalOpen || prefsModalTab) {
         if (e.key === 'Escape') {
           setAuthModalOpen(false);
@@ -1356,6 +1763,8 @@ export function GitHubFeedView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    dispatchCtx,
+    compareModalOpen,
     selected,
     authModalOpen,
     prefsModalTab,
@@ -1421,7 +1830,7 @@ export function GitHubFeedView({
   }, []);
 
   return (
-    <div className="ghf-root">
+    <div className={`ghf-root${compareRepos.length > 0 ? ' has-compare-tray' : ''}`}>
       {/* 顶部吸顶小红书式筛选栏 */}
       <div className="ghf-toolbar">
         <div className="ghf-toolbar-top">
@@ -1653,7 +2062,24 @@ export function GitHubFeedView({
               </span>
             )}
           </button>
-          <span className="ghf-kbd-hint">J/K 切换 · Enter 详情 · S 收藏</span>
+          <button
+            type="button"
+            className={`ghf-chip ghf-chip-filter ${researchOnly ? 'is-active' : ''}`}
+            title="自动过滤 awesome 列表、roadmap、面试题与纯资料汇总仓"
+            onClick={() => setResearchOnly((v) => !v)}
+          >
+            <span>🔬 仅科研代码</span>
+          </button>
+          {category !== 'saved' && (
+            <button
+              type="button"
+              className={`ghf-chip ghf-chip-filter ${hideSeen ? 'is-active' : ''}`}
+              title="隐藏你已经点开看过的仓库"
+              onClick={() => setHideSeen((v) => !v)}
+            >
+              <span>隐藏已读</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1721,7 +2147,11 @@ export function GitHubFeedView({
               <a
                 className="ghf-more-btn"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 5, textDecoration: 'none', height: 32, padding: '0 14px' }}
-                href={authorProfile?.htmlUrl || `https://github.com/${authorView.login}`}
+                href={
+                  isSafeHttpUrl(authorProfile?.htmlUrl)
+                    ? authorProfile!.htmlUrl
+                    : `https://github.com/${encodeURIComponent(authorView.login)}`
+                }
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -1754,10 +2184,16 @@ export function GitHubFeedView({
                     key={repo.id}
                     repo={repo}
                     saved={savedIdSet.has(repo.id)}
+                    seen={seenIdSet.has(repo.id)}
+                    compared={compareIdSet.has(repo.id)}
+                    velocity={velocityById.get(repo.id)}
+                    libraryMatch={libraryMatches[String(repo.id)]}
+                    savedMeta={proState.savedMeta[String(repo.id)]}
                     onOpen={setSelected}
                     onOpenAuthor={openAuthorProfile}
                     onToggleSave={toggleSave}
                     onAskLingshu={handleAskLingshuRepo}
+                    onToggleCompare={handleToggleCompare}
                   />
                 ))}
               </div>
@@ -1788,6 +2224,41 @@ export function GitHubFeedView({
             onClick={handleUndoMuteRepo}
           >
             撤销
+          </button>
+        </div>
+      )}
+      {category === 'for_you' && !activeCustomChannel && derivedTopics.length > 0 && (
+        <div className="ghf-banner">
+          <span>推荐主题：{derivedTopics.map((t) => `#${t}`).join('  ')}</span>
+        </div>
+      )}
+      {category === 'saved' && !activeCustomChannel && savedItems.length > 0 && (
+        <div className="ghf-saved-filter-bar">
+          <div className="ghf-saved-filter-tags">
+            <button
+              type="button"
+              className={`ghf-saved-tag-btn ${savedTagFilter === '' ? 'is-on' : ''}`}
+              onClick={() => setSavedTagFilter('')}
+            >
+              全部 ({savedItems.length})
+            </button>
+            {allSavedTags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                className={`ghf-saved-tag-btn ${savedTagFilter === tag ? 'is-on' : ''}`}
+                onClick={() => setSavedTagFilter((cur) => (cur === tag ? '' : tag))}
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="ghf-mini-btn"
+            onClick={handleExportSavedMarkdown}
+          >
+            {exportedMdNotice ? '✓ 已复制 Markdown 清单' : '导出 Markdown 清单'}
           </button>
         </div>
       )}
@@ -1837,11 +2308,17 @@ export function GitHubFeedView({
               repo={repo}
               saved={savedIdSet.has(repo.id)}
               focused={idx === kbdIndex}
+              seen={seenIdSet.has(repo.id)}
+              compared={compareIdSet.has(repo.id)}
+              velocity={velocityById.get(repo.id)}
+              libraryMatch={libraryMatches[String(repo.id)]}
+              savedMeta={proState.savedMeta[String(repo.id)]}
               onOpen={setSelected}
               onOpenAuthor={openAuthorProfile}
               onToggleSave={toggleSave}
               onAskLingshu={handleAskLingshuRepo}
               onMuteRepo={category !== 'saved' ? handleMuteRepo : undefined}
+              onToggleCompare={handleToggleCompare}
             />
           ))}
         </div>
@@ -2024,10 +2501,26 @@ export function GitHubFeedView({
                 <button
                   type="button"
                   className="ghf-action-btn is-primary"
+                  onClick={() => handleOpenDispatchLab(selected)}
+                >
+                  <Icon name="flask" size={14} />
+                  <span>派发给 ReadX Lab</span>
+                </button>
+                <button
+                  type="button"
+                  className="ghf-action-btn"
                   onClick={() => handleAskLingshuRepo(selected)}
                 >
                   <Icon name="sparkles" size={14} />
                   <span>灵枢读仓评估 / 转想法</span>
+                </button>
+                <button
+                  type="button"
+                  className={`ghf-action-btn ${compareIdSet.has(selected.id) ? 'is-primary' : ''}`}
+                  onClick={() => handleToggleCompare(selected)}
+                >
+                  <Icon name="compare" size={14} />
+                  <span>{compareIdSet.has(selected.id) ? '已在对比篮中' : '加入横向对比篮'}</span>
                 </button>
                 <button
                   type="button"
@@ -2042,10 +2535,19 @@ export function GitHubFeedView({
                   className="ghf-action-btn"
                   onClick={() => {
                     const cmd = `git clone https://github.com/${selected.fullName}.git`;
-                    void navigator.clipboard?.writeText(cmd).then(() => {
-                      setCopiedClone(true);
-                      window.setTimeout(() => setCopiedClone(false), 1800);
-                    });
+                    void navigator.clipboard
+                      ?.writeText(cmd)
+                      .then(() => {
+                        setCopiedClone(true);
+                        if (copiedCloneTimerRef.current !== null) {
+                          window.clearTimeout(copiedCloneTimerRef.current);
+                        }
+                        copiedCloneTimerRef.current = window.setTimeout(() => {
+                          copiedCloneTimerRef.current = null;
+                          setCopiedClone(false);
+                        }, 1800);
+                      })
+                      .catch(() => {});
                   }}
                 >
                   <Icon name="copy" size={14} />
@@ -2059,15 +2561,17 @@ export function GitHubFeedView({
                   <Icon name="check" size={14} />
                   <span>{todoAdded ? '已加入工作台待办' : '加入工作台待办'}</span>
                 </button>
-                <a
-                  className="ghf-action-btn"
-                  href={selected.htmlUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <Icon name="ext" size={14} />
-                  <span>打开 GitHub</span>
-                </a>
+                {isSafeHttpUrl(selected.htmlUrl) && (
+                  <a
+                    className="ghf-action-btn"
+                    href={selected.htmlUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <Icon name="ext" size={14} />
+                    <span>打开 GitHub</span>
+                  </a>
+                )}
               </div>
             </aside>
 
@@ -2100,6 +2604,25 @@ export function GitHubFeedView({
               </header>
 
               <div className="ghf-modal-scroll">
+                {libraryMatches[String(selected.id)] && (
+                  <div className="ghf-lib-match-banner">
+                    <span>
+                      📚 已匹配到本地书库论文：<strong>{libraryMatches[String(selected.id)]!.title}</strong>
+                      {libraryMatches[String(selected.id)]!.year ? ` (${libraryMatches[String(selected.id)]!.year})` : ''}
+                      {libraryMatches[String(selected.id)]!.hasReading ? ' · 已读' : ''}
+                      {libraryMatches[String(selected.id)]!.hasAnnotation ? ' · 有批注' : ''}
+                    </span>
+                  </div>
+                )}
+
+                {savedIdSet.has(selected.id) && (
+                  <SavedMetaEditor
+                    key={selected.id}
+                    meta={proState.savedMeta[String(selected.id)] || { tags: [], note: '' }}
+                    onSave={(nextMeta) => handleSaveRepoMeta(selected.id, nextMeta)}
+                  />
+                )}
+
                 {/* #1 发现关联论文 · 一键导入书架 */}
                 <RepoPapersBar papers={readmePapers} />
 
@@ -2110,6 +2633,13 @@ export function GitHubFeedView({
                   loading={digestLoading}
                   error={digestError}
                   onGenerate={(force) => void handleGenerateDigest(force)}
+                />
+
+                {/* 零 Clone 复现环境体检与关键源码在线预览 */}
+                <RepoInspectPanel
+                  repo={selected}
+                  inspect={inspectData}
+                  loading={inspectLoading}
                 />
 
                 {/* #2 README 多语言切换（原生变体 + AI 多语互译） */}
@@ -2164,6 +2694,31 @@ export function GitHubFeedView({
           </div>
         </div>
       )}
+
+      <RepoCompareTray
+        repos={compareRepos}
+        onRemove={(id) => setCompareRepos((prev) => prev.filter((r) => r.id !== id))}
+        onClear={() => setCompareRepos([])}
+        onOpenCompare={() => setCompareModalOpen(true)}
+      />
+
+      {compareModalOpen && compareRepos.length >= 2 && (
+        <RepoCompareModal
+          repos={compareRepos}
+          starHistory={proState.starHistory}
+          onClose={() => setCompareModalOpen(false)}
+          onDispatchLab={(repo, repoInspect) => {
+            setCompareModalOpen(false);
+            handleOpenDispatchLab(repo, repoInspect);
+          }}
+        />
+      )}
+
+      <DispatchToLabModal
+        open={Boolean(dispatchCtx)}
+        context={dispatchCtx}
+        onClose={() => setDispatchCtx(null)}
+      />
     </div>
   );
 }

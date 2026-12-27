@@ -21,6 +21,7 @@ pub mod lee_pipeline;
 pub mod mail;
 pub mod memory_review;
 pub mod ocr;
+pub mod office_preview;
 pub mod personal_agent;
 pub mod readx_actions;
 pub mod themes;
@@ -29,7 +30,9 @@ pub mod router;
 pub mod routes;
 pub mod rpr_engine;
 pub mod runtime_selfcheck;
+pub mod search_index;
 pub mod state;
+pub mod xlsx_engine;
 
 use crate::auth::{require_bearer, security_headers_and_cors};
 use crate::routes::{automation_ecosystem, meta, researchbot_ext, researchbot_skills};
@@ -348,6 +351,7 @@ pub async fn start_server(
     let state = AppState::open(cfg)?;
     researchbot_skills::ensure_initial_bot_skill_assignments(&state);
     personal_agent::ensure_personal_agent_bot(&state);
+    routes::researchbot_mcp::ensure_default_mcp_servers(state.clone());
     let _ = boot_recovery::run_boot_recovery(&state);
     boot_recovery::spawn_retention_pruner(state.clone());
     memory_review::spawn_memory_review_idle_watcher(state.clone());

@@ -39,6 +39,7 @@ import type {
   ComposerModel,
   ComposerSubmitPayload,
 } from './deep-agent/DeepAgentComposer';
+import { useSlashCommands } from './useSlashCommands';
 
 function formatClock(iso: string): string {
   const d = new Date(iso);
@@ -630,6 +631,10 @@ export function ConversationStage({
 }) {
   const isResearchGrp = isDSResearchGroup(activeGroup, botsById);
   const composerPermission = permissionValueForPreset(activeBot?.permissionPreset);
+  const slashCommands = useSlashCommands({
+    botMcpServerIds: activeBot?.mcpServerIds,
+    botSkillIds: activeBot?.skillIds,
+  });
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [replyTarget, setReplyTarget] = useState<ReplyQuoteTarget | null>(null);
@@ -2265,6 +2270,7 @@ export function ConversationStage({
             enterToSend={enterToSend}
             externalDraft={externalDraft}
             mentions={mentionTargets}
+            slashCommands={slashCommands}
             models={composerModels}
             selectedModel={composerSelectedModel}
             onModelSelect={(nextModel) => {

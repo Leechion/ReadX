@@ -365,6 +365,251 @@ fn upsert_single_server(state: &AppState, item: &Value) -> Result<String, String
     Ok(id)
 }
 
+const DEFAULT_GENOFFICE_MCP_ID: &str = "genoffice-mcp";
+const DEFAULT_GENOFFICE_SEEDED_KEY: &str = "mcp.defaults_seeded.genoffice";
+
+fn command_exists_on_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(bin);
+        if direct.is_file() {
+            return true;
+        }
+        for ext in &exts {
+            if !ext.is_empty() && dir.join(format!("{bin}{ext}")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 按优先级自动发现本机或随包附带的 GenOffice CLI MCP 入口，避免硬编码开发者路径。
+pub(crate) fn resolve_bundled_genoffice_cli(data_root: &std::path::Path) -> Option<(String, Vec<String>)> {
+    let mut script_candidates: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Ok(env_path) = std::env::var("GENOFFICE_CLI_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_file() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "js" | "cjs" | "mjs") {
+                    return Some((
+                        "node".to_string(),
+                        vec![p.to_string_lossy().into_owned(), "mcp".to_string()],
+                    ));
+                }
+                return Some((p.to_string_lossy().into_owned(), vec!["mcp".to_string()]));
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            script_candidates.push(exe_dir.join("resources").join("genoffice").join("genoffice.cjs"));
+            script_candidates.push(exe_dir.join("resources").join("cli").join("genoffice.cjs"));
+            for ancestor in exe_dir.ancestors().take(5) {
+                script_candidates.push(
+                    ancestor
+                        .join("genoffice")
+                        .join("packages")
+                        .join("cli")
+                        .join("dist")
+                        .join("genoffice.cjs"),
+                );
+            }
+        }
+    }
+
+    script_candidates.push(data_root.join("resources").join("genoffice").join("genoffice.cjs"));
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            script_candidates.push(
+                ancestor
+                    .join("genoffice")
+                    .join("packages")
+                    .join("cli")
+                    .join("dist")
+                    .join("genoffice.cjs"),
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let base = std::path::PathBuf::from(local_app);
+        script_candidates.push(
+            base.join("Programs")
+                .join("GenOffice")
+                .join("resources")
+                .join("cli")
+                .join("genoffice.cjs"),
+        );
+        script_candidates.push(
+            base.join("GenOffice")
+                .join("resources")
+                .join("cli")
+                .join("genoffice.cjs"),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    script_candidates.push(std::path::PathBuf::from(
+        "/Applications/GenOffice.app/Contents/Resources/cli/genoffice.cjs",
+    ));
+
+    #[cfg(target_os = "linux")]
+    script_candidates.push(std::path::PathBuf::from(
+        "/opt/GenOffice/resources/cli/genoffice.cjs",
+    ));
+
+    for cand in script_candidates {
+        if cand.is_file() {
+            return Some((
+                "node".to_string(),
+                vec![cand.to_string_lossy().into_owned(), "mcp".to_string()],
+            ));
+        }
+    }
+
+    if command_exists_on_path("genoffice") {
+        return Some(("genoffice".to_string(), vec!["mcp".to_string()]));
+    }
+
+    None
+}
+
+/// 同步装配默认 MCP 服务器（当前为 GenOffice），返回需要进行首次工具同步的服务器列表。
+pub(crate) fn ensure_default_mcp_servers_sync(state: &AppState) -> Vec<McpServerRow> {
+    let mut to_sync = Vec::new();
+    let Some((command, args)) = resolve_bundled_genoffice_cli(&state.cfg.data_root) else {
+        return to_sync;
+    };
+
+    let existing = load_all_servers(state)
+        .into_iter()
+        .find(|s| s.id == DEFAULT_GENOFFICE_MCP_ID || s.name.eq_ignore_ascii_case("genoffice"));
+
+    if let Some(srv) = existing {
+        // 若已有记录指向的脚本路径已失效，自动修复为当前可用的 CLI 入口
+        let script_missing = srv.transport == "stdio"
+            && srv.command.eq_ignore_ascii_case("node")
+            && srv
+                .args
+                .first()
+                .map(|p| !std::path::Path::new(p).is_file())
+                .unwrap_or(true);
+        if script_missing {
+            let _ = upsert_single_server(
+                state,
+                &json!({
+                    "id": srv.id,
+                    "name": srv.name,
+                    "transport": "stdio",
+                    "command": command,
+                    "args": args,
+                    "enabled": srv.enabled,
+                }),
+            );
+            if let Some(updated) = load_server_by_id_or_name(state, &srv.id) {
+                if updated.enabled {
+                    to_sync.push(updated);
+                }
+            }
+        } else if srv.enabled && srv.cached_tools.is_empty() {
+            to_sync.push(srv);
+        }
+        return to_sync;
+    }
+
+    // 尊重用户手动删除行为：仅在从未自动装配过时写入默认配置
+    let already_seeded = state
+        .load_app_state_value(DEFAULT_GENOFFICE_SEEDED_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if already_seeded {
+        return to_sync;
+    }
+
+    if let Ok(id) = upsert_single_server(
+        state,
+        &json!({
+            "id": DEFAULT_GENOFFICE_MCP_ID,
+            "name": "genoffice",
+            "transport": "stdio",
+            "command": command,
+            "args": args,
+            "enabled": true,
+        }),
+    ) {
+        let _ = state.save_app_state_value(DEFAULT_GENOFFICE_SEEDED_KEY, &json!(true));
+        if let Some(inserted) = load_server_by_id_or_name(state, &id) {
+            to_sync.push(inserted);
+        }
+    }
+    to_sync
+}
+
+/// 启动时默认装配可用内置 MCP（如 GenOffice），并在后台异步缓存工具清单。
+pub fn ensure_default_mcp_servers(state: Arc<AppState>) {
+    let to_sync = ensure_default_mcp_servers_sync(&state);
+    if to_sync.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for server in to_sync {
+            let now = now_iso();
+            match execute_mcp_rpc(&server, "tools/list", json!({})).await {
+                Ok(result) => {
+                    let tools: Vec<Value> = result
+                        .get("tools")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let tools_json = serde_json::to_string(&tools).unwrap_or_else(|_| "[]".into());
+                    let st = state.clone();
+                    let sid = server.id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(conn) = st.db_lock() {
+                            ensure_mcp_table(&conn);
+                            let _ = conn.execute(
+                                "UPDATE researchbot_mcp_servers
+                                 SET cached_tools_json = ?1, last_error = '', last_synced_at = ?2, updated_at = ?2
+                                 WHERE id = ?3",
+                                params![tools_json, now, sid],
+                            );
+                        }
+                    })
+                    .await;
+                }
+                Err(err_msg) => {
+                    tracing::warn!("default MCP `{}` initial tools/list sync skipped: {err_msg}", server.name);
+                }
+            }
+        }
+    });
+}
+
 // =========================================================================
 // MCP JSON-RPC 2.0 客户端执行引擎（stdio + Streamable HTTP）
 // =========================================================================
@@ -981,7 +1226,7 @@ pub async fn mcp_server_resource_read(
 
 pub const MCP_NONE_SENTINEL: &str = "__none__";
 
-fn is_server_allowed_for_bot(allowed_ids: &[String], server: &McpServerRow) -> bool {
+pub(crate) fn is_server_allowed_for_bot(allowed_ids: &[String], server: &McpServerRow) -> bool {
     if allowed_ids.iter().any(|id| id == MCP_NONE_SENTINEL) {
         return false;
     }
@@ -1041,6 +1286,310 @@ pub fn execute_mcp_list_tools(state: &AppState, bot_id: &str, args: &Value) -> (
     )
 }
 
+const OFFICE_MCP_TOOL_NAMES: &[&str] = &[
+    "create_docx",
+    "docs_apply",
+    "docs_read",
+    "docs_check",
+    "create_pptx",
+    "slides_apply",
+    "slides_replace",
+    "slides_read",
+    "slides_audit",
+    "deck_build",
+    "deck_replace",
+    "create_xlsx",
+    "sheet_apply",
+    "sheet_read",
+    "sheet_check",
+    "merge",
+    "convert",
+    "info",
+];
+
+fn normalize_office_tool_name(tool_name: &str) -> String {
+    let trimmed = tool_name.trim().to_ascii_lowercase();
+    trimmed
+        .rsplit_once("__")
+        .or_else(|| trimmed.rsplit_once('.'))
+        .map(|(_, suffix)| suffix.to_string())
+        .unwrap_or(trimmed)
+}
+
+fn is_office_mcp_tool(tool_name: &str) -> bool {
+    let norm = normalize_office_tool_name(tool_name);
+    OFFICE_MCP_TOOL_NAMES.contains(&norm.as_str())
+}
+
+fn inferred_ext_from_office_tool(tool_name: &str) -> Option<&'static str> {
+    match normalize_office_tool_name(tool_name).as_str() {
+        "create_docx" | "docs_apply" | "docs_read" | "docs_check" => Some("docx"),
+        "create_pptx" | "slides_apply" | "slides_replace" | "slides_read" | "slides_audit"
+        | "deck_build" | "deck_replace" => Some("pptx"),
+        "create_xlsx" | "sheet_apply" | "sheet_read" | "sheet_check" => Some("xlsx"),
+        _ => None,
+    }
+}
+
+fn office_op_summary(tool_name: &str, ext: &str) -> String {
+    match normalize_office_tool_name(tool_name).as_str() {
+        "create_docx" => "新建 Word 文档".into(),
+        "docs_apply" => "编辑 Word 正文".into(),
+        "docs_read" => "读取 Word 文档".into(),
+        "docs_check" => "检查 Word 文档".into(),
+        "create_pptx" | "deck_build" => "新建 PPT".into(),
+        "slides_apply" | "slides_replace" | "deck_replace" => "更新幻灯片".into(),
+        "slides_read" => "读取幻灯片".into(),
+        "slides_audit" => "检查幻灯片".into(),
+        "create_xlsx" => "新建 Excel 表格".into(),
+        "sheet_apply" => "编辑 Excel 表格".into(),
+        "sheet_read" => "读取 Excel 表格".into(),
+        "sheet_check" => "检查 Excel 表格".into(),
+        "merge" => "合并文档".into(),
+        "convert" => "转换文档".into(),
+        "info" => "查看文档信息".into(),
+        _ => match ext {
+            "docx" => "处理 Word 文档".into(),
+            "pptx" => "处理 PPT 演示文稿".into(),
+            "xlsx" => "处理 Excel 表格".into(),
+            _ => "处理 Office 文档".into(),
+        },
+    }
+}
+
+fn office_ext_from_str(path_str: &str) -> Option<&'static str> {
+    crate::office_preview::office_ext_of(std::path::Path::new(path_str.trim()))
+}
+
+fn detect_office_target_from_args(
+    tool_name: &str,
+    tool_args: &Value,
+) -> Option<(String, String, String)> {
+    const PATH_KEYS: &[&str] = &[
+        "out",
+        "output",
+        "output_path",
+        "outputPath",
+        "file",
+        "filePath",
+        "file_path",
+        "path",
+        "target",
+        "dest",
+        "input",
+    ];
+
+    let mut first_non_empty_path: Option<String> = None;
+    for key in PATH_KEYS {
+        if let Some(val) = tool_args.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if first_non_empty_path.is_none() {
+                first_non_empty_path = Some(trimmed.to_string());
+            }
+            if let Some(ext) = office_ext_from_str(trimmed) {
+                return Some((
+                    trimmed.to_string(),
+                    ext.to_string(),
+                    office_op_summary(tool_name, ext),
+                ));
+            }
+        }
+    }
+
+    if let Some(inferred_ext) = inferred_ext_from_office_tool(tool_name) {
+        let path_str = first_non_empty_path.unwrap_or_default();
+        return Some((
+            path_str,
+            inferred_ext.to_string(),
+            office_op_summary(tool_name, inferred_ext),
+        ));
+    }
+
+    if is_office_mcp_tool(tool_name) {
+        if let Some(fmt) = tool_args
+            .get("format")
+            .or_else(|| tool_args.get("to"))
+            .and_then(|v| v.as_str())
+        {
+            let norm = fmt.trim().trim_start_matches('.').to_ascii_lowercase();
+            if matches!(norm.as_str(), "docx" | "pptx" | "xlsx") {
+                let path_str = first_non_empty_path.unwrap_or_default();
+                return Some((
+                    path_str,
+                    norm.clone(),
+                    office_op_summary(tool_name, &norm),
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_output_path_from_json_val(val: &Value) -> Option<String> {
+    for key in ["output_path", "outputPath", "file_path", "filePath", "out", "path"] {
+        if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if office_ext_from_str(trimmed).is_some() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_output_path_from_mcp_result(result_text: &str, raw: &Value) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(result_text.trim()) {
+        if let Some(p) = extract_output_path_from_json_val(&parsed) {
+            return Some(p);
+        }
+    }
+    if let (Some(start), Some(end)) = (result_text.find('{'), result_text.rfind('}')) {
+        if end > start {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&result_text[start..=end]) {
+                if let Some(p) = extract_output_path_from_json_val(&parsed) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    extract_output_path_from_json_val(raw)
+}
+
+fn office_file_name_for(path_str: &str, ext: &str) -> String {
+    std::path::Path::new(path_str)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("document.{ext}"))
+}
+
+fn publish_office_preview_error(
+    state: &AppState,
+    file_path: &str,
+    file_name: &str,
+    ext: &str,
+    tool_name: &str,
+    server_name: &str,
+    bot_id: &str,
+    err_msg: &str,
+) {
+    let clipped_err: String = err_msg.chars().take(500).collect();
+    state.publish_sse(
+        "office.preview",
+        json!({
+            "phase": "error",
+            "ok": false,
+            "filePath": file_path,
+            "fileName": file_name,
+            "ext": ext,
+            "toolName": tool_name,
+            "serverName": server_name,
+            "botId": bot_id,
+            "error": clipped_err,
+            "timestamp": now_iso(),
+        }),
+    );
+}
+
+fn publish_office_preview_post_success(
+    state: &AppState,
+    detected: Option<&(String, String, String)>,
+    emitted_editing: bool,
+    editing_file_path: &str,
+    editing_file_name: &str,
+    tool_name: &str,
+    server_name: &str,
+    bot_id: &str,
+    result_text: &str,
+    raw: &Value,
+) {
+    let output_path = extract_output_path_from_mcp_result(result_text, raw);
+    let candidate_path = output_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .or_else(|| detected.map(|(p, _, _)| p.as_str()).filter(|p| !p.is_empty()));
+
+    let Some(cand) = candidate_path else {
+        if emitted_editing {
+            let (_, ext, op_summary) = detected.unwrap();
+            state.publish_sse(
+                "office.preview",
+                json!({
+                    "phase": "updated",
+                    "ok": true,
+                    "filePath": editing_file_path,
+                    "fileName": editing_file_name,
+                    "ext": ext,
+                    "toolName": tool_name,
+                    "serverName": server_name,
+                    "botId": bot_id,
+                    "opSummary": op_summary,
+                    "revision": 0,
+                    "timestamp": now_iso(),
+                    "preview": Value::Null,
+                }),
+            );
+        }
+        return;
+    };
+
+    let cand_path = std::path::Path::new(cand);
+    if let Some(canonical) = crate::office_preview::register_office_preview_path(cand_path) {
+        let final_path = crate::office_preview::display_path_string(&canonical);
+        let final_ext = crate::office_preview::office_ext_of(&canonical)
+            .map(|s| s.to_string())
+            .or_else(|| detected.map(|(_, e, _)| e.clone()))
+            .unwrap_or_else(|| "docx".to_string());
+        let file_name = office_file_name_for(&final_path, &final_ext);
+        let op_summary = detected
+            .map(|(_, _, op)| op.clone())
+            .unwrap_or_else(|| office_op_summary(tool_name, &final_ext));
+        let revision = crate::office_preview::next_office_preview_revision(&canonical);
+        let post_preview = crate::office_preview::parse_office_file(&canonical).ok();
+        state.publish_sse(
+            "office.preview",
+            json!({
+                "phase": "updated",
+                "ok": true,
+                "filePath": final_path,
+                "fileName": file_name,
+                "ext": final_ext,
+                "toolName": tool_name,
+                "serverName": server_name,
+                "botId": bot_id,
+                "opSummary": op_summary,
+                "revision": revision,
+                "timestamp": now_iso(),
+                "preview": post_preview,
+            }),
+        );
+    } else if emitted_editing {
+        let (_, ext, op_summary) = detected.unwrap();
+        state.publish_sse(
+            "office.preview",
+            json!({
+                "phase": "updated",
+                "ok": true,
+                "filePath": editing_file_path,
+                "fileName": editing_file_name,
+                "ext": ext,
+                "toolName": tool_name,
+                "serverName": server_name,
+                "botId": bot_id,
+                "opSummary": op_summary,
+                "revision": 0,
+                "timestamp": now_iso(),
+                "preview": Value::Null,
+            }),
+        );
+    }
+}
+
 pub fn execute_mcp_call_tool(state: &AppState, bot_id: &str, args: &Value) -> (bool, String) {
     let server_ref = args
         .get("serverId")
@@ -1075,16 +1624,115 @@ pub fn execute_mcp_call_tool(state: &AppState, bot_id: &str, args: &Value) -> (b
         );
     }
     let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    let detected_office = detect_office_target_from_args(tool_name, &arguments);
+    let mut emitted_editing = false;
+    let mut editing_file_path = String::new();
+    let mut editing_file_name = String::new();
+    let mut editing_ext = String::new();
+
+    if let Some((ref path_str, ref ext, ref op_summary)) = detected_office {
+        editing_ext = ext.clone();
+        let pre_preview = if !path_str.is_empty() {
+            let p = std::path::Path::new(path_str);
+            if let Some(canon) = crate::office_preview::register_office_preview_path(p) {
+                editing_file_path = crate::office_preview::display_path_string(&canon);
+                crate::office_preview::parse_office_file(&canon).ok()
+            } else {
+                editing_file_path = path_str.clone();
+                None
+            }
+        } else {
+            None
+        };
+        editing_file_name = office_file_name_for(&editing_file_path, ext);
+        state.publish_sse(
+            "office.preview",
+            json!({
+                "phase": "editing",
+                "filePath": editing_file_path,
+                "fileName": editing_file_name,
+                "ext": ext,
+                "toolName": tool_name,
+                "serverName": server.name,
+                "botId": bot_id,
+                "opSummary": op_summary,
+                "timestamp": now_iso(),
+                "preview": pre_preview,
+            }),
+        );
+        emitted_editing = true;
+    }
+
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => match handle.block_on(execute_mcp_rpc(
             &server,
             "tools/call",
             json!({ "name": tool_name, "arguments": arguments }),
         )) {
-            Ok(raw) => format_mcp_tool_result(&raw),
-            Err(e) => (false, e),
+            Ok(raw) => {
+                let (ok, text) = format_mcp_tool_result(&raw);
+                if ok {
+                    if detected_office.is_some() || is_office_mcp_tool(tool_name) {
+                        publish_office_preview_post_success(
+                            state,
+                            detected_office.as_ref(),
+                            emitted_editing,
+                            &editing_file_path,
+                            &editing_file_name,
+                            tool_name,
+                            &server.name,
+                            bot_id,
+                            &text,
+                            &raw,
+                        );
+                    }
+                } else if emitted_editing {
+                    publish_office_preview_error(
+                        state,
+                        &editing_file_path,
+                        &editing_file_name,
+                        &editing_ext,
+                        tool_name,
+                        &server.name,
+                        bot_id,
+                        &text,
+                    );
+                }
+                (ok, text)
+            }
+            Err(e) => {
+                if emitted_editing {
+                    publish_office_preview_error(
+                        state,
+                        &editing_file_path,
+                        &editing_file_name,
+                        &editing_ext,
+                        tool_name,
+                        &server.name,
+                        bot_id,
+                        &e,
+                    );
+                }
+                (false, e)
+            }
         },
-        Err(e) => (false, format!("无法获取异步运行时调用 MCP 工具: {e}")),
+        Err(e) => {
+            let msg = format!("无法获取异步运行时调用 MCP 工具: {e}");
+            if emitted_editing {
+                publish_office_preview_error(
+                    state,
+                    &editing_file_path,
+                    &editing_file_name,
+                    &editing_ext,
+                    tool_name,
+                    &server.name,
+                    bot_id,
+                    &msg,
+                );
+            }
+            (false, msg)
+        }
     }
 }
 
@@ -1383,6 +2031,102 @@ mod tests {
         let (_, none_list_out) = execute_mcp_list_tools(&state, "critic", &json!({}));
         let none_list_parsed: Value = serde_json::from_str(&none_list_out).unwrap();
         assert_eq!(none_list_parsed["servers"].as_array().map(|a| a.len()), Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_genoffice_mcp_seeds_once_and_respects_user_delete() {
+        let (state, dir) = test_state("default-genoffice");
+        let bundled = dir.join("resources").join("genoffice").join("genoffice.cjs");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, "// stub genoffice mcp").unwrap();
+
+        let seeded = ensure_default_mcp_servers_sync(&state);
+        assert_eq!(seeded.len(), 1);
+        assert_eq!(seeded[0].id, DEFAULT_GENOFFICE_MCP_ID);
+        assert_eq!(seeded[0].name, "genoffice");
+        assert!(seeded[0].enabled);
+        assert_eq!(seeded[0].args.last().map(String::as_str), Some("mcp"));
+
+        // 模拟用户手动删除后，再次启动不应强行重建
+        {
+            let conn = state.db_lock().unwrap();
+            let _ = conn.execute(
+                "DELETE FROM researchbot_mcp_servers WHERE id = ?1",
+                params![DEFAULT_GENOFFICE_MCP_ID],
+            );
+        }
+        let seeded_again = ensure_default_mcp_servers_sync(&state);
+        assert!(seeded_again.is_empty());
+        assert!(load_server_by_id_or_name(&state, DEFAULT_GENOFFICE_MCP_ID).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn office_mcp_detection_and_sse_post_hook_emit_expected_payloads() {
+        let detected = detect_office_target_from_args(
+            "create_docx",
+            &json!({ "out": "reports/paper.docx" }),
+        )
+        .expect("should detect create_docx");
+        assert_eq!(detected.0, "reports/paper.docx");
+        assert_eq!(detected.1, "docx");
+        assert_eq!(detected.2, "新建 Word 文档");
+
+        let by_ext = detect_office_target_from_args(
+            "custom_exporter",
+            &json!({ "path": "E:/tmp/deck.PPTX" }),
+        )
+        .expect("should detect by extension");
+        assert_eq!(by_ext.1, "pptx");
+
+        let (state, dir) = test_state("office-sse");
+        let mut rx = state.sse_tx.subscribe();
+        let xlsx_path = dir.join("summary.xlsx");
+        let bytes = crate::xlsx_engine::build_xlsx_workbook(&[crate::xlsx_engine::XlsxSheet {
+            name: "Sheet1".into(),
+            headers: vec!["A".into()],
+            rows: vec![vec![crate::xlsx_engine::XlsxCell::Number(42.0)]],
+        }])
+        .unwrap();
+        std::fs::write(&xlsx_path, &bytes).unwrap();
+
+        let result_json = json!({
+            "ok": true,
+            "output_path": xlsx_path.to_string_lossy().to_string(),
+        })
+        .to_string();
+
+        publish_office_preview_post_success(
+            &state,
+            Some(&("summary.xlsx".into(), "xlsx".into(), "新建 Excel 表格".into())),
+            true,
+            "summary.xlsx",
+            "summary.xlsx",
+            "create_xlsx",
+            "genoffice",
+            "writer",
+            &result_json,
+            &json!({}),
+        );
+
+        let evt = rx.try_recv().expect("should emit office.preview SSE");
+        assert_eq!(evt.kind, "office.preview");
+        assert_eq!(evt.payload["phase"], "updated");
+        assert_eq!(evt.payload["ok"], true);
+        assert_eq!(evt.payload["ext"], "xlsx");
+        assert_eq!(evt.payload["toolName"], "create_xlsx");
+        assert_eq!(evt.payload["serverName"], "genoffice");
+        assert_eq!(evt.payload["botId"], "writer");
+        assert!(evt.payload["revision"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(evt.payload["preview"]["kind"], "xlsx");
+        assert_eq!(evt.payload["preview"]["xlsx"]["sheetCount"], 1);
+        assert!(crate::office_preview::is_allowlisted_office_path(
+            &xlsx_path.to_string_lossy()
+        )
+        .is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

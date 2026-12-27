@@ -7,6 +7,7 @@ pub mod experiment_logs;
 pub mod external;
 pub mod github_feed;
 pub mod github_feed_ext;
+pub mod github_feed_pro;
 pub mod latex;
 pub mod latex_citations;
 pub mod latex_ext;

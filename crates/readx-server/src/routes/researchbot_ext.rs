@@ -1087,6 +1087,421 @@ pub fn agent_tool_definitions() -> Vec<Value> {
     crate::agent_tools::direct_tool_definitions()
 }
 
+// =========================================================================
+// 斜杠命令解析与实时上下文注入（/mcp 与 /skill）
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashDirective {
+    McpAll,
+    McpServer { server: String, tool: Option<String> },
+    Skill { skill_ref: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SlashResolution {
+    pub directives: Vec<SlashDirective>,
+    pub promote_mcp_tools: bool,
+    pub prompt_addendum: String,
+}
+
+fn trim_slash_arg_punct(raw: &str) -> &str {
+    raw.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';'
+                | '。'
+                | '，'
+                | '；'
+                | '：'
+                | ')'
+                | ']'
+                | '}'
+                | '?'
+                | '？'
+                | '!'
+                | '！'
+                | '"'
+                | '\''
+                | '、'
+        )
+    })
+}
+
+fn is_mcp_target_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.starts_with('/')
+        && !tok.contains("://")
+        && tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '@'))
+}
+
+fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 解析用户输入中的 `/mcp` 与 `/skill` 斜杠指令：
+/// - `/mcp <server>`、`/mcp <server>:<tool>`、裸 `/mcp`
+/// - `/skill <skill_ref>`
+/// 仅匹配位于字符串开头或空白之后、且紧跟空白或字符串结尾的 `/mcp` / `/skill`，
+/// 避免误伤 POSIX 路径（如 `/usr/bin/mcp`、`/v1/calendar`）或 URL（如 `https://example.com/mcp`）。
+pub fn parse_slash_directives(prompt: &str) -> Vec<SlashDirective> {
+    let tokens: Vec<&str> = prompt.split_whitespace().collect();
+    let mut out: Vec<SlashDirective> = Vec::new();
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case("/mcp") {
+            let directive = if let Some(&next_raw) = tokens.get(i + 1) {
+                let cleaned = trim_slash_arg_punct(next_raw);
+                if is_mcp_target_token(cleaned) {
+                    i += 1;
+                    if let Some((srv, tool)) = cleaned.split_once(':') {
+                        let srv = srv.trim();
+                        let tool = tool.trim();
+                        if !srv.is_empty() {
+                            SlashDirective::McpServer {
+                                server: srv.to_string(),
+                                tool: if tool.is_empty() {
+                                    None
+                                } else {
+                                    Some(tool.to_string())
+                                },
+                            }
+                        } else {
+                            SlashDirective::McpAll
+                        }
+                    } else {
+                        SlashDirective::McpServer {
+                            server: cleaned.to_string(),
+                            tool: None,
+                        }
+                    }
+                } else {
+                    SlashDirective::McpAll
+                }
+            } else {
+                SlashDirective::McpAll
+            };
+            if !out.contains(&directive) {
+                out.push(directive);
+            }
+        } else if tok.eq_ignore_ascii_case("/skill") {
+            if let Some(&next_raw) = tokens.get(i + 1) {
+                let cleaned = trim_slash_arg_punct(next_raw);
+                if !cleaned.is_empty() && !cleaned.starts_with('/') && !cleaned.contains("://") {
+                    i += 1;
+                    let directive = SlashDirective::Skill {
+                        skill_ref: cleaned.to_string(),
+                    };
+                    if !out.contains(&directive) {
+                        out.push(directive);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// 将解析出的 `/mcp` 与 `/skill` 指令解析为本轮工具提前注入标记和 System Prompt 附加段落。
+pub fn resolve_slash_directives(state: &AppState, bot_id: &str, prompt: &str) -> SlashResolution {
+    let directives = parse_slash_directives(prompt);
+    if directives.is_empty() {
+        return SlashResolution::default();
+    }
+
+    let has_mcp = directives
+        .iter()
+        .any(|d| matches!(d, SlashDirective::McpAll | SlashDirective::McpServer { .. }));
+    let has_skill = directives
+        .iter()
+        .any(|d| matches!(d, SlashDirective::Skill { .. }));
+
+    let all_servers = if has_mcp {
+        crate::routes::researchbot_mcp::load_all_servers(state)
+    } else {
+        Vec::new()
+    };
+    let allowed_mcp_ids = if has_mcp {
+        crate::routes::researchbot::load_bot_allowed_mcp_ids(state, bot_id)
+    } else {
+        Vec::new()
+    };
+    let installed_skills = if has_skill {
+        crate::routes::researchbot_skills::list_installed_skills(state)
+    } else {
+        Vec::new()
+    };
+
+    let mut sections: Vec<String> = Vec::new();
+
+    for dir in &directives {
+        match dir {
+            SlashDirective::McpAll => {
+                let accessible: Vec<&crate::routes::researchbot_mcp::McpServerRow> = all_servers
+                    .iter()
+                    .filter(|s| {
+                        s.enabled
+                            && crate::routes::researchbot_mcp::is_server_allowed_for_bot(
+                                &allowed_mcp_ids,
+                                s,
+                            )
+                    })
+                    .collect();
+                if accessible.is_empty() {
+                    sections.push(
+                        "[斜杠命令 · MCP]\n当前角色尚无已启用且被授权访问的 MCP 服务器。请如实告知用户先在「设置 → MCP 服务器 / 角色权限」中启用并授权，切勿编造工具调用结果。"
+                            .to_string(),
+                    );
+                } else {
+                    let mut block = String::from(
+                        "[斜杠命令 · MCP 服务器总览]\n用户显式请求使用或查看 MCP 工具。`mcp_list_tools` 与 `mcp_call_tool` 已直接挂载到本轮工具列表，可直接调用而无需先调用 `tool_search`。\n当前可用 MCP 服务器：\n",
+                    );
+                    for s in accessible {
+                        let tool_names: Vec<String> = s
+                            .cached_tools
+                            .iter()
+                            .take(15)
+                            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+                            .collect();
+                        if tool_names.is_empty() {
+                            block.push_str(&format!(
+                                "- `{}` (serverId: `{}`): 暂无本地缓存工具，可直接调用 `mcp_list_tools(serverId: \"{}\")` 探测。\n",
+                                s.name, s.id, s.id
+                            ));
+                        } else {
+                            let more = s.cached_tools.len().saturating_sub(tool_names.len());
+                            let suffix = if more > 0 {
+                                format!(" 等共 {} 个工具", s.cached_tools.len())
+                            } else {
+                                String::new()
+                            };
+                            block.push_str(&format!(
+                                "- `{}` (serverId: `{}`): {}{}\n",
+                                s.name,
+                                s.id,
+                                tool_names.join(", "),
+                                suffix
+                            ));
+                        }
+                    }
+                    sections.push(block.trim_end().to_string());
+                }
+            }
+            SlashDirective::McpServer { server, tool } => {
+                let matched = all_servers
+                    .iter()
+                    .find(|s| s.id == *server)
+                    .or_else(|| {
+                        all_servers
+                            .iter()
+                            .find(|s| s.id.eq_ignore_ascii_case(server))
+                    })
+                    .or_else(|| {
+                        all_servers
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(server))
+                    });
+
+                let Some(srv) = matched else {
+                    let available_hint: Vec<String> = all_servers
+                        .iter()
+                        .filter(|s| {
+                            s.enabled
+                                && crate::routes::researchbot_mcp::is_server_allowed_for_bot(
+                                    &allowed_mcp_ids,
+                                    s,
+                                )
+                        })
+                        .map(|s| format!("`{}` (id: `{}`)", s.name, s.id))
+                        .collect();
+                    let hint = if available_hint.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n当前可用服务器：{}", available_hint.join("、"))
+                    };
+                    sections.push(format!(
+                        "[斜杠命令 · MCP: {server}]\n未找到名为 `{server}` 的 MCP 服务器。请如实告知用户检查服务器名称或先在「设置 → MCP 服务器」中添加，切勿编造执行结果。{hint}"
+                    ));
+                    continue;
+                };
+
+                if !srv.enabled {
+                    sections.push(format!(
+                        "[斜杠命令 · MCP: {}]\nMCP 服务器 `{}`（serverId: `{}`）当前处于已禁用状态（enabled=false）。请如实告知用户先在「设置 → MCP 服务器」中启用该服务器，切勿编造执行结果。",
+                        srv.name, srv.name, srv.id
+                    ));
+                    continue;
+                }
+
+                if !crate::routes::researchbot_mcp::is_server_allowed_for_bot(&allowed_mcp_ids, srv)
+                {
+                    sections.push(format!(
+                        "[斜杠命令 · MCP: {}]\n当前角色（botId: `{}`）未被授权访问 MCP 服务器 `{}`（serverId: `{}`）。请如实告知用户先在角色权限设置中开启该 MCP 服务器授权，切勿编造执行结果。",
+                        srv.name, bot_id, srv.name, srv.id
+                    ));
+                    continue;
+                }
+
+                if let Some(tool_ref) = tool {
+                    let matched_tool = srv.cached_tools.iter().find(|t| {
+                        t.get("name")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(tool_ref))
+                    });
+                    if let Some(tval) = matched_tool {
+                        let actual_name = tval
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(tool_ref.as_str());
+                        let desc = tval
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(|s| truncate_chars_safe(s.trim(), 400))
+                            .unwrap_or_default();
+                        let schema_val = tval
+                            .get("inputSchema")
+                            .or_else(|| tval.get("input_schema"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
+                        let schema_compact = truncate_chars_safe(
+                            &serde_json::to_string(&schema_val).unwrap_or_else(|_| "{}".into()),
+                            2000,
+                        );
+                        let mut block = format!(
+                            "[斜杠命令 · MCP 工具直达: {}:{}]\n用户显式指定调用 MCP 服务器 `{}`（serverId: `{}`）的 `{}` 工具。\n",
+                            srv.name, actual_name, srv.name, srv.id, actual_name
+                        );
+                        if !desc.is_empty() {
+                            block.push_str(&format!("- 工具说明：{desc}\n"));
+                        }
+                        block.push_str(&format!("- inputSchema：{schema_compact}\n"));
+                        block.push_str(&format!(
+                            "执行要求：`mcp_call_tool` 已直接可用，请直接调用 `mcp_call_tool`（传入 `serverId: \"{}\"`、`tool: \"{}\"` 与符合 schema 的 `arguments`），无需先调用 `tool_search` 或 `mcp_list_tools`。",
+                            srv.id, actual_name
+                        ));
+                        sections.push(block);
+                    } else if srv.cached_tools.is_empty() {
+                        sections.push(format!(
+                            "[斜杠命令 · MCP 工具直达: {}:{}]\nMCP 服务器 `{}`（serverId: `{}`）已启用且已授权，但尚无本地缓存工具列表。请直接调用 `mcp_list_tools(serverId: \"{}\")` 确认工具定义后，再调用 `mcp_call_tool(serverId: \"{}\", tool: \"{}\", arguments: ...)`；若该工具不存在请如实告知用户。",
+                            srv.name, tool_ref, srv.name, srv.id, srv.id, srv.id, tool_ref
+                        ));
+                    } else {
+                        let known: Vec<String> = srv
+                            .cached_tools
+                            .iter()
+                            .take(40)
+                            .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+                            .collect();
+                        sections.push(format!(
+                            "[斜杠命令 · MCP 工具未命中: {}:{}]\nMCP 服务器 `{}`（serverId: `{}`）的本地缓存中未找到名为 `{}` 的工具（已缓存工具：{}）。请先调用 `mcp_list_tools(serverId: \"{}\")` 刷新确认或如实告知用户可用工具名，切勿编造结果。",
+                            srv.name,
+                            tool_ref,
+                            srv.name,
+                            srv.id,
+                            tool_ref,
+                            known.join(", "),
+                            srv.id
+                        ));
+                    }
+                } else if !srv.cached_tools.is_empty() {
+                    let mut block = format!(
+                        "[斜杠命令 · MCP 服务器: {}]\n用户显式指定使用 MCP 服务器 `{}`（serverId: `{}`）。`mcp_call_tool` 与 `mcp_list_tools` 已直接可用，请直接调用 `mcp_call_tool`（传入 `serverId: \"{}\"`）完成任务，无需先执行 `tool_search`。\n可用工具列表：\n",
+                        srv.name, srv.name, srv.id, srv.id
+                    );
+                    for t in srv.cached_tools.iter().take(40) {
+                        let tname = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if tname.is_empty() {
+                            continue;
+                        }
+                        let tdesc = t
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(|s| {
+                                let single = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                                truncate_chars_safe(&single, 160)
+                            })
+                            .unwrap_or_default();
+                        if tdesc.is_empty() {
+                            block.push_str(&format!("- `{tname}`\n"));
+                        } else {
+                            block.push_str(&format!("- `{tname}`: {tdesc}\n"));
+                        }
+                    }
+                    if srv.cached_tools.len() > 40 {
+                        block.push_str(&format!(
+                            "- ...（共 {} 个工具，更多可调用 `mcp_list_tools(serverId: \"{}\")` 查看）\n",
+                            srv.cached_tools.len(),
+                            srv.id
+                        ));
+                    }
+                    sections.push(block.trim_end().to_string());
+                } else {
+                    sections.push(format!(
+                        "[斜杠命令 · MCP 服务器: {}]\n用户显式指定使用 MCP 服务器 `{}`（serverId: `{}`）。该服务器尚无本地缓存工具列表，请直接调用 `mcp_list_tools(serverId: \"{}\")` 获取工具清单与参数后，再用 `mcp_call_tool(serverId: \"{}\", ...)` 执行任务，无需先调用 `tool_search`。",
+                        srv.name, srv.name, srv.id, srv.id, srv.id
+                    ));
+                }
+            }
+            SlashDirective::Skill { skill_ref } => {
+                let matched =
+                    crate::routes::researchbot_skills::find_skill_by_ref(&installed_skills, skill_ref)
+                        .or_else(|| {
+                            let q = skill_ref.trim().to_ascii_lowercase();
+                            installed_skills.iter().find(|s| {
+                                s.id.to_ascii_lowercase() == q || s.name.to_ascii_lowercase() == q
+                            })
+                        });
+                let Some(skill) = matched else {
+                    sections.push(format!(
+                        "[斜杠命令 · Skill: {skill_ref}]\n未找到名为 `{skill_ref}` 的已安装 Skill。请如实告知用户检查技能名称或先安装该技能，切勿假装已加载或编造技能内容。"
+                    ));
+                    continue;
+                };
+                if !skill.enabled {
+                    sections.push(format!(
+                        "[斜杠命令 · Skill: {}]\n技能 `{}`（id: `{}`）当前已被禁用（enabled=false）。请如实告知用户先在技能管理中启用该技能，切勿按禁用技能继续执行。",
+                        skill.name, skill.name, skill.id
+                    ));
+                    continue;
+                }
+                match crate::routes::researchbot_skills::read_skill_content(skill, "SKILL.md") {
+                    Ok((_, body)) => {
+                        let clipped = truncate_chars_safe(body.trim(), 6000);
+                        sections.push(format!(
+                            "[斜杠命令 · Skill: {}]\n用户显式指定本轮立即执行已安装技能 `{}`（id: `{}`）。以下为其 `SKILL.md` 正文，请在第 1 轮直接严格遵循该技能流程完成任务（若需读取技能目录内的参考文件或脚本，可调用 `read_skill`）：\n```markdown\n{}\n```",
+                            skill.name, skill.name, skill.id, clipped
+                        ));
+                    }
+                    Err(e) => {
+                        sections.push(format!(
+                            "[斜杠命令 · Skill: {}]\n读取技能 `{}`（id: `{}`）的 `SKILL.md` 失败：{e}。请如实告知用户。",
+                            skill.name, skill.name, skill.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    SlashResolution {
+        directives,
+        promote_mcp_tools: has_mcp,
+        prompt_addendum: sections.join("\n\n"),
+    }
+}
+
 fn is_skill_confinement_path(raw_path: &str) -> bool {
     let norm = raw_path.replace('\\', "/").trim_start_matches("./").to_ascii_lowercase();
     let protected_prefixes = [
@@ -2092,17 +2507,37 @@ pub async fn run_autonomous_bot_turn_live(
         .filter(|id| !id.is_empty() && *id != "local")
         .and_then(|id| load_compute_node(&state, id));
 
-    let tools = agent_tool_definitions();
+    let mut tools = agent_tool_definitions();
+    let slash_res = resolve_slash_directives(&state, &bot_id, &user_prompt);
+    if slash_res.promote_mcp_tools {
+        for tool_name in ["mcp_list_tools", "mcp_call_tool"] {
+            let already_present = tools.iter().any(|t| {
+                t.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some(tool_name)
+            });
+            if !already_present {
+                if let Some(schema) = crate::agent_tools::tool_definition_by_name(tool_name) {
+                    tools.push(schema);
+                }
+            }
+        }
+    }
     let skills_section =
         crate::routes::researchbot_skills::build_skills_prompt_section(&state, &bot_id);
     let deferred_tools_section = crate::agent_tools::deferred_catalog_prompt_summary();
-    let full_system_prompt = crate::lab_prompt::build_lab_system_prompt(
+    let mut full_system_prompt = crate::lab_prompt::build_lab_system_prompt(
         &bot_id,
         &bot_name,
         &system_prompt,
         &skills_section,
         &deferred_tools_section,
     );
+    if !slash_res.prompt_addendum.is_empty() {
+        full_system_prompt.push_str("\n\n");
+        full_system_prompt.push_str(&slash_res.prompt_addendum);
+    }
     let mut messages = vec![
         json!({ "role": "system", "content": full_system_prompt }),
     ];
@@ -4215,6 +4650,173 @@ Host cluster-02
         assert_eq!(items[0]["proxyJump"], "bastion.lab.edu");
         assert_eq!(items[1]["alias"], "cluster-02");
         assert_eq!(items[1]["port"], 22);
+    }
+
+    #[test]
+    fn parse_slash_directives_supports_mcp_skill_multi_and_ignores_paths_urls() {
+        assert_eq!(
+            parse_slash_directives("/mcp genoffice 帮我做一个PPT"),
+            vec![SlashDirective::McpServer {
+                server: "genoffice".into(),
+                tool: None,
+            }]
+        );
+        assert_eq!(
+            parse_slash_directives("/mcp genoffice:create_pptx 生成汇报"),
+            vec![SlashDirective::McpServer {
+                server: "genoffice".into(),
+                tool: Some("create_pptx".into()),
+            }]
+        );
+        assert_eq!(
+            parse_slash_directives("/skill my-skill 总结这篇论文"),
+            vec![SlashDirective::Skill {
+                skill_ref: "my-skill".into(),
+            }]
+        );
+        assert_eq!(
+            parse_slash_directives("/mcp"),
+            vec![SlashDirective::McpAll]
+        );
+        assert_eq!(
+            parse_slash_directives("/mcp 帮我列出可用工具"),
+            vec![SlashDirective::McpAll]
+        );
+        assert_eq!(
+            parse_slash_directives(
+                "请先用 /skill paper-summary 分析，再用 /mcp genoffice:create_pptx 输出并对比 /mcp"
+            ),
+            vec![
+                SlashDirective::Skill {
+                    skill_ref: "paper-summary".into(),
+                },
+                SlashDirective::McpServer {
+                    server: "genoffice".into(),
+                    tool: Some("create_pptx".into()),
+                },
+                SlashDirective::McpAll,
+            ]
+        );
+        // Must NOT falsely match POSIX paths or URLs
+        assert!(parse_slash_directives(
+            "检查 /usr/bin/mcp 和 /usr/bin/python 以及 /v1/calendar 和 https://example.com/mcp"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn resolve_slash_directives_promotes_mcp_embeds_schema_and_skill_body() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "readx-slash-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let state = crate::state::AppState::open(crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_root: tmp_root.clone(),
+            static_dir: None,
+            token: "test-token".into(),
+        })
+        .expect("open test AppState");
+
+        // Seed an enabled MCP server with cached tool schema, plus a disabled MCP server
+        let cached_tools_json = json!([
+            {
+                "name": "create_pptx",
+                "description": "Create a presentation deck with slides and charts",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["title", "outputPath"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "outputPath": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "read_docx",
+                "description": "Read a Word document"
+            }
+        ])
+        .to_string();
+        {
+            let conn = state.db_lock().unwrap();
+            crate::routes::researchbot_mcp::ensure_mcp_table(&conn);
+            conn.execute(
+                "INSERT INTO researchbot_mcp_servers
+                    (id, name, transport, command, args_json, env_enc, url, headers_enc,
+                     enabled, cached_tools_json, last_error, last_synced_at, created_at, updated_at)
+                 VALUES (?1, ?2, 'stdio', 'node', '[]', '', '', '', ?3, ?4, '', '', '', '')",
+                params!["genoffice-mcp", "genoffice", 1i64, cached_tools_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO researchbot_mcp_servers
+                    (id, name, transport, command, args_json, env_enc, url, headers_enc,
+                     enabled, cached_tools_json, last_error, last_synced_at, created_at, updated_at)
+                 VALUES (?1, ?2, 'stdio', 'node', '[]', '', '', '', ?3, '[]', '', '', '', '')",
+                params!["disabled-mcp", "disabled-srv", 0i64],
+            )
+            .unwrap();
+            // Seed a bot with __none__ MCP permission to verify permission enforcement
+            conn.execute(
+                "INSERT INTO researchbot_bots (id, name, role, created_at, updated_at, mcp_server_ids_json)
+                 VALUES (?1, ?2, 'assistant', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?3)",
+                params!["bot-restricted", "RestrictedBot", r#"["__none__"]"#],
+            )
+            .unwrap();
+        }
+
+        // Seed a managed skill with SKILL.md
+        let skill_dir = crate::routes::researchbot_skills::managed_skills_root(&tmp_root)
+            .join("test-pack")
+            .join("paper-summary");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: paper-summary\ndescription: Summarize papers cleanly\n---\n\n# Paper Summary Workflow\n1. Extract core contribution.\n2. List key ablations.\n",
+        )
+        .unwrap();
+        crate::routes::researchbot_skills::invalidate_skills_cache();
+
+        // 1. Plain prompt -> no promotion, empty addendum
+        let plain = resolve_slash_directives(&state, "chief", "请帮我总结 /usr/bin/mcp 的日志");
+        assert!(!plain.promote_mcp_tools);
+        assert!(plain.prompt_addendum.is_empty());
+
+        // 2. /mcp genoffice:create_pptx + /skill paper-summary -> promotes MCP, embeds schema & SKILL.md
+        let combo = resolve_slash_directives(
+            &state,
+            "chief",
+            "/mcp genoffice:create_pptx /skill paper-summary 生成科研汇报PPT",
+        );
+        assert!(combo.promote_mcp_tools);
+        assert!(combo.prompt_addendum.contains("genoffice-mcp"));
+        assert!(combo.prompt_addendum.contains("create_pptx"));
+        assert!(combo.prompt_addendum.contains("outputPath"));
+        assert!(combo.prompt_addendum.contains("mcp_call_tool"));
+        assert!(combo.prompt_addendum.contains("[斜杠命令 · Skill: paper-summary]"));
+        assert!(combo.prompt_addendum.contains("Extract core contribution."));
+
+        // 3. /mcp genoffice -> lists cached tools
+        let srv_only = resolve_slash_directives(&state, "chief", "/mcp genoffice 看看能做什么");
+        assert!(srv_only.promote_mcp_tools);
+        assert!(srv_only.prompt_addendum.contains("create_pptx"));
+        assert!(srv_only.prompt_addendum.contains("read_docx"));
+
+        // 4. Disabled server & bot permission check
+        let disabled_res = resolve_slash_directives(&state, "chief", "/mcp disabled-srv 测试");
+        assert!(disabled_res.promote_mcp_tools);
+        assert!(disabled_res.prompt_addendum.contains("已禁用"));
+
+        let blocked_res =
+            resolve_slash_directives(&state, "bot-restricted", "/mcp genoffice:create_pptx 生成");
+        assert!(blocked_res.promote_mcp_tools);
+        assert!(blocked_res.prompt_addendum.contains("未被授权"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
 

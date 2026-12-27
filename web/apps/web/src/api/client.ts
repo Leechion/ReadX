@@ -223,6 +223,39 @@ export function experimentLogAssetUrl(file: string): string {
   return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
+export async function downloadExperimentLogsXlsx(params?: {
+  project?: string;
+  status?: string;
+  server?: string;
+  q?: string;
+}): Promise<string> {
+  const qs = new URLSearchParams();
+  if (params?.project && params.project !== 'all') qs.set('project', params.project);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.server && params.server !== 'all') qs.set('server', params.server);
+  if (params?.q?.trim()) qs.set('q', params.q.trim());
+  const queryStr = qs.toString();
+  const response = await authenticatedFetch(
+    `/v1/workbench/experiment-logs/export.xlsx${queryStr ? `?${queryStr}` : ''}`,
+  );
+  const disposition = response.headers.get('Content-Disposition') ?? '';
+  const utf8Match = /filename\*=UTF-8''([^;\s]+)/i.exec(disposition);
+  const plainMatch = /filename="?([^";]+)"?/i.exec(disposition);
+  let filename = 'experiment-logs.xlsx';
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1]);
+    } catch {
+      filename = utf8Match[1];
+    }
+  } else if (plainMatch?.[1]) {
+    filename = plainMatch[1].trim();
+  }
+  const blob = await response.blob();
+  downloadBlob(blob, filename);
+  return filename;
+}
+
 export interface CuaStatus {
   engine: string;
   repo?: string;

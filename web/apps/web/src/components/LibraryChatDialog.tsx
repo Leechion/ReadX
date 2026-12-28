@@ -189,8 +189,7 @@ export function LibraryChatDialog({
       <div className="library-rag-body">
         <header className="library-rag-head">
           <div>
-            <h2 id="library-rag-title">跨文献 AI 问答（RAG）</h2>
-            <p>基于 FTS5 检索与已存精读沉淀回答跨论文问题，结论附页码可直跳原文核对。</p>
+            <h2 id="library-rag-title">跨文献 AI 问答</h2>
           </div>
           <button
             type="button"

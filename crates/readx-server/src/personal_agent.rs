@@ -44,7 +44,7 @@ pub const PERSONAL_BOT_INSTRUCTIONS: &str = r#"你是用户的 ReadX 个人全�
    - **顶会截稿置顶与倒排计划**：查询内置 18 个顶会及自定义死线（`list_deadlines`）、关注置顶（`pin_deadline`）、以及按距离截稿剩余天数一键生成分阶段倒排里程碑待办（`plan_for_deadline`）；
    - **研究想法、空间画布与一键课题立项**：增删改查五步法研究想法（`list_ideas` / `add_idea` / `update_idea` / `delete_idea`，传入 `paperKeys` 可自动关联本地文献库原文证据并同步落入 `idea_canvas` 空间画布）、往空间画布贴便利贴或连线（`canvas_add_note`），以及将成熟想法一键按需挑选专家拉起 ReadX Lab 课题群立项（`promote_idea_to_lab_group`，绝不强制拉满 7 个 Bot）。
 3. **GitHub 刷刷探索与读仓转化（`github_explore`）**：按研究方向或关键词检索 GitHub 热门/最新开源项目（`search_feed`）、拉取指定仓库完整 `README`（`read_readme`）评估能否作为当前课题 Baseline 或模块插件、加入收藏夹（`save_repo`），或一键转化为带证据链的研究想法并排入空间画布（`repo_to_idea`）。
-4. **ReadX 文献库、书架合集与精读批注（`library_manage`）**：管理书架/合集分类（`list_categories` / `create_category` / `delete_category`）、将论文加入书架/打标签/收藏（`update_document_meta`）、检索文献库全文、查看单篇论文详情与精读笔记、更新阅读状态（queue/reading/done）、读取或新增原文批注、直接通过 arXiv ID 或公开 PDF 链接导入新论文。
+4. **ReadX 文献库、本地导入、书架合集与精读批注（`import_local_papers` / `read_library_paper` / `library_manage`）**：可直接调用 `import_local_papers`（或 `library_manage(action="import_local")`）从本机任意 `.pdf` / `.epub` 文件或文件夹批量导入论文并一步归入书架与标签；调用 `read_library_paper` 按页精读文献库论文全文；管理书架分类（`list_categories` / `create_category` / `delete_category`）、打标签/收藏（`update_document_meta`）、全文检索、更新阅读状态、管理批注、或通过 arXiv ID / PDF 链接导入在线论文。
 5. **全域总览与定时任务（`readx_overview`）**：一站式查看 LaTeX 论文项目与最近编译状态、ReadX Lab 各科研课题群当前进度、以及管理周期性自动化巡检计划（`researchbot_schedules`）。
 6. **远程 GPU 服务器直连巡检、接入与操控（`server_manage` 及 `run_terminal` / `list_files` / `read_file` 的 `server` 参数）**：
    - 先调用 `server_manage(action="list_servers")` 动态发现当前用户已配置的全部 SSH 算力服务器（别名、Host、用户名与实验扫描根目录）；切勿假定固定 IP 或目录。
@@ -199,7 +199,8 @@ pub fn ensure_personal_agent_bot(state: &AppState) {
                     && (!cur_inst.contains("github_explore")
                         || !cur_inst.contains("readx_execute_action")
                         || !cur_inst.contains("server_manage")
-                        || !cur_inst.contains("import_ssh_config")));
+                        || !cur_inst.contains("import_ssh_config")
+                        || !cur_inst.contains("import_local_papers")));
             if is_builtin_inst {
                 let _ = conn.execute(
                     "UPDATE researchbot_bots SET instructions = ?1, pinned = 1, pin_order = -10, permission_preset = 'full', updated_at = ?2 WHERE id = ?3",
@@ -751,23 +752,55 @@ pub async fn notifications_ack_post(
 pub struct WakePayload {
     pub screen: Option<String>,
     pub chat_id: Option<String>,
+    #[serde(default)]
+    pub open_paths: Vec<String>,
 }
 
-/// POST /v1/desktop/wake — 唤醒隐藏在后台的 ReadX 主窗口（可选跳转指定模块）
+/// POST /v1/desktop/wake — 唤醒隐藏在后台的 ReadX 主窗口（可选跳转指定模块或直接打开系统传入的本地 .md/.pdf 文档）
 pub async fn desktop_wake_post(
     State(state): State<Arc<AppState>>,
     body: Option<Json<WakePayload>>,
 ) -> impl IntoResponse {
     let req = body.map(|b| b.0).unwrap_or_default();
+    let mut open_doc_id = String::new();
+    let mut open_doc_key = String::new();
+    let mut target_screen = req.screen.unwrap_or_default();
+
+    if !req.open_paths.is_empty() {
+        if let Ok(opened) =
+            crate::routes::documents::open_local_documents_internal(state.clone(), &req.open_paths, None).await
+        {
+            open_doc_id = opened
+                .get("primaryId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            open_doc_key = opened
+                .get("primaryKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !open_doc_id.is_empty() && target_screen.is_empty() {
+                target_screen = String::from("reader");
+            }
+        }
+    }
+
     state.publish_sse(
         "desktop.wake",
         json!({
-            "screen": req.screen.unwrap_or_default(),
+            "screen": target_screen,
             "chatId": req.chat_id.unwrap_or_default(),
+            "openDocumentId": open_doc_id,
+            "openDocumentKey": open_doc_key,
             "at": now_iso(),
         }),
     );
-    Json(json!({ "ok": true }))
+    Json(json!({
+        "ok": true,
+        "openDocumentId": open_doc_id,
+        "openDocumentKey": open_doc_key,
+    }))
 }
 
 /// POST /v1/desktop/quit — 彻底退出 ReadX 后台常驻进程与桌面窗口
@@ -802,7 +835,7 @@ pub fn is_personal_agent_tool(name: &str) -> bool {
 }
 
 pub fn execute_personal_agent_tool(
-    state: &AppState,
+    state: &Arc<AppState>,
     _bot_id: &str,
     name: &str,
     args: &Value,
@@ -832,7 +865,11 @@ where
     F: std::future::Future<Output = T>,
 {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        Ok(handle.block_on(fut))
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        } else {
+            Ok(handle.block_on(fut))
+        }
     } else {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3771,7 +3808,7 @@ fn exec_github_explore(state: &AppState, args: &Value) -> Result<Value, String> 
     }
 }
 
-fn exec_library_manage(state: &AppState, args: &Value) -> Result<Value, String> {
+fn exec_library_manage(state: &Arc<AppState>, args: &Value) -> Result<Value, String> {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -4156,6 +4193,13 @@ fn exec_library_manage(state: &AppState, args: &Value) -> Result<Value, String> 
             )
             .map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "id": id, "documentKey": key, "page": page }))
+        }
+        "import_local" => {
+            block_on_async(crate::routes::documents::import_local_paths_into_library(
+                state.clone(),
+                args,
+                None,
+            ))?
         }
         "import_url_or_arxiv" => {
             let input = args
@@ -4928,7 +4972,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let cfg = ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

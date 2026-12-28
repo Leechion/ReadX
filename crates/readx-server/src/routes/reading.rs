@@ -820,6 +820,134 @@ pub async fn flashcards_review(Json(body): Json<Value>) -> impl IntoResponse {
     Json(json!({ "ok": true, "card": body }))
 }
 
+/// `GET /v1/flashcards/export?format=anki|markdown&key=...`
+pub async fn flashcards_export(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let format = q
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "markdown".to_string());
+    let key_filter = q
+        .get("key")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let raw_cards = state
+        .load_app_state_value("flashcards.items")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
+    let cards: Vec<Value> = raw_cards
+        .into_iter()
+        .filter(|c| match key_filter {
+            Some(k) => c
+                .get("documentKey")
+                .and_then(|v| v.as_str())
+                .map(|dk| dk == k)
+                .unwrap_or(false),
+            None => true,
+        })
+        .collect();
+
+    let sanitize_tsv_field = |s: &str| -> String {
+        s.replace('\t', " ")
+            .replace("\r\n", " / ")
+            .replace('\r', " ")
+            .replace('\n', " / ")
+            .trim()
+            .to_string()
+    };
+
+    if format == "anki" {
+        let mut tsv = String::from("#separator:tab\n#html:false\n#tags column:3\n");
+        for c in &cards {
+            let front = c.get("front").and_then(|v| v.as_str()).unwrap_or("");
+            let back = c.get("back").and_then(|v| v.as_str()).unwrap_or("");
+            if front.trim().is_empty() && back.trim().is_empty() {
+                continue;
+            }
+            let tags: Vec<String> = c
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|t| t.trim().replace(char::is_whitespace, "_"))
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            tsv.push_str(&sanitize_tsv_field(front));
+            tsv.push('\t');
+            tsv.push_str(&sanitize_tsv_field(back));
+            tsv.push('\t');
+            tsv.push_str(&tags.join(" "));
+            tsv.push('\n');
+        }
+        let mut resp = Response::new(axum::body::Body::from(tsv));
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/tab-separated-values; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static(
+                "attachment; filename=\"readx-flashcards-anki.tsv\"",
+            ),
+        );
+        resp
+    } else {
+        let mut md = String::from("# ReadX 闪卡导出\n\n");
+        if cards.is_empty() {
+            md.push_str("_暂无闪卡记录。_\n");
+        }
+        for (idx, c) in cards.iter().enumerate() {
+            let front = c.get("front").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let back = c.get("back").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let doc_title = c
+                .get("documentTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let page = c.get("page").and_then(|v| v.as_i64());
+            let tags: Vec<&str> = c
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+
+            md.push_str(&format!("## {}. {}\n\n", idx + 1, if front.is_empty() { "（未命名卡片）" } else { front }));
+            if !doc_title.is_empty() {
+                if let Some(p) = page {
+                    md.push_str(&format!("- **来源**：{doc_title}（第 {p} 页）\n"));
+                } else {
+                    md.push_str(&format!("- **来源**：{doc_title}\n"));
+                }
+            }
+            if !tags.is_empty() {
+                md.push_str(&format!("- **标签**：{}\n", tags.join(", ")));
+            }
+            md.push('\n');
+            md.push_str(back);
+            md.push_str("\n\n---\n\n");
+        }
+        let mut resp = Response::new(axum::body::Body::from(md));
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/markdown; charset=utf-8"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment; filename=\"readx-flashcards.md\""),
+        );
+        resp
+    }
+}
+
 pub async fn reproduction_get(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,

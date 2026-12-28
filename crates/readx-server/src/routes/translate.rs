@@ -513,6 +513,7 @@ pub async fn translated_page_post(
             align,
             source_line_count: slot.source_line_count,
             source_line_height: slot.source_line_height,
+            ..Default::default()
         });
     }
 
@@ -1060,6 +1061,7 @@ fn build_overlay_pages_from_layout(state: &AppState, key: &str) -> Vec<OverlayPa
                 align,
                 source_line_count,
                 source_line_height,
+                ..Default::default()
             });
         }
         if !blocks.is_empty() {

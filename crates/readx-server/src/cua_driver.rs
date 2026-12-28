@@ -895,14 +895,38 @@ fn extract_tree_excerpt(state_val: &Value, max_chars: usize) -> String {
     }
 }
 
-/// 一键从 GitHub `trycua/cua` 最新 `cua-driver-rs-v*` Release 下载安装 `cua-driver` 预编译二进制
+fn cua_install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn parse_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    if candidate.len() == 64 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// 一键从 GitHub `trycua/cua` 最新 `cua-driver-rs-v*` Release 下载安装 `cua-driver` 预编译二进制（带并发互斥锁、SHA-256 摘要校验与原子替换）
 pub async fn install_cua_driver_from_github(data_root: &Path) -> Result<Value, String> {
-    let client = safe_redirect_http_client(60, "ReadX-Cua-Installer");
+    let _install_guard = cua_install_lock().lock().await;
+    let ua = format!("ReadX-Cua-Installer/{}", crate::state::APP_VERSION);
+    let client = safe_redirect_http_client(60, &ua);
 
     let rels: Vec<Value> = client
         .get(CUA_RELEASES_API)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "ReadX-Cua-Installer")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", &ua)
         .send()
         .await
         .map_err(|e| format!("查询 GitHub trycua/cua Release 失败: {e}"))?
@@ -926,7 +950,7 @@ pub async fn install_cua_driver_from_github(data_root: &Path) -> Result<Value, S
     let ext = if target_os == "windows" { ".zip" } else { ".tar.gz" };
 
     // 优先匹配稳定版 `cua-driver-rs-v*`，找不到再回退 nightly
-    let mut picked: Option<(String, String, String)> = None;
+    let mut picked: Option<(String, String, String, Option<String>, Option<String>)> = None;
     for prefer_stable in [true, false] {
         for rel in &rels {
             let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -941,7 +965,6 @@ pub async fn install_cua_driver_from_github(data_root: &Path) -> Result<Value, S
             let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else {
                 continue;
             };
-            // 优先匹配标准完整包 `cua-driver-rs-<ver>-<os>-<arch>.zip`（非 `-cli` / 非 `.sigstore.json`）
             let suffix = format!("-{target_os}-{target_arch}{ext}");
             if let Some(asset) = assets.iter().find(|a| {
                 let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -952,8 +975,28 @@ pub async fn install_cua_driver_from_github(data_root: &Path) -> Result<Value, S
             }) {
                 let name = asset["name"].as_str().unwrap_or("").to_string();
                 let url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
+                let inline_digest = asset
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_sha256_hex);
+                let checksum_url = assets
+                    .iter()
+                    .find_map(|a| {
+                        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if an == format!("{name}.sha256")
+                            || an.eq_ignore_ascii_case("sha256sums.txt")
+                            || an.eq_ignore_ascii_case("checksums.txt")
+                        {
+                            a.get("browser_download_url")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        }
+                    });
                 if !url.is_empty() {
-                    picked = Some((tag.to_string(), name, url));
+                    picked = Some((tag.to_string(), name, url, inline_digest, checksum_url));
                     break;
                 }
             }
@@ -963,12 +1006,46 @@ pub async fn install_cua_driver_from_github(data_root: &Path) -> Result<Value, S
         }
     }
 
-    let (tag, asset_name, download_url) =
-        picked.ok_or_else(|| format!("未在 trycua/cua Release 找到适配 {target_os}-{target_arch} 的 cua-driver 压缩包"))?;
+    let (tag, asset_name, download_url, mut expected_sha256, checksum_url) = picked.ok_or_else(
+        || format!("未在 trycua/cua Release 找到适配 {target_os}-{target_arch} 的 cua-driver 压缩包"),
+    )?;
+
+    crate::http_client::is_safe_public_url(&download_url)
+        .map_err(|e| format!("拒绝不安全的下载地址: {e}"))?;
+
+    if expected_sha256.is_none() {
+        if let Some(ref cs_url) = checksum_url {
+            if crate::http_client::is_safe_public_url(cs_url).is_ok() {
+                if let Ok(cs_resp) = client
+                    .get(cs_url)
+                    .header("User-Agent", &ua)
+                    .send()
+                    .await
+                {
+                    if cs_resp.status().is_success() {
+                        if let Ok(cs_text) = cs_resp.text().await {
+                            for line in cs_text.lines().take(200) {
+                                if line.contains(&asset_name) || cs_url.ends_with(".sha256") {
+                                    if let Some(hex_digest) = parse_sha256_hex(line) {
+                                        expected_sha256 = Some(hex_digest);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let expected_sha256 = expected_sha256.ok_or_else(|| {
+        format!("GitHub Release 资产 `{asset_name}` 缺少 SHA-256 摘要，出于供应链安全已拒绝安装")
+    })?;
 
     let mut resp = client
         .get(&download_url)
-        .header("User-Agent", "ReadX-Cua-Installer")
+        .header("User-Agent", &ua)
         .send()
         .await
         .map_err(|e| format!("下载 {asset_name} 失败: {e}"))?
@@ -987,84 +1064,129 @@ pub async fn install_cua_driver_from_github(data_root: &Path) -> Result<Value, S
         bytes.extend_from_slice(&chunk);
     }
 
+    use sha2::{Digest, Sha256};
+    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
+    if !crate::auth::constant_time_eq(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
+        return Err(format!(
+            "安装包 SHA-256 校验不匹配（期望 {expected_sha256}，实际 {actual_sha256}），已拒绝安装"
+        ));
+    }
+
     let dest_dir = data_root.join("runtime").join("cua-driver");
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
     let dest_bin = dest_dir.join(binary_filename());
+    let staging_dir = dest_dir.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&staging_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
-    // 先停掉旧进程，避免 Windows 覆盖占用
-    let _ = stop_embedded_daemon();
-
-    #[cfg(target_os = "windows")]
-    {
-        let cursor = std::io::Cursor::new(&bytes);
-        let mut archive =
-            zip::ZipArchive::new(cursor).map_err(|e| format!("解压 ZIP 失败: {e}"))?;
-        let mut found = false;
-        for i in 0..archive.len() {
-            let mut entry = archive
-                .by_index(i)
-                .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
-            let entry_name = entry.name().replace('\\', "/");
-            if entry_name.ends_with("/cua-driver.exe") || entry_name == "cua-driver.exe" {
-                let mut out_file = std::fs::File::create(&dest_bin)
-                    .map_err(|e| format!("写入 cua-driver.exe 失败: {e}"))?;
-                std::io::copy(&mut entry, &mut out_file)
-                    .map_err(|e| format!("解压写入 cua-driver.exe 失败: {e}"))?;
-                found = true;
-                break;
+    let staged_bin = staging_dir.join(binary_filename());
+    let extract_res: Result<(), String> = (|| {
+        #[cfg(target_os = "windows")]
+        {
+            let cursor = std::io::Cursor::new(&bytes);
+            let mut archive =
+                zip::ZipArchive::new(cursor).map_err(|e| format!("解压 ZIP 失败: {e}"))?;
+            let mut found = false;
+            for i in 0..archive.len() {
+                let entry = archive
+                    .by_index(i)
+                    .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
+                let entry_name = entry.name().replace('\\', "/");
+                if entry_name.ends_with("/cua-driver.exe") || entry_name == "cua-driver.exe" {
+                    let mut out_file = std::fs::File::create(&staged_bin)
+                        .map_err(|e| format!("写入临时 cua-driver.exe 失败: {e}"))?;
+                    use std::io::Read as _;
+                    let mut limited = entry.take((CUA_DOWNLOAD_MAX_BYTES as u64).saturating_add(1));
+                    let copied = std::io::copy(&mut limited, &mut out_file)
+                        .map_err(|e| format!("解压写入 cua-driver.exe 失败: {e}"))?;
+                    if copied > CUA_DOWNLOAD_MAX_BYTES as u64 {
+                        return Err("解压二进制体积超出安全上限".into());
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("压缩包内未找到 cua-driver.exe".into());
             }
         }
-        if !found {
-            return Err("压缩包内未找到 cua-driver.exe".into());
-        }
-    }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let tmp_tar = dest_dir.join("cua-driver-download.tar.gz");
-        std::fs::write(&tmp_tar, &bytes).map_err(|e| format!("写入临时压缩包失败: {e}"))?;
-        let status = Command::new("tar")
-            .args(["-xzf"])
-            .arg(&tmp_tar)
-            .arg("-C")
-            .arg(&dest_dir)
-            .status()
-            .map_err(|e| format!("执行 tar 解压失败: {e}"))?;
-        let _ = std::fs::remove_file(&tmp_tar);
-        if !status.success() {
-            return Err("tar 解压 cua-driver 压缩包失败".into());
-        }
-        // 如解压在子目录，向上查找并移动 cua-driver
-        if !dest_bin.is_file() {
-            if let Ok(rd) = std::fs::read_dir(&dest_dir) {
-                for ent in rd.flatten() {
-                    let sub = ent.path().join("cua-driver");
-                    if sub.is_file() {
-                        let _ = std::fs::copy(&sub, &dest_bin);
-                        break;
+        #[cfg(not(target_os = "windows"))]
+        {
+            let tmp_tar = staging_dir.join("cua-driver-download.tar.gz");
+            std::fs::write(&tmp_tar, &bytes).map_err(|e| format!("写入临时压缩包失败: {e}"))?;
+            let status = Command::new("tar")
+                .args(["--no-same-owner", "-xzf"])
+                .arg(&tmp_tar)
+                .arg("-C")
+                .arg(&staging_dir)
+                .status()
+                .map_err(|e| format!("执行 tar 解压失败: {e}"))?;
+            let _ = std::fs::remove_file(&tmp_tar);
+            if !status.success() {
+                return Err("tar 解压 cua-driver 压缩包失败".into());
+            }
+            if !staged_bin.is_file() {
+                if let Ok(rd) = std::fs::read_dir(&staging_dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let meta_ok = std::fs::symlink_metadata(&p)
+                            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if !meta_ok {
+                            continue;
+                        }
+                        let sub = p.join("cua-driver");
+                        let sub_is_reg = std::fs::symlink_metadata(&sub)
+                            .map(|m| m.is_file() && !m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if sub_is_reg {
+                            std::fs::copy(&sub, &staged_bin)
+                                .map_err(|e| format!("整理 cua-driver 二进制失败: {e}"))?;
+                            break;
+                        }
                     }
                 }
             }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&dest_bin) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&dest_bin, perms);
+            if !staged_bin.is_file() {
+                return Err("压缩包内未找到 cua-driver 可执行文件".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&staged_bin) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&staged_bin, perms);
+                }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_res {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
     }
+
+    // 先停掉旧进程，避免 Windows 覆盖占用，再原子替换至目标位置
+    let _ = stop_embedded_daemon();
+    if std::fs::rename(&staged_bin, &dest_bin).is_err() {
+        if let Err(e) = std::fs::copy(&staged_bin, &dest_bin) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(format!("安装覆盖 cua-driver 失败: {e}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging_dir);
 
     let version = probe_version(&dest_bin);
     Ok(json!({
         "ok": true,
         "tag": tag,
         "asset": asset_name,
+        "sha256": actual_sha256,
         "binaryPath": dest_bin.to_string_lossy(),
         "version": version,
-        "message": format!("已从 GitHub trycua/cua 安装 {}", version.as_deref().unwrap_or("cua-driver")),
+        "message": format!("已通过 SHA-256 校验并安装 {}", version.as_deref().unwrap_or("cua-driver")),
     }))
 }
 
@@ -1275,7 +1397,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("readx-cua-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = crate::state::ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

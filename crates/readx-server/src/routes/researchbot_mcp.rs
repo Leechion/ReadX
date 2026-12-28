@@ -362,6 +362,7 @@ fn upsert_single_server(state: &AppState, item: &Value) -> Result<String, String
         ],
     )
     .map_err(|e| format!("保存 MCP 服务器失败: {e}"))?;
+    invalidate_stdio_mcp_session(&id);
     Ok(id)
 }
 
@@ -673,16 +674,106 @@ async fn read_jsonrpc_response_by_id<R: tokio::io::AsyncBufRead + Unpin>(
     Err("读取 MCP stdio 响应超过最大行数限制".into())
 }
 
-async fn run_stdio_mcp_request(
+const MCP_STDIO_IDLE_TTL: Duration = Duration::from_secs(300);
+
+struct StdioMcpLiveProcess {
+    fingerprint: String,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    reader: BufReader<tokio::process::ChildStdout>,
+    next_id: u64,
+    last_used: Instant,
+}
+
+type SharedStdioSlot = Arc<tokio::sync::Mutex<Option<StdioMcpLiveProcess>>>;
+
+fn stdio_mcp_pool() -> &'static std::sync::Mutex<HashMap<String, SharedStdioSlot>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, SharedStdioSlot>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn server_stdio_fingerprint(server: &McpServerRow) -> String {
+    let mut env_pairs: Vec<(&str, &str)> = server
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_pairs.sort_by_key(|(k, _)| *k);
+    serde_json::to_string(&(
+        server.command.as_str(),
+        &server.args,
+        env_pairs,
+    ))
+    .unwrap_or_default()
+}
+
+pub(crate) fn invalidate_stdio_mcp_session(server_id: &str) {
+    let removed = stdio_mcp_pool()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(server_id));
+    if let Some(slot) = removed {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(mut proc) = slot.lock().await.take() {
+                    let _ = proc.child.kill().await;
+                }
+            });
+        }
+    }
+}
+
+fn get_or_create_stdio_slot(server_id: &str) -> SharedStdioSlot {
+    let mut expired_slots: Vec<SharedStdioSlot> = Vec::new();
+    let target_slot = {
+        let mut map = stdio_mcp_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|id, slot| {
+            if id == server_id {
+                return true;
+            }
+            if let Ok(guard) = slot.try_lock() {
+                if let Some(ref p) = *guard {
+                    if p.last_used.elapsed() > MCP_STDIO_IDLE_TTL {
+                        expired_slots.push(slot.clone());
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
+        map.entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+            .clone()
+    };
+
+    if !expired_slots.is_empty() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for slot in expired_slots {
+                    if let Some(mut proc) = slot.lock().await.take() {
+                        let _ = proc.child.kill().await;
+                    }
+                }
+            });
+        }
+    }
+    target_slot
+}
+
+async fn spawn_stdio_mcp_process(
     server: &McpServerRow,
-    method: &str,
-    params_val: Value,
-) -> Result<Value, String> {
+    fingerprint: String,
+) -> Result<StdioMcpLiveProcess, String> {
     let mut cmd = tokio::process::Command::new(&server.command);
     cmd.args(&server.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
 
     #[cfg(target_os = "windows")]
@@ -708,8 +799,7 @@ async fn run_stdio_mcp_request(
     let stdout = child.stdout.take().ok_or("无法获取 MCP 子进程 stdout")?;
     let mut reader = BufReader::new(stdout);
 
-    let fut = async {
-        // 1. initialize
+    let init_res = tokio::time::timeout(Duration::from_secs(MCP_CALL_TIMEOUT_SECS), async {
         let init_req = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -717,7 +807,7 @@ async fn run_stdio_mcp_request(
             "params": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "readx-lab", "version": "2.5.4" }
+                "clientInfo": { "name": "readx-lab", "version": crate::state::APP_VERSION }
             }
         });
         let mut init_line = serde_json::to_string(&init_req).map_err(|e| e.to_string())?;
@@ -733,42 +823,150 @@ async fn run_stdio_mcp_request(
             return Err(format!("MCP initialize 失败: {err}"));
         }
 
-        // 2. notifications/initialized
         let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
         let _ = stdin.write_all(notif.as_bytes()).await;
         let _ = stdin.flush().await;
+        Ok::<(), String>(())
+    })
+    .await;
 
-        // 3. target request
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": method,
-            "params": params_val,
-        });
-        let mut req_line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-        req_line.push('\n');
-        stdin
-            .write_all(req_line.as_bytes())
-            .await
-            .map_err(|e| format!("写入 {method} 请求失败: {e}"))?;
-        stdin.flush().await.map_err(|e| e.to_string())?;
-
-        let resp = read_jsonrpc_response_by_id(&mut reader, 2).await?;
-        if let Some(err) = resp.get("error") {
-            return Err(format!("MCP {method} 返回错误: {err}"));
+    match init_res {
+        Ok(Ok(())) => Ok(StdioMcpLiveProcess {
+            fingerprint,
+            child,
+            stdin,
+            reader,
+            next_id: 2,
+            last_used: Instant::now(),
+        }),
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            Err(e)
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
-    };
-
-    let result = tokio::time::timeout(Duration::from_secs(MCP_CALL_TIMEOUT_SECS), fut).await;
-    let _ = child.kill().await;
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err(format!("MCP stdio 请求超时（>{MCP_CALL_TIMEOUT_SECS}s）")),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(format!("MCP stdio 初始化超时（>{MCP_CALL_TIMEOUT_SECS}s）"))
+        }
     }
 }
 
-/// 带字节上限流式读取 MCP HTTP 响应体（不阻断 localhost/127.0.0.1，兼容本地 HTTP MCP 服务）。
+enum StdioCallFailure {
+    Transport(String),
+    RpcError(String),
+}
+
+async fn send_on_stdio_process(
+    proc: &mut StdioMcpLiveProcess,
+    method: &str,
+    params_val: &Value,
+) -> Result<Value, StdioCallFailure> {
+    let req_id = proc.next_id;
+    proc.next_id = proc.next_id.saturating_add(1);
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": method,
+        "params": params_val,
+    });
+    let mut req_line =
+        serde_json::to_string(&req).map_err(|e| StdioCallFailure::RpcError(e.to_string()))?;
+    req_line.push('\n');
+
+    let io_res = tokio::time::timeout(Duration::from_secs(MCP_CALL_TIMEOUT_SECS), async {
+        proc.stdin
+            .write_all(req_line.as_bytes())
+            .await
+            .map_err(|e| format!("写入 {method} 请求失败: {e}"))?;
+        proc.stdin.flush().await.map_err(|e| e.to_string())?;
+        read_jsonrpc_response_by_id(&mut proc.reader, req_id).await
+    })
+    .await;
+
+    match io_res {
+        Ok(Ok(resp)) => {
+            proc.last_used = Instant::now();
+            if let Some(err) = resp.get("error") {
+                Err(StdioCallFailure::RpcError(format!(
+                    "MCP {method} 返回错误: {err}"
+                )))
+            } else {
+                Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+            }
+        }
+        Ok(Err(e)) => Err(StdioCallFailure::Transport(e)),
+        Err(_) => Err(StdioCallFailure::Transport(format!(
+            "MCP stdio 请求超时（>{MCP_CALL_TIMEOUT_SECS}s）"
+        ))),
+    }
+}
+
+async fn run_stdio_mcp_request(
+    server: &McpServerRow,
+    method: &str,
+    params_val: Value,
+) -> Result<Value, String> {
+    let pool_key = if server.id.trim().is_empty() {
+        format!("ephemeral:{}:{}", server.name, server.command)
+    } else {
+        server.id.clone()
+    };
+    let fingerprint = server_stdio_fingerprint(server);
+    let slot = get_or_create_stdio_slot(&pool_key);
+    let mut guard = slot.lock().await;
+
+    let mut reused = false;
+    if let Some(ref mut existing) = *guard {
+        let alive = existing.fingerprint == fingerprint
+            && existing.last_used.elapsed() <= MCP_STDIO_IDLE_TTL
+            && matches!(existing.child.try_wait(), Ok(None));
+        if alive {
+            reused = true;
+        } else if let Some(mut stale) = guard.take() {
+            let _ = stale.child.kill().await;
+        }
+    }
+
+    if guard.is_none() {
+        let fresh = spawn_stdio_mcp_process(server, fingerprint.clone()).await?;
+        *guard = Some(fresh);
+    }
+
+    let first_attempt = {
+        let proc = guard.as_mut().expect("stdio process initialized");
+        send_on_stdio_process(proc, method, &params_val).await
+    };
+
+    match first_attempt {
+        Ok(val) => Ok(val),
+        Err(StdioCallFailure::RpcError(msg)) => Err(msg),
+        Err(StdioCallFailure::Transport(first_err)) => {
+            if let Some(mut broken) = guard.take() {
+                let _ = broken.child.kill().await;
+            }
+            if !reused {
+                return Err(first_err);
+            }
+            // 若复用的长连接子进程已意外断开，自动重拉起重试一次
+            let mut fresh = spawn_stdio_mcp_process(server, fingerprint).await?;
+            match send_on_stdio_process(&mut fresh, method, &params_val).await {
+                Ok(val) => {
+                    *guard = Some(fresh);
+                    Ok(val)
+                }
+                Err(StdioCallFailure::RpcError(msg)) => {
+                    *guard = Some(fresh);
+                    Err(msg)
+                }
+                Err(StdioCallFailure::Transport(retry_err)) => {
+                    let _ = fresh.child.kill().await;
+                    Err(retry_err)
+                }
+            }
+        }
+    }
+}
+
+/// 带字节上限流式读取 MCP HTTP 响应体（不阻断本机回环地址，兼容本地 HTTP MCP 服务）。
 async fn read_mcp_http_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
     if let Some(len) = resp.content_length() {
         if len as usize > max_bytes {
@@ -790,10 +988,11 @@ async fn run_http_mcp_request(
     method: &str,
     params_val: Value,
 ) -> Result<Value, String> {
+    let ua = format!("ReadX-Lab-MCP/{}", crate::state::APP_VERSION);
     let client = crate::http_client::safe_mcp_http_client(
         &server.url,
         MCP_CALL_TIMEOUT_SECS,
-        "ReadX-Lab-MCP/2.5.4",
+        &ua,
     )?;
 
     let apply_headers = |mut req: reqwest::RequestBuilder, session_id: Option<&str>| {
@@ -818,7 +1017,7 @@ async fn run_http_mcp_request(
         "params": {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": { "name": "readx-lab", "version": "2.5.4" }
+            "clientInfo": { "name": "readx-lab", "version": crate::state::APP_VERSION }
         }
     });
     let init_http = apply_headers(client.post(&server.url), None)
@@ -1010,6 +1209,9 @@ pub async fn mcp_server_toggle(
             params![if enabled { 1 } else { 0 }, now, id],
         );
     }
+    if !enabled {
+        invalidate_stdio_mcp_session(&id);
+    }
     let servers: Vec<Value> = load_all_servers(&state)
         .iter()
         .map(server_to_public_json)
@@ -1137,6 +1339,7 @@ pub async fn mcp_server_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    invalidate_stdio_mcp_session(&id);
     if let Ok(conn) = state.db_lock() {
         ensure_mcp_table(&conn);
         let _ = conn.execute("DELETE FROM researchbot_mcp_servers WHERE id = ?1", params![id]);
@@ -1392,7 +1595,7 @@ fn detect_office_target_from_args(
             if let Some(ext) = office_ext_from_str(trimmed) {
                 return Some((
                     trimmed.to_string(),
-                    ext.to_string(),
+                    String::from(ext),
                     office_op_summary(tool_name, ext),
                 ));
             }
@@ -1403,7 +1606,7 @@ fn detect_office_target_from_args(
         let path_str = first_non_empty_path.unwrap_or_default();
         return Some((
             path_str,
-            inferred_ext.to_string(),
+            String::from(inferred_ext),
             office_op_summary(tool_name, inferred_ext),
         ));
     }
@@ -1843,7 +2046,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let cfg = ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

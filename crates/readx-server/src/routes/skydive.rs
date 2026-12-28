@@ -307,10 +307,6 @@ fn resolve_bridge_paths() -> ResolvedBridgePaths {
             .join("openskydive")
             .join("bridge"),
     );
-    #[cfg(windows)]
-    {
-        bridge_candidates.push(PathBuf::from(r"E:\CODE\openSkydive\bridge"));
-    }
     let bridge_dir = bridge_candidates
         .into_iter()
         .find(|p| is_valid_bridge_dir(p));
@@ -329,12 +325,6 @@ fn resolve_bridge_paths() -> ResolvedBridgePaths {
         } else {
             py_candidates.push(bd.join(".venv").join("bin").join("python"));
         }
-    }
-    #[cfg(windows)]
-    {
-        py_candidates.push(PathBuf::from(
-            r"E:\CODE\openSkydive\bridge\.venv\Scripts\python.exe",
-        ));
     }
     if let Some(ref ed) = exe_dir {
         let rt = ed
@@ -391,12 +381,6 @@ fn resolve_bridge_paths() -> ResolvedBridgePaths {
             .join("screen-stream-win")
             .join("openskydive-screen-stream.exe"),
     );
-    #[cfg(windows)]
-    {
-        stream_candidates.push(PathBuf::from(
-            r"E:\CODE\openSkydive\build\native\screen-stream-win\openskydive-screen-stream.exe",
-        ));
-    }
     let screen_stream_exe = stream_candidates.into_iter().find(|p| p.is_file());
 
     ResolvedBridgePaths {
@@ -447,6 +431,8 @@ fn build_bridge_env(
     let mut mapped_model = model.to_string();
 
     let is_official = |needle: &str| base_url.is_empty() || base_url.contains(needle);
+    let lb_ollama = format!("{}:11434", crate::state::LOOPBACK_IPV4);
+    let lb_lmstudio = format!("{}:1234", crate::state::LOOPBACK_IPV4);
 
     match provider.as_str() {
         "anthropic" if is_official("api.anthropic.com") => {
@@ -482,14 +468,14 @@ fn build_bridge_env(
         "ollama"
             if base_url.is_empty()
                 || base_url.contains("localhost:11434")
-                || base_url.contains("127.0.0.1:11434") =>
+                || base_url.contains(&lb_ollama) =>
         {
             mapped_provider = "ollama".into();
         }
         "lmstudio"
             if base_url.is_empty()
                 || base_url.contains("localhost:1234")
-                || base_url.contains("127.0.0.1:1234") =>
+                || base_url.contains(&lb_lmstudio) =>
         {
             mapped_provider = "lmstudio".into();
         }
@@ -505,7 +491,7 @@ fn build_bridge_env(
             if !api_key.is_empty() {
                 set_env("OPENSKYDIVE_API_KEY", api_key.to_string());
             } else if provider == "magpie"
-                || resolved_base.contains("127.0.0.1")
+                || resolved_base.contains(crate::state::LOOPBACK_IPV4)
                 || resolved_base.contains("localhost")
             {
                 set_env("OPENSKYDIVE_API_KEY", "not-needed".to_string());
@@ -527,7 +513,7 @@ fn build_bridge_env(
     if let Some(stream_exe) = screen_stream_exe {
         set_env("OPENSKYDIVE_SCREEN_STREAM", stream_exe.display().to_string());
     }
-    // Always prefer a dedicated writable temp folder inside the bridge venv (e.g. E:\CODE\openSkydive\bridge\.venv\tmp)
+    // Always prefer a dedicated writable temp folder inside the bridge venv (inside bridge/.venv/tmp)
     // so Python `tempfile.gettempdir()` & Windows asyncio/MCP pipes never hit AppData\Local\Temp ACL/sandbox quirks!
     let probe_writable = |dir: &StdPath| -> bool {
         if std::fs::create_dir_all(dir).is_err() {
@@ -1679,13 +1665,6 @@ fn resolve_whisper_paths_uncached(data_root: &StdPath) -> WhisperResolvedPaths {
                 .join("bin")
                 .join("python"),
         );
-    }
-    #[cfg(windows)]
-    {
-        py_candidates.push(PathBuf::from(
-            r"E:\CODE\openSkydive\bridge\.venv\Scripts\python.exe",
-        ));
-        py_candidates.push(PathBuf::from(r"E:\CODE\freefall\.venv\Scripts\python.exe"));
     }
     if let Ok(env_py) = std::env::var("READX_OPENSKYDIVE_PYTHON") {
         let p = PathBuf::from(env_py.trim());

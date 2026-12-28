@@ -71,6 +71,8 @@ export interface ComposerAttachment {
   size?: number;
   url?: string;
   dataUrl?: string;
+  excerpt?: string;
+  paperTitle?: string;
   file?: File;
   uploadStatus?: 'uploading' | 'ready' | 'error';
 }
@@ -140,6 +142,11 @@ export interface DeepAgentComposerProps {
   mentions?: MentionTarget[];
   slashCommands?: SlashCommandItem[];
   documents?: ComposerDocument[];
+  onImportLocalPaper?: (
+    file: File,
+    onProgress: (pct: number) => void,
+    signal: AbortSignal,
+  ) => Promise<{ key: string; title: string; existing?: boolean }>;
   extraActions?: ComposerExtraAction[];
   skills?: string[];
   contextUsed?: number;
@@ -948,6 +955,26 @@ function formatCompact(n: number): string {
   return String(Math.round(n));
 }
 
+const LOCAL_PUBLICATION_RE = /\.(pdf|epub)$/i;
+const LOCAL_TEXT_FILE_RE = /\.(txt|md|markdown|json|yaml|yml|toml|csv|tsv|tex|bib|py|ts|tsx|js|jsx|rs|c|cc|cpp|h|hpp|sh|log|ini|cfg|xml|html|css|sql)$/i;
+
+function isLocalPublicationFile(file: File): boolean {
+  return (
+    LOCAL_PUBLICATION_RE.test(file.name) ||
+    file.type === 'application/pdf' ||
+    file.type === 'application/epub+zip'
+  );
+}
+
+function readFileAsTextSnippet(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(reader.error ?? new Error('读取文本失败'));
+    reader.readAsText(file);
+  });
+}
+
 function readFileAsDataURL(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -984,6 +1011,7 @@ export function DeepAgentComposer({
   mentions = [],
   slashCommands = [],
   documents = [],
+  onImportLocalPaper,
   extraActions = [],
   skills = [],
   contextUsed = 0,
@@ -1030,8 +1058,11 @@ export function DeepAgentComposer({
       }
     });
   }, [externalDraft]);
+  const paperInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const onImportLocalPaperRef = useRef(onImportLocalPaper);
+  onImportLocalPaperRef.current = onImportLocalPaper;
   const modelAnchorRef = useRef<HTMLDivElement>(null);
   const permissionAnchorRef = useRef<HTMLDivElement>(null);
   const attachAnchorRef = useRef<HTMLDivElement>(null);
@@ -1348,7 +1379,37 @@ export function DeepAgentComposer({
         await wait(90);
       }
     };
+    if (att.file && isLocalPublicationFile(att.file) && onImportLocalPaperRef.current) {
+      onProgress(0.08);
+      const imported = await onImportLocalPaperRef.current(
+        att.file,
+        (pct) => onProgress(clamp(pct, 0.08, 0.96)),
+        signal,
+      );
+      if (signal.aborted) throw abortError();
+      setAttachments((prev) =>
+        prev.map((a) =>
+          a.id === att.id
+            ? {
+                ...a,
+                kind: 'paper',
+                refId: imported.key,
+                paperTitle: imported.title || a.name.replace(LOCAL_PUBLICATION_RE, ''),
+              }
+            : a,
+        ),
+      );
+      showStatus(
+        'success',
+        imported.existing
+          ? `已关联文献库：《${imported.title}》`
+          : `已导入 ReadX 文献库：《${imported.title}》`,
+      );
+      onProgress(1);
+      return;
+    }
     let dataUrl = att.dataUrl;
+    let excerpt = att.excerpt;
     if (att.kind === 'image' && att.file && !dataUrl) {
       try {
         dataUrl = await readFileAsDataURL(att.file);
@@ -1356,11 +1417,28 @@ export function DeepAgentComposer({
         throw new Error(`读取图片失败：${att.name}`);
       }
       if (signal.aborted) throw abortError();
+    } else if (
+      att.kind === 'file' &&
+      att.file &&
+      !excerpt &&
+      att.file.size > 0 &&
+      att.file.size <= 256 * 1024 &&
+      (att.file.type.startsWith('text/') || LOCAL_TEXT_FILE_RE.test(att.file.name))
+    ) {
+      try {
+        const txt = (await readFileAsTextSnippet(att.file)).trim();
+        if (txt) {
+          excerpt = txt.length > 3500 ? `${txt.slice(0, 3500)}\n…(已截断)` : txt;
+        }
+      } catch {
+        /* ignore text preview failure */
+      }
+      if (signal.aborted) throw abortError();
     }
     await advance();
     if (signal.aborted) throw abortError();
     setAttachments((prev) =>
-      prev.map((a) => (a.id === att.id ? { ...a, dataUrl } : a)),
+      prev.map((a) => (a.id === att.id ? { ...a, dataUrl, excerpt } : a)),
     );
     onProgress(1);
   }, []);
@@ -1419,6 +1497,9 @@ export function DeepAgentComposer({
               throw new Error(`读取图片失败：${att.name}`);
             }
             return { ...att, dataUrl };
+          }
+          if (att.kind === 'paper' && att.paperTitle) {
+            return { ...att, name: att.paperTitle };
           }
           return { ...att };
         }),
@@ -1539,7 +1620,10 @@ export function DeepAgentComposer({
     () =>
       attachments.map((att) => ({
         id: att.id,
-        name: att.kind === 'paper' ? `${att.name}.pdf` : att.name,
+        name:
+          att.kind === 'paper' && !LOCAL_PUBLICATION_RE.test(att.name)
+            ? `${att.name}.pdf`
+            : att.name,
         size: att.size ?? 0,
         uri: att.kind === 'image' ? att.url : undefined,
       })),
@@ -1585,7 +1669,7 @@ export function DeepAgentComposer({
           className={`da-att-tray ${attachments.length === 0 ? 'is-empty' : ''}`}
           files={trayFiles}
           upload={uploadAttachment}
-          maxSize={8 * 1024 * 1024}
+          maxSize={150 * 1024 * 1024}
           size={72}
           haptics={false}
           locale="zh"
@@ -1636,6 +1720,17 @@ export function DeepAgentComposer({
         <div className="da-composer-footer">
           <div className="da-footer-side">
             <input
+              ref={paperInputRef}
+              type="file"
+              accept=".pdf,.epub,application/pdf,application/epub+zip"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleFilePick(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <input
               ref={imageInputRef}
               type="file"
               accept="image/*"
@@ -1678,6 +1773,18 @@ export function DeepAgentComposer({
               {attachMenuOpen ? (
                 <AnchoredPortal anchorRef={attachAnchorRef} name="attach" zIndex={1001}>
                 <div className="da-popover da-attach-menu is-left" role="menu" aria-label="附件与快捷操作">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="da-menu-item"
+                    onClick={() => {
+                      setAttachMenuOpen(false);
+                      paperInputRef.current?.click();
+                    }}
+                  >
+                    <FileText size={15} strokeWidth={1.8} aria-hidden="true" />
+                    <span>导入本地论文 (PDF / EPUB)</span>
+                  </button>
                   <button
                     type="button"
                     role="menuitem"

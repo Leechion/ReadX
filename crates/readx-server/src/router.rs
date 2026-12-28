@@ -65,7 +65,7 @@ fn meta_and_external_routes() -> Router<Arc<AppState>> {
         .route("/discovery/feed", get(external::discovery_feed))
         .route("/discovery/translate-title", post(ai::ai_translate_title))
         .route("/research/conference-brief", get(meta::conference_brief))
-        .route("/research/conference-template", get(meta::conference_brief))
+        .route("/research/conference-template", get(meta::conference_template))
         .route("/trends", get(meta::trends))
         .route("/duplicates", get(meta::duplicates))
         .route("/citations", get(meta::citations_export))
@@ -154,9 +154,12 @@ fn meta_and_external_routes() -> Router<Arc<AppState>> {
 fn library_and_reading_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/documents", get(documents::list_documents))
+        .route("/documents/open-local", post(documents::open_local_documents))
+        .route("/documents/markdown/new", post(documents::create_markdown_document))
         .route("/document-jobs", get(documents::document_jobs))
         .route("/import", post(documents::import_legacy))
         .route("/import/files", post(documents::upload_publications))
+        .route("/import/local", post(documents::import_local_paths))
         .route("/import/url", post(external::import_url_pdf))
         .route("/import/search", get(external::import_search))
         .route(
@@ -177,6 +180,16 @@ fn library_and_reading_routes() -> Router<Arc<AppState>> {
             "/documents/{key}/meta",
             patch(documents::document_meta_patch),
         )
+        .route(
+            "/documents/{key}/markdown",
+            get(documents::markdown_document_get).put(documents::markdown_document_put),
+        )
+        .route(
+            "/documents/{key}/markdown/export-pdf",
+            post(documents::markdown_export_pdf),
+        )
+        .route("/documents/{key}/pdf-info", get(documents::document_pdf_info))
+        .route("/documents/{key}/pdf-edit", post(documents::document_pdf_edit))
         .route(
             "/documents/{key}/file",
             get(documents::serve_publication_file),
@@ -291,7 +304,7 @@ fn library_and_reading_routes() -> Router<Arc<AppState>> {
         .route("/glossary/import", post(reading::glossary_put))
         .route("/flashcards", get(reading::flashcards_get))
         .route("/flashcards/review", post(reading::flashcards_review))
-        .route("/flashcards/export", get(reading::flashcards_get))
+        .route("/flashcards/export", get(reading::flashcards_export))
         .route("/reproduction/{key}", get(reading::reproduction_get))
         .route("/reproduction/{key}/analyze", post(reading::reproduction_analyze))
         .route("/reproduction/{key}/task", patch(reading::reproduction_patch))
@@ -343,7 +356,7 @@ fn ai_and_media_routes() -> Router<Arc<AppState>> {
         .route("/ai/harness/sessions", get(ai::harness_sessions))
         .route(
             "/ai/harness/session",
-            get(ai::harness_session_get).delete(ai::harness_session_get),
+            get(ai::harness_session_get).delete(ai::harness_session_delete),
         )
         .route("/ai/library-chat", post(ai::ai_chat_sse))
         .route("/ai/latex-chat", post(ai::ai_chat_sse))
@@ -382,7 +395,6 @@ fn ai_and_media_routes() -> Router<Arc<AppState>> {
         )
 }
 
-/// openSkydive (Verbatim ThinkFlowLab/openSkydive v0.3.1 + openJiuwen CUA Engine)
 /// GitHub `trycua/cua` (`cua-driver`) 桌面科研感知与无焦点后台操控路由
 fn cua_routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -395,6 +407,25 @@ fn cua_routes() -> Router<Arc<AppState>> {
         .route("/cua/capture-research", post(cua::cua_capture_research))
         .route("/cua/call", post(cua::cua_call))
         .route("/cua/captures/{name}", get(cua::cua_capture_image))
+}
+
+async fn guard_skydive_disabled(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let enabled = std::env::var("READX_ENABLE_SKYDIVE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if !enabled {
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "error": "安全限制：openSkydive 功能已在当前版本屏蔽。"
+            })),
+        ));
+    }
+    next.run(req).await
 }
 
 fn skydive_routes() -> Router<Arc<AppState>> {
@@ -446,6 +477,7 @@ fn skydive_routes() -> Router<Arc<AppState>> {
         )
         .route("/skydive/stt/status", get(skydive::skydive_stt_status))
         .route("/skydive/stt", post(skydive::skydive_stt_transcribe))
+        .route_layer(axum::middleware::from_fn(guard_skydive_disabled))
 }
 
 /// LaTeX Studio & Runtime Selfcheck

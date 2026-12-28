@@ -1,6 +1,6 @@
 {
   "name": "readx-rust-web",
-  "version": "2.5.5",
+  "version": "2.5.6",
   "private": true,
   "description": "ReadX Rust Frontend — Liquid Glass UI refactored with LeiBox",
   "workspaces": [

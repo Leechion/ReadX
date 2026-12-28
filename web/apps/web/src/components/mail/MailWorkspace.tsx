@@ -1064,10 +1064,8 @@ export function MailWorkspace({
             <div className="rx-mail-empty-icon">
               <Icon name="mail" size={26} />
             </div>
-            <h2>在 ReadX 中一站式管理你的学术与工作邮箱</h2>
-            <p>
-              支持直接接入高校邮箱（.edu / .edu.cn / Coremail / 高校企业邮）、网易 163·126·企业邮、Google Gmail、Microsoft Outlook / Office 365 与任意标准 IMAP/SMTP 邮箱。凭据使用本地 AES-256-GCM 加密存储，不经任何第三方中转。
-            </p>
+            <h2>接入学术与工作邮箱</h2>
+            <p>选择邮箱类型即可开始同步邮件、arXiv 推送与审稿通知。</p>
             <div className="rx-mail-quick-grid">
               {[
                 { id: 'university', badge: 'EDU', color: '#2563eb', title: '学校邮箱', desc: '.edu / .edu.cn / 高校托管' },

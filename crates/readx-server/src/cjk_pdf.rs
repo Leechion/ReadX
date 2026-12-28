@@ -30,6 +30,10 @@ pub struct OverlayBlock {
     pub role: String,
     /// 覆盖底色 RGB（默认纯白 [1.0, 1.0, 1.0]）
     pub cover_fill: [f64; 3],
+    /// 是否跳过铺底遮罩（用于 PDF 编辑器透明自由批注文本框）
+    pub transparent_bg: bool,
+    /// 可选自定义文字颜色 RGB（0..=1）
+    pub text_rgb: Option<[f64; 3]>,
     /// left | center | justify
     pub align: String,
     /// 可选：源块 OCR 行数（0 表示未知）
@@ -598,7 +602,7 @@ fn read_rect_from_dict(doc: &Document, dict: &lopdf::Dictionary, key: &[u8]) -> 
 }
 
 /// 沿 /Parent 继承链读取 PDF 页面真实可见区域（优先 CropBox，其次 MediaBox）。
-fn resolve_page_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
+pub(crate) fn resolve_page_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
     let mut cur = Some(page_id);
     for _ in 0..8 {
         let Some(id) = cur else { break };
@@ -621,7 +625,7 @@ fn resolve_page_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
 }
 
 /// 沿 /Parent 继承链读取页面 `/Rotate`（0/90/180/270，顺时针角度）。
-fn resolve_page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
+pub(crate) fn resolve_page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
     let mut cur = Some(page_id);
     for _ in 0..8 {
         let Some(id) = cur else { break };
@@ -663,16 +667,16 @@ pub fn pdf_page_display_sizes(source_pdf_path: &Path) -> Result<Vec<(f64, f64)>>
 
 /// 页面几何：把 PDF 用户空间与「按 /Rotate 旋转后的显示页左上原点布局坐标」互相换算。
 #[derive(Debug, Clone, Copy)]
-struct PageLayoutGeom {
-    mbox: [f64; 4],
-    rotation: i64,
+pub(crate) struct PageLayoutGeom {
+    pub(crate) mbox: [f64; 4],
+    pub(crate) rotation: i64,
     /// 显示方向的页面宽高（/Rotate 90/270 时与原 MediaBox 宽高互换）
-    width: f64,
-    height: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 impl PageLayoutGeom {
-    fn new(mbox: [f64; 4], rotation: i64) -> Self {
+    pub(crate) fn new(mbox: [f64; 4], rotation: i64) -> Self {
         let w = (mbox[2] - mbox[0]).max(1.0);
         let h = (mbox[3] - mbox[1]).max(1.0);
         let (width, height) = if rotation == 90 || rotation == 270 {
@@ -689,7 +693,7 @@ impl PageLayoutGeom {
     }
 
     /// 用户空间坐标 → 显示页左上原点布局坐标。
-    fn user_to_layout(&self, x: f64, y: f64) -> (f64, f64) {
+    pub(crate) fn user_to_layout(&self, x: f64, y: f64) -> (f64, f64) {
         let u = x - self.mbox[0];
         let v = y - self.mbox[1];
         let w = (self.mbox[2] - self.mbox[0]).max(1.0);
@@ -705,7 +709,7 @@ impl PageLayoutGeom {
 
     /// 显示页左下原点局部坐标 → PDF 用户空间绝对坐标的变换矩阵（与 PDF `cm` 操作符一致）。
     /// 返回值 a b c d e f 满足 x' = a*x + c*y + e, y' = b*x + d*y + f。
-    fn layout_to_user_matrix(&self) -> [f64; 6] {
+    pub(crate) fn layout_to_user_matrix(&self) -> [f64; 6] {
         let [x0, y0, x1, y1] = self.mbox;
         let w = (x1 - x0).max(1.0);
         let h = (y1 - y0).max(1.0);
@@ -718,7 +722,7 @@ impl PageLayoutGeom {
     }
 }
 
-fn resolve_inherited_resources(doc: &Document, page_id: ObjectId) -> lopdf::Dictionary {
+pub(crate) fn resolve_inherited_resources(doc: &Document, page_id: ObjectId) -> lopdf::Dictionary {
     let mut cur = Some(page_id);
     for _ in 0..8 {
         let Some(id) = cur else { break };
@@ -763,7 +767,7 @@ fn attach_font_to_page(doc: &mut Document, page_id: ObjectId, font_key: &str, fo
 }
 
 /// 用 `q` ... 原内容 ... `Q` + 覆盖流 包裹页面 Contents，确保原页任何未闭合 CTM 变换都不会影响覆盖层坐标。
-fn append_isolated_overlay_stream(
+pub(crate) fn append_isolated_overlay_stream(
     doc: &mut Document,
     page_id: ObjectId,
     q_push_stream_id: ObjectId,
@@ -930,12 +934,39 @@ fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
-/// 100% 纯 Rust 逐框覆盖式（Box-Overlay）保版面译文 PDF 生成器：
+fn escape_pdf_literal_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push('(');
+    for b in s.bytes() {
+        match b {
+            b'(' => out.push_str("\\("),
+            b')' => out.push_str("\\)"),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7E => out.push(b as char),
+            _ => out.push('?'),
+        }
+    }
+    out.push(')');
+    out
+}
+
+/// 100% 纯 Rust 逐框覆盖式（Box-Overlay）保版面译文与 PDF 编辑叠加生成器：
 /// 直接加载原始 PDF，保留所有原图、矢量插图、表格、公式与双栏骨架，
-/// 在对应译文坐标框内铺白并按自适应字号与裁切路径写入嵌入 TrueType 中文字形。
-fn apply_box_overlay(doc: &mut Document, pages: &[OverlayPage]) -> Result<BoxOverlayReport> {
-    // 强制要求可嵌入的中文字体，缺失时直接报错而不是回退 Helvetica 输出 `?`
-    let ttf = load_required_cjk_ttf()?;
+/// 在对应坐标框内按需铺底并按自适应字号与裁切路径写入嵌入 TrueType 中文字形。
+pub(crate) fn apply_box_overlay(doc: &mut Document, pages: &[OverlayPage]) -> Result<BoxOverlayReport> {
+    let all_ascii = pages
+        .iter()
+        .all(|p| p.blocks.iter().all(|b| b.text.is_ascii()));
+    let ttf_opt = match load_required_cjk_ttf() {
+        Ok(f) => Some(f),
+        Err(e) => {
+            if all_ascii {
+                None
+            } else {
+                return Err(e);
+            }
+        }
+    };
     let pdf_pages = doc.get_pages(); // BTreeMap<u32, ObjectId> (1-based page_num -> ObjectId)
     let total_pdf_pages = pdf_pages.len();
 
@@ -1022,7 +1053,7 @@ fn apply_box_overlay(doc: &mut Document, pages: &[OverlayPage]) -> Result<BoxOve
             let inner_h = (box_h - inset_y * 2.0).max(4.0);
 
             let (fs, lead, lines, overflowed) =
-                fit_text_in_box(trimmed, &blk.role, inner_w, inner_h, Some(&ttf));
+                fit_text_in_box(trimmed, &blk.role, inner_w, inner_h, ttf_opt.as_ref());
             if overflowed {
                 report.overflow += 1;
             }
@@ -1031,24 +1062,38 @@ fn apply_box_overlay(doc: &mut Document, pages: &[OverlayPage]) -> Result<BoxOve
                 continue;
             }
 
-            // 1. 铺白遮罩 + 严格盒内裁切路径（保证即使极端超长译文也绝不串栏污染图表）
-            let [fr, fg, fb] = blk.cover_fill;
-            ops.push_str(&format!(
-                "q\n{fr:.3} {fg:.3} {fb:.3} rg\n{cov_x:.2} {cov_y:.2} {cov_w:.2} {cov_h:.2} re f\n\
-                 {raw_x0:.2} {raw_y_bot:.2} {box_w:.2} {box_h:.2} re W n\n"
-            ));
+            // 1. 按需绘制铺白遮罩 + 严格盒内裁切路径（保证即使极端超长文本也绝不越界）
+            if blk.transparent_bg {
+                ops.push_str(&format!(
+                    "q\n{raw_x0:.2} {raw_y_bot:.2} {box_w:.2} {box_h:.2} re W n\n"
+                ));
+            } else {
+                let [fr, fg, fb] = blk.cover_fill;
+                ops.push_str(&format!(
+                    "q\n{fr:.3} {fg:.3} {fb:.3} rg\n{cov_x:.2} {cov_y:.2} {cov_w:.2} {cov_h:.2} re f\n\
+                     {raw_x0:.2} {raw_y_bot:.2} {box_w:.2} {box_h:.2} re W n\n"
+                ));
+            }
 
-            // 2. 逐行绘制中文译文
-            let (tr, tg, tb) = match blk.role.as_str() {
-                "title" => (0.04, 0.05, 0.08),
-                "heading" => (0.06, 0.08, 0.13),
-                "caption" | "note" => (0.14, 0.16, 0.21),
-                _ => (0.07, 0.08, 0.10),
+            // 2. 逐行绘制文字
+            let (tr, tg, tb) = if let Some([cr, cg, cb]) = blk.text_rgb {
+                (cr.clamp(0.0, 1.0), cg.clamp(0.0, 1.0), cb.clamp(0.0, 1.0))
+            } else {
+                match blk.role.as_str() {
+                    "title" => (0.04, 0.05, 0.08),
+                    "heading" => (0.06, 0.08, 0.13),
+                    "caption" | "note" => (0.14, 0.16, 0.21),
+                    _ => (0.07, 0.08, 0.10),
+                }
             };
-            let ascent_ratio = (ttf.ascent as f64 / ttf.units_per_em as f64).clamp(0.75, 0.92);
+            let ascent_ratio = ttf_opt
+                .as_ref()
+                .map(|f| (f.ascent as f64 / f.units_per_em as f64).clamp(0.75, 0.92))
+                .unwrap_or(0.82);
             let mut baseline_y = raw_y_top - inset_y - fs * ascent_ratio;
             let line_step = fs * lead;
             let want_justify = blk.align == "justify" && box_w > pw * 0.22;
+            let font_tag = if ttf_opt.is_some() { "FReadXZH" } else { "FReadXLatin" };
 
             for (line_txt, line_w, is_last_line) in &lines {
                 if baseline_y < raw_y_bot - fs * 0.35 {
@@ -1067,9 +1112,13 @@ fn apply_box_overlay(doc: &mut Document, pages: &[OverlayPage]) -> Result<BoxOve
                 };
 
                 ops.push_str(&format!(
-                    "BT\n/FReadXZH {fs:.2} Tf\n{tr:.3} {tg:.3} {tb:.3} rg\n{tc:.3} Tc\n{x_start:.2} {baseline_y:.2} Td\n"
+                    "BT\n/{font_tag} {fs:.2} Tf\n{tr:.3} {tg:.3} {tb:.3} rg\n{tc:.3} Tc\n{x_start:.2} {baseline_y:.2} Td\n"
                 ));
-                ops.push_str(&format!("{} Tj\n0 Tc\nET\n", encode_hex_gids(line_txt, &ttf, &mut used_gids)));
+                if let Some(ref ttf) = ttf_opt {
+                    ops.push_str(&format!("{} Tj\n0 Tc\nET\n", encode_hex_gids(line_txt, ttf, &mut used_gids)));
+                } else {
+                    ops.push_str(&format!("{} Tj\n0 Tc\nET\n", escape_pdf_literal_ascii(line_txt)));
+                }
                 baseline_y -= line_step;
             }
             ops.push_str("Q\n");
@@ -1086,10 +1135,21 @@ fn apply_box_overlay(doc: &mut Document, pages: &[OverlayPage]) -> Result<BoxOve
     }
 
     if !page_overlays.is_empty() {
-        let font_id = embed_cjk_font_into_doc(doc, &ttf, &used_gids);
+        let (font_key, font_id) = if let Some(ref ttf) = ttf_opt {
+            ("FReadXZH", embed_cjk_font_into_doc(doc, ttf, &used_gids))
+        } else {
+            (
+                "FReadXLatin",
+                doc.add_object(dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type1",
+                    "BaseFont" => "Helvetica",
+                }),
+            )
+        };
         let q_push_id = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
         for (page_id, ops) in &page_overlays {
-            attach_font_to_page(doc, *page_id, "FReadXZH", font_id)?;
+            attach_font_to_page(doc, *page_id, font_key, font_id)?;
             append_isolated_overlay_stream(doc, *page_id, q_push_id, ops)?;
         }
     }

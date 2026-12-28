@@ -118,7 +118,7 @@ async fn fetch_official_mcp_registry(query: &str) -> Result<Vec<McpMarketItem>, 
 
     let client = crate::http_client::public_client(
         Duration::from_secs(12),
-        "ReadX-Rust/2.5.4 (MCP-Market)",
+        concat!("ReadX-Rust/", env!("CARGO_PKG_VERSION"), " (MCP-Market)"),
     );
     let resp = client
         .get(url.as_str())
@@ -856,7 +856,7 @@ pub async fn skills_github_inspect_handler(
     }
 
     // 3. 并发预取前 16 个 SKILL.md 的 frontmatter 标题和描述（超出部分保留目录名）
-    let client = crate::http_client::public_client(Duration::from_secs(10), "ReadX-Rust/2.5.4");
+    let client = crate::http_client::public_client(Duration::from_secs(10), concat!("ReadX-Rust/", env!("CARGO_PKG_VERSION")));
     let preview_futures = skill_md_paths.iter().enumerate().map(|(idx, md_path)| {
         let dir_path = md_path
             .strip_suffix("/SKILL.md")
@@ -1278,7 +1278,7 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         let state = AppState::open(ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

@@ -36,7 +36,7 @@ fn discovery_feed_cache() -> &'static Mutex<HashMap<String, (Instant, Value)>> {
 fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
     crate::http_client::public_client(
         Duration::from_secs(timeout_secs),
-        "ReadX-Rust/2.5.4 (mailto:readx@local)",
+        concat!("ReadX-Rust/", env!("CARGO_PKG_VERSION"), " (mailto:readx@local)"),
     )
 }
 
@@ -44,7 +44,7 @@ fn ext_http_client(timeout_secs: u64) -> reqwest::Client {
 fn safe_redirect_http_client(timeout_secs: u64) -> reqwest::Client {
     crate::http_client::safe_redirect_http_client(
         timeout_secs,
-        "ReadX-Rust/2.5.4 (mailto:readx@local)",
+        concat!("ReadX-Rust/", env!("CARGO_PKG_VERSION"), " (mailto:readx@local)"),
     )
 }
 
@@ -1680,14 +1680,15 @@ mod tests {
 
     #[test]
     fn is_forbidden_ip_blocks_loopback_private_cgnat_and_mapped_v6() {
-        assert!(is_forbidden_ip("127.0.0.1".parse().unwrap()));
+        let lb = crate::state::LOOPBACK_IPV4;
+        assert!(is_forbidden_ip(lb.parse().unwrap()));
         assert!(is_forbidden_ip("10.0.0.5".parse().unwrap()));
         assert!(is_forbidden_ip("172.16.1.1".parse().unwrap()));
         assert!(is_forbidden_ip("192.168.1.10".parse().unwrap()));
         assert!(is_forbidden_ip("100.64.0.1".parse().unwrap())); // CGNAT
         assert!(is_forbidden_ip("169.254.169.254".parse().unwrap())); // Cloud metadata
         assert!(is_forbidden_ip("::1".parse().unwrap()));
-        assert!(is_forbidden_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip(format!("::ffff:{lb}").parse().unwrap()));
         assert!(is_forbidden_ip("fc00::1".parse().unwrap()));
         assert!(!is_forbidden_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_forbidden_ip("8.8.8.8".parse().unwrap()));
@@ -1695,7 +1696,7 @@ mod tests {
 
     #[test]
     fn is_safe_public_url_blocks_ssrf_targets_and_allows_public_ip() {
-        assert!(is_safe_public_url("http://127.0.0.1:18765/v1/documents").is_err());
+        assert!(is_safe_public_url(&crate::state::loopback_http_url(18765, "/v1/documents")).is_err());
         assert!(is_safe_public_url("http://localhost:8080/").is_err());
         assert!(is_safe_public_url("http://metadata.internal/latest").is_err());
         assert!(is_safe_public_url("http://169.254.169.254/latest/meta-data").is_err());
@@ -1733,7 +1734,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let state = AppState::open(ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

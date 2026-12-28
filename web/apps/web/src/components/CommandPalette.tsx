@@ -23,6 +23,8 @@ export function CommandPalette({
   onOpenDocumentAtPage,
   onScreen,
   onImport,
+  onOpenLocalDocument,
+  onCreateMarkdown,
   onSettings,
   onOpenOnboarding,
   onOpenEvidenceMatrix,
@@ -37,6 +39,8 @@ export function CommandPalette({
   onOpenDocumentAtPage?: (key: string, page: number) => void;
   onScreen: (screen: ScreenId) => void;
   onImport: () => void;
+  onOpenLocalDocument?: () => void;
+  onCreateMarkdown?: () => void;
   onSettings: () => void;
   onOpenOnboarding?: () => void;
   onOpenEvidenceMatrix?: () => void;
@@ -105,6 +109,12 @@ export function CommandPalette({
     }));
 
     const actionItems: GlassSearchItem[] = [
+      ...(onOpenLocalDocument
+        ? [{ value: 'cmd-open-local', label: '打开本地 Markdown / PDF 文档 (Ctrl+O)', description: '直接打开本机 .md / .pdf 文档并进入编辑器', keywords: ['open', 'md', 'markdown', 'pdf', '打开', '编辑器'] }]
+        : []),
+      ...(onCreateMarkdown
+        ? [{ value: 'cmd-new-md', label: '新建 Markdown 文档 (Ctrl+N)', description: '创建新 Markdown 笔记并进入分栏编辑器', keywords: ['new', 'md', 'markdown', '新建', '笔记'] }]
+        : []),
       { value: 'cmd-import', label: '导入 PDF / EPUB 论文', description: '添加新文献至书库', keywords: ['import', 'pdf', 'epub', '上传'] },
       { value: 'cmd-matrix', label: '跨论文证据矩阵（Evidence Matrix）', description: 'AI 批量抽取对比指标并导出 LaTeX booktabs', keywords: ['matrix', '证据', '矩阵', 'table', '对比'] },
       { value: 'cmd-review', label: '模拟审稿 & Rebuttal 作战室', description: '3 位审稿人带行号诊断 / 审稿邮件逐条 Rebuttal', keywords: ['review', 'rebuttal', '审稿', 'latex'] },
@@ -131,7 +141,7 @@ export function CommandPalette({
       { value: 'actions', label: '操作', icon: <Icon name="lightning" size={18} />, items: actionItems },
       { value: 'themes', label: '主题', icon: <Icon name="sun" size={18} />, items: themeItems },
     ];
-  }, [documents, onOpenOnboarding]);
+  }, [documents, onCreateMarkdown, onOpenLocalDocument, onOpenOnboarding]);
 
   const handleAction = useCallback(
     (item: GlassSearchItem, layer: GlassSearchLayer) => {
@@ -140,7 +150,9 @@ export function CommandPalette({
       } else if (layer.value === 'papers') {
         onOpenDocument(item.value);
       } else if (layer.value === 'actions') {
-        if (item.value === 'cmd-import') onImport();
+        if (item.value === 'cmd-open-local') onOpenLocalDocument?.();
+        else if (item.value === 'cmd-new-md') onCreateMarkdown?.();
+        else if (item.value === 'cmd-import') onImport();
         else if (item.value === 'cmd-matrix') onOpenEvidenceMatrix?.();
         else if (item.value === 'cmd-review') onOpenReviewRebuttal?.();
         else if (item.value === 'cmd-automation') {
@@ -155,7 +167,7 @@ export function CommandPalette({
       }
       onClose();
     },
-    [onClose, onImport, onOpenDocument, onOpenEvidenceMatrix, onOpenOnboarding, onOpenReviewRebuttal, onScreen, onSettings, onSkinChange, onThemeChange],
+    [onClose, onCreateMarkdown, onImport, onOpenDocument, onOpenEvidenceMatrix, onOpenLocalDocument, onOpenOnboarding, onOpenReviewRebuttal, onScreen, onSettings, onSkinChange, onThemeChange],
   );
 
   if (!open) return null;

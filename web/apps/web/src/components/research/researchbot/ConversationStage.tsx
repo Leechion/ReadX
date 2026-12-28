@@ -584,6 +584,7 @@ export function ConversationStage({
   onOpenDrawerTab,
   onOpenLatexProject,
   onPrefillDraft,
+  onDocumentsChanged,
   onRefresh,
 }: {
   snapshot: DSRosterSnapshot;
@@ -627,6 +628,7 @@ export function ConversationStage({
   onOpenDrawerTab?: (tab: DrawerTargetTab, filePath?: string) => void;
   onOpenLatexProject?: (projectId: string) => void;
   onPrefillDraft?: (text: string) => void;
+  onDocumentsChanged?: () => void;
   onRefresh?: () => void;
 }) {
   const isResearchGrp = isDSResearchGroup(activeGroup, botsById);
@@ -1011,6 +1013,37 @@ export function ConversationStage({
     }, 1800);
   };
 
+  const handleImportLocalPaper = useCallback(
+    async (
+      file: File,
+      onProgress: (pct: number) => void,
+      signal: AbortSignal,
+    ): Promise<{ key: string; title: string; existing?: boolean }> => {
+      const res = await api.upload([file], signal, undefined, (ev) => {
+        const p = ev.progress;
+        if (!p) return;
+        if (p.stage === 'upload' && p.total && p.total > 0) {
+          onProgress(0.1 + 0.55 * Math.min(1, (p.completed ?? 0) / p.total));
+        } else if (p.stage === 'ocr') {
+          onProgress(0.75);
+        } else if (p.stage === 'saving') {
+          onProgress(0.95);
+        }
+      });
+      const first = res.results?.[0];
+      if (!first || first.error || !first.document?.key) {
+        throw new Error(first?.error || '本地论文导入失败，请确认文件为有效的 PDF 或 EPUB');
+      }
+      onDocumentsChanged?.();
+      return {
+        key: first.document.key,
+        title: first.document.title || file.name.replace(/\.(pdf|epub)$/i, ''),
+        existing: first.existing,
+      };
+    },
+    [onDocumentsChanged],
+  );
+
   const handleComposerSubmit = async (payload: ComposerSubmitPayload) => {
     if (sending) return;
     setSending(true);
@@ -1021,7 +1054,7 @@ export function ConversationStage({
             name: att.name,
             kind: 'paper',
             refId: att.refId,
-            excerpt: `论文 key=${att.refId ?? ''}（可使用 readx_read_paper 读取全文）`,
+            excerpt: `论文 key=${att.refId ?? ''}（可使用 read_library_paper 读取全文）`,
           };
         }
         return {
@@ -1030,11 +1063,13 @@ export function ConversationStage({
           mime: att.mime,
           size: att.size,
           dataUrl: att.kind === 'image' ? att.dataUrl : undefined,
-          excerpt: att.mime
-            ? `${att.mime}${att.size ? ` · ${att.size} B` : ''}`
-            : att.size
-              ? `${att.size} B`
-              : undefined,
+          excerpt:
+            att.excerpt ||
+            (att.mime
+              ? `${att.mime}${att.size ? ` · ${att.size} B` : ''}`
+              : att.size
+                ? `${att.size} B`
+                : undefined),
         };
       });
       if (replyTarget?.excerpt) {
@@ -2279,6 +2314,7 @@ export function ConversationStage({
               void onUpdateBotModel?.(composerTargetBot.id, nextModel);
             }}
             documents={composerDocuments}
+            onImportLocalPaper={handleImportLocalPaper}
             extraActions={composerActions}
             contextUsed={(() => {
               for (let i = messages.length - 1; i >= 0; i--) {

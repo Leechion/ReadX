@@ -1939,10 +1939,10 @@ export const api = {
     if (!result) throw new ApiError('arXiv 下载连接中断，未确认 PDF 已关联。', 502);
     return result;
   },
-  file: async (key: string, signal?: AbortSignal) =>
+  file: async (key: string, signal?: AbortSignal, cacheBust?: string | number) =>
     (
       await authenticatedFetch(
-        `/v1/documents/${encodeURIComponent(key)}/file`,
+        `/v1/documents/${encodeURIComponent(key)}/file${cacheBust !== undefined && cacheBust !== '' ? `?v=${encodeURIComponent(String(cacheBust))}` : ''}`,
         { signal },
       )
     ).arrayBuffer(),
@@ -3652,6 +3652,166 @@ export const api = {
     request<RuntimeSelfCheckSnapshot>('/v1/runtime/selfcheck/recheck', { method: 'POST' }),
   repairRuntimeSelfCheck: () =>
     request<RuntimeSelfCheckSnapshot>('/v1/runtime/selfcheck/repair', { method: 'POST' }),
+  openLocalDocuments: (body: { path?: string; paths?: string[] }) =>
+    request<{
+      ok: boolean;
+      documents: import('@cbct/shared').DocumentSummary[];
+      primaryId: string;
+      primaryKey: string;
+      errors?: Array<{ path: string; error: string }>;
+    }>('/v1/documents/open-local', { method: 'POST', body }),
+  createMarkdownDocument: (body: {
+    title?: string;
+    content?: string;
+    savePath?: string;
+    category?: string;
+  } = {}) =>
+    request<{
+      ok: boolean;
+      document: import('@cbct/shared').DocumentSummary;
+      sections?: Array<{ index: number; href: string; title: string }>;
+    }>('/v1/documents/markdown/new', { method: 'POST', body }),
+  getMarkdownDocument: (key: string, signal?: AbortSignal) =>
+    request<{
+      ok: boolean;
+      id: string;
+      key: string;
+      title: string;
+      format: string;
+      content: string;
+      sourcePath?: string | null;
+      loadedFromSource?: boolean;
+      updatedAt: string;
+    }>(`/v1/documents/${encodeURIComponent(key)}/markdown`, { signal }),
+  saveMarkdownDocument: (
+    key: string,
+    body: {
+      content: string;
+      title?: string;
+      saveAsPath?: string;
+      syncSourcePath?: boolean;
+      syncHeadingTitle?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      id: string;
+      key: string;
+      title: string;
+      sourcePath?: string | null;
+      savedToSourcePath: boolean;
+      warning?: string | null;
+      updatedAt: string;
+      sections?: Array<{ index: number; href: string; title: string }>;
+    }>(`/v1/documents/${encodeURIComponent(key)}/markdown`, { method: 'PUT', body }),
+  exportMarkdownAsPdf: async (
+    key: string,
+    body: { content?: string; title?: string; saveAsPath?: string } = {},
+  ): Promise<{ savedPath?: string; downloaded?: boolean }> => {
+    if (body.saveAsPath) {
+      const res = await request<{ ok: boolean; savedPath: string; bytes: number }>(
+        `/v1/documents/${encodeURIComponent(key)}/markdown/export-pdf`,
+        { method: 'POST', body },
+      );
+      return { savedPath: res.savedPath };
+    }
+    const { apiBase, token } = bootstrap();
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const response = await processingFetch(
+      `${apiBase}/v1/documents/${encodeURIComponent(key)}/markdown/export-pdf`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        credentials: 'omit',
+      },
+    );
+    if (!response.ok) {
+      const text = await response.text();
+      throw new ApiError(text || `HTTP ${response.status}`, response.status);
+    }
+    const blob = await response.blob();
+    const safeName = (body.title || key || 'markdown').replace(/[\\/:*?"<>|]+/g, '_');
+    downloadBlob(blob, `${safeName}.pdf`);
+    return { downloaded: true };
+  },
+  getPdfEditInfo: (key: string, signal?: AbortSignal) =>
+    request<{
+      ok: boolean;
+      id: string;
+      key: string;
+      documentTitle: string;
+      sourcePath?: string | null;
+      info: {
+        pageCount: number;
+        pages: Array<{ page: number; width: number; height: number; rotation: number }>;
+        title: string;
+        author: string;
+        subject: string;
+        keywords: string;
+      };
+    }>(`/v1/documents/${encodeURIComponent(key)}/pdf-info`, { signal }),
+  editPdfDocument: (
+    key: string,
+    body: {
+      operations: {
+        pagePlan?: Array<{
+          kind: 'existing' | 'blank';
+          sourcePage: number;
+          rotateDelta: number;
+          width?: number;
+          height?: number;
+        }>;
+        textBoxes?: Array<{
+          page: number;
+          rect: [number, number, number, number];
+          text: string;
+          whiteout: boolean;
+          bgColor?: [number, number, number];
+          textColor?: [number, number, number];
+          role?: string;
+          align?: string;
+        }>;
+        markups?: Array<{
+          page: number;
+          rect: [number, number, number, number];
+          kind: 'highlight' | 'box' | 'whiteout';
+          color?: [number, number, number];
+          opacity?: number;
+          strokeWidth?: number;
+        }>;
+        metadata?: {
+          title?: string;
+          author?: string;
+          subject?: string;
+          keywords?: string;
+        };
+      };
+      saveAsCopy?: boolean;
+      copyTitle?: string;
+      exportOnly?: boolean;
+      saveAsPath?: string;
+      syncSourcePath?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      mode: 'in_place' | 'copy' | 'export_only';
+      document?: import('@cbct/shared').DocumentSummary;
+      sourcePath?: string | null;
+      savedToSourcePath?: boolean;
+      savedPath?: string | null;
+      warning?: string | null;
+      updatedAt?: string;
+      report: {
+        pageCount: number;
+        textBoxesApplied: number;
+        markupsApplied: number;
+        metadataUpdated: boolean;
+        bytes: number;
+      };
+    }>(`/v1/documents/${encodeURIComponent(key)}/pdf-edit`, { method: 'POST', body }),
   researchbotSubscribe: async (
     onEvent: (event: DSSSEEvent) => void,
     signal: AbortSignal,

@@ -784,7 +784,7 @@ impl ImapClient {
 
         // RFC 2971 IMAP ID：网易 163/126/yeah 必须在 SELECT 前发送，否则报 Unsafe Login；其他服务器若不支持则忽略
         let _ = client
-            .command(r#"ID ("name" "ReadX" "version" "2.5.4" "vendor" "ReadX" "support-email" "readx@local")"#)
+            .command(concat!(r#"ID ("name" "ReadX" "version" ""#, env!("CARGO_PKG_VERSION"), r#"" "vendor" "ReadX" "support-email" "readx@local")"#))
             .await;
 
         Ok(client)
@@ -1385,7 +1385,7 @@ fn build_rfc5322_message(mail: &OutgoingMail, message_id: &str) -> String {
         }
     }
     out.push_str("MIME-Version: 1.0\r\n");
-    out.push_str("X-Mailer: ReadX Mail 2.5.4\r\n");
+    out.push_str(concat!("X-Mailer: ReadX Mail ", env!("CARGO_PKG_VERSION"), "\r\n"));
 
     if let Some(ref html) = mail.body_html {
         if !html.trim().is_empty() {

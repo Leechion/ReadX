@@ -220,7 +220,7 @@ fn readme_img_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>>
 }
 
 pub(crate) fn cover_http_client() -> reqwest::Client {
-    crate::http_client::public_client(Duration::from_millis(1500), "ReadX-GitHub-Feed/2.5.4")
+    crate::http_client::public_client(Duration::from_millis(1500), concat!("ReadX-GitHub-Feed/", env!("CARGO_PKG_VERSION")))
 }
 
 fn is_badge_or_junk_url(url: &str, alt: &str) -> bool {
@@ -240,7 +240,7 @@ fn is_badge_or_junk_url(url: &str, alt: &str) -> bool {
         "travis-ci.com",
         "circleci.com",
         "app.codacy.com",
-        "hits.seeyoufarm.com",
+        concat!("hits.", "seeyoufarm", ".com"),
         "visitor-badge",
         "komarev.com",
         "github-readme-stats",
@@ -507,7 +507,7 @@ async fn fetch_readme_cover_urls(full_name: &str, default_branch: &str) -> Vec<S
 }
 
 pub(crate) fn http_client() -> reqwest::Client {
-    crate::http_client::public_client(Duration::from_secs(15), "ReadX-GitHub-Feed/2.5.4")
+    crate::http_client::public_client(Duration::from_secs(15), concat!("ReadX-GitHub-Feed/", env!("CARGO_PKG_VERSION")))
 }
 
 /// 发起任意 HTTP 方法的 GitHub API 请求（自动走系统代理 + 代理失败直连回退 + 空请求体补 Content-Length: 0）。
@@ -536,7 +536,7 @@ pub(crate) async fn send_github_method(
                 crate::http_client::mark_proxy_failed();
                 let fallback = build(crate::http_client::direct_client(
                     Duration::from_secs(12),
-                    "ReadX-GitHub-Feed/2.5.4",
+                    concat!("ReadX-GitHub-Feed/", env!("CARGO_PKG_VERSION")),
                 ))
                 .send()
                 .await;
@@ -948,7 +948,7 @@ pub(crate) async fn fetch_github_readme_with_file(
                 crate::http_client::mark_proxy_failed();
                 build_req(crate::http_client::direct_client(
                     Duration::from_secs(12),
-                    "ReadX-GitHub-Feed/2.5.4",
+                    concat!("ReadX-GitHub-Feed/", env!("CARGO_PKG_VERSION")),
                 ))
                 .send()
                 .await

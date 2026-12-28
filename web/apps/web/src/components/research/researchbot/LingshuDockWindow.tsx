@@ -3,6 +3,7 @@ import {
   buildSessionKey,
   type DSChatPart,
   type DSMessage,
+  type DSMessageAttachment,
   type DSRosterSnapshot,
   type ResearchBot,
   type ResearchBotActivity,
@@ -401,7 +402,10 @@ export function LingshuDockWindow() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [dockAttachments, setDockAttachments] = useState<DSMessageAttachment[]>([]);
+  const [importingPaper, setImportingPaper] = useState(false);
 
+  const dockPaperInputRef = useRef<HTMLInputElement | null>(null);
   const snapshotRef = useRef<DSRosterSnapshot | null>(null);
   const activeBotIdRef = useRef<string | null>(null);
   const selectedPartRef = useRef<Record<string, string>>({});
@@ -867,16 +871,71 @@ export function LingshuDockWindow() {
     });
   };
 
+  const handleDockImportFiles = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0 || importingPaper) return;
+    const picked = Array.from(files);
+    setErrorText('');
+    setImportingPaper(true);
+    try {
+      const added: DSMessageAttachment[] = [];
+      for (const file of picked) {
+        if (
+          /\.(pdf|epub)$/i.test(file.name) ||
+          file.type === 'application/pdf' ||
+          file.type === 'application/epub+zip'
+        ) {
+          const res = await api.upload([file]);
+          const first = res.results?.[0];
+          if (!first || first.error || !first.document?.key) {
+            throw new Error(first?.error || `导入本地论文失败：${file.name}`);
+          }
+          added.push({
+            name: first.document.title || file.name.replace(/\.(pdf|epub)$/i, ''),
+            kind: 'paper',
+            refId: first.document.key,
+            excerpt: `论文 key=${first.document.key}（可使用 read_library_paper 读取全文）`,
+          });
+        } else {
+          throw new Error('此处仅支持选择本地 PDF 或 EPUB 论文文件');
+        }
+      }
+      if (added.length > 0) {
+        setDockAttachments((prev) => {
+          const next = [...prev];
+          for (const item of added) {
+            if (!next.some((x) => x.kind === 'paper' && x.refId === item.refId)) {
+              next.push(item);
+            }
+          }
+          return next;
+        });
+      }
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : '导入本地论文失败');
+    } finally {
+      setImportingPaper(false);
+      inputRef.current?.focus();
+    }
+  };
+
   const handleSend = async () => {
     const text = draft.trim();
-    if (!text || !activeBot || sending) return;
+    if ((!text && dockAttachments.length === 0) || !activeBot || sending || importingPaper) return;
     const quoted = replyTarget;
+    const pendingAtts = [...dockAttachments];
     slashMenu.close();
     setDraft('');
+    setDockAttachments([]);
     setReplyTarget(null);
     setErrorText('');
     setSending(true);
     try {
+      const mergedAtts: DSMessageAttachment[] = [
+        ...(quoted?.excerpt
+          ? [{ name: quoted.senderName, kind: 'quote' as const, refId: quoted.msgId, excerpt: quoted.excerpt }]
+          : []),
+        ...pendingAtts,
+      ];
       const res = await api.researchbotSendMessage({
         chatKind: 'bot',
         chatId: activeBot.id,
@@ -884,9 +943,7 @@ export function LingshuDockWindow() {
         text,
         replyToMsgId: quoted?.msgId,
         replyQuote: quoted?.excerpt,
-        attachments: quoted?.excerpt
-          ? [{ name: quoted.senderName, kind: 'quote', refId: quoted.msgId, excerpt: quoted.excerpt }]
-          : undefined,
+        attachments: mergedAtts.length > 0 ? mergedAtts : undefined,
       });
       if (res?.message) {
         setMessagesBySession((prev) => ({
@@ -896,6 +953,7 @@ export function LingshuDockWindow() {
       }
     } catch (err) {
       setDraft(text);
+      if (pendingAtts.length > 0) setDockAttachments(pendingAtts);
       setErrorText(err instanceof Error ? err.message : '发送失败，请检查模型设置');
     } finally {
       setSending(false);
@@ -1449,6 +1507,7 @@ export function LingshuDockWindow() {
                 }
                 const isUser = msg.senderKind === 'user';
                 const quoteAtt = (msg.attachments ?? []).find((a) => a.kind === 'quote');
+                const fileAtts = (msg.attachments ?? []).filter((a) => a.kind !== 'quote');
                 const quotedMsg = (quoteAtt?.refId ? activeMessages.find((m) => m.id === quoteAtt.refId) : undefined)
                   ?? (msg.replyToMsgId ? activeMessages.find((m) => m.id === msg.replyToMsgId) : undefined);
                 const quoteAuthor = quoteAtt?.name || quotedMsg?.senderName || (quotedMsg?.senderKind === 'bot' ? activeBot.name : '用户');
@@ -1472,6 +1531,19 @@ export function LingshuDockWindow() {
                         <strong>引用 {quoteAuthor}</strong>
                         <span>{quoteText.replace(/\s+/g, ' ').slice(0, 72)}</span>
                       </button>
+                    ) : null}
+                    {fileAtts.length > 0 ? (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 4 }}>
+                        {fileAtts.map((att, ai) => (
+                          <span
+                            key={`${att.refId || att.name}-${ai}`}
+                            style={{ fontSize: 11, padding: '2px 7px', borderRadius: 8, background: 'rgba(128,128,136,0.14)', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            title={att.name}
+                          >
+                            📄 {att.name}
+                          </span>
+                        ))}
+                      </div>
                     ) : null}
                     {isEditing ? (
                       <div className="rx-dock-editor">
@@ -1680,7 +1752,31 @@ export function LingshuDockWindow() {
           ) : null}
 
           {/* Pill Composer */}
-          <div className="rx-dock-composer-wrap" ref={composerWrapRef} style={{ position: 'relative' }}>
+          <input
+            ref={dockPaperInputRef}
+            type="file"
+            accept=".pdf,.epub,application/pdf,application/epub+zip"
+            multiple
+            hidden
+            onChange={(e) => {
+              void handleDockImportFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <div
+            className="rx-dock-composer-wrap"
+            ref={composerWrapRef}
+            style={{ position: 'relative' }}
+            onDragOver={(e) => {
+              if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+            }}
+            onDrop={(e) => {
+              if (e.dataTransfer?.files?.length) {
+                e.preventDefault();
+                void handleDockImportFiles(e.dataTransfer.files);
+              }
+            }}
+          >
             {slashMenu.open ? (
               <SlashCommandMenu
                 items={slashMenu.candidates}
@@ -1704,7 +1800,49 @@ export function LingshuDockWindow() {
                 </button>
               </div>
             ) : null}
+            {(dockAttachments.length > 0 || importingPaper) ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, padding: '0 4px 6px' }}>
+                {dockAttachments.map((att, idx) => (
+                  <span
+                    key={`${att.refId || att.name}-${idx}`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, padding: '2px 8px', borderRadius: 999, background: 'rgba(128,128,136,0.14)', maxWidth: '100%' }}
+                    title={att.name}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 180 }}>
+                      📄 {att.name}
+                    </span>
+                    <button
+                      type="button"
+                      style={{ border: 'none', background: 'none', cursor: 'pointer', color: 'inherit', padding: 0, lineHeight: 1 }}
+                      onClick={() => setDockAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                      title="移除论文"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+                {importingPaper ? (
+                  <span style={{ fontSize: 11, opacity: 0.72, padding: '2px 6px' }}>正在导入文献库…</span>
+                ) : null}
+              </div>
+            ) : null}
             <div className={`rx-dock-composer ${draft.includes('\n') ? 'is-multiline' : ''}`}>
+              <button
+                type="button"
+                className="rx-dock-send-btn"
+                style={{ width: 28, height: 28, opacity: importingPaper ? 0.45 : 0.72, marginRight: 2 }}
+                disabled={importingPaper || sending}
+                title="导入本地论文 (PDF / EPUB) 到 ReadX 文献库并提问"
+                aria-label="导入本地论文"
+                onClick={() => dockPaperInputRef.current?.click()}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="12" y1="18" x2="12" y2="12" />
+                  <line x1="9" y1="15" x2="15" y2="15" />
+                </svg>
+              </button>
               <button
                 type="button"
                 className="rx-dock-send-btn"
@@ -1741,7 +1879,7 @@ export function LingshuDockWindow() {
                   }
                 }}
               />
-              {isWorking && !draft.trim() ? (
+              {isWorking && !draft.trim() && dockAttachments.length === 0 ? (
                 <button
                   type="button"
                   className="rx-dock-send-btn is-stop"
@@ -1757,10 +1895,10 @@ export function LingshuDockWindow() {
               ) : (
                 <button
                   type="button"
-                  className={`rx-dock-send-btn ${draft.trim() && !sending ? 'is-ready' : ''}`}
+                  className={`rx-dock-send-btn ${(draft.trim() || dockAttachments.length > 0) && !sending && !importingPaper ? 'is-ready' : ''}`}
                   title="发送 (Enter)"
                   aria-label="发送"
-                  disabled={!draft.trim() || sending}
+                  disabled={(!draft.trim() && dockAttachments.length === 0) || sending || importingPaper}
                   onClick={() => void handleSend()}
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">

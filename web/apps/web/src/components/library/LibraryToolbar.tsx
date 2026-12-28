@@ -16,6 +16,8 @@ export interface LibraryToolbarProps {
   onOpenDocument?: (id: string) => void;
   onOpenAtPage?: (key: string, page: number, query: string) => void;
   onOpenImport?: () => void;
+  onOpenLocalDocument?: () => void;
+  onCreateMarkdown?: () => void;
   collapsed: boolean;
   onToggleSidebar: () => void;
   inspectorOpen: boolean;
@@ -69,6 +71,8 @@ export const LibraryToolbar = memo(function LibraryToolbar({
   onOpenDocument,
   onOpenAtPage,
   onOpenImport,
+  onOpenLocalDocument,
+  onCreateMarkdown,
   collapsed,
   onToggleSidebar,
   inspectorOpen,
@@ -167,6 +171,12 @@ export const LibraryToolbar = memo(function LibraryToolbar({
       { value: 'flashcards', label: '记忆闪卡复习', description: '间隔重复卡片与知识点巩固', keywords: ['闪卡', '复习', 'flashcard'] },
       { value: 'glossary', label: '专业术语表', description: '管理中英术语与译文对照', keywords: ['术语', '词汇', 'glossary'] },
       { value: 'citation', label: '导出书目引用', description: 'BibTeX / RIS / CSL 格式导出', keywords: ['导出', '引用', 'bibtex'] },
+      ...(onOpenLocalDocument
+        ? [{ value: 'open-local', label: '打开本地 Markdown / PDF 文档 (Ctrl+O)', description: '直接打开本机 .md / .pdf 文档并进入编辑器', keywords: ['打开', '本地', 'md', 'markdown', 'pdf', 'open', 'editor'] }]
+        : []),
+      ...(onCreateMarkdown
+        ? [{ value: 'new-md', label: '新建 Markdown 文档 (Ctrl+N)', description: '创建新 Markdown 笔记并进入分栏编辑器', keywords: ['新建', '笔记', 'md', 'markdown', 'new'] }]
+        : []),
       ...(onOpenImport
         ? [{ value: 'import', label: '导入 PDF / EPUB 论文', description: '本地文件、arXiv 或 Zotero 导入', keywords: ['导入', '上传', 'pdf'] }]
         : []),
@@ -211,7 +221,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
         items: actionItems,
       },
     ];
-  }, [allDocuments, categories, tags, fulltextQueryMode, categoryFilter, onOpenImport, onOpenCitationGraph, onOpenEvidenceMatrix]);
+  }, [allDocuments, categories, tags, fulltextQueryMode, categoryFilter, onOpenImport, onOpenLocalDocument, onCreateMarkdown, onOpenCitationGraph, onOpenEvidenceMatrix]);
 
   const handleGlassLayerChange = useCallback(
     (next: string | null) => {
@@ -247,7 +257,9 @@ export const LibraryToolbar = memo(function LibraryToolbar({
         return;
       }
       if (layer.value === 'actions') {
-        if (item.value === 'citation-graph') onOpenCitationGraph?.();
+        if (item.value === 'open-local') onOpenLocalDocument?.();
+        else if (item.value === 'new-md') onCreateMarkdown?.();
+        else if (item.value === 'citation-graph') onOpenCitationGraph?.();
         else if (item.value === 'evidence-matrix') onOpenEvidenceMatrix?.();
         else if (item.value === 'rag') onOpenRag();
         else if (item.value === 'flashcards') onOpenFlashcards();
@@ -259,6 +271,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
     },
     [
       input,
+      onCreateMarkdown,
       onOpenAtPage,
       onOpenCitation,
       onOpenCitationGraph,
@@ -267,6 +280,7 @@ export const LibraryToolbar = memo(function LibraryToolbar({
       onOpenFlashcards,
       onOpenGlossary,
       onOpenImport,
+      onOpenLocalDocument,
       onOpenRag,
       onOpenSyncSettings,
       onSelectCategory,
@@ -352,6 +366,26 @@ export const LibraryToolbar = memo(function LibraryToolbar({
           </Button>
         ) : (
           <>
+            {onOpenLocalDocument ? (
+              <Button
+                variant="secondary"
+                glass
+                onClick={onOpenLocalDocument}
+                title="打开本地 .md / .pdf 文档并进入编辑器 (Ctrl+O)"
+              >
+                <Icon name="folder" size={14} />打开文档
+              </Button>
+            ) : null}
+            {onCreateMarkdown ? (
+              <Button
+                variant="secondary"
+                glass
+                onClick={onCreateMarkdown}
+                title="新建一篇 Markdown 文档并进入编辑器 (Ctrl+N)"
+              >
+                <Icon name="filePlus" size={14} />新建 MD
+              </Button>
+            ) : null}
             {onOpenCitationGraph ? (
               <Button
                 variant="secondary"

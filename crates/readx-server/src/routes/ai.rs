@@ -660,7 +660,7 @@ pub(crate) async fn fetch_http_models(
     } else {
         format!("{base}/models")
     };
-    let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+    let is_local = base.contains(crate::state::LOOPBACK_IPV4) || base.contains("localhost");
     if api_key.trim().is_empty() && !provider.eq_ignore_ascii_case("ollama") && !is_local {
         return Err("请先填写 API Key（或先保存设置）再获取模型列表".into());
     }
@@ -781,7 +781,7 @@ pub async fn ai_models(
         cfg.base_url.trim().to_string()
     } else {
         match provider.as_str() {
-            "ollama" => "http://127.0.0.1:11434/v1".into(),
+            "ollama" => crate::state::loopback_http_url(11434, "/v1"),
             "deepseek" => "https://api.deepseek.com/v1".into(),
             "openai" => "https://api.openai.com/v1".into(),
             "anthropic" => "https://api.anthropic.com/v1".into(),
@@ -2542,8 +2542,93 @@ pub async fn harness_sessions(State(state): State<Arc<AppState>>) -> impl IntoRe
     Json(json!({ "sessions": idx }))
 }
 
-pub async fn harness_session_get() -> impl IntoResponse {
-    Json(json!({ "session": null, "messages": [] }))
+fn is_valid_harness_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !session_id.contains("..")
+}
+
+pub async fn harness_session_get(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let session_id = q
+        .get("sessionId")
+        .or_else(|| q.get("id"))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if !is_valid_harness_session_id(session_id) {
+        return Json(json!({ "session": null, "messages": [] }));
+    }
+    let session = state
+        .load_app_state_value("harness.sessions.index.v1")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .and_then(|arr| {
+            arr.into_iter().find(|item| {
+                item.get("sessionId")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|id| id == session_id)
+            })
+        });
+    let messages = state
+        .load_app_state_value(&format!("harness.session.{session_id}"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.get("messages").cloned().or(Some(v)))
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| json!([]));
+    Json(json!({ "session": session, "messages": messages }))
+}
+
+pub async fn harness_session_delete(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let session_id = q
+        .get("sessionId")
+        .or_else(|| q.get("id"))
+        .map(|s| s.trim())
+        .unwrap_or("")
+        .to_string();
+    if !is_valid_harness_session_id(&session_id) {
+        return api_err(StatusCode::BAD_REQUEST, "无效的 sessionId 参数").into_response();
+    }
+
+    let mut deleted = false;
+    if let Ok(Some(Value::Array(mut arr))) = state.load_app_state_value("harness.sessions.index.v1")
+    {
+        let before = arr.len();
+        arr.retain(|item| {
+            item.get("sessionId")
+                .and_then(|x| x.as_str())
+                .map(|id| id != session_id)
+                .unwrap_or(true)
+        });
+        if arr.len() != before {
+            deleted = true;
+            let _ = state.save_app_state_value("harness.sessions.index.v1", &Value::Array(arr));
+        }
+    }
+
+    if let Ok(conn) = state.db_lock() {
+        let key = format!("harness.session.{session_id}");
+        if let Ok(n) = conn.execute("DELETE FROM app_state WHERE key = ?1", params![key]) {
+            if n > 0 {
+                deleted = true;
+            }
+        }
+    }
+
+    Json(json!({
+        "deleted": deleted,
+        "sessionId": session_id,
+    }))
+    .into_response()
 }
 
 pub async fn voice_studio_voices() -> impl IntoResponse {
@@ -2930,7 +3015,7 @@ mod tests {
             ));
         std::fs::create_dir_all(&dir).unwrap();
         let state = AppState::open(ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

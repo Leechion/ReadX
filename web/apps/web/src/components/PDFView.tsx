@@ -90,7 +90,7 @@ export function usePDFData(data: ArrayBuffer | null) {
   return { document: loaded?.input === data ? loaded.document : null, error };
 }
 
-export function usePDF(key: string | null, translated = false) {
+export function usePDF(key: string | null, translated = false, reloadNonce = 0) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
   const [outline, setOutline] = useState<PDFOutline[]>([]);
   const [error, setError] = useState('');
@@ -121,7 +121,7 @@ export function usePDF(key: string | null, translated = false) {
           }
           if (controller.signal.aborted) return;
         } else {
-          data = await api.file(key, controller.signal);
+          data = await api.file(key, controller.signal, reloadNonce > 0 ? reloadNonce : undefined);
         }
         if (controller.signal.aborted) return;
         task = getDocument({

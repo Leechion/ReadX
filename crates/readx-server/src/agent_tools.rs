@@ -68,8 +68,24 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             category: "library",
             direct: true,
             summary: "检索本地 ReadX 文献库论文片段",
-            guidance: "使用 FTS5 全文检索本地论文库。",
-            schema: json!({ "type": "function", "function": { "name": "search_library", "description": "检索本地 ReadX 文献库论文片段", "parameters": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" } } } } }),
+            guidance: "全文检索本地 ReadX 文献库并返回 documentKey 与命中页片段。",
+            schema: json!({ "type": "function", "function": { "name": "search_library", "description": "全文检索本地 ReadX 文献库论文片段（返回 documentKey、标题与页码摘录）", "parameters": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "import_local_papers",
+            category: "library",
+            direct: true,
+            summary: "从本地文件或目录导入 PDF/EPUB/Markdown/TXT 文档到 ReadX 文献库",
+            guidance: "传入本机 .pdf/.epub/.md/.txt 文件或目录 path/paths（支持 ~/ 与工作区相对路径），可选 categories/tags。",
+            schema: json!({ "type": "function", "function": { "name": "import_local_papers", "description": "从本机文件路径或文件夹将 PDF / EPUB / Markdown / TXT 文档导入 ReadX 文献库（支持 ~/ 展开、目录批量扫描、去重及自动归入指定书架 categories / 标签 tags）", "parameters": { "type": "object", "properties": { "path": { "type": "string", "description": "单个本地 .pdf/.epub/.md/.txt 文件或目录路径" }, "paths": { "type": "array", "items": { "type": "string" }, "description": "多个本地文件或目录路径" }, "recursive": { "type": "boolean", "description": "传入目录时是否递归扫描子目录" }, "categories": { "type": "array", "items": { "type": "string" }, "description": "导入后归入的书架/合集名称（不存在则自动创建）" }, "tags": { "type": "array", "items": { "type": "string" } }, "favorite": { "type": "boolean" }, "title": { "type": "string" } } } } }),
+        },
+        ToolSpec {
+            name: "read_library_paper",
+            category: "library",
+            direct: true,
+            summary: "按 documentKey 或标题分页读取 ReadX 文献库论文全文",
+            guidance: "传入 documentKey（或标题）及可选 startPage/endPage（单次最多10页）。",
+            schema: json!({ "type": "function", "function": { "name": "read_library_paper", "description": "按 documentKey 或论文标题分页读取 ReadX 文献库中已导入论文的书目信息与指定页原文/译文", "parameters": { "type": "object", "required": ["documentKey"], "properties": { "documentKey": { "type": "string", "description": "论文 key（如 doc-...）或标题" }, "startPage": { "type": "integer", "description": "起始页码（从 1 开始，默认 1）" }, "endPage": { "type": "integer", "description": "结束页码（单次最多连续 10 页）" }, "preferTranslated": { "type": "boolean", "description": "存在译文时是否优先返回中文译文" } } } } }),
         },
         ToolSpec {
             name: "read_skill",
@@ -441,9 +457,9 @@ pub fn full_tool_catalog() -> Vec<ToolSpec> {
             name: "library_manage",
             category: "personal",
             direct: false,
-            summary: "管理 ReadX 文献库、书架合集、书目信息与批注（改作者/年份/标题/会议/DOI、书架增删改、标签收藏、检索、批注、arXiv导入）",
-            guidance: "action 支持 update_document / list_categories / create_category / delete_category / update_document_meta / list_documents / search / get_document / update_status / list_annotations / add_annotation / import_url_or_arxiv。",
-            schema: json!({ "type": "function", "function": { "name": "library_manage", "description": "跨模块管理 ReadX 文献库与书架合集：修改论文作者/年份/标题/译名/会议期刊/DOI、创建/列出/删除书架分类、把论文加入书架或打标签/星标收藏、按状态列出文献、全文搜索、查看单篇元数据与精读记录、更新阅读状态、管理批注、或通过 arXiv ID / PDF URL 导入新论文", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["update_document", "list_categories", "create_category", "delete_category", "update_document_meta", "list_documents", "search", "get_document", "update_status", "list_annotations", "add_annotation", "import_url_or_arxiv"] }, "documentKey": { "type": "string" }, "title": { "type": "string" }, "translatedTitle": { "type": "string" }, "authors": { "type": "array", "items": { "type": "string" }, "description": "作者列表" }, "year": { "type": "integer", "description": "发表年份" }, "venue": { "type": "string", "description": "发表会议或期刊" }, "doi": { "type": "string" }, "url": { "type": "string" }, "name": { "type": "string", "description": "书架/合集名称" }, "color": { "type": "string", "description": "书架颜色（slate/blue/emerald/amber/rose/violet）" }, "categories": { "type": "array", "items": { "type": "string" }, "description": "论文所属书架/合集名称列表" }, "tags": { "type": "array", "items": { "type": "string" }, "description": "论文标签列表" }, "favorite": { "type": "boolean" }, "deleted": { "type": "boolean" }, "query": { "type": "string" }, "status": { "type": "string" }, "limit": { "type": "integer" }, "page": { "type": "integer" }, "quote": { "type": "string" }, "note": { "type": "string" }, "input": { "type": "string" } } } } }),
+            summary: "管理 ReadX 文献库、书架合集、书目信息与批注（本地PDF/目录导入、arXiv导入、书架增删改、书目修改、检索、批注）",
+            guidance: "action 支持 import_local / import_url_or_arxiv / update_document / list_categories / create_category / delete_category / update_document_meta / list_documents / search / get_document / update_status / list_annotations / add_annotation。",
+            schema: json!({ "type": "function", "function": { "name": "library_manage", "description": "跨模块管理 ReadX 文献库与书架合集：从本地文件或文件夹导入 PDF/EPUB/Markdown/TXT 文档(import_local)、通过 arXiv ID / PDF URL 导入论文、修改作者/年份/标题/会议/DOI、管理书架分类、加入书架/标签/收藏、全文检索、查看元数据与管理批注", "parameters": { "type": "object", "required": ["action"], "properties": { "action": { "type": "string", "enum": ["import_local", "import_url_or_arxiv", "update_document", "list_categories", "create_category", "delete_category", "update_document_meta", "list_documents", "search", "get_document", "update_status", "list_annotations", "add_annotation"] }, "path": { "type": "string", "description": "import_local 时的本地 .pdf/.epub/.md/.txt 文件或目录路径" }, "paths": { "type": "array", "items": { "type": "string" }, "description": "import_local 时的批量本地路径" }, "recursive": { "type": "boolean" }, "documentKey": { "type": "string" }, "title": { "type": "string" }, "translatedTitle": { "type": "string" }, "authors": { "type": "array", "items": { "type": "string" }, "description": "作者列表" }, "year": { "type": "integer", "description": "发表年份" }, "venue": { "type": "string", "description": "发表会议或期刊" }, "doi": { "type": "string" }, "url": { "type": "string" }, "name": { "type": "string", "description": "书架/合集名称" }, "color": { "type": "string", "description": "书架颜色（slate/blue/emerald/amber/rose/violet）" }, "categories": { "type": "array", "items": { "type": "string" }, "description": "论文所属书架/合集名称列表" }, "tags": { "type": "array", "items": { "type": "string" }, "description": "论文标签列表" }, "favorite": { "type": "boolean" }, "deleted": { "type": "boolean" }, "query": { "type": "string" }, "status": { "type": "string" }, "limit": { "type": "integer" }, "page": { "type": "integer" }, "quote": { "type": "string" }, "note": { "type": "string" }, "input": { "type": "string" } } } } }),
         },
         ToolSpec {
             name: "readx_overview",
@@ -746,6 +762,8 @@ mod tests {
         let catalog = full_tool_catalog();
         assert!(catalog.iter().any(|t| t.name == "server_manage"));
         assert!(catalog.iter().any(|t| t.name == "workbench_manage"));
+        assert!(catalog.iter().any(|t| t.name == "import_local_papers" && t.direct));
+        assert!(catalog.iter().any(|t| t.name == "read_library_paper" && t.direct));
         assert!(tool_definition_by_name("mcp_list_tools").is_some());
         assert!(tool_definition_by_name("mcp_call_tool").is_some());
         assert!(tool_definition_by_name("nonexistent_tool_xyz").is_none());

@@ -1742,6 +1742,7 @@ mod tests {
             align: align.to_string(),
             source_line_count: 0,
             source_line_height: 0.0,
+            ..Default::default()
         }
     }
 

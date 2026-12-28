@@ -117,6 +117,8 @@ interface Props {
   onOpenProcessing: (doc: DocumentSummary) => void;
   onRetranslate: (doc: DocumentSummary) => void;
   onOpenImport: () => void;
+  onOpenLocalDocument?: () => void;
+  onCreateMarkdown?: (shelfCategory?: string) => void;
   onOpenAcademic: () => void;
   onOpenSettings: () => void;
   meta: ReturnType<typeof useLibraryMeta>;
@@ -141,6 +143,8 @@ export function LibraryScreen({
   onOpenProcessing,
   onRetranslate,
   onOpenImport,
+  onOpenLocalDocument,
+  onCreateMarkdown,
   meta,
   view,
   onViewChange,
@@ -577,6 +581,8 @@ export function LibraryScreen({
           onOpenDocument={onOpenDocument}
           onOpenAtPage={onOpenAtPage}
           onOpenImport={onOpenImport}
+          onOpenLocalDocument={onOpenLocalDocument}
+          onCreateMarkdown={onCreateMarkdown ? () => onCreateMarkdown(categoryFilter || undefined) : undefined}
           collapsed={collapsed}
           onToggleSidebar={() => setCollapsed((v) => !v)}
           inspectorOpen={inspectorOpen}

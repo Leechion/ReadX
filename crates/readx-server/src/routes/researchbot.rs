@@ -1494,6 +1494,169 @@ fn build_quoted_prompt(
     format!("> [引用 {who} 的{label}]\n{quoted_lines}{suffix}\n\n{text}")
 }
 
+
+fn has_non_quote_attachments(attachments: &Value) -> bool {
+    attachments
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .any(|a| a.get("kind").and_then(|v| v.as_str()).unwrap_or("") != "quote")
+        })
+        .unwrap_or(false)
+}
+
+fn synthesize_attachment_message_text(attachments: &Value) -> String {
+    let Some(arr) = attachments.as_array() else {
+        return String::new();
+    };
+    let mut paper_names: Vec<String> = Vec::new();
+    let mut other_names: Vec<String> = Vec::new();
+    for a in arr {
+        let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "quote" {
+            continue;
+        }
+        let name = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("附件");
+        if kind == "paper" {
+            paper_names.push(format!("《{name}》"));
+        } else {
+            other_names.push(name.to_string());
+        }
+    }
+    if !paper_names.is_empty() && other_names.is_empty() {
+        format!(
+            "已从本地导入并附带文献 {}，请先读取原文并梳理核心方法与结论。",
+            paper_names.join("、")
+        )
+    } else if !paper_names.is_empty() {
+        format!(
+            "已附带文献 {} 及文件 {}，请结合附件内容进行分析。",
+            paper_names.join("、"),
+            other_names.join("、")
+        )
+    } else if !other_names.is_empty() {
+        format!("已附带文件：{}", other_names.join("、"))
+    } else {
+        String::new()
+    }
+}
+
+/// 将消息附带的本地导入文献（`kind == "paper"`）与文本文件（`kind == "file"`）注入模型提示上下文，
+/// 使所有 ReadX Lab 智能体（单聊 / 灵枢 / 科研课题群）直接获知 `documentKey`、页数与首页摘要。
+pub fn enrich_prompt_with_attachments(
+    state: &AppState,
+    base_text: &str,
+    attachments: &Value,
+    include_page_preview: bool,
+) -> String {
+    let Some(arr) = attachments.as_array() else {
+        return base_text.to_string();
+    };
+    let mut blocks: Vec<String> = Vec::new();
+    for a in arr {
+        let kind = a.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "quote" {
+            continue;
+        }
+        let name = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("未命名附件");
+        if kind == "paper" {
+            let ref_id = a
+                .get("refId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !ref_id.is_empty() {
+                if let Ok(doc_info) = crate::routes::documents::read_library_document_pages_for_agent(
+                    state,
+                    ref_id,
+                    1,
+                    if include_page_preview { 2 } else { 1 },
+                    false,
+                ) {
+                    let title = doc_info
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(name);
+                    let total_pages = doc_info
+                        .get("totalPages")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let mut header = format!(
+                        "[附带 ReadX 文献库论文: 《{title}》 | documentKey={ref_id} | 共 {total_pages} 页 | 可调用 read_library_paper(documentKey=\"{ref_id}\", startPage=1, endPage=5) 分页读取全文]"
+                    );
+                    if include_page_preview {
+                        if let Some(pages) = doc_info.get("pages").and_then(|v| v.as_array()) {
+                            let mut preview_parts: Vec<String> = Vec::new();
+                            for p in pages.iter().take(2) {
+                                let pno = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+                                let ptxt = p.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if !ptxt.is_empty() {
+                                    let clipped: String = ptxt.chars().take(1200).collect();
+                                    preview_parts.push(format!("--- P.{pno} 原文摘录 ---\n{clipped}"));
+                                }
+                            }
+                            if !preview_parts.is_empty() {
+                                header.push('\n');
+                                header.push_str(&preview_parts.join("\n"));
+                            }
+                        }
+                    }
+                    blocks.push(header);
+                    continue;
+                }
+            }
+            blocks.push(format!(
+                "[附带论文: 《{name}》 | documentKey={ref_id}]"
+            ));
+        } else if kind == "file" {
+            let excerpt = a
+                .get("excerpt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let path_hint = a
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !path_hint.is_empty() {
+                blocks.push(format!(
+                    "[附带本地文件: {name} | 本地路径={path_hint}（如为 PDF/EPUB 论文可调用 import_local_papers 导入文献库）]{}",
+                    if excerpt.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n文件内容摘录：\n{}", excerpt.chars().take(2400).collect::<String>())
+                    }
+                ));
+            } else if !excerpt.is_empty() {
+                let clipped: String = excerpt.chars().take(2400).collect();
+                blocks.push(format!("[附带本地文件: {name}]\n{clipped}"));
+            } else {
+                blocks.push(format!("[附带文件: {name}]"));
+            }
+        } else if kind == "image" {
+            blocks.push(format!("[附带图片: {name}]"));
+        }
+    }
+    if blocks.is_empty() {
+        base_text.to_string()
+    } else if base_text.trim().is_empty() {
+        blocks.join("\n\n")
+    } else {
+        format!("{}\n\n{base_text}", blocks.join("\n\n"))
+    }
+}
+
 fn extract_quote_from_attachments(attachments: &Value) -> String {
     attachments
         .as_array()
@@ -1703,7 +1866,13 @@ pub async fn messages_post(
 ) -> impl IntoResponse {
     let chat_kind = body.get("chatKind").and_then(|v| v.as_str()).unwrap_or("bot").to_string();
     let chat_id = body.get("chatId").and_then(|v| v.as_str()).unwrap_or("chief").to_string();
-    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let raw_text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let attachments_val = body.get("attachments").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([]));
+    let text = if raw_text.is_empty() && has_non_quote_attachments(&attachments_val) {
+        synthesize_attachment_message_text(&attachments_val)
+    } else {
+        raw_text
+    };
     if text.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "消息不能为空").into_response();
     }
@@ -1714,7 +1883,6 @@ pub async fn messages_post(
         body.get("partId").and_then(|v| v.as_str()),
     );
     let reply_to_msg_id = body.get("replyToMsgId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let attachments_val = body.get("attachments").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([]));
     let reply_quote = body
         .get("replyQuote")
         .and_then(|v| v.as_str())
@@ -1787,7 +1955,8 @@ pub async fn messages_post(
     });
     state.publish_sse("message", user_msg.clone());
 
-    let effective_prompt = build_quoted_prompt(&state, &reply_to_msg_id, &reply_quote, &text);
+    let quoted_prompt = build_quoted_prompt(&state, &reply_to_msg_id, &reply_quote, &text);
+    let effective_prompt = enrich_prompt_with_attachments(&state, &quoted_prompt, &attachments_val, true);
 
     // 科研课题群走完整多智能体单棒接力状态机（含 @Role 路由、参群成员边界、最多 2 次打回收敛与实时插话转向）
     if chat_kind == "group" {
@@ -1925,7 +2094,8 @@ pub async fn messages_edit(
 
         let saved_attachments: Value = serde_json::from_str(&attachments_json).unwrap_or_else(|_| json!([]));
         let saved_quote = extract_quote_from_attachments(&saved_attachments);
-        let effective_prompt = build_quoted_prompt(&state, &reply_to_msg_id, &saved_quote, &text);
+        let quoted_prompt = build_quoted_prompt(&state, &reply_to_msg_id, &saved_quote, &text);
+        let effective_prompt = enrich_prompt_with_attachments(&state, &quoted_prompt, &saved_attachments, true);
         if chat_kind == "group" {
             crate::routes::researchbot_lab::spawn_group_research_relay_with_epoch(
                 state.clone(),
@@ -2608,7 +2778,7 @@ mod provider_dedup_tests {
         let dir = std::env::temp_dir().join(format!("readx-msg-edit-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let state = AppState::open(crate::state::ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

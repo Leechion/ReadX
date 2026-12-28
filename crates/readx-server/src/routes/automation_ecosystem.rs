@@ -538,12 +538,22 @@ pub(crate) fn build_academic_ics(state: &AppState) -> String {
 /// GET /v1/calendar/subscribe.ics（支持 ?token=... 或 Bearer 鉴权，方便 Apple Calendar / Outlook 订阅）
 pub async fn calendar_subscribe_ics(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     if !state.cfg.token.is_empty() {
-        let provided = q.get("token").map(|s| s.trim()).unwrap_or("");
-        if !provided.is_empty() && provided != state.cfg.token {
-            return api_err(StatusCode::UNAUTHORIZED, "无效的订阅令牌").into_response();
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let query_tok = q.get("token").map(|s| s.trim()).filter(|s| !s.is_empty());
+        let provided = bearer.or(query_tok).unwrap_or("");
+        if provided.is_empty()
+            || !crate::auth::constant_time_eq(provided.as_bytes(), state.cfg.token.as_bytes())
+        {
+            return api_err(StatusCode::UNAUTHORIZED, "缺少或无效的订阅令牌").into_response();
         }
     }
     let ics = build_academic_ics(&state);
@@ -567,7 +577,8 @@ pub async fn dispatch_webhooks(state: &AppState, title: &str, body: &str) -> usi
     if hooks.is_empty() {
         return 0;
     }
-    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.4");
+    let ua = format!("ReadX-Webhook/{}", crate::state::APP_VERSION);
+    let client = crate::http_client::safe_redirect_http_client(8, &ua);
     let futs = hooks
         .iter()
         .map(|h| send_single_webhook(&client, h, title, body));
@@ -585,6 +596,8 @@ async fn send_single_webhook(
     body: &str,
 ) -> anyhow::Result<()> {
     let url = hook.url.trim();
+    let safe_url = crate::http_client::is_safe_public_url(url)
+        .map_err(|reason| anyhow::anyhow!("拒绝不安全的 Webhook 地址: {reason}"))?;
     let payload = match hook.kind.to_lowercase().as_str() {
         "feishu" => json!({
             "msg_type": "text",
@@ -606,7 +619,7 @@ async fn send_single_webhook(
             "timestamp": now_iso(),
         }),
     };
-    let resp = client.post(url).json(&payload).send().await?;
+    let resp = client.post(safe_url).json(&payload).send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("HTTP {}", resp.status().as_u16());
     }
@@ -616,12 +629,13 @@ async fn send_single_webhook(
 /// GET /v1/notifications/webhooks
 pub async fn webhooks_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let hooks = load_webhooks(&state);
+    let port = state.effective_port();
     let ics_url = if state.cfg.token.is_empty() {
-        format!("http://{}:{}/v1/calendar/subscribe.ics", state.cfg.host, state.cfg.port)
+        format!("http://{}:{}/v1/calendar/subscribe.ics", state.cfg.host, port)
     } else {
         format!(
             "http://{}:{}/v1/calendar/subscribe.ics?token={}",
-            state.cfg.host, state.cfg.port, state.cfg.token
+            state.cfg.host, port, state.cfg.token
         )
     };
     Json(json!({ "webhooks": hooks, "icsUrl": ics_url }))
@@ -638,6 +652,18 @@ pub async fn webhooks_put(
     let Ok(hooks) = serde_json::from_value::<Vec<WebhookTarget>>(arr.clone()) else {
         return api_err(StatusCode::BAD_REQUEST, "webhooks 格式无效").into_response();
     };
+    for h in &hooks {
+        let u = h.url.trim();
+        if !u.is_empty() {
+            if let Err(reason) = crate::http_client::is_safe_public_url(u) {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("Webhook `{}` 地址不安全或无效: {reason}", h.name),
+                )
+                .into_response();
+            }
+        }
+    }
     save_webhooks(&state, &hooks);
     Json(json!({ "ok": true, "webhooks": hooks })).into_response()
 }
@@ -650,7 +676,15 @@ pub async fn webhooks_test(
     if hook.url.trim().is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "Webhook URL 不能为空").into_response();
     }
-    let client = crate::http_client::public_client(Duration::from_secs(8), "ReadX-Webhook/2.5.4");
+    if let Err(reason) = crate::http_client::is_safe_public_url(hook.url.trim()) {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            format!("拒绝不安全的 Webhook 地址: {reason}"),
+        )
+        .into_response();
+    }
+    let ua = format!("ReadX-Webhook/{}", crate::state::APP_VERSION);
+    let client = crate::http_client::safe_redirect_http_client(8, &ua);
     match send_single_webhook(
         &client,
         &hook,
@@ -689,7 +723,7 @@ fn default_offline_engine() -> String {
     "ollama".into()
 }
 fn default_ollama_url() -> String {
-    "http://127.0.0.1:11434/v1".into()
+    crate::state::loopback_http_url(11434, "/v1")
 }
 
 impl Default for OfflineModeConfig {
@@ -713,7 +747,7 @@ pub fn load_offline_mode(state: &AppState) -> OfflineModeConfig {
         .unwrap_or_default()
 }
 
-/// 当离线模式启用且配置了本地模型时，把任意 AiProviderConfig 覆写为纯本机 127.0.0.1 端点，
+/// 当离线模式启用且配置了本地模型时，把任意 AiProviderConfig 覆写为纯本机回环端点，
 /// 确保数据完全不出本机。
 pub fn apply_offline_override(state: &AppState, mut cfg: AiProviderConfig) -> AiProviderConfig {
     let off = load_offline_mode(state);
@@ -738,8 +772,8 @@ fn local_models_probe_cache() -> &'static Mutex<Option<(Instant, Value)>> {
 }
 
 async fn probe_ollama_engine(client: &reqwest::Client) -> (Value, Vec<Value>) {
-    let base_url = "http://127.0.0.1:11434/v1";
-    match client.get("http://127.0.0.1:11434/api/tags").send().await {
+    let base_url = crate::state::loopback_http_url(11434, "/v1");
+    match client.get(crate::state::loopback_http_url(11434, "/api/tags")).send().await {
         Ok(resp) if resp.status().is_success() => {
             let mut models = Vec::new();
             if let Ok(v) = resp.json::<Value>().await {
@@ -799,7 +833,7 @@ async fn probe_openai_compat_engine(
     client: &reqwest::Client,
     eid: &'static str,
     label: &'static str,
-    base_url: &'static str,
+    base_url: &str,
 ) -> (Value, Vec<Value>) {
     match client.get(format!("{base_url}/models")).send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -865,10 +899,12 @@ pub async fn ai_local_models_probe(
     }
 
     let client = crate::http_client::local_client(Duration::from_millis(800));
+    let llamacpp_url = crate::state::loopback_http_url(8080, "/v1");
+    let lmstudio_url = crate::state::loopback_http_url(1234, "/v1");
     let ((ollama_eng, ollama_models), (llama_eng, llama_models), (lms_eng, lms_models)) = tokio::join!(
         probe_ollama_engine(&client),
-        probe_openai_compat_engine(&client, "llamacpp", "llama.cpp Server", "http://127.0.0.1:8080/v1"),
-        probe_openai_compat_engine(&client, "lmstudio", "LM Studio", "http://127.0.0.1:1234/v1"),
+        probe_openai_compat_engine(&client, "llamacpp", "llama.cpp Server", &llamacpp_url),
+        probe_openai_compat_engine(&client, "lmstudio", "LM Studio", &lmstudio_url),
     );
 
     let engines = vec![ollama_eng, llama_eng, lms_eng];

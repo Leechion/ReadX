@@ -1325,7 +1325,7 @@ fn build_experiment_aggregation(group_id: &str, runs: &[ExperimentRunRow]) -> (V
         "id": format!("agg_{}", &Uuid::new_v4().simple().to_string()[..10]),
         "kind": "deepview",
         "viewType": "table",
-        "title": format!("确定性实验账本汇总（有效 {} / 剔除 {}）", valid_count, excluded_count),
+        "title": format!("确定性实验结果汇总（有效 {} / 剔除 {}）", valid_count, excluded_count),
         "columns": cols,
         "rows": table_rows,
         "rawJson": serde_json::to_string(&agg).unwrap_or_else(|_| "{}".into()),
@@ -2159,7 +2159,7 @@ pub fn verify_manuscript_grounding(state: &AppState, group_id: &str) -> anyhow::
                     ));
                 } else if !allowed_nums.contains(num) {
                     issues.push(format!(
-                        "[数值对齐告警] {rel} 中的指标 {} 未在不可变实验账本 results_ledger.json 中找到实测值",
+                        "[数值对齐告警] {rel} 中的指标 {} 未在实测结果记录中找到对应数值",
                         &cap[0]
                     ));
                 }

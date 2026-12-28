@@ -14,6 +14,7 @@ import type { ParagraphQuestion, SelectedParagraph } from '../ParagraphActions';
 import { PDFDocumentView, type PDFFindReport, type PDFFindState, type PendingSelection } from '../PDFView';
 import { ResizeHandle } from '../ResizeHandle';
 import { SplitReaderPane } from '../SplitReaderPane';
+import { MarkdownDocumentEditor } from './MarkdownDocumentEditor';
 
 export interface NavigationItem {
   title: string;
@@ -110,6 +111,7 @@ export interface ReaderCanvasProps {
   tab: AssistantTab;
   onTabChange: (tab: AssistantTab) => void;
   paragraphQuestion: ParagraphQuestion | null;
+  onDocumentSaved?: () => void;
   paperOverlay?: ReactNode;
 }
 
@@ -201,6 +203,7 @@ export const ReaderCanvas = memo(function ReaderCanvas({
   tab,
   onTabChange,
   paragraphQuestion,
+  onDocumentSaved,
   paperOverlay,
 }: ReaderCanvasProps) {
   const [hoveredPreviewBlock, setHoveredPreviewBlock] = useState<number | null>(null);
@@ -228,6 +231,8 @@ export const ReaderCanvas = memo(function ReaderCanvas({
     return Math.max(0, Math.min(current - 1, Math.max(0, count - 1)));
   }, [navigation, activeNavigationIndex, current, count]);
 
+  const isMarkdownOrTxt = selected?.format === 'md' || selected?.format === 'txt';
+
   const source = (
     <div
       className="publication-pane"
@@ -235,7 +240,14 @@ export const ReaderCanvas = memo(function ReaderCanvas({
       onPointerDownCapture={() => onLastPane('original')}
       style={{ flex: mode === 'parallel' ? `0 0 calc((100% - 1px) * ${divider / 100})` : 1 }}
     >
-      {epub ? (
+      {isMarkdownOrTxt && documentKey ? (
+        <MarkdownDocumentEditor
+          documentKey={documentKey}
+          selected={selected}
+          activeSectionOrdinal={current}
+          onSaved={onDocumentSaved}
+        />
+      ) : epub ? (
         section ? (
           <EPUBView
             documentKey={documentKey!}

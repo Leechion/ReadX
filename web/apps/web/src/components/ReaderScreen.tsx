@@ -19,6 +19,7 @@ import { ReaderModals, type ActiveListeningState, type IdeaDraft, type MarginDra
 import { ReaderSmartOverlays } from './reader/ReaderSmartOverlays';
 import { PaperToCodeModal } from './research/PaperToCodeModal';
 import { DispatchToLabModal, type DispatchToLabContext } from './reader/DispatchToLabModal';
+import { PdfDocumentEditorModal } from './reader/PdfDocumentEditorModal';
 import { ReaderToolbar } from './reader/ReaderToolbar';
 import { Icon } from './ui/Icon';
 interface Props {
@@ -37,6 +38,8 @@ interface Props {
   pendingFind?: { query: string; page: number; nonce: number } | null;
   /** 按论文键打开另一篇（引用关系里跳转用）。 */
   onOpenDocument?: (key: string) => void;
+  /** 文档保存（Markdown 或 PDF 原地修改）后刷新详情与书库列表。 */
+  onRefreshDocument?: () => void;
   /** 书库可用文献列表，供双论文分屏对照使用。 */
   documents?: DocumentSummary[];
   /** 每次从书库显式点开论文时递增，确保同一篇论文再次打开时也固定回到第 1 页顶部。 */
@@ -57,10 +60,12 @@ export function ReaderScreen({
   focusedAnnotationId,
   pendingFind = null,
   onOpenDocument,
+  onRefreshDocument,
   documents = [],
   openNonce = 0,
 }: Props) {
   const epub = isSectionFormat(selected?.format);
+  const isEditableMarkdown = selected?.format === 'md' || selected?.format === 'txt';
   const documentKey = selected?.key ?? null;
 
   const readerRoot = useRef<HTMLDivElement>(null);
@@ -196,13 +201,15 @@ export function ReaderScreen({
   const [flashcardsOpen, setFlashcardsOpen] = useState(false);
   const [glossaryOpen, setGlossaryOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [pdfEditorOpen, setPdfEditorOpen] = useState(false);
+  const [pdfReloadNonce, setPdfReloadNonce] = useState(0);
   const [citationOpen, setCitationOpen] = useState(false);
   const [networkOpen, setNetworkOpen] = useState(false);
   const [ideaDraft, setIdeaDraft] = useState<IdeaDraft | null>(null);
   const [snipDraft, setSnipDraft] = useState<SnipDraft | null>(null);
 
   // PDF / EPUB / live translation state
-  const pdf = usePDF(!epub ? documentKey : null);
+  const pdf = usePDF(!epub ? documentKey : null, false, pdfReloadNonce);
   const translatedPDF = usePDF(!epub ? documentKey : null, true);
   const [documentJob, setDocumentJob] = useState<DocumentJob | null>(null);
   const [liveRenderedPage, setLiveRenderedPage] = useState<{ key: string; page: number; bytes: ArrayBuffer } | null>(null);
@@ -1081,6 +1088,7 @@ export function ReaderScreen({
         onOpenNetwork={() => setNetworkOpen(true)}
         onOpenGlossary={() => setGlossaryOpen(true)}
         onOpenExport={() => setExportOpen(true)}
+        onOpenPdfEditor={!epub ? () => setPdfEditorOpen(true) : undefined}
         onDispatchToLab={() => {
           if (!documentKey) return;
           setDispatchLabCtx({
@@ -1187,7 +1195,9 @@ export function ReaderScreen({
         tab={tab}
         onTabChange={setTab}
         paragraphQuestion={paragraphQuestion}
+        onDocumentSaved={onRefreshDocument}
         paperOverlay={
+          isEditableMarkdown ? null : (
           <>
             <div className={`rx-reader-pill-wrap${pillIdle && !podcastOpen && !focusMode ? ' idle' : ''}`}>
               {podcastOpen && documentKey ? (
@@ -1300,6 +1310,7 @@ export function ReaderScreen({
               />
             ) : null}
           </>
+          )
         }
       />
 
@@ -1369,6 +1380,24 @@ export function ReaderScreen({
           onClose={() => setPaperToCodeOpen(false)}
           documentKey={documentKey}
           documentTitle={selected?.title || documentKey}
+        />
+      ) : null}
+      {!epub && documentKey ? (
+        <PdfDocumentEditorModal
+          open={pdfEditorOpen}
+          documentKey={documentKey}
+          selected={selected}
+          pdfDocument={pdf.document as PDFDocumentProxy | null}
+          initialPage={current}
+          onClose={() => setPdfEditorOpen(false)}
+          onSaved={({ mode: savedMode, newDocumentKey }) => {
+            onRefreshDocument?.();
+            if (savedMode === 'in_place') {
+              setPdfReloadNonce((n) => n + 1);
+            } else if (savedMode === 'copy' && newDocumentKey && onOpenDocument) {
+              onOpenDocument(newDocumentKey);
+            }
+          }}
         />
       ) : null}
       <DispatchToLabModal

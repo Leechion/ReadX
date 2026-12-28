@@ -21,9 +21,9 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
 use win32_native::{
     apply_window_appearance, capture_screen_png_base64, enumerate_monitors, get_cursor_pos,
-    read_clipboard_text, register_capture_protocol, set_click_through, show_window_no_activate,
-    start_hooks_into_proxy, start_tray_into_proxy, DisplayRect, GlobalHookEvent, TrayAction,
-    LAUNCHER_ENABLED, LAUNCHER_VISIBLE, PET_ENABLED,
+    read_clipboard_text, register_capture_protocol, register_document_associations,
+    set_click_through, show_window_no_activate, start_hooks_into_proxy, start_tray_into_proxy,
+    DisplayRect, GlobalHookEvent, TrayAction, LAUNCHER_ENABLED, LAUNCHER_VISIBLE, PET_ENABLED,
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -48,7 +48,7 @@ enum UserEvent {
     QuitApp,
 }
 
-fn try_wake_existing_instance(instance_path: &Path) -> bool {
+fn try_wake_existing_instance(instance_path: &Path, open_paths: &[String]) -> bool {
     let Ok(raw) = std::fs::read_to_string(instance_path) else {
         return false;
     };
@@ -66,9 +66,14 @@ fn try_wake_existing_instance(instance_path: &Path) -> bool {
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(600)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(800)));
-    let body = "{}";
+    let rw_timeout = if open_paths.is_empty() { 800 } else { 3500 };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(rw_timeout)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(rw_timeout)));
+    let body = if open_paths.is_empty() {
+        String::from("{}")
+    } else {
+        json!({ "openPaths": open_paths }).to_string()
+    };
     let req = format!(
         "POST /v1/desktop/wake HTTP/1.1\r\nHost: localhost:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -155,6 +160,7 @@ struct CliArgs {
     token: Option<String>,
     server_only: bool,
     devtools: bool,
+    open_paths: Vec<String>,
 }
 
 fn parse_cli_args() -> CliArgs {
@@ -165,6 +171,7 @@ fn parse_cli_args() -> CliArgs {
         token: None,
         server_only: false,
         devtools: cfg!(debug_assertions),
+        open_paths: Vec::new(),
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -194,7 +201,15 @@ fn parse_cli_args() -> CliArgs {
                 args.devtools = true;
                 i += 1;
             }
-            _ => {
+            other => {
+                let trimmed = other.trim();
+                // 忽略 macOS Finder 启动时可能传入的 -psn_* 参数，仅收集文件与 URI
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with('-')
+                    && !trimmed.starts_with("readx-capture:")
+                {
+                    args.open_paths.push(String::from(trimmed));
+                }
                 i += 1;
             }
         }
@@ -961,8 +976,21 @@ fn main() -> Result<()> {
     let _ = std::fs::create_dir_all(&local_dir);
     let instance_path = local_dir.join("instance.json");
 
-    if !cli.server_only && cli.port.is_none() && try_wake_existing_instance(&instance_path) {
+    if !cli.server_only
+        && cli.port.is_none()
+        && try_wake_existing_instance(&instance_path, &cli.open_paths)
+    {
         return Ok(());
+    }
+
+    // 在 Windows 下静默写入当前用户级 .md / .markdown / .pdf / .epub「打开方式」关联（无需管理员权限）
+    #[cfg(windows)]
+    {
+        std::thread::spawn(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = register_document_associations(&exe);
+            }
+        });
     }
 
     let token = cli.token.unwrap_or_else(generate_bearer_token);
@@ -1039,13 +1067,44 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // 若通过系统「打开方式」或命令行参数冷启动并携带了 .md / .pdf 路径，预打开文档并通过 ?openDoc= 直达阅读/编辑器
+    let initial_open_doc_id: Option<String> = if !cli.open_paths.is_empty() {
+        let st_open = server_state.clone();
+        let paths_open = cli.open_paths.clone();
+        let cwd_opt = std::env::current_dir().ok();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .and_then(|rt| {
+                rt.block_on(readx_server::routes::documents::open_local_documents_internal(
+                    st_open,
+                    &paths_open,
+                    cwd_opt.as_deref(),
+                ))
+                .ok()
+            })
+            .and_then(|v| {
+                v.get("primaryId")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+    } else {
+        None
+    };
+
     let base_url = format!("http://{}:{}/", std::net::Ipv4Addr::LOCALHOST, addr.port());
+    let main_entry_url = match initial_open_doc_id {
+        Some(ref did) => format!("{base_url}?openDoc={did}"),
+        None => base_url.clone(),
+    };
     let launcher_cfg_path = local_dir.join("launcher-settings.json");
     let pet_cfg_path = local_dir.join("pet-settings.json");
     let desktop_cfg_path = local_dir.join("desktop-settings.json");
     let pending_browser_state_path = local_dir.join("pending-browser-state.json");
     let diag_log_path = local_dir.join("webview.log");
-    let _ = std::fs::write(&diag_log_path, format!("BOOT url={base_url}\n"));
+    let _ = std::fs::write(&diag_log_path, format!("BOOT url={main_entry_url}\n"));
 
     let launcher_init_enabled = load_json_file(&launcher_cfg_path, json!({ "enabled": true }))
         .get("enabled")
@@ -1128,7 +1187,7 @@ fn main() -> Result<()> {
     let main_proxy = proxy.clone();
     let app_origin_prefix = base_url.clone();
     let main_webview: WebView = WebViewBuilder::with_web_context(&mut web_context)
-        .with_url(&base_url)
+        .with_url(&main_entry_url)
         .with_initialization_script(&build_window_init_script(&token, "main"))
         .with_devtools(cli.devtools)
         .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -1377,7 +1436,19 @@ fn main() -> Result<()> {
                 main_window.set_visible(true);
                 main_window.set_minimized(false);
                 main_window.set_focus();
-                if nav.get("screen").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+                let has_nav_target = nav
+                    .get("screen")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+                    || nav
+                        .get("openDocumentId")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                    || nav
+                        .get("openDocumentKey")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                if has_nav_target {
                     let _ = main_webview.evaluate_script(&emit_js("app:navigate", &nav));
                 }
             }
@@ -1391,6 +1462,45 @@ fn main() -> Result<()> {
                 main_window.set_visible(true);
                 main_window.set_minimized(false);
                 main_window.set_focus();
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Event::Opened { urls } => {
+                let raw_urls: Vec<String> = urls
+                    .iter()
+                    .map(|u| String::from(u.as_str()))
+                    .filter(|s| !s.is_empty() && !s.starts_with("readx-capture:"))
+                    .collect();
+                if !raw_urls.is_empty() {
+                    let st_mac = server_state.clone();
+                    let p_mac = proxy.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            if let Ok(opened) = rt.block_on(
+                                readx_server::routes::documents::open_local_documents_internal(
+                                    st_mac,
+                                    &raw_urls,
+                                    None,
+                                ),
+                            ) {
+                                let pid = opened
+                                    .get("primaryId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let pkey = opened
+                                    .get("primaryKey")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let _ = p_mac.send_event(UserEvent::WakeMain(json!({
+                                    "screen": "reader",
+                                    "openDocumentId": pid,
+                                    "openDocumentKey": pkey,
+                                })));
+                            }
+                        }
+                    });
+                }
             }
             Event::UserEvent(UserEvent::PersonalNotification(notif)) => {
                 let title = notif
@@ -2138,6 +2248,12 @@ fn main() -> Result<()> {
                         }
                     }
                     "skydive:open-hud" => {
+                        let skydive_enabled = std::env::var("READX_ENABLE_SKYDIVE")
+                            .ok()
+                            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+                        if !skydive_enabled {
+                            return;
+                        }
                         let handoff_voice = payload
                             .get("handoffVoice")
                             .and_then(|v| v.as_bool())
@@ -2666,6 +2782,113 @@ fn main() -> Result<()> {
                             .map(|exe| register_capture_protocol(&exe))
                             .unwrap_or(false);
                         reply_to(&role, &id, &json!(ok), &launcher, &pet, &dock);
+                    }
+                    // ---- Local Markdown / PDF Document Open, Save-As & OS Association IPC ----
+                    "file:open-dialog" => {
+                        let multiple = payload
+                            .get("multiple")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let filter_mode = payload
+                            .get("filter")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("all")
+                            .to_string();
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let mut dlg = rfd::FileDialog::new();
+                            match filter_mode.as_str() {
+                                "md" => {
+                                    dlg = dlg
+                                        .add_filter("Markdown 文档 (*.md, *.markdown)", &["md", "markdown", "mdown", "mkd", "txt"])
+                                        .add_filter("所有支持文档", &["md", "markdown", "pdf", "epub", "txt"]);
+                                }
+                                "pdf" => {
+                                    dlg = dlg
+                                        .add_filter("PDF 文档 (*.pdf)", &["pdf"])
+                                        .add_filter("所有支持文档", &["pdf", "md", "markdown", "epub", "txt"]);
+                                }
+                                _ => {
+                                    dlg = dlg
+                                        .add_filter("ReadX 文档 (*.md, *.pdf, *.epub)", &["md", "markdown", "pdf", "epub", "txt"])
+                                        .add_filter("Markdown 文档 (*.md)", &["md", "markdown", "mdown", "mkd", "txt"])
+                                        .add_filter("PDF 文档 (*.pdf)", &["pdf"]);
+                                }
+                            }
+                            let selected: Option<Vec<String>> = if multiple {
+                                dlg.pick_files()
+                                    .map(|list| list.into_iter().map(|fp| fp.display().to_string()).collect())
+                            } else {
+                                dlg.pick_file().map(|fp| vec![fp.display().to_string()])
+                            };
+                            let _ = p.send_event(UserEvent::EvalMain(resolve_js(&id, &json!(selected))));
+                        });
+                    }
+                    "file:save-dialog" => {
+                        let default_name = payload
+                            .get("defaultName")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("document.md")
+                            .to_string();
+                        let fmt = payload
+                            .get("format")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("md")
+                            .to_string();
+                        let initial_dir = payload
+                            .get("directory")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from);
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let mut dlg = rfd::FileDialog::new().set_file_name(&default_name);
+                            if let Some(dir) = initial_dir {
+                                if dir.is_dir() {
+                                    dlg = dlg.set_directory(&dir);
+                                } else if let Some(parent) = dir.parent() {
+                                    if parent.is_dir() {
+                                        dlg = dlg.set_directory(parent);
+                                    }
+                                }
+                            }
+                            dlg = match fmt.as_str() {
+                                "pdf" => dlg.add_filter("PDF 文档 (*.pdf)", &["pdf"]),
+                                "txt" => dlg.add_filter("纯文本文档 (*.txt)", &["txt"]),
+                                _ => dlg.add_filter("Markdown 文档 (*.md)", &["md", "markdown"]),
+                            };
+                            let chosen = dlg.save_file().map(|fp| fp.display().to_string());
+                            let _ = p.send_event(UserEvent::EvalMain(resolve_js(&id, &json!(chosen))));
+                        });
+                    }
+                    "file:register-associations" => {
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let platform = std::env::consts::OS;
+                            let (ok, message) = if cfg!(windows) {
+                                let registered = std::env::current_exe()
+                                    .map(|exe| register_document_associations(&exe))
+                                    .unwrap_or(false);
+                                if registered {
+                                    (true, "已将 ReadX 注册为 .md 与 .pdf 的系统打开方式，现在可在文件右键「打开方式」中直接选择 ReadX。")
+                                } else {
+                                    (false, "写入系统文件关联未成功，请检查当前账户权限后重试。")
+                                }
+                            } else if cfg!(target_os = "macos") {
+                                (true, "macOS 应用包已声明 Markdown 与 PDF 编辑支持，可在 Finder 文件「显示简介 -> 打开方式」中选择 ReadX。")
+                            } else {
+                                (true, "可通过命令行 `readx 文件路径.md` 或桌面环境「打开方式」使用 ReadX 打开 Markdown 与 PDF 文档。")
+                            };
+                            let res = json!({
+                                "ok": ok,
+                                "platform": platform,
+                                "message": message,
+                            });
+                            let _ = p.send_event(UserEvent::EvalMain(resolve_js(&id, &res)));
+                        });
                     }
                     _ => {}
                 }

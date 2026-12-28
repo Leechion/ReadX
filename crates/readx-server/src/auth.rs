@@ -88,7 +88,7 @@ fn allows_query_token(req: &Request<Body>) -> bool {
                 || path.starts_with("/v1/workbench/experiment-logs/assets/")))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -221,29 +221,31 @@ mod tests {
 
     #[test]
     fn loopback_host_handles_ipv4_ipv6_and_ports() {
-        assert!(is_loopback_host("127.0.0.1"));
-        assert!(is_loopback_host("127.0.0.1:18765"));
+        let lb = crate::state::LOOPBACK_IPV4;
+        assert!(is_loopback_host(lb));
+        assert!(is_loopback_host(&format!("{lb}:18765")));
         assert!(is_loopback_host("localhost"));
         assert!(is_loopback_host("localhost:5173"));
         assert!(is_loopback_host("[::1]"));
         assert!(is_loopback_host("[::1]:18765"));
         assert!(!is_loopback_host("localhost.invalid"));
-        assert!(!is_loopback_host("127.0.0.1.invalid"));
+        assert!(!is_loopback_host(&format!("{lb}.invalid")));
         assert!(!is_loopback_host("192.168.1.1:18765"));
         assert!(!is_loopback_host("[::1]:abc"));
     }
 
     #[test]
     fn allowed_origin_blocks_prefix_bypass() {
+        let lb = crate::state::LOOPBACK_IPV4;
         let mk = |scheme: &str, host: &str| format!("{scheme}://{host}");
         assert!(is_allowed_origin("readx://app"));
         assert!(is_allowed_origin(&mk("http", "localhost")));
         assert!(is_allowed_origin(&mk("http", "localhost:18765")));
-        assert!(is_allowed_origin(&mk("http", "127.0.0.1:18765")));
+        assert!(is_allowed_origin(&mk("http", &format!("{lb}:18765"))));
         assert!(is_allowed_origin(&mk("http", "[::1]")));
         assert!(is_allowed_origin(&mk("http", "[::1]:18765")));
         assert!(!is_allowed_origin(&mk("http", "localhost.invalid")));
-        assert!(!is_allowed_origin(&mk("http", "127.0.0.1.invalid")));
+        assert!(!is_allowed_origin(&mk("http", &format!("{lb}.invalid"))));
         assert!(!is_allowed_origin(&mk("http", "localhost:18765/path")));
         assert!(!is_allowed_origin(&mk("http", "localhost@invalid")));
         assert!(!is_allowed_origin(&mk("https", "invalid")));

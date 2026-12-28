@@ -2489,9 +2489,10 @@ pub async fn spotlight_search(
                 .or_else(|| write_conn_guard.as_deref());
 
             if let Some(conn) = conn_ref {
-                // 先加载文档标题映射
+                let deleted_ids = crate::search_index::load_deleted_doc_ids(conn);
+                // 先加载文档标题映射（跳过回收站软删除文献）
                 if let Ok(mut stmt) = conn.prepare(
-                    "SELECT key, title, COALESCE(translated_title, ''), COALESCE(authors, ''), COALESCE(venue, '') FROM documents",
+                    "SELECT id, key, title, COALESCE(translated_title, ''), COALESCE(authors, ''), COALESCE(venue, '') FROM documents",
                 ) {
                     if let Ok(rows) = stmt.query_map([], |r| {
                         Ok((
@@ -2500,15 +2501,20 @@ pub async fn spotlight_search(
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
                         ))
                     }) {
-                        for (key, title, tr_title, authors, venue) in rows.flatten() {
+                        for (doc_id, key, title, tr_title, authors, venue) in rows.flatten() {
+                            if deleted_ids.contains(&doc_id) || deleted_ids.contains(&key) {
+                                continue;
+                            }
                             let display_title = if !tr_title.trim().is_empty() {
                                 format!("{title} · {tr_title}")
                             } else {
                                 title.clone()
                             };
                             doc_titles.insert(key.clone(), title.clone());
+                            doc_titles.insert(doc_id, title.clone());
                             if want("paper") {
                                 let s = hybrid_text_score(
                                     &q_bg,
@@ -2542,10 +2548,58 @@ pub async fn spotlight_search(
                     }
                 }
 
-                // 1) 论文原文页（优先 FTS5 倒排索引 + SQL 预过滤补充，避免全表扫 4000 页）
+                // 1) 论文原文页（优先 CJK 双流 FTS5 -> 旧 FTS5 -> SQL 预过滤补充）
                 if want("paper") {
                     let mut per_doc: HashMap<String, usize> = HashMap::new();
                     let mut seen_pages: HashSet<(String, i64)> = HashSet::new();
+                    let mut fts_hits = 0usize;
+
+                    if let Some((cjk_hits, _)) =
+                        crate::search_index::search_pages_cjk_fts(conn, &q_bg, (limit * 3).max(24))
+                    {
+                        for ch in cjk_hits {
+                            let Some(doc_id) = ch.get("key").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            if deleted_ids.contains(doc_id) {
+                                continue;
+                            }
+                            let page = ch.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+                            if !seen_pages.insert((doc_id.to_string(), page)) {
+                                continue;
+                            }
+                            let c = per_doc.entry(doc_id.to_string()).or_insert(0);
+                            if *c >= 3 {
+                                continue;
+                            }
+                            *c += 1;
+                            fts_hits += 1;
+                            let title = ch
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| doc_titles.get(doc_id).cloned())
+                                .unwrap_or_else(|| doc_id.to_string());
+                            let before = ch.get("before").and_then(|v| v.as_str()).unwrap_or("");
+                            let matched = ch.get("match").and_then(|v| v.as_str()).unwrap_or("");
+                            let after = ch.get("after").and_then(|v| v.as_str()).unwrap_or("");
+                            let raw_score = ch.get("score").and_then(|v| v.as_f64()).unwrap_or(3.0);
+                            hits.push(SpotlightHit {
+                                kind: "paper".into(),
+                                id: format!("page:{doc_id}:{page}"),
+                                title,
+                                subtitle: format!("论文正文 · 第 {page} 页"),
+                                snippet: format!("{before}{matched}{after}"),
+                                score: raw_score.clamp(2.4, 12.0),
+                                document_key: Some(doc_id.to_string()),
+                                page: Some(page),
+                                mail_id: None,
+                                project_id: None,
+                                file_path: None,
+                            });
+                        }
+                    }
 
                     let fts_tokens: Vec<String> = q_bg
                         .to_lowercase()
@@ -2555,8 +2609,7 @@ pub async fn spotlight_search(
                         .filter(|t| t.chars().count() >= 2)
                         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                         .collect();
-                    let mut fts_hits = 0usize;
-                    if !fts_tokens.is_empty() {
+                    if fts_hits < limit && !fts_tokens.is_empty() {
                         let fts_query = fts_tokens.join(" OR ");
                         if let Ok(mut stmt) = conn.prepare(
                             "SELECT p.document_id, p.page, p.text
@@ -2573,7 +2626,9 @@ pub async fn spotlight_search(
                                 ))
                             }) {
                                 for (doc_id, page, text) in rows.flatten() {
-                                    if !seen_pages.insert((doc_id.clone(), page)) {
+                                    if deleted_ids.contains(&doc_id)
+                                        || !seen_pages.insert((doc_id.clone(), page))
+                                    {
                                         continue;
                                     }
                                     let s = hybrid_text_score(&q_bg, &text);
@@ -2622,7 +2677,9 @@ pub async fn spotlight_search(
                                 ))
                             }) {
                                 for (doc_id, page, text) in rows.flatten() {
-                                    if !seen_pages.insert((doc_id.clone(), page)) {
+                                    if deleted_ids.contains(&doc_id)
+                                        || !seen_pages.insert((doc_id.clone(), page))
+                                    {
                                         continue;
                                     }
                                     let s = hybrid_text_score(&q_bg, &text);

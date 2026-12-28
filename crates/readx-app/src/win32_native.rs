@@ -103,6 +103,66 @@ pub fn register_capture_protocol(exe_path: &Path) -> bool {
     }
 }
 
+/// 在当前用户级注册表（`HKCU\Software\Classes`，无需管理员 UAC）注册 ReadX 作为 `.md` / `.markdown` / `.pdf` / `.epub` 的系统「打开方式」与编辑器。
+pub fn register_document_associations(exe_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let exe_str = exe_path.display().to_string();
+        let cmd_val = format!("\"{exe_str}\" \"%1\"");
+        let icon_val = format!("\"{exe_str}\",0");
+        let exe_name = exe_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("readx.exe");
+        let app_key = format!(r"HKCU\Software\Classes\Applications\{exe_name}");
+        let app_open_cmd = format!(r"{app_key}\shell\open\command");
+        let app_types = format!(r"{app_key}\SupportedTypes");
+
+        let steps: Vec<Vec<String>> = vec![
+            vec!["add".into(), app_key.clone(), "/v".into(), "FriendlyAppName".into(), "/d".into(), "ReadX 文档阅读与编辑器".into(), "/f".into()],
+            vec!["add".into(), app_open_cmd, "/ve".into(), "/d".into(), cmd_val.clone(), "/f".into()],
+            vec!["add".into(), app_types.clone(), "/v".into(), ".md".into(), "/d".into(), "".into(), "/f".into()],
+            vec!["add".into(), app_types.clone(), "/v".into(), ".markdown".into(), "/d".into(), "".into(), "/f".into()],
+            vec!["add".into(), app_types.clone(), "/v".into(), ".pdf".into(), "/d".into(), "".into(), "/f".into()],
+            vec!["add".into(), app_types, "/v".into(), ".epub".into(), "/d".into(), "".into(), "/f".into()],
+            // ReadX.Markdown ProgID
+            vec!["add".into(), r"HKCU\Software\Classes\ReadX.Markdown".into(), "/ve".into(), "/d".into(), "Markdown 文档 (ReadX)".into(), "/f".into()],
+            vec!["add".into(), r"HKCU\Software\Classes\ReadX.Markdown\DefaultIcon".into(), "/ve".into(), "/d".into(), icon_val.clone(), "/f".into()],
+            vec!["add".into(), r"HKCU\Software\Classes\ReadX.Markdown\shell\open\command".into(), "/ve".into(), "/d".into(), cmd_val.clone(), "/f".into()],
+            // ReadX.PDF ProgID
+            vec!["add".into(), r"HKCU\Software\Classes\ReadX.PDF".into(), "/ve".into(), "/d".into(), "PDF 文档 (ReadX)".into(), "/f".into()],
+            vec!["add".into(), r"HKCU\Software\Classes\ReadX.PDF\DefaultIcon".into(), "/ve".into(), "/d".into(), icon_val, "/f".into()],
+            vec!["add".into(), r"HKCU\Software\Classes\ReadX.PDF\shell\open\command".into(), "/ve".into(), "/d".into(), cmd_val, "/f".into()],
+            // OpenWithProgids（保留用户原有默认程序，同时让右键「打开方式」与系统默认应用列表直接出现 ReadX）
+            vec!["add".into(), r"HKCU\Software\Classes\.md\OpenWithProgids".into(), "/v".into(), "ReadX.Markdown".into(), "/t".into(), "REG_NONE".into(), "/f".into()],
+            vec!["add".into(), r"HKCU\Software\Classes\.markdown\OpenWithProgids".into(), "/v".into(), "ReadX.Markdown".into(), "/t".into(), "REG_NONE".into(), "/f".into()],
+            vec!["add".into(), r"HKCU\Software\Classes\.pdf\OpenWithProgids".into(), "/v".into(), "ReadX.PDF".into(), "/t".into(), "REG_NONE".into(), "/f".into()],
+        ];
+
+        let mut all_ok = true;
+        for args in &steps {
+            let ok = Command::new("reg")
+                .creation_flags(0x08000000)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        false
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;

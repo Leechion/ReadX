@@ -288,6 +288,13 @@ pub fn build_window_init_script(token: &str, role: &str) -> String {
       captureScreen: function() {{ return invokeHost('app:capture-screen', null); }},
       onSettingsChanged: function(cb) {{ return onChannel('app:settings-changed', cb); }}
     }};
+
+    // 9. 本地 Markdown / PDF 文档打开、另存为与系统打开方式注册桥
+    window.__READX_FILE_EDITOR__ = {{
+      openDialog: function(opts) {{ return invokeHost('file:open-dialog', opts || {{}}); }},
+      saveDialog: function(opts) {{ return invokeHost('file:save-dialog', opts || {{}}); }},
+      registerAssociations: function() {{ return invokeHost('file:register-associations', null); }}
+    }};
   }}
 }})();"#
     )

@@ -53,6 +53,7 @@ export interface ReaderToolbarProps {
   onOpenNetwork: () => void;
   onOpenGlossary: () => void;
   onOpenExport: () => void;
+  onOpenPdfEditor?: () => void;
   onDispatchToLab?: () => void;
   onOpenListening: () => void;
   onTogglePodcast: () => void;
@@ -92,6 +93,7 @@ export const ReaderToolbar = memo(function ReaderToolbar({
   onOpenNetwork,
   onOpenGlossary,
   onOpenExport,
+  onOpenPdfEditor,
   onDispatchToLab,
   onOpenListening,
   onTogglePodcast,
@@ -99,6 +101,8 @@ export const ReaderToolbar = memo(function ReaderToolbar({
   onToggleAssistant,
   onFocusTimerRunningChange,
 }: ReaderToolbarProps) {
+  const isMarkdownOrTxt = selected?.format === 'md' || selected?.format === 'txt';
+
   const toolGroups = useMemo<ReaderToolGroup[]>(() => {
     const groups: ReaderToolGroup[] = [
       {
@@ -137,6 +141,17 @@ export const ReaderToolbar = memo(function ReaderToolbar({
         sections: [
           {
             tools: [
+              ...(onOpenPdfEditor
+                ? [
+                    {
+                      id: 'edit-pdf',
+                      label: '编辑 PDF 文档',
+                      title: '旋转/重排/增删页面、白底改字、添加文本框与高亮标记',
+                      disabled: !hasPdfDocument || !documentKey,
+                      onSelect: onOpenPdfEditor,
+                    },
+                  ]
+                : []),
               { id: 'find', label: '查找', shortcut: 'Ctrl+F', checked: findOpen, disabled: !hasPdfDocument, onSelect: onToggleFind },
               { id: 'citation', label: '引用', title: '导出这篇论文的 BibTeX / RIS 条目', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenCitation },
               { id: 'network', label: '引用网络', title: '查看这篇论文与本库其它论文的引用关系', disabled: !hasPdfDocument || !documentKey, onSelect: onOpenNetwork },
@@ -194,6 +209,7 @@ export const ReaderToolbar = memo(function ReaderToolbar({
     hasPdfDocument,
     onOpenCitation,
     onOpenExport,
+    onOpenPdfEditor,
     onDispatchToLab,
     onOpenFlashcards,
     onOpenGlossary,
@@ -235,16 +251,30 @@ export const ReaderToolbar = memo(function ReaderToolbar({
           {selected?.title ?? '未选择文档'}
         </span>
       </div>
-      <Segmented
-        ariaLabel="阅读模式"
-        value={mode}
-        onChange={onSwitchMode}
-        options={[
-          { value: 'parallel', label: '双语' },
-          { value: 'source', label: '原文' },
-          { value: 'translation', label: '译文', disabled: epub },
-        ]}
-      />
+      {!isMarkdownOrTxt ? (
+        <Segmented
+          ariaLabel="阅读模式"
+          value={mode}
+          onChange={onSwitchMode}
+          options={[
+            { value: 'parallel', label: '双语' },
+            { value: 'source', label: '原文' },
+            { value: 'translation', label: '译文', disabled: epub },
+          ]}
+        />
+      ) : null}
+      {!epub && onOpenPdfEditor ? (
+        <button
+          type="button"
+          className="rx-btn secondary sm"
+          disabled={!hasPdfDocument || !documentKey}
+          onClick={onOpenPdfEditor}
+          title="旋转/重排/删插 PDF 页面，或添加白底改字框、自由文本框与高亮标记"
+        >
+          <Icon name="pen" size={13} />
+          <span style={{ marginLeft: 4 }}>编辑 PDF</span>
+        </button>
+      ) : null}
       {toolMode === 'ink' ? (
         <RxNotesColorBar
           value={inkColor}

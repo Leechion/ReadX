@@ -104,6 +104,13 @@ function readReaderPopupTarget(): { documentId: string; page: number | null } | 
   return { documentId, page };
 }
 
+function readInitialOpenDocId(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('readxWindow')) return null;
+  const raw = params.get('openDoc') ?? '';
+  return /^[\w-]{1,128}$/.test(raw) ? raw : null;
+}
+
 function readWorkbenchPopupTarget(): boolean {
   return new URLSearchParams(window.location.search).get('readxWindow') === 'workbench';
 }
@@ -132,12 +139,13 @@ export default function App() {
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, []);
   const popupTarget = useMemo(readReaderPopupTarget, []);
+  const initialOpenDocId = useMemo(readInitialOpenDocId, []);
   const workbenchPopup = useMemo(readWorkbenchPopupTarget, []);
   const anyPopup = Boolean(popupTarget) || workbenchPopup;
   const [showSetupGate, setShowSetupGate] = useState(() => {
     if (typeof window === 'undefined') return false;
     const params = new URLSearchParams(window.location.search);
-    if (params.get('readxWindow')) return false;
+    if (params.get('readxWindow') || params.get('openDoc')) return false;
     if (params.get('setup') === '1') return true;
     try {
       return localStorage.getItem(STORAGE_KEYS.setupWizardDone) !== '1';
@@ -156,9 +164,9 @@ export default function App() {
     reload,
   } = useWorkspace();
   const [screen, commitScreen] = useState<Screen>(() =>
-    popupTarget ? 'reader' : workbenchPopup ? 'research' : 'library',
+    popupTarget || initialOpenDocId ? 'reader' : workbenchPopup ? 'research' : 'library',
   );
-  const [readerActivated, setReaderActivated] = useState(() => Boolean(popupTarget));
+  const [readerActivated, setReaderActivated] = useState(() => Boolean(popupTarget || initialOpenDocId));
   const [readerOpenNonce, setReaderOpenNonce] = useState(0);
   const [latexActivated, setLatexActivated] = useState(false);
   const [labActivated, setLabActivated] = useState(false);
@@ -185,7 +193,9 @@ export default function App() {
       commitScreen(next);
     }
   }, []);
-  const [selectedId, setSelectedId] = useState<string | null>(() => popupTarget?.documentId ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => popupTarget?.documentId ?? initialOpenDocId ?? null);
+  const [transientOpenedDoc, setTransientOpenedDoc] = useState<DocumentSummary | null>(null);
+  const browserOpenInputRef = useRef<HTMLInputElement | null>(null);
   const [importFiles, setImportFiles] = useState<File[] | null>(null);
   const [dragHover, setDragHover] = useState(false);
   const dragDepth = useRef(0);
@@ -314,6 +324,23 @@ export default function App() {
           setCommandOpen((open) => !open);
           return;
         }
+        if (lower === 'o') {
+          event.preventDefault();
+          window.dispatchEvent(new CustomEvent('readx:open-local-document'));
+          return;
+        }
+        if (lower === 'n') {
+          const activeTag = document.activeElement?.tagName;
+          const isEditingField =
+            activeTag === 'INPUT' ||
+            activeTag === 'TEXTAREA' ||
+            (document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable);
+          if (!isEditingField && currentScreen.current !== 'latex') {
+            event.preventDefault();
+            window.dispatchEvent(new CustomEvent('readx:create-markdown-document'));
+            return;
+          }
+        }
         if (lower === 'e') {
           event.preventDefault();
           setScreen('mail');
@@ -349,8 +376,10 @@ export default function App() {
     [allDocuments, documents],
   );
   const selected = useMemo(
-    () => navigationDocuments.find((doc) => doc.id === selectedId) ?? null,
-    [navigationDocuments, selectedId],
+    () =>
+      navigationDocuments.find((doc) => doc.id === selectedId) ??
+      (transientOpenedDoc && transientOpenedDoc.id === selectedId ? transientOpenedDoc : null),
+    [navigationDocuments, selectedId, transientOpenedDoc],
   );
   const readerDocumentKey = (screen === 'reader' || readerActivated) ? (selected?.key ?? null) : null;
   const detail = useDocument(readerDocumentKey);
@@ -783,12 +812,89 @@ export default function App() {
     };
   }, [libraryMeta.reload, popupTarget, reload]);
 
-  // 响应后台桌面唤醒、顶部灵动岛提醒点击跳转，以及研究工作台「交给灵枢 / 立项跳转」
+  const handleOpenLocalDocument = useCallback(() => {
+    void (async () => {
+      const bridge = window.__READX_FILE_EDITOR__;
+      if (bridge?.openDialog) {
+        try {
+          const picked = await bridge.openDialog({ multiple: true, filter: 'all' });
+          if (!picked || picked.length === 0) return;
+          const res = await api.openLocalDocuments({ paths: picked });
+          const firstDoc = res.documents?.[0] ?? null;
+          if (firstDoc) {
+            setTransientOpenedDoc(firstDoc);
+          }
+          reload();
+          if (res.primaryId) {
+            openDocument(res.primaryId);
+          }
+        } catch (err) {
+          setCaptureToast(`打开文档失败：${err instanceof Error ? err.message : String(err)}`);
+          window.setTimeout(() => setCaptureToast(''), 4200);
+        }
+        return;
+      }
+      browserOpenInputRef.current?.click();
+    })();
+  }, [openDocument, reload]);
+
+  const handleCreateMarkdownDocument = useCallback(
+    (category?: string) => {
+      void (async () => {
+        try {
+          const res = await api.createMarkdownDocument({ category });
+          if (res.document) {
+            setTransientOpenedDoc(res.document);
+            reload();
+            openDocument(res.document.id);
+          }
+        } catch (err) {
+          setCaptureToast(`新建 Markdown 失败：${err instanceof Error ? err.message : String(err)}`);
+          window.setTimeout(() => setCaptureToast(''), 4200);
+        }
+      })();
+    },
+    [openDocument, reload],
+  );
+
+  useEffect(() => {
+    const onOpenLocalEv = () => handleOpenLocalDocument();
+    const onCreateMdEv = () => handleCreateMarkdownDocument();
+    window.addEventListener('readx:open-local-document', onOpenLocalEv);
+    window.addEventListener('readx:create-markdown-document', onCreateMdEv);
+    return () => {
+      window.removeEventListener('readx:open-local-document', onOpenLocalEv);
+      window.removeEventListener('readx:create-markdown-document', onCreateMdEv);
+    };
+  }, [handleCreateMarkdownDocument, handleOpenLocalDocument]);
+
+  // 响应后台桌面唤醒、顶部灵动岛提醒点击跳转、系统文件关联打开文档，以及研究工作台「交给灵枢 / 立项跳转」
   useEffect(() => {
     if (anyPopup) return;
-    const jumpToTarget = (nav?: { screen?: string; chatId?: string; chatKind?: 'bot' | 'group'; prefill?: string }) => {
-      const targetScreen = (nav?.screen || 'lab') as ScreenId;
+    const jumpToTarget = (nav?: {
+      screen?: string;
+      chatId?: string;
+      chatKind?: 'bot' | 'group';
+      prefill?: string;
+      openDocumentId?: string;
+      openDocumentKey?: string;
+    }) => {
       setMode('research');
+      const openDocTarget = nav?.openDocumentKey || nav?.openDocumentId;
+      if (openDocTarget) {
+        reload();
+        void api
+          .document(openDocTarget)
+          .then((d) => {
+            setTransientOpenedDoc(d.document);
+            openDocument(d.document.id);
+          })
+          .catch(() => {
+            if (nav?.openDocumentId) openDocument(nav.openDocumentId);
+          });
+        return;
+      }
+      const targetScreen = (nav?.screen || 'lab') as ScreenId;
       if (targetScreen === 'lab') {
         setLabActivated(true);
         commitScreen('lab');
@@ -802,7 +908,7 @@ export default function App() {
             }),
           );
         }, 80);
-      } else if (['mail', 'research', 'library', 'latex'].includes(targetScreen)) {
+      } else if (['mail', 'research', 'library', 'latex', 'reader'].includes(targetScreen)) {
         commitScreen(targetScreen);
       }
     };
@@ -1001,7 +1107,38 @@ export default function App() {
         setDragHover(false);
         if (event.dataTransfer.files.length) {
           event.preventDefault();
-          setImportFiles(Array.from(event.dataTransfer.files));
+          const dropped = Array.from(event.dataTransfer.files);
+          const nativePaths = dropped
+            .map((f) => (f as File & { path?: string }).path)
+            .filter((p): p is string => Boolean(p && p.trim()));
+          if (nativePaths.length === dropped.length && nativePaths.length > 0) {
+            void api
+              .openLocalDocuments({ paths: nativePaths })
+              .then((res) => {
+                if (res.documents?.[0]) setTransientOpenedDoc(res.documents[0]);
+                reload();
+                if (res.primaryId) openDocument(res.primaryId);
+              })
+              .catch(() => setImportFiles(dropped));
+            return;
+          }
+          if (dropped.length === 1 && /\.(md|markdown|mdown|mkd)$/i.test(dropped[0]!.name)) {
+            const mdFile = dropped[0]!;
+            const stem = mdFile.name.replace(/\.(md|markdown|mdown|mkd)$/i, '') || '未命名笔记';
+            void mdFile
+              .text()
+              .then((txt) => api.createMarkdownDocument({ title: stem, content: txt }))
+              .then((res) => {
+                if (res.document) {
+                  setTransientOpenedDoc(res.document);
+                  reload();
+                  openDocument(res.document.id);
+                }
+              })
+              .catch(() => setImportFiles(dropped));
+            return;
+          }
+          setImportFiles(dropped);
         }
       }}
     >
@@ -1063,6 +1200,8 @@ export default function App() {
                   onRetranslate={setRetranslateDocument}
                   onOpenProcessing={setProcessingDocument}
                   onOpenImport={() => setImportFiles([])}
+                  onOpenLocalDocument={handleOpenLocalDocument}
+                  onCreateMarkdown={handleCreateMarkdownDocument}
                   onOpenAcademic={() => setScreen('research')}
                   onOpenSettings={() => setSettingsTarget({ tab: 'ai' })}
                   meta={libraryMeta}
@@ -1110,6 +1249,10 @@ export default function App() {
                     focusedAnnotationId={focusedAnnotationId}
                     pendingFind={pendingFind}
                     onOpenDocument={openDocumentByKey}
+                    onRefreshDocument={() => {
+                      detail.refresh();
+                      reload();
+                    }}
                     documents={navigationDocuments.filter((doc) => !libraryMeta.items[doc.key]?.deleted)}
                     openNonce={readerOpenNonce}
                   />
@@ -1329,6 +1472,36 @@ export default function App() {
             />
           </Suspense>
         )}
+        <input
+          ref={browserOpenInputRef}
+          type="file"
+          accept=".md,.markdown,.txt,.pdf,.epub"
+          multiple
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const files = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = '';
+            if (files.length === 1 && /\.(md|markdown|mdown|mkd)$/i.test(files[0]!.name)) {
+              const mdFile = files[0]!;
+              const stem = mdFile.name.replace(/\.(md|markdown|mdown|mkd)$/i, '') || '未命名笔记';
+              void mdFile
+                .text()
+                .then((txt) => api.createMarkdownDocument({ title: stem, content: txt }))
+                .then((res) => {
+                  if (res.document) {
+                    setTransientOpenedDoc(res.document);
+                    reload();
+                    openDocument(res.document.id);
+                  }
+                })
+                .catch(() => setImportFiles(files));
+              return;
+            }
+            if (files.length > 0) {
+              setImportFiles(files);
+            }
+          }}
+        />
         {commandOpen && !popupTarget ? (
           <CommandPalette
             open={commandOpen}
@@ -1338,6 +1511,8 @@ export default function App() {
             onOpenDocumentAtPage={(docKey, targetPage) => citeInDocument({ key: docKey, page: targetPage })}
             onScreen={setScreen}
             onImport={() => setImportFiles([])}
+            onOpenLocalDocument={handleOpenLocalDocument}
+            onCreateMarkdown={() => handleCreateMarkdownDocument()}
             onSettings={() => setSettingsTarget({ tab: 'ai' })}
             onOpenEvidenceMatrix={() => setEvidenceMatrixOpen(true)}
             onOpenReviewRebuttal={() => setReviewRebuttalState({ open: true, mode: 'review' })}

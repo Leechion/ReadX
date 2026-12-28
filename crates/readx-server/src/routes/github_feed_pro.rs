@@ -268,14 +268,14 @@ async fn fetch_raw_file(
         req
     };
     let client =
-        crate::http_client::public_client(Duration::from_secs(12), "ReadX-GitHub-Feed/2.5.4");
+        crate::http_client::public_client(Duration::from_secs(12), concat!("ReadX-GitHub-Feed/", env!("CARGO_PKG_VERSION")));
     let resp = match build(client).send().await {
         Ok(r) => r,
         Err(_) if used_proxy.is_some() => {
             crate::http_client::mark_proxy_failed();
             let direct = crate::http_client::direct_client(
                 Duration::from_secs(12),
-                "ReadX-GitHub-Feed/2.5.4",
+                concat!("ReadX-GitHub-Feed/", env!("CARGO_PKG_VERSION")),
             );
             build(direct).send().await.ok()?
         }

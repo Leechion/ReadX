@@ -1547,6 +1547,14 @@ fn format_live_doing_label(tool_name: &str, args_str: &str, step: usize) -> Stri
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             if q.is_empty() { "检索本地文献库".into() } else { format!("检索文献: {q}") }
         }
+        "import_local_papers" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if p.is_empty() { "导入本地论文到文献库".into() } else { format!("导入本地论文: {}", short_file(p)) }
+        }
+        "read_library_paper" | "readx_read_paper" => {
+            let k = args.get("documentKey").or_else(|| args.get("key")).and_then(|v| v.as_str()).unwrap_or("");
+            if k.is_empty() { "精读文献库论文".into() } else { format!("阅读文献 {k}") }
+        }
         "read_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             format!("读取 {}", short_file(p))
@@ -2001,21 +2009,133 @@ fn execute_agent_tool(
             if q.is_empty() {
                 return (false, "检索词不能为空".into());
             }
-            let pattern = format!("%{q}%");
             let mut hits = Vec::new();
+            let mut seen_keys = std::collections::HashSet::new();
             if let Ok(conn) = state.db_lock() {
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT d.title, p.page, substr(p.text, 1, 240) FROM document_pages p JOIN documents d ON d.id = p.document_id
-                     WHERE p.text LIKE ?1 OR d.title LIKE ?1 LIMIT 8",
-                ) {
-                    if let Ok(rows) = stmt.query_map(params![pattern], |r| {
-                        Ok(format!("《{}》P.{}: {}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
-                    }) {
-                        hits.extend(rows.flatten());
+                let deleted_ids = crate::search_index::load_deleted_doc_ids(&conn);
+                if let Some((cjk_hits, _)) = crate::search_index::search_pages_cjk_fts(&conn, q, 8) {
+                    for item in cjk_hits {
+                        let dk = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                        let pno = item.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+                        if dk.is_empty() || deleted_ids.contains(dk) {
+                            continue;
+                        }
+                        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or(dk);
+                        let before = item.get("before").and_then(|v| v.as_str()).unwrap_or("");
+                        let matched = item.get("match").and_then(|v| v.as_str()).unwrap_or("");
+                        let after = item.get("after").and_then(|v| v.as_str()).unwrap_or("");
+                        seen_keys.insert((dk.to_string(), pno));
+                        hits.push(format!(
+                            "[documentKey={dk}] 《{title}》 P.{pno}: {before}{matched}{after}"
+                        ));
+                    }
+                }
+                if hits.len() < 8 {
+                    let pattern = format!("%{q}%");
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT d.key, d.title, p.page, substr(p.text, 1, 240)
+                         FROM document_pages p JOIN documents d ON d.id = p.document_id
+                         WHERE p.text LIKE ?1 OR d.title LIKE ?1 OR d.translated_title LIKE ?1
+                         LIMIT 16",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(params![pattern], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        }) {
+                            for (dk, title, pno, snip) in rows.flatten() {
+                                if deleted_ids.contains(&dk) || seen_keys.contains(&(dk.clone(), pno)) {
+                                    continue;
+                                }
+                                seen_keys.insert((dk.clone(), pno));
+                                hits.push(format!("[documentKey={dk}] 《{title}》 P.{pno}: {snip}"));
+                                if hits.len() >= 8 {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
             (true, if hits.is_empty() { "本地文库未命中相关片段".into() } else { hits.join("\n---\n") })
+        }
+        "import_local_papers" => {
+            let st_arc = state.clone();
+            let args_owned = args.clone();
+            let wd_owned = work_dir.to_path_buf();
+            let res = match tokio::runtime::Handle::try_current() {
+                Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(crate::routes::documents::import_local_paths_into_library(
+                            st_arc,
+                            &args_owned,
+                            Some(&wd_owned),
+                        ))
+                    })
+                }
+                Ok(_) => std::thread::spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(
+                            crate::routes::documents::import_local_paths_into_library(
+                                st_arc,
+                                &args_owned,
+                                Some(&wd_owned),
+                            ),
+                        ),
+                        Err(e) => Err(format!("创建异步运行时失败: {e}")),
+                    }
+                })
+                .join()
+                .unwrap_or_else(|_| Err("本地论文导入线程异常中断".into())),
+                Err(_) => match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(
+                        crate::routes::documents::import_local_paths_into_library(
+                            st_arc,
+                            &args_owned,
+                            Some(&wd_owned),
+                        ),
+                    ),
+                    Err(e) => Err(format!("创建异步运行时失败: {e}")),
+                },
+            };
+            match res {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    (ok, serde_json::to_string_pretty(&val).unwrap_or_default())
+                }
+                Err(e) => (false, e),
+            }
+        }
+        "read_library_paper" | "readx_read_paper" => {
+            let doc_key = args
+                .get("documentKey")
+                .or_else(|| args.get("key"))
+                .or_else(|| args.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let start_page = args.get("startPage").or_else(|| args.get("page")).and_then(|v| v.as_i64()).unwrap_or(1);
+            let end_page = args.get("endPage").and_then(|v| v.as_i64()).unwrap_or(start_page + 4);
+            let prefer_translated = args.get("preferTranslated").and_then(|v| v.as_bool()).unwrap_or(false);
+            match crate::routes::documents::read_library_document_pages_for_agent(
+                state,
+                doc_key,
+                start_page,
+                end_page,
+                prefer_translated,
+            ) {
+                Ok(val) => (true, serde_json::to_string_pretty(&val).unwrap_or_default()),
+                Err(e) => (false, e),
+            }
         }
         "ensure_worktree" => {
             let gid = resolved_group_id.unwrap_or(chat_id);
@@ -2275,8 +2395,18 @@ fn execute_agent_tool(
                 Err(e) => (false, e),
             }
         }
-        "cua_driver" | "skydive" | "freefall" => {
+        "cua_driver" => {
             crate::cua_driver::execute_cua_agent_tool(state, &args)
+        }
+        "skydive" | "freefall" => {
+            let enabled = std::env::var("READX_ENABLE_SKYDIVE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+            if enabled {
+                crate::cua_driver::execute_cua_agent_tool(state, &args)
+            } else {
+                (false, "安全限制：openSkydive 功能已在当前版本屏蔽，请改用 cua_driver 工具。".to_string())
+            }
         }
         "acp_run_cli" => {
             let driver = args.get("driver").and_then(|v| v.as_str()).unwrap_or("claude");
@@ -2544,30 +2674,51 @@ pub async fn run_autonomous_bot_turn_live(
     // 加载当前会话（chat_kind, chat_id, part_id）最近 16 条已完成消息作为多轮上下文
     if let Ok(conn) = state.db_lock() {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT sender_kind, sender_name, content FROM (
-                SELECT seq, created_at, sender_kind, sender_name, content
+            "SELECT sender_kind, sender_name, content, COALESCE(attachments_json, '[]') FROM (
+                SELECT seq, created_at, sender_kind, sender_name, content, attachments_json
                 FROM researchbot_messages
                 WHERE chat_kind = ?1 AND chat_id = ?2 AND part_id = ?3
                   AND status = 'done' AND content != '' AND sender_kind IN ('user', 'bot')
                 ORDER BY seq DESC, created_at DESC LIMIT 16
              ) ORDER BY seq ASC, created_at ASC",
         ) {
-            let mut history: Vec<(String, String, String)> = stmt
+            let mut history: Vec<(String, String, String, String)> = stmt
                 .query_map(params![chat_kind, chat_id, part_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
                 })
                 .ok()
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default();
-            if history.last().is_some_and(|(sk, _, c)| sk == "user" && c.trim() == user_prompt.trim()) {
+            if history.last().is_some_and(|(sk, _, c, att_raw)| {
+                if sk != "user" {
+                    return false;
+                }
+                if c.trim() == user_prompt.trim() || user_prompt.ends_with(c.trim()) {
+                    return true;
+                }
+                let att_v: Value = serde_json::from_str(att_raw).unwrap_or_else(|_| json!([]));
+                let enriched = crate::routes::researchbot::enrich_prompt_with_attachments(&state, c, &att_v, true);
+                enriched.trim() == user_prompt.trim()
+            }) {
                 history.pop();
             }
-            for (sk, sname, c) in history {
+            for (sk, sname, c, att_raw) in history {
                 let role = if sk == "user" { "user" } else { "assistant" };
-                let body = if role == "assistant" && chat_kind == "group" && !sname.is_empty() {
-                    format!("[{sname}] {}", readx_ai::truncate_context_chars(&c, 3000))
+                let c_enriched = if role == "user" {
+                    let att_v: Value = serde_json::from_str(&att_raw).unwrap_or_else(|_| json!([]));
+                    crate::routes::researchbot::enrich_prompt_with_attachments(&state, &c, &att_v, false)
                 } else {
-                    readx_ai::truncate_context_chars(&c, 3000)
+                    c
+                };
+                let body = if role == "assistant" && chat_kind == "group" && !sname.is_empty() {
+                    format!("[{sname}] {}", readx_ai::truncate_context_chars(&c_enriched, 3000))
+                } else {
+                    readx_ai::truncate_context_chars(&c_enriched, 3000)
                 };
                 messages.push(json!({ "role": role, "content": body }));
             }
@@ -4713,7 +4864,7 @@ Host cluster-02
         std::fs::create_dir_all(&tmp_root).unwrap();
 
         let state = crate::state::AppState::open(crate::state::ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: tmp_root.clone(),
             static_dir: None,

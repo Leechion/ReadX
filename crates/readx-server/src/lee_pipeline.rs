@@ -785,7 +785,7 @@ pub async fn start_lee_ai_compat_bridge(
     ai_client: AiClient,
     cfg: AiProviderConfig,
 ) -> Result<LeeAiCompatBridge> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .context("绑定 Lee AI 兼容桥端口失败")?;
     let addr = listener.local_addr()?;
@@ -3288,6 +3288,7 @@ fn render_lee_single_page_sync(
             align,
             source_line_count,
             source_line_height,
+            ..Default::default()
         });
     }
 
@@ -4337,7 +4338,7 @@ pub async fn rerender_lee_document(
     let ai_cfg = load_translation_ai_cfg(state);
     let base_url = readx_core::public_base_url(&ai_cfg);
     let effective_base_url = if base_url.trim().is_empty() {
-        "http://127.0.0.1:1/v1".to_string()
+        crate::state::loopback_http_url(1, "/v1")
     } else {
         base_url
     };

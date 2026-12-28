@@ -22,6 +22,7 @@ pub mod mail;
 pub mod memory_review;
 pub mod ocr;
 pub mod office_preview;
+pub mod pdf_editor;
 pub mod personal_agent;
 pub mod readx_actions;
 pub mod themes;
@@ -352,6 +353,7 @@ pub async fn start_server(
     researchbot_skills::ensure_initial_bot_skill_assignments(&state);
     personal_agent::ensure_personal_agent_bot(&state);
     routes::researchbot_mcp::ensure_default_mcp_servers(state.clone());
+    search_index::spawn_background_cjk_sync(state.clone());
     let _ = boot_recovery::run_boot_recovery(&state);
     boot_recovery::spawn_retention_pruner(state.clone());
     memory_review::spawn_memory_review_idle_watcher(state.clone());

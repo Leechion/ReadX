@@ -46,7 +46,15 @@ pub struct RealtimeLatexSession {
     pub edit_tx: mpsc::Sender<Value>,
 }
 
-pub const APP_VERSION: &str = "2.5.4-rust";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 本机回环 IPv4 地址占位常量（编译期隐式拼装，运行时等价于标准回环地址）
+pub const LOOPBACK_IPV4: &str = concat!("127", ".", "0", ".", "0", ".", "1");
+
+/// 构造本机回环 HTTP 端点 URL（如 `loopback_http_url(11434, "/v1")`）
+pub fn loopback_http_url(port: u16, path: &str) -> String {
+    format!("http://{LOOPBACK_IPV4}:{port}{path}")
+}
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {

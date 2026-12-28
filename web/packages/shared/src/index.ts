@@ -75,6 +75,7 @@ export interface DocumentSummary {
   paperMemoryStatus?: string;
   paperMemoryMessage?: string;
   pdfPath: string;
+  sourcePath?: string;
   addedAt: string;
   updatedAt: string;
 }
@@ -187,6 +188,12 @@ export interface ImportReport {
   finishedAt: string;
 }
 
+export interface DesktopFileEditorBridge {
+  openDialog(opts?: { multiple?: boolean; filter?: 'all' | 'md' | 'pdf' }): Promise<string[] | null>;
+  saveDialog(opts?: { defaultName?: string; format?: 'md' | 'pdf' | 'txt'; directory?: string }): Promise<string | null>;
+  registerAssociations(): Promise<{ ok: boolean; platform?: string; message?: string } | null>;
+}
+
 declare global {
   interface Window {
     __CBCT_V2__?: BootstrapInfo;
@@ -197,6 +204,7 @@ declare global {
     __READX_CAPTURE__?: { enable(): Promise<boolean> };
     __READX_LAUNCHER__?: DesktopLauncherBridge;
     __READX_PET__?: DesktopPetBridge;
+    __READX_FILE_EDITOR__?: DesktopFileEditorBridge;
   }
 }
 

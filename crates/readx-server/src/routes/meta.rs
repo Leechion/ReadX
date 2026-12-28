@@ -892,7 +892,112 @@ pub async fn discovery_feed(State(state): State<Arc<AppState>>) -> impl IntoResp
 }
 
 pub async fn conference_brief() -> impl IntoResponse {
-    Json(json!({ "conferences": [], "upcoming": [], "updatedAt": now_iso() }))
+    Json(json!({ "conferences": [], "upcoming": [], "links": [], "finalUrl": "", "fetchedAt": now_iso(), "updatedAt": now_iso() }))
+}
+
+/// `GET /v1/research/conference-template?url=...&filename=...`
+/// 安全代理下载官方会议 LaTeX 模板压缩包（SSRF 防护 + 40 MB 体积上限 + ZIP/GZIP 魔数校验）
+pub async fn conference_template(
+    Query(q): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    const MAX_TEMPLATE_BYTES: usize = 40 * 1024 * 1024;
+    let raw_url = q.get("url").map(|s| s.trim()).unwrap_or("");
+    if raw_url.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "缺少模板下载地址 url").into_response();
+    }
+    let safe_url = match crate::http_client::is_safe_public_url(raw_url) {
+        Ok(u) => u,
+        Err(reason) => {
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("拒绝不安全的模板下载地址: {reason}"),
+            )
+            .into_response();
+        }
+    };
+
+    let raw_name = q
+        .get("filename")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("conference-template.zip");
+    let mut safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    safe_name = safe_name.trim_matches('.').to_string();
+    if safe_name.is_empty() {
+        safe_name = "conference-template.zip".to_string();
+    }
+    if !safe_name.to_ascii_lowercase().ends_with(".zip")
+        && !safe_name.to_ascii_lowercase().ends_with(".tar.gz")
+    {
+        safe_name.push_str(".zip");
+    }
+
+    let ua = format!("ReadX-Template/{APP_VERSION}");
+    let client = crate::http_client::safe_redirect_http_client(45, &ua);
+    let mut resp = match client.get(safe_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return api_err(StatusCode::BAD_GATEWAY, format!("拉取会议模板失败: {e}"))
+                .into_response();
+        }
+    };
+    if !resp.status().is_success() {
+        return api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("上游模板地址返回 HTTP {}", resp.status().as_u16()),
+        )
+        .into_response();
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = match resp.chunk().await {
+        Ok(c) => c,
+        Err(e) => {
+            return api_err(StatusCode::BAD_GATEWAY, format!("读取模板数据流失败: {e}"))
+                .into_response();
+        }
+    } {
+        if bytes.len().saturating_add(chunk.len()) > MAX_TEMPLATE_BYTES {
+            return api_err(StatusCode::PAYLOAD_TOO_LARGE, "模板文件超过 40 MB 安全上限")
+                .into_response();
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let is_zip = bytes.len() >= 4 && &bytes[..4] == b"PK\x03\x04";
+    let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+    if !is_zip && !is_gzip {
+        return api_err(
+            StatusCode::BAD_GATEWAY,
+            "上游返回的不是有效的 ZIP / tar.gz 模板压缩包",
+        )
+        .into_response();
+    }
+
+    let content_type = if is_gzip {
+        "application/gzip"
+    } else {
+        "application/zip"
+    };
+    let disposition = format!("attachment; filename=\"{safe_name}\"");
+    let mut out = axum::response::Response::new(axum::body::Body::from(bytes));
+    if let Ok(ct) = axum::http::HeaderValue::from_str(content_type) {
+        out.headers_mut().insert(axum::http::header::CONTENT_TYPE, ct);
+    }
+    if let Ok(cd) = axum::http::HeaderValue::from_str(&disposition) {
+        out.headers_mut()
+            .insert(axum::http::header::CONTENT_DISPOSITION, cd);
+    }
+    out
 }
 
 pub async fn trends(

@@ -478,6 +478,7 @@ export function ReadXLabWorkspace({
           activeGroup={store.activeGroup}
           messages={store.activeMessages}
           documents={documents}
+          onDocumentsChanged={onReloadDocuments}
           flatLayout={appPrefs.layout === 'flat'}
           showThinking={appPrefs.showThinking}
           enterToSend={snap.prefs.enterToSend}
@@ -551,6 +552,7 @@ export function ReadXLabWorkspace({
                 groupMessages={store.activeMessages}
                 scopedMessages={scopedMsgs}
                 documents={documents}
+                onDocumentsChanged={onReloadDocuments}
                 width={workflowWidth}
                 onResizeWidth={setWorkflowWidth}
                 onSelectBot={(nextBotId) => inspectGroupBot(grp.id, nextBotId, false)}

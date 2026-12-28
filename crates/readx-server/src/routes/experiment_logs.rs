@@ -780,7 +780,7 @@ pub async fn experiment_logs_asset_upload(
         "upload_{}_{}.{}",
         &Uuid::new_v4().simple().to_string()[..8],
         stem,
-        ext.to_ascii_lowercase()
+        str::to_ascii_lowercase(ext)
     );
     if let Err(e) = fs::write(dir.join(&stored_name), &bytes) {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("写入配图失败: {e}")).into_response();
@@ -1036,6 +1036,16 @@ for root in roots:
 print(json.dumps({'ok': True, 'roots': roots, 'projects': items}, ensure_ascii=False))
 "#;
 
+fn is_safe_ssh_token(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.len() > 256 {
+        return false;
+    }
+    s.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@' | '[' | ']' | ',')
+    })
+}
+
 pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<Value, String> {
     let plans = resolve_sync_plans(state, &req);
     if plans.is_empty() {
@@ -1052,6 +1062,14 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
     let now = now_iso();
 
     for plan in plans {
+        if !is_safe_ssh_token(&plan.host)
+            || (!plan.user.trim().is_empty() && !is_safe_ssh_token(&plan.user))
+            || (!plan.proxy_jump.trim().is_empty() && !is_safe_ssh_token(&plan.proxy_jump))
+        {
+            errors.push(format!("拒绝包含非法字符或选项前缀的 SSH 节点参数: {}", plan.host));
+            continue;
+        }
+
         let host_c = plan.host.clone();
         let user_c = plan.user.clone();
         let port = plan.port;
@@ -1080,9 +1098,9 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                 key_c.as_deref(),
             );
             let target_spec = if user_c.trim().is_empty() {
-                host_c.clone()
+                host_c.trim().to_string()
             } else {
-                format!("{user_c}@{host_c}")
+                format!("{}@{}", user_c.trim(), host_c.trim())
             };
             let b64_script = base64::engine::general_purpose::STANDARD.encode(REMOTE_SYNC_PY.as_bytes());
             let quoted_dirs: Vec<String> = dirs_c
@@ -1093,7 +1111,8 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                 "PYTHONIOENCODING=utf-8 python3 -c 'import base64; exec(base64.b64decode(\"{b64_script}\").decode(\"utf-8\"))' {}",
                 quoted_dirs.join(" ")
             );
-            cmd.arg(&target_spec)
+            cmd.arg("--")
+                .arg(&target_spec)
                 .arg(&remote_py)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1211,11 +1230,14 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                     } else {
                         cur_status
                     };
-                    let _ = conn.execute(
+                    if let Ok(changed) = conn.execute(
                         "UPDATE workbench_experiment_logs SET experiment_date=?2, status=?3, updated_at=?4 WHERE id=?1",
                         params![eid, next_date, next_status, now],
-                    );
-                    total_updated += 1;
+                    ) {
+                        if changed > 0 {
+                            total_updated += 1;
+                        }
+                    }
                 } else {
                     let id = format!("exp-{}", Uuid::new_v4().simple());
                     let slug = sanitize_slug(&format!("srv{host_tag}-{name}"));
@@ -1234,17 +1256,18 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                         readme.to_string()
                     };
                     let mut figs: Vec<Value> = Vec::new();
+                    let mut pending_fetches: Vec<(String, String)> = Vec::new();
                     if let Some(top_imgs) = proj["topImages"].as_array() {
                         for rel_v in top_imgs.iter().take(2) {
                             if let Some(rel) = rel_v.as_str() {
-                                if fetch_queue.len() < 8 {
+                                if fetch_queue.len() + pending_fetches.len() < 8 {
                                     let local_name = sanitize_asset_filename(&format!(
                                         "sync{}_{}_{}",
                                         host_tag,
                                         sanitize_slug(name),
                                         StdPath::new(rel).file_name().and_then(|s| s.to_str()).unwrap_or("img.png")
                                     ));
-                                    fetch_queue.push((format!("{rpath}/{rel}"), local_name.clone()));
+                                    pending_fetches.push((format!("{rpath}/{rel}"), local_name.clone()));
                                     figs.push(json!({
                                         "id": format!("fig-{}", &Uuid::new_v4().simple().to_string()[..8]),
                                         "file": local_name,
@@ -1257,19 +1280,24 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                         }
                     }
                     let figs_json = serde_json::to_string(&figs).unwrap_or_else(|_| "[]".into());
-                    let _ = conn.execute(
-                        "INSERT INTO workbench_experiment_logs(
-                            id, slug, project, title, category, status, experiment_date, server_host, remote_path,
-                            summary, tags_json, metrics_json, tables_json, figures_json, body_md, source, pinned,
-                            created_at, updated_at
-                         ) VALUES(?1,?2,?3,?4,'远端同步',?5,?6,?7,?8,?9,'[]','[]','[]',?10,?11,?12,0,?13,?13)
-                         ON CONFLICT(slug) DO NOTHING",
-                        params![
-                            id, slug, name, name, status, date, plan.host, rpath, first_summary,
-                            figs_json, body_md, format!("ssh_{host_tag}"), now
-                        ],
-                    );
-                    total_created += 1;
+                    let inserted = conn
+                        .execute(
+                            "INSERT INTO workbench_experiment_logs(
+                                id, slug, project, title, category, status, experiment_date, server_host, remote_path,
+                                summary, tags_json, metrics_json, tables_json, figures_json, body_md, source, pinned,
+                                created_at, updated_at
+                             ) VALUES(?1,?2,?3,?4,'远端同步',?5,?6,?7,?8,?9,'[]','[]','[]',?10,?11,?12,0,?13,?13)
+                             ON CONFLICT(slug) DO NOTHING",
+                            params![
+                                id, slug, name, name, status, date, plan.host, rpath, first_summary,
+                                figs_json, body_md, format!("ssh_{host_tag}"), now
+                            ],
+                        )
+                        .unwrap_or(0);
+                    if inserted > 0 {
+                        total_created += 1;
+                        fetch_queue.extend(pending_fetches);
+                    }
                 }
             }
         }
@@ -1284,6 +1312,9 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
             let fetched = tokio::task::spawn_blocking(move || -> usize {
                 let mut ok_n = 0usize;
                 for (remote_file, local_name) in fetch_queue {
+                    if remote_file.contains('\0') || remote_file.contains('\n') || remote_file.contains('\r') {
+                        continue;
+                    }
                     let dst = assets_f.join(&local_name);
                     if dst.is_file() {
                         ok_n += 1;
@@ -1307,13 +1338,40 @@ pub async fn sync_ssh_internal(state: &AppState, req: SyncSshRequest) -> Result<
                         key_f.as_deref(),
                     );
                     let remote_spec = if user_f.trim().is_empty() {
-                        format!("{host_f}:{remote_file}")
+                        format!("{}:{remote_file}", host_f.trim())
                     } else {
-                        format!("{user_f}@{host_f}:{remote_file}")
+                        format!("{}@{}:{remote_file}", user_f.trim(), host_f.trim())
                     };
-                    scp.arg(remote_spec).arg(&dst);
-                    if scp.output().is_ok_and(|o| o.status.success()) && dst.is_file() {
-                        ok_n += 1;
+                    scp.arg("--")
+                        .arg(remote_spec)
+                        .arg(&dst)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    if let Ok(mut child) = scp.spawn() {
+                        let started = std::time::Instant::now();
+                        let finished_ok = loop {
+                            match child.try_wait() {
+                                Ok(Some(st)) => break st.success(),
+                                Ok(None) => {
+                                    if started.elapsed() >= std::time::Duration::from_secs(25) {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        let _ = fs::remove_file(&dst);
+                                        break false;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(40));
+                                }
+                                Err(_) => {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break false;
+                                }
+                            }
+                        };
+                        if finished_ok && dst.is_file() {
+                            ok_n += 1;
+                        }
                     }
                 }
                 ok_n
@@ -1361,7 +1419,7 @@ mod tests {
     async fn experiment_logs_crud_server_filter_and_asset_roundtrip() {
         let tmp = std::env::temp_dir().join(format!("readx-exp-log-{}", Uuid::new_v4().simple()));
         let cfg = ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: tmp.clone(),
             static_dir: None,

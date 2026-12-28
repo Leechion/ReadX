@@ -11,6 +11,7 @@ import { BotMark } from './CharacterMark';
 import { ToolActivityGroup } from './DeepViewRenderer';
 import { RichMarkdownBody } from './ConversationStage';
 import { Icon } from '../../ui/Icon';
+import { api } from '../../../api/client';
 import {
   ThinkingParticleIcon,
   inferShapeForThinkingText,
@@ -45,8 +46,30 @@ function readFileAsText(file: File): Promise<string> {
 }
 
 const TEXT_FILE_EXT_RE = /\.(txt|md|markdown|json|yaml|yml|toml|csv|tsv|tex|bib|py|ts|tsx|js|jsx|rs|c|cc|cpp|h|hpp|sh|log|ini|cfg|xml|html|css|sql)$/i;
+const LOCAL_PUB_EXT_RE = /\.(pdf|epub)$/i;
 
-async function fileToAttachment(file: File): Promise<DSMessageAttachment> {
+async function fileToAttachment(
+  file: File,
+  onDocumentsChanged?: () => void,
+): Promise<DSMessageAttachment> {
+  if (
+    LOCAL_PUB_EXT_RE.test(file.name) ||
+    file.type === 'application/pdf' ||
+    file.type === 'application/epub+zip'
+  ) {
+    const res = await api.upload([file]);
+    const first = res.results?.[0];
+    if (first?.document?.key && !first.error) {
+      onDocumentsChanged?.();
+      return {
+        name: first.document.title || file.name.replace(LOCAL_PUB_EXT_RE, ''),
+        kind: 'paper',
+        refId: first.document.key,
+        excerpt: `论文 key=${first.document.key}（可使用 read_library_paper 读取全文）`,
+      };
+    }
+    throw new Error(first?.error || `导入本地论文失败：${file.name}`);
+  }
   const isImage = file.type.startsWith('image/');
   if (isImage) {
     const dataUrl = await readFileAsDataUrl(file);
@@ -91,6 +114,7 @@ export interface GroupBotWorkflowSheetProps {
   groupMessages: DSMessage[];
   scopedMessages: DSMessage[];
   documents?: DocumentSummary[];
+  onDocumentsChanged?: () => void;
   width: number;
   onResizeWidth: (next: number) => void;
   onSelectBot: (botId: string) => void;
@@ -109,6 +133,7 @@ export function GroupBotWorkflowSheet({
   groupMessages,
   scopedMessages,
   documents = [],
+  onDocumentsChanged,
   width,
   onResizeWidth,
   onSelectBot,
@@ -178,10 +203,12 @@ export function GroupBotWorkflowSheet({
     };
   }, [attachMenuOpen]);
 
+  const paperInputRef = useRef<HTMLInputElement>(null);
+
   const appendFiles = async (files: FileList | File[]) => {
     const arr = Array.from(files);
     if (arr.length === 0) return;
-    const built = await Promise.all(arr.map((f) => fileToAttachment(f)));
+    const built = await Promise.all(arr.map((f) => fileToAttachment(f, onDocumentsChanged)));
     setAttachments((prev) => [...prev, ...built]);
   };
 
@@ -669,6 +696,17 @@ export function GroupBotWorkflowSheet({
           }}
         />
         <input
+          ref={paperInputRef}
+          type="file"
+          accept=".pdf,.epub,application/pdf,application/epub+zip"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files?.length) void appendFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <input
           ref={fileInputRef}
           type="file"
           multiple
@@ -748,6 +786,19 @@ export function GroupBotWorkflowSheet({
               </button>
               {attachMenuOpen ? (
                 <div className="bt-menu dsb-wf-attach-menu" role="menu" aria-label="添加附件">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAttachMenuOpen(false);
+                      paperInputRef.current?.click();
+                    }}
+                  >
+                    <span className="dsb-wf-attach-item-l">
+                      <Icon name="book" size={14} />
+                      <span>导入本地论文 (PDF / EPUB)</span>
+                    </span>
+                  </button>
                   <button
                     type="button"
                     role="menuitem"

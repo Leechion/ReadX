@@ -57,7 +57,7 @@ pub fn store_idempotent_result(conn: &Connection, key: &str, tool_name: &str, ok
 }
 
 pub fn is_side_effect_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "write_file" | "delegate_work" | "exec_agent_data")
+    matches!(tool_name, "write_file" | "delegate_work" | "exec_agent_data" | "import_local_papers")
 }
 
 pub fn prune_old_idempotency_keys(conn: &Connection, keep_days: i64) -> usize {

@@ -163,28 +163,53 @@ fn tool_search_library(state: &AppState, args: &Value) -> Result<Value, String> 
     let like = format!("%{}%", escape_like(&q_low));
 
     with_read_conn(state, |conn| {
-    // 1) 通过 FTS5 倒排索引优先匹配正文页并收集 (document_id -> snippet)
+    let deleted_ids = crate::search_index::load_deleted_doc_ids(conn);
+    // 1) 优先通过 CJK 双流 FTS5 匹配正文页并收集 (document_id -> snippet)，未就绪时回退旧 FTS5
     let mut page_snippets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let fts_query = q_low
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if !fts_query.is_empty() {
-        if let Ok(mut fts_stmt) = conn.prepare(
-            "SELECT p.document_id,
-                    substr(p.text, max(1, instr(lower(p.text), ?2) - 60), 220) AS snippet
-             FROM document_pages_fts f
-             JOIN document_pages p ON p.rowid = f.rowid
-             WHERE document_pages_fts MATCH ?1
-             LIMIT ?3",
-        ) {
-            if let Ok(rows) = fts_stmt.query_map(params![fts_query, q_low, limit * 4], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for (doc_id, snip) in rows.flatten() {
-                    page_snippets.entry(doc_id).or_insert(snip);
+    let cjk_syncing = crate::search_index::cjk_index_needs_sync(conn);
+    if let Some((cjk_hits, _)) =
+        crate::search_index::search_pages_cjk_fts(conn, query, (limit * 3) as usize)
+    {
+        for hit in cjk_hits {
+            let Some(doc_id) = hit.get("key").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if deleted_ids.contains(doc_id) {
+                continue;
+            }
+            let before = hit.get("before").and_then(|v| v.as_str()).unwrap_or("");
+            let matched = hit.get("match").and_then(|v| v.as_str()).unwrap_or("");
+            let after = hit.get("after").and_then(|v| v.as_str()).unwrap_or("");
+            let page = hit.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+            let snip = format!("[p.{page}] {before}{matched}{after}");
+            page_snippets.entry(doc_id.to_string()).or_insert(snip);
+        }
+    }
+
+    if page_snippets.is_empty() || cjk_syncing {
+        let fts_query = q_low
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !fts_query.is_empty() {
+            if let Ok(mut fts_stmt) = conn.prepare(
+                "SELECT p.document_id,
+                        substr(p.text, max(1, instr(lower(p.text), ?2) - 60), 220) AS snippet
+                 FROM document_pages_fts f
+                 JOIN document_pages p ON p.rowid = f.rowid
+                 WHERE document_pages_fts MATCH ?1
+                 LIMIT ?3",
+            ) {
+                if let Ok(rows) = fts_stmt.query_map(params![fts_query, q_low, limit * 4], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (doc_id, snip) in rows.flatten() {
+                        if !deleted_ids.contains(&doc_id) {
+                            page_snippets.entry(doc_id).or_insert(snip);
+                        }
+                    }
                 }
             }
         }
@@ -209,18 +234,20 @@ fn tool_search_library(state: &AppState, args: &Value) -> Result<Value, String> 
             )
             .map_err(|e| format!("SQL error: {e}"))?;
         let mapped = meta_stmt
-            .query_map(params![like, limit], |r| {
+            .query_map(params![like, limit * 2], |r| {
                 let id: String = r.get(0)?;
+                let doc_key: String = r.get(1)?;
                 let authors_raw: String = r.get(4)?;
                 let authors: Value = serde_json::from_str(&authors_raw).unwrap_or_else(|_| json!([]));
                 let updated_at: String = r.get(9)?;
                 let snippet = page_snippets.get(&id).cloned().unwrap_or_default();
                 Ok((
                     id.clone(),
+                    doc_key.clone(),
                     updated_at,
                     json!({
                         "id": id,
-                        "docKey": r.get::<_, String>(1)?,
+                        "docKey": doc_key,
                         "title": r.get::<_, String>(2)?,
                         "translatedTitle": r.get::<_, String>(3)?,
                         "authors": authors,
@@ -233,14 +260,17 @@ fn tool_search_library(state: &AppState, args: &Value) -> Result<Value, String> 
                 ))
             })
             .map_err(|e| format!("Query error: {e}"))?;
-        for (id, updated_at, item) in mapped.flatten() {
+        for (id, doc_key, updated_at, item) in mapped.flatten() {
+            if deleted_ids.contains(&id) || deleted_ids.contains(&doc_key) {
+                continue;
+            }
             if seen_ids.insert(id) {
                 rows.push((updated_at, item));
             }
         }
     }
 
-    // 3) 若 FTS5 无命中（例如 CJK 子串或旧库尚未建 FTS），在只读连接上做有界转义 LIKE 降级扫描
+    // 3) 若 FTS5 无命中（例如旧库尚未建完 CJK FTS），在只读连接上做有界转义 LIKE 降级扫描
     if page_snippets.is_empty() && (rows.len() as i64) < limit {
         if let Ok(mut fb_stmt) = conn.prepare(
             "SELECT p.document_id,
@@ -253,7 +283,9 @@ fn tool_search_library(state: &AppState, args: &Value) -> Result<Value, String> 
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 for (doc_id, snip) in fb_rows.flatten() {
-                    page_snippets.entry(doc_id).or_insert(snip);
+                    if !deleted_ids.contains(&doc_id) {
+                        page_snippets.entry(doc_id).or_insert(snip);
+                    }
                 }
             }
         }
@@ -268,19 +300,21 @@ fn tool_search_library(state: &AppState, args: &Value) -> Result<Value, String> 
             )
             .map_err(|e| format!("SQL error: {e}"))?;
         for (doc_id, snippet) in page_snippets {
-            if seen_ids.contains(&doc_id) {
+            if deleted_ids.contains(&doc_id) || seen_ids.contains(&doc_id) {
                 continue;
             }
-            if let Ok((updated_at, item)) = doc_stmt.query_row(params![doc_id], |r| {
+            if let Ok((doc_key, updated_at, item)) = doc_stmt.query_row(params![doc_id], |r| {
                 let id: String = r.get(0)?;
+                let key_val: String = r.get(1)?;
                 let authors_raw: String = r.get(4)?;
                 let authors: Value = serde_json::from_str(&authors_raw).unwrap_or_else(|_| json!([]));
                 let updated_at: String = r.get(9)?;
                 Ok((
+                    key_val.clone(),
                     updated_at,
                     json!({
                         "id": id,
-                        "docKey": r.get::<_, String>(1)?,
+                        "docKey": key_val,
                         "title": r.get::<_, String>(2)?,
                         "translatedTitle": r.get::<_, String>(3)?,
                         "authors": authors,
@@ -292,7 +326,7 @@ fn tool_search_library(state: &AppState, args: &Value) -> Result<Value, String> 
                     }),
                 ))
             }) {
-                if seen_ids.insert(doc_id) {
+                if !deleted_ids.contains(&doc_key) && seen_ids.insert(doc_id) {
                     rows.push((updated_at, item));
                 }
             }
@@ -793,7 +827,7 @@ pub async fn mcp_jsonrpc_endpoint(
 /// GET /v1/mcp/client-config — 返回可直接粘贴到 Cursor / Claude Code / VS Code 的 mcpServers 配置
 pub async fn mcp_client_config_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let host = if state.cfg.host.trim().is_empty() || state.cfg.host == "0.0.0.0" {
-        "127.0.0.1"
+        crate::state::LOOPBACK_IPV4
     } else {
         state.cfg.host.as_str()
     };
@@ -848,7 +882,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("readx-mcp-srv-{}", Uuid::new_v4().simple()));
         let _ = std::fs::create_dir_all(&dir);
         let state = AppState::open(ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 18765,
             data_root: dir.clone(),
             static_dir: None,
@@ -905,7 +939,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("readx-mcp-rpc-{}", Uuid::new_v4().simple()));
         let _ = std::fs::create_dir_all(&dir);
         let state = AppState::open(ServerConfig {
-            host: "127.0.0.1".into(),
+            host: crate::state::LOOPBACK_IPV4.into(),
             port: 0,
             data_root: dir.clone(),
             static_dir: None,

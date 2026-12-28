@@ -223,7 +223,7 @@ pub fn parse_search_query(input: &str) -> ParsedSearchQuery {
     out
 }
 
-/// 构造安全的 FTS5 MATCH 表达式（自动选择 `text_bi` 或 `text_uni` 列）
+/// 构造安全的 FTS5 MATCH 表达式（自动选择 `text_bi` 或 `text_uni` 列，并将单 token `-排除词` 下推为 `NOT` 子句）
 pub fn build_fts5_match(parsed: &ParsedSearchQuery) -> String {
     let mut clauses = Vec::new();
     for term in &parsed.include {
@@ -247,7 +247,45 @@ pub fn build_fts5_match(parsed: &ParsedSearchQuery) -> String {
             clauses.push(format!("{col}:\"{joined}\""));
         }
     }
-    clauses.join(" AND ")
+    if clauses.is_empty() {
+        return String::new();
+    }
+    let mut expr = clauses.join(" AND ");
+    for ex in &parsed.exclude {
+        if ex.is_phrase {
+            continue;
+        }
+        let (col, toks) = if ex.bigram_safe {
+            ("text_bi", &ex.tokens.bi)
+        } else {
+            ("text_uni", &ex.tokens.uni)
+        };
+        if toks.len() == 1 {
+            let t = toks[0].replace('"', "\"\"");
+            expr.push_str(&format!(" NOT {col}:\"{t}\""));
+        }
+    }
+    expr
+}
+
+/// 读取软删除（回收站 `deleted == true`）的文档 ID/Key 集合；若表不存在或无记录则返回空集。
+pub fn load_deleted_doc_ids(conn: &Connection) -> HashSet<String> {
+    let mut deleted = HashSet::new();
+    let Ok(raw) = conn.query_row(
+        "SELECT value_json FROM app_state WHERE key = 'documents.meta'",
+        [],
+        |r| r.get::<_, String>(0),
+    ) else {
+        return deleted;
+    };
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+        for (k, v) in map {
+            if v.get("deleted").and_then(|d| d.as_bool()).unwrap_or(false) {
+                deleted.insert(k);
+            }
+        }
+    }
+    deleted
 }
 
 /// 初始化 CJK 双流 FTS5 虚拟表及 `document_pages` 删除/更新清理触发器（仅在可写连接调用）
@@ -503,6 +541,16 @@ pub fn search_pages_cjk_fts(
         return Some((Vec::new(), 0));
     }
 
+    let deleted_ids = load_deleted_doc_ids(conn);
+    let needs_wide_window = !parsed.exclude.is_empty()
+        || parsed.include.iter().any(|t| t.is_phrase)
+        || !deleted_ids.is_empty();
+    let candidate_cap = if needs_wide_window {
+        (limit * 12).max(240)
+    } else {
+        limit * 4
+    };
+
     let mut raw_rows: Vec<(String, String, i64, String, i64, String, f64)> = Vec::new();
     let sql = "SELECT p.document_id, d.title, COALESCE(d.year, 0), d.status, p.page, p.text,
                       bm25(document_pages_cjk_fts) AS rank
@@ -515,7 +563,7 @@ pub fn search_pages_cjk_fts(
 
     let mut stmt = conn.prepare(sql).ok()?;
     let rows = stmt
-        .query_map(params![fts_match, (limit * 4) as i64], |r| {
+        .query_map(params![fts_match, candidate_cap as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -543,6 +591,9 @@ pub fn search_pages_cjk_fts(
     let mut doc_hit_counts: HashMap<String, usize> = HashMap::new();
 
     for (doc_id, title, year, status, page, text, bm25_rank) in raw_rows {
+        if deleted_ids.contains(&doc_id) {
+            continue;
+        }
         let low_text = fold_fullwidth_and_lower(&text);
         let low_title = fold_fullwidth_and_lower(&title);
 
@@ -622,6 +673,34 @@ pub fn search_pages_cjk_fts(
     }
 
     Some((hits, matched_docs.len()))
+}
+
+/// 服务启动后在后台低优分批补齐存量 CJK FTS5 索引，避免大文献库首次检索漏检或阻塞主线程。
+pub fn spawn_background_cjk_sync(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        for _ in 0..10_000 {
+            let st = state.clone();
+            let synced = tokio::task::spawn_blocking(move || -> usize {
+                if let Ok(ro) = st.open_read_conn() {
+                    if !cjk_index_needs_sync(&ro) {
+                        return 0;
+                    }
+                }
+                if let Ok(wconn) = st.db_lock() {
+                    sync_missing_cjk_pages_writable(&wconn, 400).unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+            .await
+            .unwrap_or(0);
+            if synced == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    });
 }
 
 /// `POST /v1/library/search/rebuild-cjk` — 全量重建 CJK 双流 FTS5 索引（分批事务提交并释放锁）

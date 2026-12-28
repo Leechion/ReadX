@@ -1603,6 +1603,25 @@ export function AISettingsDialog({
                     </Button>
                   </div>
                 </div>
+                {window.__READX_FILE_EDITOR__?.registerAssociations ? (
+                  <div className="rx-setting-row">
+                    <div className="rx-setting-label">
+                      <strong>系统文档打开方式（.md / .pdf）</strong>
+                      <span>将 ReadX 注册到系统的「打开方式」列表，支持右键或双击直接用 ReadX 打开并编辑 Markdown 与 PDF 文档</span>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        void window.__READX_FILE_EDITOR__?.registerAssociations().then((res) => {
+                          if (res?.message) setNotice(res.message);
+                        });
+                      }}
+                    >
+                      注册为打开方式
+                    </Button>
+                  </div>
+                ) : null}
                 <div className="rx-setting-row">
                   <div className="rx-setting-label">
                     <strong>灵枢后台邮箱分拣与待办提醒</strong>

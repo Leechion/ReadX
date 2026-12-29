@@ -426,6 +426,22 @@ pub(crate) fn resolve_bundled_genoffice_cli(data_root: &std::path::Path) -> Opti
         if let Some(exe_dir) = exe.parent() {
             script_candidates.push(exe_dir.join("resources").join("genoffice").join("genoffice.cjs"));
             script_candidates.push(exe_dir.join("resources").join("cli").join("genoffice.cjs"));
+            // macOS .app 布局：Contents/MacOS/ReadX -> Contents/Resources/resources/genoffice/genoffice.cjs
+            if let Some(contents_dir) = exe_dir.parent() {
+                script_candidates.push(
+                    contents_dir
+                        .join("Resources")
+                        .join("resources")
+                        .join("genoffice")
+                        .join("genoffice.cjs"),
+                );
+                script_candidates.push(
+                    contents_dir
+                        .join("Resources")
+                        .join("cli")
+                        .join("genoffice.cjs"),
+                );
+            }
             for ancestor in exe_dir.ancestors().take(5) {
                 script_candidates.push(
                     ancestor

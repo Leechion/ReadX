@@ -116,6 +116,37 @@ jobs:
           & "$stage\resources\typst\typst.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Bundle headless GenOffice CLI MCP into resources\genoffice\ so users do not need a separate install
+          $genTmp = "$env:RUNNER_TEMP\readx-genoffice-build"
+          if (Test-Path $genTmp) { Remove-Item $genTmp -Recurse -Force }
+          git clone --depth 1 https://github.com/genspark-ai/genoffice.git $genTmp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $genTmp
+          try {
+            npm install --no-audit --no-fund --ignore-scripts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm run build -w @genoffice/cli
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          $genDest = "$stage\resources\genoffice"
+          New-Item -ItemType Directory -Force -Path $genDest | Out-Null
+          Copy-Item "$genTmp\packages\cli\dist\*" $genDest -Recurse -Force
+          Set-Content -Path "$genDest\package.json" -Value '{"name":"genoffice","private":true}' -Encoding utf8
+          $genSkill = "$genTmp\skills\genoffice\SKILL.md"
+          if (Test-Path $genSkill) {
+            New-Item -ItemType Directory -Force -Path "$genDest\skills\genoffice" | Out-Null
+            Copy-Item $genSkill "$genDest\skills\genoffice\SKILL.md" -Force
+          }
+          $pdfium = Get-ChildItem -Path "$genTmp\node_modules" -Recurse -Filter "pdfium.wasm" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($pdfium) {
+            New-Item -ItemType Directory -Force -Path "$stage\resources\wasm" | Out-Null
+            Copy-Item $pdfium.FullName "$stage\resources\wasm\pdfium.wasm" -Force
+          }
+          node "$genDest\genoffice.cjs" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $zipPath = "$out\ReadX-$ver-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
 

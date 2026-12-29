@@ -164,6 +164,8 @@ impl RprEngine {
         }
         let page_spans_map = extract_pdf_page_font_spans(source_pdf, None).unwrap_or_default();
         let doc_body_anchor = compute_doc_body_anchor(overlays, &sizes, &page_spans_map);
+        let doc_caption_anchor =
+            compute_doc_caption_anchor(overlays, &sizes, &page_spans_map, doc_body_anchor);
         let mut pages = Vec::with_capacity(sizes.len());
         let mut used_ids = BTreeSet::new();
         let mut block_count = 0usize;
@@ -187,6 +189,7 @@ impl RprEngine {
                 obstacles,
                 spans,
                 doc_body_anchor,
+                doc_caption_anchor,
                 &mut used_ids,
                 &mut block_count,
             )?);
@@ -235,6 +238,7 @@ impl RprEngine {
             &overlay.blocks,
             &overlay.obstacles,
             spans,
+            None,
             None,
             &mut used_ids,
             &mut block_count,
@@ -1204,12 +1208,66 @@ fn compute_doc_body_anchor(
         }
     }
     if pdf_seeds.len() >= 3 {
-        quantile_f64(pdf_seeds, 0.46).map(|v| v.clamp(6.8, 13.5))
+        quantile_f64(pdf_seeds, 0.25).map(|v| v.clamp(6.8, 13.5))
     } else if all_seeds.len() >= 3 {
-        quantile_f64(all_seeds, 0.46).map(|v| v.clamp(7.0, 11.2))
+        quantile_f64(all_seeds, 0.25).map(|v| v.clamp(7.0, 11.2))
     } else {
         None
     }
+}
+
+/// 跨整本页面计算统一的图注/表注基准字号（<= 正文基准的 0.88）。
+fn compute_doc_caption_anchor(
+    overlays: &[OverlayPage],
+    sizes: &[(f64, f64)],
+    page_spans_map: &HashMap<u32, (f64, f64, Vec<PdfFontSpan>)>,
+    doc_body_anchor: Option<f64>,
+) -> Option<f64> {
+    let mut seeds = Vec::new();
+    for ov in overlays {
+        let idx = ov.page_num.saturating_sub(1) as usize;
+        let (pdf_w, pdf_h) = sizes.get(idx).copied().unwrap_or((612.0, 792.0));
+        let (w, h) = if ov.layout_width > 1.0 && ov.layout_height > 1.0 {
+            (ov.layout_width, ov.layout_height)
+        } else {
+            (pdf_w, pdf_h)
+        };
+        let spans = page_spans_map.get(&ov.page_num);
+        for blk in &ov.blocks {
+            if blk.text.trim().is_empty() {
+                continue;
+            }
+            let role_low = blk.role.to_lowercase();
+            if !is_caption_role(&role_low) {
+                continue;
+            }
+            if !blk.box_rect.iter().all(|v| v.is_finite())
+                || blk.box_rect[2] <= blk.box_rect[0]
+                || blk.box_rect[3] <= blk.box_rect[1]
+            {
+                continue;
+            }
+            let clamped = clamp_box(blk.box_rect, w, h);
+            let (seed, _) = estimate_seed_font_size(
+                &role_low,
+                clamped,
+                blk.source_line_count,
+                blk.source_line_height,
+                w,
+                h,
+                spans,
+            );
+            seeds.push(seed);
+        }
+    }
+    quantile_f64(seeds, 0.25).map(|v| {
+        let capped = if let Some(ba) = doc_body_anchor {
+            v.min(ba * 0.88)
+        } else {
+            v
+        };
+        capped.clamp(6.0, 10.0)
+    })
 }
 
 /// 估算 Typst 垂直安全内边距（对齐 `typography-lee.js::formulaInsets`，防止上下标与 CJK 降部压到下一行）。
@@ -1413,6 +1471,7 @@ fn build_input_page(
         obstacles,
         None,
         None,
+        None,
         used_ids,
         block_count,
     )
@@ -1427,6 +1486,7 @@ fn build_input_page_with_context(
     obstacles: &[[f64; 4]],
     page_spans: Option<&(f64, f64, Vec<PdfFontSpan>)>,
     doc_body_anchor: Option<f64>,
+    doc_caption_anchor: Option<f64>,
     used_ids: &mut BTreeSet<String>,
     block_count: &mut usize,
 ) -> Result<Value> {
@@ -1504,30 +1564,32 @@ fn build_input_page_with_context(
         .map(|b| b.seed_font)
         .collect();
     let page_body_anchor = if page_pdf_body.len() >= 2 {
-        quantile_f64(page_pdf_body, 0.46).map(|v| v.clamp(6.8, 13.5))
+        quantile_f64(page_pdf_body, 0.25).map(|v| v.clamp(6.8, 13.5))
     } else if page_all_body.len() >= 2 {
-        quantile_f64(page_all_body, 0.46).map(|v| v.clamp(7.0, 11.2))
+        quantile_f64(page_all_body, 0.25).map(|v| v.clamp(7.0, 11.2))
     } else {
         page_all_body.first().copied()
     };
-    let body_anchor = match (doc_body_anchor, page_body_anchor) {
-        (Some(doc_a), Some(page_a)) if (doc_a - page_a).abs() <= 1.8 => Some(doc_a),
-        (Some(doc_a), None) => Some(doc_a),
-        (_, page_a) => page_a,
-    };
+    let body_anchor = doc_body_anchor.or(page_body_anchor);
 
     let caption_seeds: Vec<f64> = prepared
         .iter()
         .filter(|b| is_caption_role(&b.role))
         .map(|b| b.seed_font)
         .collect();
-    let caption_anchor = quantile_f64(caption_seeds, 0.40).map(|v| {
+    let page_caption_anchor = quantile_f64(caption_seeds, 0.25).map(|v| {
         if let Some(ba) = body_anchor {
-            v.min(ba * 0.90)
+            v.min(ba * 0.88)
         } else {
             v
         }
     });
+    let caption_anchor = doc_caption_anchor
+        .map(|v| match body_anchor {
+            Some(ba) => v.min(ba * 0.88),
+            None => v,
+        })
+        .or(page_caption_anchor);
 
     // 4) 输出 rpr_lee_input_v1 块
     let mut out_blocks: Vec<Value> = Vec::with_capacity(prepared.len());
@@ -1537,24 +1599,11 @@ fn build_input_page_with_context(
         let box_h = (box_rect[3] - box_rect[1]).max(MIN_BOX_SIZE);
 
         let unified_font = if is_body_role(&item.role) {
-            if let Some(ba) = body_anchor {
-                if item.from_pdf && item.seed_font >= ba * 1.28 {
-                    // 源 PDF 明确明显更大（例如未标成 heading 的小节标题），适度保留层级
-                    item.seed_font.min(ba * 1.35)
-                } else if item.from_pdf && item.seed_font <= ba * 0.78 {
-                    // 源 PDF 明确明显更小（例如脚注/角标）
-                    item.seed_font.max(5.5)
-                } else {
-                    // 同类正文/项目符号统一到基准字号，消除单行/双行框高度差异引起的字号乱跳
-                    ba
-                }
-            } else {
-                item.seed_font
-            }
+            body_anchor.unwrap_or(item.seed_font)
         } else if is_caption_role(&item.role) {
             let base = caption_anchor.unwrap_or(item.seed_font);
             if let Some(ba) = body_anchor {
-                base.min(ba * 0.90)
+                base.min(ba * 0.88)
             } else {
                 base
             }
@@ -1569,8 +1618,11 @@ fn build_input_page_with_context(
             item.seed_font
         };
 
-        // Typst 模型中单行 capHeight 约 0.729 * fontSize，允许紧贴单行框在 box_h * 1.15 内由 box_overlay 精确贴合
-        let max_by_box = if box_h <= 12.0 {
+        // 统一正文与图注/表注不再被单个矮框任意缩字；保留 5pt 下限与极小框兜底。
+        let strict_role_unify = is_body_role(&item.role) || is_caption_role(&item.role);
+        let max_by_box = if strict_role_unify {
+            unified_font
+        } else if box_h <= 12.0 {
             (box_h * 1.12).min(12.0)
         } else {
             box_h
@@ -1632,7 +1684,11 @@ fn build_input_page_with_context(
             "leading_em": leading,
             "fit": {
                 "mode": "box_overlay",
-                "min_font_size_pt": round3((font_size * 0.60).max(MIN_FIT_FONT)),
+                "min_font_size_pt": round3(if strict_role_unify {
+                    font_size
+                } else {
+                    (font_size * 0.60).max(MIN_FIT_FONT)
+                }),
                 "max_font_size_pt": round3(font_size),
                 "min_leading_em": min_leading,
                 "max_height_pt": round3(box_h),

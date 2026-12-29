@@ -10,6 +10,7 @@ import fitz
 
 from leepdf_pipeline.render.layout.payload.prepare import prepare_render_payloads_by_page
 from leepdf_pipeline.render.layout.payload.blocks import build_render_block_payloads
+from leepdf_pipeline.render.layout.payload.blocks import resolve_book_annotation_font_targets_from_payloads
 from leepdf_pipeline.render.layout.payload.blocks import resolve_book_body_font_target_from_payloads
 from leepdf_pipeline.render.layout.payload.body_pipeline import apply_body_payload_pipeline
 from leepdf_pipeline.render.layout.payload.annotation_font_policy import unify_annotation_fonts
@@ -109,9 +110,19 @@ def _build_page_block_payloads_job(
 
 
 def _layout_single_page_spec_job(
-    args: tuple[int, float, float, list[dict], float, float | None, str | None],
+    args: tuple[int, float, float, list[dict], float, float | None, float | None, float | None, str | None],
 ) -> tuple[int, RenderPageSpec, list[dict]]:
-    page_index, page_width, page_height, block_payloads, med, font_target, background_pdf = args
+    (
+        page_index,
+        page_width,
+        page_height,
+        block_payloads,
+        med,
+        font_target,
+        caption_target,
+        footnote_target,
+        background_pdf,
+    ) = args
     spec, ordered_payloads = _layout_page_spec_with_payloads(
         page_index=page_index,
         page_width_pt=page_width,
@@ -119,6 +130,8 @@ def _layout_single_page_spec_job(
         block_payloads=block_payloads,
         page_text_width_med=med,
         book_body_font_target=font_target,
+        book_caption_font_target=caption_target,
+        book_footnote_font_target=footnote_target,
         background_pdf_path=Path(background_pdf) if background_pdf is not None else None,
         observe_typography=False,
     )
@@ -133,6 +146,8 @@ def _layout_page_spec(
     block_payloads: list[dict],
     page_text_width_med: float,
     book_body_font_target: float | None,
+    book_caption_font_target: float | None = None,
+    book_footnote_font_target: float | None = None,
     background_pdf_path: Path | None,
 ) -> RenderPageSpec:
     spec, _ordered_payloads = _layout_page_spec_with_payloads(
@@ -142,6 +157,8 @@ def _layout_page_spec(
         block_payloads=block_payloads,
         page_text_width_med=page_text_width_med,
         book_body_font_target=book_body_font_target,
+        book_caption_font_target=book_caption_font_target,
+        book_footnote_font_target=book_footnote_font_target,
         background_pdf_path=background_pdf_path,
         observe_typography=True,
     )
@@ -156,6 +173,8 @@ def _layout_page_spec_with_payloads(
     block_payloads: list[dict],
     page_text_width_med: float,
     book_body_font_target: float | None,
+    book_caption_font_target: float | None = None,
+    book_footnote_font_target: float | None = None,
     background_pdf_path: Path | None,
     observe_typography: bool,
 ) -> tuple[RenderPageSpec, list[dict]]:
@@ -168,7 +187,11 @@ def _layout_page_spec_with_payloads(
         book_body_font_target=book_body_font_target,
     )
     if layout.FONT_UNIFY_MODE != "off":
-        unify_annotation_fonts(ordered_payloads)
+        unify_annotation_fonts(
+            ordered_payloads,
+            book_caption_font_target=book_caption_font_target,
+            book_footnote_font_target=book_footnote_font_target,
+        )
     mark_adjacent_collision_risk(ordered_payloads)
     if observe_typography:
         observe_payload_typography(ordered_payloads)
@@ -267,9 +290,14 @@ def build_render_page_specs_from_page_sizes(
         for future in as_completed(phase_a):
             page_index, block_payloads, med = future.result()
             page_payloads[page_index] = (block_payloads, med)
-        book_body_font_target = resolve_book_body_font_target_from_payloads(
-            [page_payloads[page_index] for page_index, _items, _w, _h in ordered_inputs]
+        ordered_payload_list = [page_payloads[page_index] for page_index, _items, _w, _h in ordered_inputs]
+        book_body_font_target = resolve_book_body_font_target_from_payloads(ordered_payload_list)
+        ann_targets = resolve_book_annotation_font_targets_from_payloads(
+            ordered_payload_list,
+            book_body_font_target=book_body_font_target,
         )
+        book_caption_font_target = ann_targets.get("caption")
+        book_footnote_font_target = ann_targets.get("footnote")
         background_pdf_str = str(background_pdf_path) if background_pdf_path is not None else None
         phase_b = {
             executor.submit(
@@ -281,6 +309,8 @@ def build_render_page_specs_from_page_sizes(
                     page_payloads[page_index][0],
                     page_payloads[page_index][1],
                     book_body_font_target,
+                    book_caption_font_target,
+                    book_footnote_font_target,
                     background_pdf_str,
                 ),
             ): page_index
@@ -318,7 +348,14 @@ def _build_page_specs_sequential(
             page_width=page_width,
             page_height=page_height,
         )
-    book_body_font_target = resolve_book_body_font_target_from_payloads(list(page_payloads.values()))
+    payload_values = list(page_payloads.values())
+    book_body_font_target = resolve_book_body_font_target_from_payloads(payload_values)
+    ann_targets = resolve_book_annotation_font_targets_from_payloads(
+        payload_values,
+        book_body_font_target=book_body_font_target,
+    )
+    book_caption_font_target = ann_targets.get("caption")
+    book_footnote_font_target = ann_targets.get("footnote")
     page_specs: list[RenderPageSpec] = []
     total_pages = len(ordered_inputs)
     for completed, (page_index, _items, page_width, page_height) in enumerate(ordered_inputs, start=1):
@@ -331,6 +368,8 @@ def _build_page_specs_sequential(
                 block_payloads=block_payloads,
                 page_text_width_med=page_text_width_med,
                 book_body_font_target=book_body_font_target,
+                book_caption_font_target=book_caption_font_target,
+                book_footnote_font_target=book_footnote_font_target,
                 background_pdf_path=background_pdf_path,
             )
         )

@@ -122,4 +122,16 @@ def apply_body_payload_pipeline(
             page_text_width_med=page_text_width_med,
             book_body_font_target=book_body_font_target,
         )
+    if layout.FONT_UNIFY_MODE != "off" and float(book_body_font_target or 0.0) > 0:
+        # 严格全书正文统一：防止后续页锚点/微调/欠填充放大破坏统一字号
+        _run_stage(
+            body_policy.unify_similar_body_fonts,
+            body_payloads,
+            body_font_median=body_font_median,
+            body_density_target=body_density_target,
+            body_pressure_median=body_pressure_median,
+            ordered_payloads=ordered_payloads,
+            page_text_width_med=page_text_width_med,
+            book_body_font_target=book_body_font_target,
+        )
     _refit_preserved_line_payloads(body_payloads)

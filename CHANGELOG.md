@@ -14,6 +14,8 @@
 - **路由修复与检索完整性**：修复会议模板代理下载（`/v1/research/conference-template`）、闪卡导出（`/v1/flashcards/export`）与会话删除（`DELETE /v1/ai/harness/session`）路由映射；新增启动后台低优分批补齐 CJK FTS5 索引、同步期间旧索引合并兜底及回收站软删除文献统一过滤。
 - **远程同步、MCP 会话池与安装校验**：加固远程实验日志 SSH/SCP 节点参数校验与 `scp` 25 秒超时回收，修正冲突跳过时的计数；为 `stdio` MCP 引入带 5 分钟空闲回收与断线自动重连的长连接子进程池；为 `cua-driver` 在线安装增加并发互斥锁、SHA-256 摘要强制校验与临时目录原子替换。
 - **界面极简与模块清理**：按 `AGENTS.md` 清理暴露底层实现细节的界面副标题，闭环屏蔽 `/v1/skydive/*` 路由与残留开发路径，移除未挂载的旧实验账本死代码并同步更新架构文档。
+- **Typst 全书角色字号严格统一**：修复整本 Typst 叠加层逐页各自定字号、续段排除与单块微缩导致正文/图注/表注字号跳变的问题，改为跨全书统一正文与图注/表注（含 `figure_caption`/`table_caption`）字号并升级缓存指纹至 `v18_unified_role_fonts`（同步加固 Rust `rpr_engine` 路径）。
+- **可靠性与凭据卫生加固**：为 `cua-driver` 所有子进程调用补齐超时与自动终止回收；为 `SshNodeConfig` 手写脱敏 `Debug` 并将节点密码解密移出全局 `db_lock()`；修复 `pdf_editor` 单元测试编译缺字段问题（`cargo test -p readx-server` 192/192 通过）。
 
 ## v2.5.5
 

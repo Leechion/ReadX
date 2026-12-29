@@ -32,7 +32,7 @@ pub(crate) fn hide_console(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SshNodeConfig {
     pub id: String,
     pub name: String,
@@ -46,6 +46,35 @@ pub struct SshNodeConfig {
     pub ssh_password: Option<String>,
     pub env_init_cmd: String,
     pub experiment_roots: Vec<String>,
+}
+
+impl std::fmt::Debug for SshNodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshNodeConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("ssh_user", &self.ssh_user)
+            .field("proxy_jump", &self.proxy_jump)
+            .field("auth_kind", &self.auth_kind)
+            .field(
+                "auth_ref",
+                &if self.auth_ref.trim().is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "ssh_password",
+                &self.ssh_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("env_init_cmd", &self.env_init_cmd)
+            .field("experiment_roots", &self.experiment_roots)
+            .finish()
+    }
 }
 
 fn decrypt_node_password(data_root: &StdPath, node_id: &str, auth_kind: &str, auth_ref: &str) -> Option<String> {
@@ -186,40 +215,84 @@ pub fn default_local_ssh_key() -> Option<String> {
 }
 
 pub fn list_all_ssh_nodes(state: &AppState) -> Vec<SshNodeConfig> {
-    let Ok(conn) = state.db_lock() else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, COALESCE(experiment_roots_json, '[]')
-         FROM researchbot_compute_nodes
-         WHERE kind = 'remote_ssh' AND trim(host) != ''
-         ORDER BY created_at ASC",
-    ) else {
-        return Vec::new();
-    };
-    stmt.query_map([], |r| {
-        let id: String = r.get(0)?;
-        let auth_kind: String = r.get(7)?;
-        let auth_ref: String = r.get(8)?;
-        let roots_raw: String = r.get(10)?;
-        let ssh_password = decrypt_node_password(&state.cfg.data_root, &id, &auth_kind, &auth_ref);
-        Ok(SshNodeConfig {
-            id,
-            name: r.get(1)?,
-            kind: r.get(2)?,
-            host: r.get(3)?,
-            port: r.get(4)?,
-            ssh_user: r.get(5)?,
-            proxy_jump: r.get(6)?,
-            auth_kind,
-            auth_ref,
-            ssh_password,
-            env_init_cmd: r.get(9)?,
-            experiment_roots: parse_experiment_roots_json(&roots_raw),
+    let raw_rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = {
+        let Ok(conn) = state.db_lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, COALESCE(experiment_roots_json, '[]')
+             FROM researchbot_compute_nodes
+             WHERE kind = 'remote_ssh' AND trim(host) != ''
+             ORDER BY created_at ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
         })
-    })
-    .map(|rows| rows.flatten().collect())
-    .unwrap_or_default()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    };
+
+    raw_rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                name,
+                kind,
+                host,
+                port,
+                ssh_user,
+                proxy_jump,
+                auth_kind,
+                auth_ref,
+                env_init_cmd,
+                roots_raw,
+            )| {
+                let ssh_password =
+                    decrypt_node_password(&state.cfg.data_root, &id, &auth_kind, &auth_ref);
+                SshNodeConfig {
+                    id,
+                    name,
+                    kind,
+                    host,
+                    port,
+                    ssh_user,
+                    proxy_jump,
+                    auth_kind,
+                    auth_ref,
+                    ssh_password,
+                    env_init_cmd,
+                    experiment_roots: parse_experiment_roots_json(&roots_raw),
+                }
+            },
+        )
+        .collect()
 }
 
 /// 完全基于用户已配置节点（researchbot_compute_nodes）动态解析 SSH 服务器，支持节点 ID、别名、Host/IP、IP 尾号或显式 user@host。
@@ -290,37 +363,60 @@ pub fn resolve_ssh_node(state: &AppState, selector: &str) -> Option<SshNodeConfi
 }
 
 pub(crate) fn load_compute_node(state: &AppState, id: &str) -> Option<SshNodeConfig> {
-    let conn = state.db_lock().ok()?;
-    conn.query_row(
-        "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, COALESCE(experiment_roots_json, '[]')
-         FROM researchbot_compute_nodes WHERE id = ?1",
-        params![id],
-        |r| {
-            let nid: String = r.get(0)?;
-            let auth_kind: String = r.get(7)?;
-            let auth_ref: String = r.get(8)?;
-            let roots_raw: String = r.get(10)?;
-            let ssh_password =
-                decrypt_node_password(&state.cfg.data_root, &nid, &auth_kind, &auth_ref);
-            Ok(SshNodeConfig {
-                id: nid,
-                name: r.get(1)?,
-                kind: r.get(2)?,
-                host: r.get(3)?,
-                port: r.get(4)?,
-                ssh_user: r.get(5)?,
-                proxy_jump: r.get(6)?,
-                auth_kind,
-                auth_ref,
-                ssh_password,
-                env_init_cmd: r.get(9)?,
-                experiment_roots: parse_experiment_roots_json(&roots_raw),
-            })
-        },
-    )
-    .optional()
-    .ok()
-    .flatten()
+    let (nid, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, roots_raw): (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = {
+        let conn = state.db_lock().ok()?;
+        conn.query_row(
+            "SELECT id, name, kind, host, port, ssh_user, proxy_jump, auth_kind, auth_ref, env_init_cmd, COALESCE(experiment_roots_json, '[]')
+             FROM researchbot_compute_nodes WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()?
+    };
+
+    let ssh_password = decrypt_node_password(&state.cfg.data_root, &nid, &auth_kind, &auth_ref);
+    Some(SshNodeConfig {
+        id: nid,
+        name,
+        kind,
+        host,
+        port,
+        ssh_user,
+        proxy_jump,
+        auth_kind,
+        auth_ref,
+        ssh_password,
+        env_init_cmd,
+        experiment_roots: parse_experiment_roots_json(&roots_raw),
+    })
 }
 
 pub fn shell_quote_single(s: &str) -> String {

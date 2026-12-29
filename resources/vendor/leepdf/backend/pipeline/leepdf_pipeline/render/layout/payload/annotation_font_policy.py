@@ -9,8 +9,51 @@ from leepdf_pipeline.render.layout.payload.body_common import payload_density
 from leepdf_pipeline.render.policy import typography_policy as typography
 
 
-def unify_annotation_fonts(ordered_payloads: list[dict]) -> None:
+def resolve_book_annotation_font_targets(
+    page_payloads: list[tuple[list[dict], float]],
+    *,
+    book_body_font_target: float | None = None,
+) -> dict[str, float]:
+    """跨整本页面计算统一的图注/表注（caption）与脚注（footnote）字号目标。"""
+    all_payloads: list[dict] = []
+    for block_payloads, _med in page_payloads:
+        all_payloads.extend(block_payloads)
+    body_font_cap = float(book_body_font_target or 0.0) or _body_font_reference(all_payloads)
+    targets: dict[str, float] = {}
+    for role in ("caption", "footnote"):
+        payloads = [
+            payload
+            for payload in all_payloads
+            if _annotation_role(payload.get("item") or {}) == role
+            and payload["render_kind"] == "markdown"
+            and float(payload.get("font_size_pt") or 0.0) > 0
+        ]
+        if not payloads:
+            continue
+        target_font = _low_role_font_target(payloads)
+        bonus = (
+            typography.CAPTION_FONT_UNIFY_TARGET_BONUS_PT
+            if role == "caption"
+            else typography.FOOTNOTE_FONT_UNIFY_TARGET_BONUS_PT
+        )
+        target_font = _annotation_target_font(payloads, target_font, target_bonus_pt=bonus)
+        target_font = _cap_annotation_font(target_font, role=role, body_font_cap=body_font_cap)
+        if target_font > 0:
+            targets[role] = round(target_font, 2)
+    return targets
+
+
+def unify_annotation_fonts(
+    ordered_payloads: list[dict],
+    *,
+    book_caption_font_target: float | None = None,
+    book_footnote_font_target: float | None = None,
+) -> None:
     body_font_cap = _body_font_reference(ordered_payloads)
+    book_targets = {
+        "caption": float(book_caption_font_target or 0.0),
+        "footnote": float(book_footnote_font_target or 0.0),
+    }
     for role in ("caption", "footnote"):
         payloads = [
             payload
@@ -19,6 +62,17 @@ def unify_annotation_fonts(ordered_payloads: list[dict]) -> None:
             and payload["render_kind"] == "markdown"
             and float(payload.get("font_size_pt") or 0.0) > 0
         ]
+        if not payloads:
+            continue
+        book_target = book_targets[role]
+        if book_target > 0:
+            target_font = round(book_target, 2)
+            for payload in payloads:
+                payload["font_size_pt"] = target_font
+                payload["_annotation_font_unified"] = True
+                payload["_annotation_font_strict_unify"] = True
+                payload["_short_body_inherited_font_floor_pt"] = target_font
+            continue
         if len(payloads) < 2:
             continue
         target_font = _low_role_font_target(payloads)
@@ -37,15 +91,8 @@ def unify_annotation_fonts(ordered_payloads: list[dict]) -> None:
             )
             target_font = _cap_annotation_font(target_font, role=role, body_font_cap=body_font_cap)
         for payload in payloads:
-            current_font = float(payload["font_size_pt"])
-            if abs(current_font - target_font) <= typography.ANNOTATION_FONT_UNIFY_APPLY_TOLERANCE_PT:
-                continue
-            if current_font > target_font:
-                payload["font_size_pt"] = round(max(target_font, current_font - typography.ANNOTATION_FONT_UNIFY_MAX_SHRINK_PT), 2)
-            elif role == "caption":
-                payload["font_size_pt"] = round(min(target_font, current_font + typography.CAPTION_FONT_UNIFY_MAX_GROW_PT), 2)
-            elif role == "footnote":
-                payload["font_size_pt"] = round(min(target_font, current_font + typography.FOOTNOTE_FONT_UNIFY_MAX_GROW_PT), 2)
+            payload["font_size_pt"] = round(target_font, 2)
+            payload["_annotation_font_unified"] = True
 
 
 def recover_underfilled_annotation_density(ordered_payloads: list[dict]) -> None:
@@ -143,6 +190,8 @@ def _recover_annotation_payload_density(payload: dict, *, role: str, body_font_c
 
 
 def _recover_annotation_font_step(payload: dict, *, role: str, body_font_cap: float | None) -> bool:
+    if payload.get("_annotation_font_unified"):
+        return False
     current_font = float(payload.get("font_size_pt") or 0.0)
     if current_font <= 0:
         return False

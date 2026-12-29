@@ -47,6 +47,11 @@ def payload_to_render_block(payload: dict) -> RenderBlock:
             adjacent_collision_risk=payload["adjacent_collision_risk"],
             adjacent_available_height_pt=payload["adjacent_available_height_pt"],
         )
+        if payload.get("_body_font_strict_unify") or payload.get("_annotation_font_strict_unify"):
+            # 全书角色字号严格统一：禁止单个正文块/图注表注块在 Typst fit 阶段单独缩字，
+            # 仅允许通过压缩行距（leading）适配版面框。
+            if fit_to_box:
+                fit_min_font_size_pt = float(payload["font_size_pt"])
         if payload.get("_body_font_unified") and not payload.get("prefer_typst_fit") and not fit_to_box:
             fit_to_box = False
             fit_min_font_size_pt = 0.0

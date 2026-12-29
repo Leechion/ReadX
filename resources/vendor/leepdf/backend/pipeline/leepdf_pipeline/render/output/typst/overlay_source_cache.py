@@ -8,7 +8,7 @@ from leepdf_pipeline.foundation.config import fonts
 from leepdf_pipeline.render.output.typst.source_builder import build_typst_book_overlay_source
 
 
-PREBUILT_SOURCE_RENDER_VERSION = "overlay_cover_fill_title_color_v17_fill_clip_ocr_bbox"
+PREBUILT_SOURCE_RENDER_VERSION = "overlay_cover_fill_title_color_v18_unified_role_fonts"
 PAGE_SIZE_TOLERANCE_PT = 0.5
 SOURCE_FINGERPRINT_PREFIX = "// overlay_source_fingerprint="
 

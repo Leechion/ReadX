@@ -8,9 +8,9 @@
 use crate::http_client::safe_redirect_http_client;
 use crate::state::AppState;
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,87 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const CUA_RELEASES_API: &str = "https://api.github.com/repos/trycua/cua/releases?per_page=40";
 const CUA_DOWNLOAD_MAX_BYTES: usize = 96 * 1024 * 1024; // 96 MB hard cap
+const CUA_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CUA_DOCTOR_TIMEOUT: Duration = Duration::from_secs(15);
+const CUA_READY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CUA_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// 带超时控制的子进程执行 helper，避免 cua-driver 卡住时永久阻塞 spawn_blocking 线程。
+fn run_cua_command_with_timeout(
+    cmd: &mut Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, String> {
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 cua-driver `{label}` 失败: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload);
+        }
+    }
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "cua-driver `{label}` 执行超时（>{}s，已自动终止进程）",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("等待 cua-driver `{label}` 执行结果失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// 受控开放给 Agent 调用的 `cua-driver` 工具白名单
 const ALLOWED_CUA_TOOLS: &[&str] = &[
@@ -241,7 +322,8 @@ pub fn parse_cua_json_stdout(raw: &str) -> Result<Value, String> {
 pub fn probe_version(bin: &Path) -> Option<String> {
     let mut cmd = Command::new(bin);
     configure_hidden(&mut cmd);
-    let out = cmd.arg("--version").output().ok()?;
+    cmd.arg("--version");
+    let out = run_cua_command_with_timeout(&mut cmd, None, CUA_PROBE_TIMEOUT, "--version").ok()?;
     if !out.status.success() {
         return None;
     }
@@ -265,7 +347,8 @@ pub fn run_doctor(data_root: &Path) -> Value {
     };
     let mut cmd = Command::new(&bin);
     configure_hidden(&mut cmd);
-    match cmd.args(["doctor", "--json"]).output() {
+    cmd.args(["doctor", "--json"]);
+    match run_cua_command_with_timeout(&mut cmd, None, CUA_DOCTOR_TIMEOUT, "doctor") {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -410,12 +493,20 @@ pub fn ensure_embedded_daemon(data_root: &Path) -> Result<(PathBuf, String), Str
         let mut ready = false;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(160));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let probe_timeout = remaining.min(CUA_READY_PROBE_TIMEOUT);
             let mut probe = Command::new(&bin);
             configure_hidden(&mut probe);
-            if let Ok(out) = probe
-                .args(["call", "check_permissions", "{}", "--socket", &socket])
-                .output()
-            {
+            probe.args(["call", "check_permissions", "{}", "--socket", &socket]);
+            if let Ok(out) = run_cua_command_with_timeout(
+                &mut probe,
+                None,
+                probe_timeout,
+                "check_permissions",
+            ) {
                 if out.status.success() {
                     ready = true;
                     break;
@@ -459,27 +550,18 @@ pub fn call_cua_tool(
         }
         cmd.arg("--screenshot-out-file").arg(shot_path);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("调用 cua-driver `{tool}` 失败: {e}"))?;
-
     let payload = if arguments.is_object() {
         serde_json::to_string(arguments).unwrap_or_else(|_| "{}".into())
     } else {
         "{}".to_string()
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.as_bytes());
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 cua-driver `{tool}` 执行结果失败: {e}"))?;
+    let out = run_cua_command_with_timeout(
+        &mut cmd,
+        Some(payload.as_bytes()),
+        CUA_CALL_TIMEOUT,
+        tool,
+    )?;
 
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();

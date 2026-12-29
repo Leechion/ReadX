@@ -879,6 +879,7 @@ mod tests {
             markups: vec![PdfRectMarkupEdit {
                 page: 1,
                 rect: [0.1, 0.1, 0.5, 0.2],
+                normalized: None,
                 kind: String::from("highlight"),
                 color: Some([1.0, 0.9, 0.2]),
                 opacity: Some(0.35),

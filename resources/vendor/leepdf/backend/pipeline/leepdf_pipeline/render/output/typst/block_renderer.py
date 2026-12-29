@@ -464,9 +464,13 @@ def build_typst_block(
             font_size=fields.font_size,
             leading=fields.leading,
             fit_min_font_size_pt=(
-                min(block.fit_min_font_size_pt or fields.font_size, fields.font_size * 0.72)
-                if long_inline_math_risk
-                else block.fit_min_font_size_pt
+                block.fit_min_font_size_pt
+                if (block.fit_min_font_size_pt and block.fit_min_font_size_pt >= fields.font_size - 0.01)
+                else (
+                    min(block.fit_min_font_size_pt or fields.font_size, fields.font_size * 0.72)
+                    if long_inline_math_risk
+                    else block.fit_min_font_size_pt
+                )
             ),
             fit_min_leading_em=(
                 max(block.fit_min_leading_em or fields.leading, min(fields.leading, 0.62))

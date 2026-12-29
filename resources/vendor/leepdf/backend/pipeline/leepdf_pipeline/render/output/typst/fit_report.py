@@ -426,15 +426,17 @@ def record_overlay_pages_fit_report(
     if active_fit_report_target() is None:
         return {}
     try:
+        from leepdf_pipeline.render.output.typst.source_pages import _prepare_book_render_blocks
+
+        copied_specs = [
+            (float(spec[1]), float(spec[2]), [dict(item) for item in spec[3]])
+            for spec in page_specs
+        ]
+        book_blocks = _prepare_book_render_blocks(copied_specs)
         pages: list[FitProbePage] = []
         for page_offset, spec in enumerate(page_specs):
-            page_idx, page_width, page_height, items = spec[0], spec[1], spec[2], spec[3]
-            # build_render_blocks 会给没 seed 过的 item 写字段；拷一份，别动渲染用的数据。
-            blocks = build_render_blocks(
-                [dict(item) for item in items],
-                page_width=page_width,
-                page_height=page_height,
-            )
+            page_idx, page_width, page_height = spec[0], spec[1], spec[2]
+            blocks = book_blocks[page_offset]
             pages.append(
                 FitProbePage(
                     page_index=int(page_idx),

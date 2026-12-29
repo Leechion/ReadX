@@ -5,12 +5,28 @@ from statistics import median
 from leepdf_pipeline.render.layout.payload.body_common import BODY_CONTEXT_MIN_ANCHORS
 from leepdf_pipeline.render.layout.payload.body_common import body_context_anchors
 from leepdf_pipeline.render.layout.payload.body_common import is_body_context_text_payload
+from leepdf_pipeline.render.semantics.item_view import is_bodylike_block
+from leepdf_pipeline.render.semantics.item_view import is_caption_like_block
+from leepdf_pipeline.render.semantics.item_view import is_footnote_like_block
+from leepdf_pipeline.render.semantics.item_view import block_kind
 from leepdf_pipeline.render.layout.payload.body_common import payload_density
 from leepdf_pipeline.render.layout.payload.body_common import payload_height
 from leepdf_pipeline.render.layout.payload.body_common import payload_width
 from leepdf_pipeline.render.layout.payload.body_common import required_lines
 from leepdf_pipeline.render.layout.payload.body_common import same_body_column
 from leepdf_pipeline.render.policy import typography_policy as typography
+
+
+def _is_strict_book_body_payload(payload: dict) -> bool:
+    """全书严格正文统一判定：包含跨栏/跨页续段成员，排除标题、图注、表注、脚注。"""
+    if payload.get("render_kind") != "markdown":
+        return False
+    if payload.get("title_fit") is not None:
+        return False
+    item = payload.get("item") or {}
+    if is_caption_like_block(item) or is_footnote_like_block(item):
+        return False
+    return bool(payload.get("is_body")) or block_kind(item) == "text" or is_bodylike_block(item)
 
 
 def unify_similar_body_fonts(
@@ -20,13 +36,27 @@ def unify_similar_body_fonts(
     page_text_width_med: float,
     book_body_font_target: float | None = None,
 ) -> None:
+    book_target = float(book_body_font_target or 0.0)
+    if book_target > 0:
+        for payload in all_payloads:
+            if not _is_strict_book_body_payload(payload):
+                continue
+            if float(payload.get("font_size_pt") or 0.0) <= 0:
+                continue
+            payload["page_body_font_size_pt"] = round(book_target, 2)
+            payload["font_size_pt"] = round(book_target, 2)
+            payload["_body_font_unified"] = True
+            payload["_body_font_strict_unify"] = True
+            payload["prefer_typst_fit"] = False
+            payload["_short_body_inherited_font_floor_pt"] = round(book_target, 2)
+        return
     anchors = _stable_body_font_anchors(body_payloads, page_text_width_med=page_text_width_med)
     if len(anchors) < typography.BODY_FONT_UNIFY_ANCHOR_COUNT:
         return
     eligible_payloads = _eligible_payloads(all_payloads, anchors, page_text_width_med=page_text_width_med)
     if len(eligible_payloads) < 2:
         return
-    target_font = float(book_body_font_target or 0.0) or _low_page_font_target(eligible_payloads)
+    target_font = _low_page_font_target(eligible_payloads)
     if target_font <= 0:
         return
 

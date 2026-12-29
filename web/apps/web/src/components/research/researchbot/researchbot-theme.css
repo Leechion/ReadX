@@ -324,11 +324,13 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  overflow: hidden;
   font-size: 14px;
   line-height: 20px;
 }
 
 .bt-row-title {
+  flex: 0 1 auto;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -337,8 +339,11 @@
 }
 
 .bt-tag {
-  flex: none;
-  font-size: 12px;
+  flex: 0 10 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
   line-height: 16px;
   padding: 1px 6px;
   border-radius: 4px;

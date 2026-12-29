@@ -387,7 +387,7 @@ export function ResearchBotSidebar({
     const startX = e.clientX;
     const startW = width;
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(210, Math.min(360, startW + (ev.clientX - startX)));
+      const next = Math.max(236, Math.min(360, startW + (ev.clientX - startX)));
       onResizeWidth(next);
     };
     const onUp = () => {
@@ -572,8 +572,8 @@ export function ResearchBotSidebar({
                 <span className="bt-row-title">{b.name}</span>
                 {b.id === 'runner' ? (
                   <span className="dsb-zero-tok-badge" title="强制零 Token 本地命令执行器">0-TOK</span>
-                ) : b.role ? (
-                  <span className="bt-tag">{b.role}</span>
+                ) : b.role && b.role !== b.name ? (
+                  <span className="bt-tag" title={b.role}>{b.role}</span>
                 ) : null}
                 <span className={`dsb-member-state-pill is-${progressState}`}>
                   {progressState === 'working' && <LabThinkingOrb state="working" size={20} />}
@@ -724,7 +724,7 @@ export function ResearchBotSidebar({
         {butlerBot && (
           <div
             style={{
-              padding: railMode ? '4px 6px 2px' : '0 10px 8px',
+              padding: railMode ? '4px 6px 2px' : '0 0 8px',
             }}
           >
             {!railMode && (
@@ -733,15 +733,35 @@ export function ResearchBotSidebar({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  padding: '2px 4px 5px',
+                  gap: 6,
+                  minWidth: 0,
+                  padding: '2px 4px 8px',
                   fontSize: 11,
                   fontWeight: 600,
                   color: 'var(--color-ink-faint, #71717a)',
                 }}
               >
-                <span>个人全域助理 · 后台常驻</span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 10, color: '#10b981' }}>● 值守中</span>
+                <span
+                  title="个人全域助理 · 后台常驻"
+                  style={{
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  个人全域助理
+                </span>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexShrink: 0,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <span style={{ fontSize: 10, color: '#10b981', whiteSpace: 'nowrap' }}>● 值守中</span>
                   {typeof window !== 'undefined' && (window as unknown as { __READX_DOCK__?: { setVisible?: (v: boolean) => void } }).__READX_DOCK__?.setVisible && (
                     <button
                       type="button"
@@ -759,6 +779,8 @@ export function ResearchBotSidebar({
                         borderRadius: 4,
                         cursor: 'pointer',
                         lineHeight: 1.4,
+                        whiteSpace: 'nowrap',
+                        flexShrink: 0,
                       }}
                     >
                       小窗
@@ -767,7 +789,9 @@ export function ResearchBotSidebar({
                 </span>
               </div>
             )}
-            {renderBotRow(butlerBot)}
+            <div style={{ marginTop: railMode ? 0 : 2 }}>
+              {renderBotRow(butlerBot)}
+            </div>
           </div>
         )}
 
